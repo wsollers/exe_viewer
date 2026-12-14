@@ -658,7 +658,8 @@ void UiApp::render_attach_process_modal() {
             model_.active_module_index(),
             model_.threads(),
             handles_span,
-            model_.security_audit().findings);
+            model_.security_audit().findings,
+            &model_.rtti_report());
         live_structure_stamp_ = LiveStructureStamp{
             .modules = model_.process_modules().size(),
             .regions = model_.memory_regions().size(),

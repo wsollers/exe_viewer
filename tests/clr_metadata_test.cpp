@@ -824,6 +824,25 @@ TEST(ClrMetadataTest, HeadlessCliClrFlagAndViewerModelPopulateTextJsonCsvAndStru
         EXPECT_NE(json.find("\"module_name\": \"kernel32.dll\""), std::string::npos);
     }
 
+    // 2b. Headless --clr --format sarif emits CLR5001 warning for VirtualAlloc P/Invoke
+    {
+        std::ostringstream out_ss;
+        std::ostringstream err_ss;
+        const std::array<std::string_view, 5> args = {
+            "--headless", path_arg, "--clr", "--format", "sarif"};
+        const std::optional<int> rc = viewer::try_run_headless_or_help_cli(args, out_ss, err_ss);
+        ASSERT_TRUE(rc.has_value());
+        EXPECT_EQ(*rc, 0) << err_ss.str();
+        const std::string sarif = out_ss.str();
+        EXPECT_NE(sarif.find("\"version\": \"2.1.0\""), std::string::npos);
+        EXPECT_NE(sarif.find("\"id\": \"CLR5001\""), std::string::npos);
+        EXPECT_NE(sarif.find("\"ruleId\": \"CLR5001\""), std::string::npos);
+        EXPECT_NE(sarif.find("\"level\": \"warning\""), std::string::npos);
+        EXPECT_NE(sarif.find("kernel32.dll!VirtualAlloc"), std::string::npos);
+        EXPECT_NE(sarif.find("\"logicalLocations\":"), std::string::npos);
+        EXPECT_NE(sarif.find("\"clrPInvokeCount\": 1"), std::string::npos);
+    }
+
     // 3. Headless --clr --format csv
     {
         std::ostringstream out_ss;

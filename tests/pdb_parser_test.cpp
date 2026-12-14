@@ -1443,3 +1443,97 @@ TEST(PdbParserTest, RejectsAdversarialMalformedMsfAndTruncatedCodeViewInputs) {
         EXPECT_FALSE(res.has_value());
     }
 }
+
+TEST(PdbParserTest, ExtractsProcedureParametersAndLocalBuffersFromSLocalRegRelAndBpRel) {
+    // TPI index 0x1000: LF_ARRAY (0x1503) of 640 `char` (0x0070 = T_RCHAR, 1 byte)
+    ByteWriter arr_body{};
+    arr_body.u32(0x0070u); // elemtype = char
+    arr_body.u32(0x0023u); // idxtype = uint32_t
+    arr_body.u16(640u);    // byte size = 640 (< 0x8000 numeric leaf)
+    arr_body.u8(0u);       // empty name
+    const auto lf_char_640 = make_cv_record(0x1503u, arr_body.data());
+
+    // Build C13 module symbol stream: S_GPROC32("run_cmd") -> S_LOCAL(param) + S_DEFRANGE_REGISTER
+    // + S_REGREL32("cmd_buf", char[640], [rbp-0x290]) + S_BPREL32("legacy_arg", int32, [fp+0x10]) -> S_END
+    ByteWriter mod_stream{};
+    mod_stream.u32(4u); // CV_SIGNATURE_C13
+
+    ByteWriter gproc{};
+    gproc.u32(0u);      // pParent
+    gproc.u32(0u);      // pEnd
+    gproc.u32(0u);      // pNext
+    gproc.u32(0x120u);  // len
+    gproc.u32(0x10u);   // DbgStart
+    gproc.u32(0x110u);  // DbgEnd
+    gproc.u32(0x0074u); // typind = int32_t
+    gproc.u32(0x200u);  // off = 0x200 in seg 1 -> RVA 0x1200
+    gproc.u16(1u);      // seg = 1
+    gproc.u8(0u);       // flags
+    gproc.cstr("run_cmd");
+    mod_stream.bytes(make_cv_record(0x1110u, gproc.data()));
+
+    ByteWriter slocal{};
+    slocal.u32(0x0670u); // char* (32/64 near pointer to char)
+    slocal.u16(0x0001u); // fIsParam = 1
+    slocal.cstr("user_input");
+    mod_stream.bytes(make_cv_record(0x113Eu, slocal.data()));
+
+    ByteWriter defreg{};
+    defreg.u16(329u); // RCX
+    defreg.u16(0u);
+    defreg.u32(0x200u);
+    defreg.u16(1u);
+    defreg.u16(0x20u);
+    mod_stream.bytes(make_cv_record(0x1141u, defreg.data()));
+
+    ByteWriter regrel{};
+    regrel.i32(-0x290);  // [rbp - 0x290]
+    regrel.u32(0x1000u); // char[640]
+    regrel.u16(334u);    // RBP
+    regrel.cstr("cmd_buf");
+    mod_stream.bytes(make_cv_record(0x1111u, regrel.data()));
+
+    ByteWriter bprel{};
+    bprel.i32(16);       // [fp + 0x10] -> parameter
+    bprel.u32(0x0074u);  // int32_t
+    bprel.cstr("max_len");
+    mod_stream.bytes(make_cv_record(0x110Bu, bprel.data()));
+
+    mod_stream.bytes(make_cv_record(0x0006u, {})); // S_END
+    const auto mod_bytes = mod_stream.take();
+
+    Msf7Builder msf(4096u);
+    const std::uint32_t sec_stream = msf.add_stream(make_image_section_header(".text", 0x1000u, 0x1000u));
+    const std::uint32_t mod_idx = msf.add_stream(mod_bytes);
+    const std::array<ModInfoSpec, 1> mods{{
+        ModInfoSpec{
+            .stream_index = static_cast<std::uint16_t>(mod_idx),
+            .sym_byte_size = static_cast<std::uint32_t>(mod_bytes.size()),
+            .c13_byte_size = 0u,
+            .module_name = "cmd.obj",
+            .obj_file_name = "cmd.obj",
+        },
+    }};
+    msf.set_stream(1u, make_pdb_info_stream({0x77u, 0x88u}, 1u));
+    msf.set_stream(2u, make_tpi_stream(std::array<std::vector<std::uint8_t>, 1>{lf_char_640}));
+    msf.set_stream(3u, make_dbi_stream(1u, 0xFFFFu, mods, static_cast<std::uint16_t>(sec_stream)));
+
+    const auto parsed = peelf::parse_pdb_bytes(msf.build());
+    ASSERT_TRUE(parsed.has_value()) << parsed.error().message;
+    ASSERT_EQ(parsed->symbols.size(), 1u);
+    const peelf::PdbSymbol& fn = parsed->symbols[0];
+    EXPECT_EQ(fn.name, "run_cmd");
+    ASSERT_EQ(fn.parameters.size(), 2u);
+    EXPECT_EQ(fn.parameters[0].name, "user_input");
+    EXPECT_EQ(fn.parameters[0].location, "rcx");
+    EXPECT_FALSE(fn.parameters[0].is_buffer);
+    EXPECT_EQ(fn.parameters[1].name, "max_len");
+    EXPECT_EQ(fn.parameters[1].location, "[fp+0x10]");
+
+    ASSERT_EQ(fn.locals.size(), 1u);
+    EXPECT_EQ(fn.locals[0].name, "cmd_buf");
+    EXPECT_EQ(fn.locals[0].type_name, "char[640]");
+    EXPECT_EQ(fn.locals[0].byte_size, 640u);
+    EXPECT_EQ(fn.locals[0].location, "[rbp-0x290]");
+    EXPECT_TRUE(fn.locals[0].is_buffer);
+}

@@ -90,13 +90,26 @@ constexpr std::uint16_t kLfQuadword = 0x8009u;
 constexpr std::uint16_t kLfUQuadword = 0x800au;
 
 // CodeView symbol record tags.
+constexpr std::uint16_t kSEnd = 0x0006u;
+constexpr std::uint16_t kSThunk32 = 0x1102u;
+constexpr std::uint16_t kSBlock32 = 0x1103u;
+constexpr std::uint16_t kSBpRel32 = 0x110bu;
 constexpr std::uint16_t kSLData32 = 0x110cu;
 constexpr std::uint16_t kSGData32 = 0x110du;
 constexpr std::uint16_t kSPub32 = 0x110eu;
 constexpr std::uint16_t kSLProc32 = 0x110fu;
 constexpr std::uint16_t kSGProc32 = 0x1110u;
+constexpr std::uint16_t kSRegRel32 = 0x1111u;
+constexpr std::uint16_t kSSepCode = 0x1132u;
+constexpr std::uint16_t kSLocal = 0x113eu;
+constexpr std::uint16_t kSDefRangeRegister = 0x1141u;
+constexpr std::uint16_t kSDefRangeFramePointerRel = 0x1142u;
+constexpr std::uint16_t kSDefRangeFramePointerRelFullScope = 0x1144u;
+constexpr std::uint16_t kSDefRangeRegisterRel = 0x1145u;
 constexpr std::uint16_t kSLProc32Id = 0x1146u;
 constexpr std::uint16_t kSGProc32Id = 0x1147u;
+constexpr std::uint16_t kSInlineSite = 0x114du;
+constexpr std::uint16_t kSInlineSiteEnd = 0x114eu;
 
 constexpr std::uint32_t kPubSymFlagFunction = 0x0000'0002u;
 
@@ -1708,6 +1721,25 @@ private:
 // CodeView Symbol Records & C13 Line Info
 // ============================================================================
 
+[[nodiscard]] std::string format_cv_reg_name(std::uint16_t reg) {
+    switch (reg) {
+    case 17u: return "esp"; case 18u: return "ebp";
+    case 328u: return "rax"; case 329u: return "rcx"; case 330u: return "rdx"; case 331u: return "rbx";
+    case 332u: return "rsi"; case 333u: return "rdi"; case 334u: return "rbp"; case 335u: return "rsp";
+    case 336u: return "r8";  case 337u: return "r9";  case 79u:  return "fp";  case 81u:  return "sp";
+    default: return std::format("reg{}", reg);
+    }
+}
+
+[[nodiscard]] std::string format_cv_base_disp(std::string_view base, std::int32_t disp) {
+    if (disp == 0) return std::format("[{}]", base);
+    if (disp < 0) {
+        const auto mag = static_cast<std::uint64_t>(-(static_cast<std::int64_t>(disp)));
+        return std::format("[{}-0x{:x}]", base, mag);
+    }
+    return std::format("[{}+0x{:x}]", base, static_cast<std::uint32_t>(disp));
+}
+
 [[nodiscard]] Result<void> parse_cv_symbol_stream(
     std::span<const std::uint8_t> sym_bytes,
     const SectionRvaTranslator& rva_translator,
@@ -1715,6 +1747,11 @@ private:
     std::string_view module_name,
     std::string_view library_name,
     std::vector<PdbSymbol>& out_symbols) {
+    constexpr std::size_t kMaxVarsPerProc = 128u;
+    std::optional<std::size_t> active_proc_index{};
+    std::size_t nested_scope_depth = 0u;
+    PdbVariableInfo* last_s_local = nullptr;
+
     std::size_t cursor = 0u;
     while (cursor < sym_bytes.size()) {
         // Skip trailing zero-padding at the end of 4-byte aligned symbol substreams.
@@ -1786,20 +1823,23 @@ private:
                 return make_error("Truncated S_GPROC32/S_LPROC32 symbol record");
             }
             const std::uint32_t code_size = load_u32_le(payload, 12u);
+            const std::uint32_t proc_ti = load_u32_le(payload, 24u);
             const std::uint32_t off = load_u32_le(payload, 28u);
             const std::uint16_t seg = load_u16_le(payload, 32u);
             std::size_t nc = 35u;
             auto name = read_cstr(payload, nc);
-            if (!name) {
-                return std::unexpected(name.error());
-            }
-            if (name->empty()) {
-                break;
-            }
+            if (!name) return std::unexpected(name.error());
+            active_proc_index.reset();
+            nested_scope_depth = 0u;
+            last_s_local = nullptr;
+            if (name->empty()) break;
             const auto rva = rva_translator.to_rva(seg, off);
-            if (!rva.has_value() || *rva == 0u) {
-                break;
+            if (!rva.has_value() || *rva == 0u) break;
+            std::string sig_str{};
+            if ((rec_kind == kSGProc32 || rec_kind == kSLProc32) && proc_ti != 0u) {
+                sig_str = tpi.resolve_type(proc_ti).name;
             }
+            active_proc_index = out_symbols.size();
             out_symbols.push_back(PdbSymbol{
                 .name = std::move(*name),
                 .relative_address = *rva,
@@ -1810,7 +1850,141 @@ private:
                 .is_public = false,
                 .module_name = std::string(module_name),
                 .library_name = std::string(library_name),
+                .signature_type = std::move(sig_str),
             });
+            break;
+        }
+        case kSBlock32:
+        case kSThunk32:
+        case kSSepCode:
+        case kSInlineSite: {
+            if (active_proc_index.has_value()) ++nested_scope_depth;
+            last_s_local = nullptr;
+            break;
+        }
+        case kSInlineSiteEnd: {
+            if (active_proc_index.has_value() && nested_scope_depth > 0u) --nested_scope_depth;
+            last_s_local = nullptr;
+            break;
+        }
+        case kSEnd: {
+            if (active_proc_index.has_value()) {
+                if (nested_scope_depth > 0u) --nested_scope_depth;
+                else active_proc_index.reset();
+            }
+            last_s_local = nullptr;
+            break;
+        }
+        case kSBpRel32: {
+            last_s_local = nullptr;
+            if (!active_proc_index.has_value() || payload.size() < 9u) break;
+            PdbSymbol& proc = out_symbols[*active_proc_index];
+            if (proc.parameters.size() + proc.locals.size() >= kMaxVarsPerProc) break;
+            const auto bp_off = static_cast<std::int32_t>(load_u32_le(payload, 0u));
+            const std::uint32_t type_idx = load_u32_le(payload, 4u);
+            std::size_t nc = 8u;
+            const auto vname = read_cstr(payload, nc);
+            if (!vname.has_value() || vname->empty()) break;
+            const auto rtype = tpi.resolve_type(type_idx);
+            const bool is_param = (bp_off >= 8 && nested_scope_depth == 0u);
+            PdbVariableInfo vinfo{
+                .name = *vname,
+                .type_name = rtype.name,
+                .byte_size = rtype.byte_size,
+                .location = format_cv_base_disp("fp", bp_off),
+                .frame_offset = static_cast<std::int64_t>(bp_off),
+                .is_parameter = is_param,
+                .is_buffer = rtype.name.find('[') != std::string::npos,
+            };
+            if (is_param) proc.parameters.push_back(std::move(vinfo));
+            else proc.locals.push_back(std::move(vinfo));
+            break;
+        }
+        case kSRegRel32: {
+            last_s_local = nullptr;
+            if (!active_proc_index.has_value() || payload.size() < 11u) break;
+            PdbSymbol& proc = out_symbols[*active_proc_index];
+            if (proc.parameters.size() + proc.locals.size() >= kMaxVarsPerProc) break;
+            const auto reg_off = static_cast<std::int32_t>(load_u32_le(payload, 0u));
+            const std::uint32_t type_idx = load_u32_le(payload, 4u);
+            const std::uint16_t reg_id = load_u16_le(payload, 8u);
+            std::size_t nc = 10u;
+            const auto vname = read_cstr(payload, nc);
+            if (!vname.has_value() || vname->empty()) break;
+            const auto rtype = tpi.resolve_type(type_idx);
+            const std::string reg_str = format_cv_reg_name(reg_id);
+            const bool is_bp = (reg_str == "ebp" || reg_str == "rbp" || reg_str == "fp");
+            const bool is_param = nested_scope_depth == 0u && is_bp && reg_off >= 8;
+            PdbVariableInfo vinfo{
+                .name = *vname,
+                .type_name = rtype.name,
+                .byte_size = rtype.byte_size,
+                .location = format_cv_base_disp(reg_str, reg_off),
+                .frame_offset = static_cast<std::int64_t>(reg_off),
+                .is_parameter = is_param,
+                .is_buffer = rtype.name.find('[') != std::string::npos,
+            };
+            if (is_param) proc.parameters.push_back(std::move(vinfo));
+            else proc.locals.push_back(std::move(vinfo));
+            break;
+        }
+        case kSLocal: {
+            last_s_local = nullptr;
+            if (!active_proc_index.has_value() || payload.size() < 7u) break;
+            PdbSymbol& proc = out_symbols[*active_proc_index];
+            if (proc.parameters.size() + proc.locals.size() >= kMaxVarsPerProc) break;
+            const std::uint32_t type_idx = load_u32_le(payload, 0u);
+            const std::uint16_t flags = load_u16_le(payload, 4u);
+            std::size_t nc = 6u;
+            const auto vname = read_cstr(payload, nc);
+            if (!vname.has_value() || vname->empty()) break;
+            const auto rtype = tpi.resolve_type(type_idx);
+            const bool is_param = (flags & 0x0001u) != 0u;
+            const bool opt_out = (flags & 0x0040u) != 0u;
+            PdbVariableInfo vinfo{
+                .name = *vname,
+                .type_name = rtype.name,
+                .byte_size = rtype.byte_size,
+                .location = opt_out ? std::string("<optimized_out>") : std::string{},
+                .frame_offset = std::nullopt,
+                .is_parameter = is_param,
+                .is_buffer = rtype.name.find('[') != std::string::npos,
+            };
+            if (is_param) {
+                proc.parameters.push_back(std::move(vinfo));
+                last_s_local = &proc.parameters.back();
+            } else {
+                proc.locals.push_back(std::move(vinfo));
+                last_s_local = &proc.locals.back();
+            }
+            break;
+        }
+        case kSDefRangeFramePointerRel:
+        case kSDefRangeFramePointerRelFullScope: {
+            if (last_s_local != nullptr && payload.size() >= 4u &&
+                (last_s_local->location.empty() || last_s_local->location == "<optimized_out>")) {
+                const auto fp_off = static_cast<std::int32_t>(load_u32_le(payload, 0u));
+                last_s_local->location = format_cv_base_disp("fp", fp_off);
+                last_s_local->frame_offset = static_cast<std::int64_t>(fp_off);
+            }
+            break;
+        }
+        case kSDefRangeRegisterRel: {
+            if (last_s_local != nullptr && payload.size() >= 8u &&
+                (last_s_local->location.empty() || last_s_local->location == "<optimized_out>")) {
+                const std::uint16_t base_reg = load_u16_le(payload, 0u);
+                const auto disp = static_cast<std::int32_t>(load_u32_le(payload, 4u));
+                last_s_local->location = format_cv_base_disp(format_cv_reg_name(base_reg), disp);
+                last_s_local->frame_offset = static_cast<std::int64_t>(disp);
+            }
+            break;
+        }
+        case kSDefRangeRegister: {
+            if (last_s_local != nullptr && payload.size() >= 2u &&
+                (last_s_local->location.empty() || last_s_local->location == "<optimized_out>")) {
+                const std::uint16_t reg_id = load_u16_le(payload, 0u);
+                last_s_local->location = format_cv_reg_name(reg_id);
+            }
             break;
         }
         case kSGData32:
@@ -1859,35 +2033,33 @@ void merge_and_deduplicate_pdb_symbols(std::vector<PdbSymbol>& symbols) {
         std::uint64_t byte_size = 0;
         std::string module_name{};
         std::string library_name{};
+        std::string signature_type{};
+        std::vector<PdbVariableInfo> parameters{};
+        std::vector<PdbVariableInfo> locals{};
     };
     std::unordered_map<std::uint64_t, ProcMetadata> proc_by_rva{};
     for (const PdbSymbol& sym : symbols) {
         if (!sym.is_public && sym.is_function) {
             ProcMetadata& meta = proc_by_rva[sym.relative_address];
             meta.byte_size = std::max(meta.byte_size, sym.byte_size);
-            if (meta.module_name.empty() && !sym.module_name.empty()) {
-                meta.module_name = sym.module_name;
-            }
-            if (meta.library_name.empty() && !sym.library_name.empty()) {
-                meta.library_name = sym.library_name;
-            }
+            if (meta.module_name.empty() && !sym.module_name.empty()) meta.module_name = sym.module_name;
+            if (meta.library_name.empty() && !sym.library_name.empty()) meta.library_name = sym.library_name;
+            if (meta.signature_type.empty() && !sym.signature_type.empty()) meta.signature_type = sym.signature_type;
+            if (meta.parameters.empty() && !sym.parameters.empty()) meta.parameters = sym.parameters;
+            if (meta.locals.empty() && !sym.locals.empty()) meta.locals = sym.locals;
         }
     }
 
-    // Enrich S_PUB32 symbols that land on an exact PROC32 entry point with PROC32 size/provenance.
     for (PdbSymbol& sym : symbols) {
         if (sym.is_public) {
             if (const auto it = proc_by_rva.find(sym.relative_address); it != proc_by_rva.end()) {
-                if (sym.byte_size == 0u) {
-                    sym.byte_size = it->second.byte_size;
-                }
+                if (sym.byte_size == 0u) sym.byte_size = it->second.byte_size;
                 sym.is_function = true;
-                if (sym.module_name.empty()) {
-                    sym.module_name = it->second.module_name;
-                }
-                if (sym.library_name.empty()) {
-                    sym.library_name = it->second.library_name;
-                }
+                if (sym.module_name.empty()) sym.module_name = it->second.module_name;
+                if (sym.library_name.empty()) sym.library_name = it->second.library_name;
+                if (sym.signature_type.empty()) sym.signature_type = it->second.signature_type;
+                if (sym.parameters.empty()) sym.parameters = it->second.parameters;
+                if (sym.locals.empty()) sym.locals = it->second.locals;
             }
         }
     }
@@ -1925,6 +2097,15 @@ void merge_and_deduplicate_pdb_symbols(std::vector<PdbSymbol>& symbols) {
             }
             if (dst.library_name.empty() && !sym.library_name.empty()) {
                 dst.library_name = std::move(sym.library_name);
+            }
+            if (dst.signature_type.empty() && !sym.signature_type.empty()) {
+                dst.signature_type = std::move(sym.signature_type);
+            }
+            if (dst.parameters.empty() && !sym.parameters.empty()) {
+                dst.parameters = std::move(sym.parameters);
+            }
+            if (dst.locals.empty() && !sym.locals.empty()) {
+                dst.locals = std::move(sym.locals);
             }
         } else {
             merged.push_back(std::move(sym));

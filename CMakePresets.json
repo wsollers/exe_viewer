@@ -43,6 +43,22 @@
       }
     },
     {
+      "name": "clang18-headless-release",
+      "displayName": "Clang 18 Headless Release (Ninja, Static Core)",
+      "inherits": "base",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "CMAKE_C_COMPILER": "clang-18",
+        "CMAKE_CXX_COMPILER": "clang++-18",
+        "CMAKE_C_FLAGS": "-ffunction-sections -fdata-sections",
+        "CMAKE_CXX_FLAGS": "-stdlib=libc++ -ffunction-sections -fdata-sections",
+        "CMAKE_EXE_LINKER_FLAGS": "-stdlib=libc++ -Wl,--gc-sections",
+        "CMAKE_SHARED_LINKER_FLAGS": "-stdlib=libc++ -Wl,--gc-sections",
+        "PEELF_BUILD_GUI": "OFF",
+        "PEELF_BUILD_SHARED": "OFF"
+      }
+    },
+    {
       "name": "clang18-asan-ubsan",
       "displayName": "Clang 18 ASan + UBSan (Ninja)",
       "inherits": "base",
@@ -96,6 +112,10 @@
       "configurePreset": "clang18-release"
     },
     {
+      "name": "clang18-headless-release",
+      "configurePreset": "clang18-headless-release"
+    },
+    {
       "name": "clang18-asan-ubsan",
       "configurePreset": "clang18-asan-ubsan"
     },
@@ -123,6 +143,11 @@
     {
       "name": "clang18-release",
       "configurePreset": "clang18-release",
+      "output": { "outputOnFailure": true }
+    },
+    {
+      "name": "clang18-headless-release",
+      "configurePreset": "clang18-headless-release",
       "output": { "outputOnFailure": true }
     },
     {

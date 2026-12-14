@@ -183,8 +183,41 @@ UiApp::UiApp(BinaryModel& model, VulkanManager& vulkan)
               hex_panel_.set_visible(true);
               activate_panel(hex_panel_.name().c_str());
           })
+    , rtti_panel_(
+          model,
+          current_selection_,
+          [this](std::uint64_t virtual_address, bool decompile) {
+              enqueue_navigation(virtual_address, PreferredView::Disassembly, 1u, decompile);
+              if (decompile) {
+                  show_decompiler_ = true;
+                  activate_panel("Decompiler");
+              } else {
+                  show_disassembly_panel_ = true;
+                  activate_panel("Disassembly");
+              }
+          },
+          [this](std::optional<std::uint64_t> file_offset,
+                 std::optional<std::uint64_t> virtual_address,
+                 std::size_t byte_length) {
+              const std::size_t hl = std::max<std::size_t>(byte_length, 1u);
+              if (model_.is_live_process() && virtual_address.has_value()) {
+                  pending_navigations_.enqueue_address(*virtual_address, PreferredView::Hex, hl);
+              } else if (file_offset.has_value()) {
+                  pending_navigations_.enqueue_offset(*file_offset, hl);
+              } else if (virtual_address.has_value()) {
+                  pending_navigations_.enqueue_address(*virtual_address, PreferredView::Hex, hl);
+              }
+              hex_panel_.set_visible(true);
+              activate_panel(hex_panel_.name().c_str());
+          },
+          [this](std::string_view type_name, std::uint64_t virtual_address) {
+              struct_view_panel_.apply_structure_at(type_name, virtual_address, false, 1u);
+              struct_view_panel_.set_visible(true);
+              focus_struct_view_ = true;
+          })
 {
     clr_panel_.set_visible(false);
+    rtti_panel_.set_visible(false);
     references_panel_.set_visible(false);
     strings_panel_.set_visible(false);
     struct_view_panel_.set_visible(false);
@@ -987,7 +1020,8 @@ void UiApp::render() {
                 model_.active_module_index(),
                 model_.threads(),
                 handles_span,
-                model_.security_audit().findings);
+                model_.security_audit().findings,
+                &model_.rtti_report());
             live_structure_stamp_ = cur_stamp;
         }
     }
@@ -1041,6 +1075,8 @@ void UiApp::render() {
     pe_exports_panel_.draw();
     clr_panel_.set_code_font(code_font_);
     clr_panel_.draw();
+    rtti_panel_.set_code_font(code_font_);
+    rtti_panel_.draw();
     log_panel_.draw();
 
     if (show_disassembly_panel_) {
@@ -1417,7 +1453,7 @@ void UiApp::process_deferred_gpu_work() {
             return;
         }
 
-        structure_tree_ = build_structure_tree(*img);
+        structure_tree_ = build_structure_tree(*img, &model_.rtti_report());
         recent_binaries_.remember(model_.file_info().path);
         if (!recent_binaries_.save(recent_binaries_path_)) Log().error("Could not save recent binary history");
         symbol_index_ = model_.symbol_index();

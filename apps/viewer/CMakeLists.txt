@@ -29,6 +29,19 @@ add_executable(peelf_viewer
   src/symbols/debug_symbols.hpp
   src/symbols/debug_symbols.cpp
   src/disasm/disassembler.hpp
+  src/analysis/function_index.hpp
+  src/analysis/function_index.cpp
+  src/analysis/reference_index.hpp
+  src/analysis/reference_index.cpp
+  src/analysis/strings_index.hpp
+  src/analysis/strings_index.cpp
+  src/analysis/binary_dissection.hpp
+  src/analysis/binary_dissection.cpp
+  src/decompile/decompiler.hpp
+  src/decompile/decompiler.cpp
+  src/decompile/decompiler_symbols.cpp
+  src/decompile/structured_decompiler.hpp
+  src/decompile/structured_decompiler.cpp
 )
 target_include_directories(peelf_viewer PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
 if(WIN32)
@@ -72,8 +85,29 @@ if(WIN32 AND PEELF_BUILD_SHARED)
       $<TARGET_FILE_DIR:peelf_viewer>
   )
 endif()
+if(UNIX AND NOT APPLE AND NOT PEELF_BUILD_GUI)
+  target_link_options(peelf_viewer PRIVATE $<$<CONFIG:Release>:-Wl,-s>)
+endif()
 install(TARGETS peelf_viewer
   RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR} COMPONENT runtime
+)
+if(WIN32)
+  set(_peelf_viewer_resources_install_dir "${CMAKE_INSTALL_BINDIR}/resources")
+else()
+  set(_peelf_viewer_resources_install_dir "${CMAKE_INSTALL_DATADIR}/peelf_explorer/resources")
+endif()
+install(FILES
+  resources/theme.ini
+  resources/PeelfDecompile.java
+  resources/viewer.ico
+  resources/splash.png
+  DESTINATION ${_peelf_viewer_resources_install_dir}
+  COMPONENT runtime
+)
+install(PROGRAMS
+  resources/bn_decompile.py
+  DESTINATION ${_peelf_viewer_resources_install_dir}
+  COMPONENT runtime
 )
 if(NOT PEELF_BUILD_GUI)
   return()
@@ -122,6 +156,8 @@ add_library(peelf_gui SHARED
         src/ui/ui_panels_pe_exports.cpp
         src/ui/ui_panels_clr.hpp
         src/ui/ui_panels_clr.cpp
+        src/ui/ui_panels_rtti.hpp
+        src/ui/ui_panels_rtti.cpp
         src/ui/ui_panels_sections.cpp
         src/ui/ui_panels_structure.cpp
         src/ui/ui_panels_hex.cpp
@@ -168,6 +204,8 @@ add_library(peelf_gui SHARED
         src/analysis/async_binary_diff.cpp
         src/disasm/linear_disassembly.hpp
         src/disasm/linear_disassembly.cpp
+        src/analysis/binary_dissection.hpp
+        src/analysis/binary_dissection.cpp
         src/analysis/function_index.hpp
         src/analysis/function_index.cpp
         src/analysis/reference_index.cpp
@@ -301,25 +339,4 @@ install(TARGETS peelf_gui
   RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR} COMPONENT runtime
   LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR} COMPONENT runtime
   ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR} COMPONENT development EXCLUDE_FROM_ALL
-)
-
-if(WIN32)
-  set(_peelf_viewer_resources_install_dir "${CMAKE_INSTALL_BINDIR}/resources")
-else()
-  set(_peelf_viewer_resources_install_dir "${CMAKE_INSTALL_DATADIR}/peelf_explorer/resources")
-endif()
-
-install(FILES
-  resources/theme.ini
-  resources/PeelfDecompile.java
-  resources/viewer.ico
-  resources/splash.png
-  DESTINATION ${_peelf_viewer_resources_install_dir}
-  COMPONENT runtime
-)
-
-install(PROGRAMS
-  resources/bn_decompile.py
-  DESTINATION ${_peelf_viewer_resources_install_dir}
-  COMPONENT runtime
 )

@@ -26,6 +26,20 @@ FetchContent_MakeAvailable(googletest)
 
 include(GoogleTest)
 
+add_executable(peelf_dissection_fixture
+  fixtures/dissection_fixture.cpp
+)
+target_compile_features(peelf_dissection_fixture PRIVATE cxx_std_23)
+if(MSVC)
+  target_compile_options(peelf_dissection_fixture PRIVATE /Od /Ob0 /Zi /GS /FS)
+  target_link_options(peelf_dissection_fixture PRIVATE /DEBUG /INCREMENTAL:NO)
+else()
+  target_compile_options(peelf_dissection_fixture PRIVATE -O0 -g -fno-inline -fstack-protector-all)
+  if(CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64")
+    target_compile_options(peelf_dissection_fixture PRIVATE -fcf-protection=branch)
+  endif()
+endif()
+
 add_executable(peelf_callgraph_fixture
   fixtures/callgraph_debug_fixture.cpp
 )
@@ -100,6 +114,8 @@ add_executable(peelf_tests
   c_type_parser_test.cpp
   signatures_and_crypto_test.cpp
   clr_metadata_test.cpp
+  rtti_test.cpp
+  headless_dissection_test.cpp
   macho_core_and_dsym_test.cpp
   decompiler_contract_test.cpp
   decompiler_overrides_test.cpp
@@ -126,6 +142,7 @@ add_executable(peelf_tests
   ${CMAKE_SOURCE_DIR}/apps/viewer/src/graph/call_graph_galaxy.cpp
   ${CMAKE_SOURCE_DIR}/apps/viewer/src/symbols/symbol_index.cpp
   ${CMAKE_SOURCE_DIR}/apps/viewer/src/analysis/async_binary_diff.cpp
+  ${CMAKE_SOURCE_DIR}/apps/viewer/src/analysis/binary_dissection.cpp
   ${CMAKE_SOURCE_DIR}/apps/viewer/src/analysis/function_index.cpp
   ${CMAKE_SOURCE_DIR}/apps/viewer/src/analysis/reference_index.cpp
   ${CMAKE_SOURCE_DIR}/apps/viewer/src/analysis/strings_index.cpp
@@ -208,6 +225,7 @@ target_compile_definitions(peelf_tests PRIVATE
   PEELF_VIEWER_RESOURCES_DIR="${CMAKE_SOURCE_DIR}/apps/viewer/resources"
   PEELF_CALLGRAPH_FIXTURE_EXE="$<TARGET_FILE:peelf_callgraph_fixture>"
   PEELF_CALLGRAPH_FIXTURE_PDB="${PEELF_CALLGRAPH_FIXTURE_PDB_PATH}"
+  PEELF_DISSECTION_FIXTURE_EXE="$<TARGET_FILE:peelf_dissection_fixture>"
 )
 if(TARGET peelf_gui)
   target_compile_definitions(peelf_tests PRIVATE
@@ -219,7 +237,7 @@ if(TARGET peelf_gui AND MSVC)
     PEELF_VIEWER_DEBUG_PDB="$<TARGET_PDB_FILE:peelf_gui>"
   )
 endif()
-add_dependencies(peelf_tests peelf_callgraph_fixture)
+add_dependencies(peelf_tests peelf_callgraph_fixture peelf_dissection_fixture)
 add_executable(peelf_backend_fixture backend_process_fixture.cpp)
 target_compile_features(peelf_backend_fixture PRIVATE cxx_std_23)
 add_dependencies(peelf_tests peelf_backend_fixture)

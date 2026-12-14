@@ -1,3 +1,4 @@
+#include <unordered_set>
 #include "binary_model.hpp"
 #include "binary_model_internal.hpp"
 #include "symbols/debug_symbols.hpp"
@@ -423,6 +424,7 @@ using detail::utf8_path;
         editable_image_.reset();
         symbol_index_ = {};
         function_index_ = {};
+        rtti_report_ = {};
         analysis_thumb_mode_ = false;
         debug_symbols_by_key_.clear();
         debug_types_by_key_.clear();
@@ -718,6 +720,7 @@ using detail::utf8_path;
     void BinaryModel::rebuild_symbol_index() {
         active_debug_types_.clear();
         active_source_lines_.clear();
+        rtti_report_ = {};
         if (!image_) {
             symbol_index_ = {};
             function_index_ = {};
@@ -750,6 +753,144 @@ using detail::utf8_path;
                     return a.line < b.line;
                 });
             }
+        }
+
+        // Recover C++ RTTI hierarchies and virtual method tables, enriching unnamed
+        // virtual method slots, SymbolIndex discovery, and synthesized vftable structs.
+        rtti_report_ = peelf::recover_rtti_and_vtables(*image_);
+        const std::uint32_t ptr_size = image_->is_64bit() ? 8u : 4u;
+        std::unordered_set<std::string> known_type_names;
+        known_type_names.reserve(active_debug_types_.size() + custom_types_.size() + rtti_report_.classes.size());
+        for (const DataTypeRecord& dt : active_debug_types_) known_type_names.insert(dt.name);
+        for (const DataTypeRecord& dt : custom_types_) known_type_names.insert(dt.name);
+        const auto type_name_exists = [&known_type_names](const std::string& candidate) -> bool {
+            return !known_type_names.insert(candidate).second;
+        };
+        const auto make_vtable_struct_name =
+            [](std::string_view class_name, const peelf::RecoveredVtable& vt, std::size_t vt_idx) -> std::string {
+            if (vt_idx == 0u && vt.subobject_offset == 0) {
+                return std::format("{}::vftable", class_name);
+            }
+            if (vt.subobject_offset > 0) {
+                return std::format("{}::sub_{:X}_vftable",
+                                   class_name,
+                                   static_cast<std::uint64_t>(vt.subobject_offset));
+            }
+            if (vt.subobject_offset < 0) {
+                const std::uint64_t mag =
+                    static_cast<std::uint64_t>(-(vt.subobject_offset + 1)) + 1u;
+                return std::format("{}::sub_neg_{:X}_vftable", class_name, mag);
+            }
+            return std::format("{}::vftable_{}", class_name, vt_idx);
+        };
+        const auto synthesize_vtable_struct =
+            [&](std::string struct_name, const peelf::RecoveredVtable& vt) {
+                if (struct_name.empty() || vt.slots.empty() || type_name_exists(struct_name)) {
+                    return;
+                }
+                DataTypeRecord rec;
+                rec.is_union = false;
+                rec.name = std::move(struct_name);
+                rec.size = static_cast<std::uint64_t>(vt.slots.size()) * ptr_size;
+                rec.members.reserve(vt.slots.size());
+                for (const peelf::VtableMethodSlot& slot : vt.slots) {
+                    DataMember member;
+                    member.name = std::format("vfunc_{}", slot.slot_index);
+                    member.type = "void*";
+                    member.offset = static_cast<std::uint64_t>(slot.slot_index) * ptr_size;
+                    member.size = ptr_size;
+                    rec.members.push_back(std::move(member));
+                }
+                active_debug_types_.push_back(std::move(rec));
+            };
+
+        for (peelf::RecoveredClassRecord& cls : rtti_report_.classes) {
+            for (std::size_t vt_idx = 0; vt_idx < cls.vtables.size(); ++vt_idx) {
+                peelf::RecoveredVtable& vt = cls.vtables[vt_idx];
+                const std::string vt_name =
+                    make_vtable_struct_name(cls.demangled_name, vt, vt_idx);
+
+                if (vt.vtable_va != 0u) {
+                    SymbolRecord vt_sym;
+                    vt_sym.name = vt_name;
+                    vt_sym.demangled_name = vt_name;
+                    vt_sym.virtual_address = vt.vtable_va;
+                    vt_sym.file_offset = vt.vtable_file_offset;
+                    vt_sym.size = static_cast<std::uint64_t>(vt.slots.size()) * ptr_size;
+                    vt_sym.source = SymbolSource::DebugSymbol;
+                    vt_sym.function = false;
+                    vt_sym.heuristic_discovered = true;
+                    symbol_index_.add_discovered_symbol(std::move(vt_sym));
+                }
+
+                for (peelf::VtableMethodSlot& slot : vt.slots) {
+                    if (slot.is_pure_virtual || slot.target_va == 0u) {
+                        continue;
+                    }
+                    if (slot.resolved_symbol_name.empty()) {
+                        if (const SymbolRecord* exact =
+                                symbol_index_.find_exact_address(slot.target_va);
+                            exact != nullptr) {
+                            slot.resolved_symbol_name = exact->display_name(true);
+                        }
+                    }
+                    if (slot.resolved_symbol_name.empty() && !slot.synthesized_name.empty()) {
+                        SymbolRecord fn_sym;
+                        fn_sym.name = slot.synthesized_name;
+                        fn_sym.demangled_name = slot.synthesized_name;
+                        fn_sym.virtual_address = slot.target_va;
+                        fn_sym.file_offset =
+                            image_->virtual_address_to_file_offset(slot.target_va);
+                        fn_sym.source = SymbolSource::DebugSymbol;
+                        fn_sym.function = true;
+                        fn_sym.heuristic_discovered = true;
+                        symbol_index_.add_discovered_symbol(std::move(fn_sym));
+                    }
+                }
+
+                synthesize_vtable_struct(vt_name, vt);
+            }
+        }
+
+        for (peelf::RecoveredVtable& vt : rtti_report_.orphan_vtables) {
+            const std::string orphan_name = std::format("Orphan_0x{:X}::vftable", vt.vtable_va);
+            if (vt.vtable_va != 0u) {
+                SymbolRecord vt_sym;
+                vt_sym.name = orphan_name;
+                vt_sym.demangled_name = orphan_name;
+                vt_sym.virtual_address = vt.vtable_va;
+                vt_sym.file_offset = vt.vtable_file_offset;
+                vt_sym.size = static_cast<std::uint64_t>(vt.slots.size()) * ptr_size;
+                vt_sym.source = SymbolSource::DebugSymbol;
+                vt_sym.function = false;
+                vt_sym.heuristic_discovered = true;
+                symbol_index_.add_discovered_symbol(std::move(vt_sym));
+            }
+            for (peelf::VtableMethodSlot& slot : vt.slots) {
+                if (slot.is_pure_virtual || slot.target_va == 0u) {
+                    continue;
+                }
+                if (slot.resolved_symbol_name.empty()) {
+                    if (const SymbolRecord* exact =
+                            symbol_index_.find_exact_address(slot.target_va);
+                        exact != nullptr) {
+                        slot.resolved_symbol_name = exact->display_name(true);
+                    }
+                }
+                if (slot.resolved_symbol_name.empty() && !slot.synthesized_name.empty()) {
+                    SymbolRecord fn_sym;
+                    fn_sym.name = slot.synthesized_name;
+                    fn_sym.demangled_name = slot.synthesized_name;
+                    fn_sym.virtual_address = slot.target_va;
+                    fn_sym.file_offset =
+                        image_->virtual_address_to_file_offset(slot.target_va);
+                    fn_sym.source = SymbolSource::DebugSymbol;
+                    fn_sym.function = true;
+                    fn_sym.heuristic_discovered = true;
+                    symbol_index_.add_discovered_symbol(std::move(fn_sym));
+                }
+            }
+            synthesize_vtable_struct(orphan_name, vt);
         }
 
         function_index_ = FunctionIndex::discover(

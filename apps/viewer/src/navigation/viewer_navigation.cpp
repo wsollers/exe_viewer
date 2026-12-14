@@ -4,6 +4,7 @@
 #include <cctype>
 #include <charconv>
 #include <format>
+#include <limits>
 #include <string>
 
 #include "graph/call_graph.hpp"
@@ -591,7 +592,8 @@ void NavigationRequestQueue::enqueue_custom(std::function<void()> action) {
     });
 }
 
-StructureNode build_structure_tree(const peelf::IBinaryImage& image) {
+StructureNode build_structure_tree(const peelf::IBinaryImage& image,
+                                   const peelf::RttiReport* rtti) {
     StructureNode root{
         .selection = ViewerSelection{
             .kind = SelectionKind::Image,
@@ -614,6 +616,59 @@ StructureNode build_structure_tree(const peelf::IBinaryImage& image) {
     add_pe_metadata(image, root);
     add_elf_metadata(image, root);
 
+    peelf::RttiReport computed_rtti;
+    const peelf::RttiReport* effective_rtti = rtti;
+    if (effective_rtti == nullptr) {
+        computed_rtti = peelf::recover_rtti_and_vtables(image);
+        effective_rtti = &computed_rtti;
+    }
+    if (!effective_rtti->classes.empty() || !effective_rtti->orphan_vtables.empty()) {
+        StructureNode rtti_node{
+            .selection = ViewerSelection{
+                .kind = SelectionKind::RttiClass,
+                .label = std::format("C++ Classes & VTables ({})",
+                                     effective_rtti->classes.size()),
+                .file_offset = std::nullopt,
+                .virtual_address = std::nullopt,
+                .size = 0,
+                .object_index = std::numeric_limits<std::uint64_t>::max(),
+                .preferred_view = PreferredView::Details,
+            },
+            .children = {},
+        };
+        const std::uint64_t ptr_size = image.is_64bit() ? 8u : 4u;
+        rtti_node.children.reserve(effective_rtti->classes.size());
+        for (std::size_t i = 0; i < effective_rtti->classes.size(); ++i) {
+            const peelf::RecoveredClassRecord& cls = effective_rtti->classes[i];
+            std::optional<std::uint64_t> va;
+            std::optional<std::uint64_t> foff;
+            std::uint64_t byte_size = 0u;
+            if (!cls.vtables.empty()) {
+                va = cls.vtables.front().vtable_va;
+                foff = cls.vtables.front().vtable_file_offset;
+                byte_size = static_cast<std::uint64_t>(cls.vtables.front().slots.size()) * ptr_size;
+            } else if (cls.type_descriptor_va != 0u) {
+                va = cls.type_descriptor_va;
+                foff = image.virtual_address_to_file_offset(cls.type_descriptor_va);
+            }
+            rtti_node.children.push_back(StructureNode{
+                .selection = ViewerSelection{
+                    .kind = SelectionKind::RttiClass,
+                    .label = std::format("{} [{}]",
+                                         cls.demangled_name,
+                                         peelf::to_string(cls.inheritance_kind)),
+                    .file_offset = foff,
+                    .virtual_address = va,
+                    .size = byte_size,
+                    .object_index = static_cast<std::uint64_t>(i),
+                    .preferred_view = PreferredView::Details,
+                },
+                .children = {},
+            });
+        }
+        root.children.push_back(std::move(rtti_node));
+    }
+
     return root;
 }
 
@@ -628,7 +683,8 @@ namespace {
     bool include_live_subtrees,
     std::span<const peelf::ThreadInfo> threads,
     std::span<const peelf::HandleInfo> handles,
-    std::span<const peelf::SecurityFinding> findings) {
+    std::span<const peelf::SecurityFinding> findings,
+    const peelf::RttiReport* rtti) {
     std::string proc_label = "Process " +
         (process.name.empty() ? std::to_string(process.pid) : process.name) +
         " (PID " + std::to_string(process.pid) + ")";
@@ -710,7 +766,7 @@ namespace {
     }
 
     if (active_image != nullptr) {
-        StructureNode image_tree = build_structure_tree(*active_image);
+        StructureNode image_tree = build_structure_tree(*active_image, rtti);
         if (active_module_index && *active_module_index < modules.size() &&
             !modules[*active_module_index].name.empty()) {
             image_tree.selection.label =
@@ -758,6 +814,7 @@ std::string_view selection_kind_tag(SelectionKind kind) noexcept {
         case SelectionKind::ProcessThread:     return "Process Thread";
         case SelectionKind::ProcessHandle:     return "Process Handle";
         case SelectionKind::SecurityFinding:   return "Security Finding";
+        case SelectionKind::RttiClass:         return "C++ Class / VTable";
     }
     return "Unknown";
 }
@@ -796,6 +853,7 @@ std::string_view structure_node_badge(SelectionKind kind) noexcept {
         case SelectionKind::ProcessThread:     return "[THR]";
         case SelectionKind::ProcessHandle:     return "[HND]";
         case SelectionKind::SecurityFinding:   return "[SEC!]";
+        case SelectionKind::RttiClass:         return "[C++]";
     }
     return "";
 }
@@ -827,7 +885,8 @@ StructureNode build_live_process_structure_tree(
     std::span<const peelf::ModuleInfo> modules,
     std::span<const peelf::MemoryRegion> regions,
     const peelf::IBinaryImage* active_image,
-    std::optional<std::size_t> active_module_index) {
+    std::optional<std::size_t> active_module_index,
+    const peelf::RttiReport* rtti) {
     return build_live_process_structure_tree_impl(
         process,
         modules,
@@ -837,7 +896,8 @@ StructureNode build_live_process_structure_tree(
         false,
         {},
         {},
-        {});
+        {},
+        rtti);
 }
 
 StructureNode build_live_process_structure_tree(
@@ -848,7 +908,8 @@ StructureNode build_live_process_structure_tree(
     std::optional<std::size_t> active_module_index,
     std::span<const peelf::ThreadInfo> threads,
     std::span<const peelf::HandleInfo> handles,
-    std::span<const peelf::SecurityFinding> findings) {
+    std::span<const peelf::SecurityFinding> findings,
+    const peelf::RttiReport* rtti) {
     return build_live_process_structure_tree_impl(
         process,
         modules,
@@ -858,7 +919,8 @@ StructureNode build_live_process_structure_tree(
         true,
         threads,
         handles,
-        findings);
+        findings,
+        rtti);
 }
 
 ViewerSelection selection_from_call_graph_node(const CallGraphNode& node,

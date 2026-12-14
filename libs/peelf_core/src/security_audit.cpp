@@ -3,6 +3,8 @@
 #include "atomic_file_writer.hpp"
 
 #include <peelf/demangle.hpp>
+#include <peelf/dwarf.hpp>
+#include <peelf/pdb.hpp>
 #include <peelf/endian_reader.hpp>
 #include <peelf/macho_image.hpp>
 #include <peelf/peelf.hpp>
@@ -2355,6 +2357,181 @@ std::vector<HeadlessExtractedString> extract_headless_strings(
     return out;
 }
 
+
+[[nodiscard]] bool is_dangerous_pinvoke_target(std::string_view entry_name) noexcept {
+    std::string low(entry_name);
+    std::ranges::transform(low, low.begin(), [](unsigned char c) {
+        return static_cast<char>(std::tolower(c));
+    });
+    if (const std::size_t at = low.find('@'); at != std::string::npos && !low.starts_with("?")) {
+        low.erase(at);
+    }
+    static constexpr std::array<std::string_view, 38> kDangerousApis = {
+        "virtualalloc", "virtualallocex", "virtualprotect", "virtualprotectex",
+        "writeprocessmemory", "readprocessmemory", "createremotethread", "createremotethreadex",
+        "ntallocatevirtualmemory", "ntprotectvirtualmemory", "ntwritevirtualmemory", "ntcreatethreadex",
+        "queueuserapc", "rtlmovememory", "rtlcopymemory", "loadlibrary", "loadlibrarya", "loadlibraryw",
+        "loadlibraryexa", "loadlibraryexw", "getprocaddress", "winexec",
+        "shellexecute", "shellexecutea", "shellexecutew", "shellexecuteexa", "shellexecuteexw",
+        "createprocess", "createprocessa", "createprocessw", "createprocessasuserw",
+        "system", "popen", "_popen", "execve", "dlopen", "dlsym", "mprotect",
+    };
+    return std::ranges::find(kDangerousApis, std::string_view(low)) != kDangerousApis.end();
+}
+
+[[nodiscard]] Result<void> hydrate_headless_report_debug_files(
+    HeadlessAnalysisReport& report,
+    std::span<const std::filesystem::path> debug_files) {
+    if (debug_files.empty()) {
+        return {};
+    }
+    if (report.image == nullptr) {
+        return make_error("--debug-file requires a static PE, ELF, or Mach-O binary image");
+    }
+    const IBinaryImage& img = *report.image;
+    const std::uint64_t target_base = img.image_base();
+
+    for (const std::filesystem::path& dbg_path : debug_files) {
+        std::error_code ec;
+        if (!std::filesystem::exists(dbg_path, ec) || ec) {
+            return make_error(std::format("Debug file '{}' does not exist", dbg_path.string()));
+        }
+
+        std::string ext = dbg_path.extension().string();
+        std::ranges::transform(ext, ext.begin(), [](unsigned char c) {
+            return static_cast<char>(std::tolower(c));
+        });
+
+        bool is_pdb = (ext == ".pdb");
+        if (!is_pdb && std::filesystem::is_regular_file(dbg_path, ec)) {
+            std::ifstream probe(dbg_path, std::ios::binary);
+            std::array<std::uint8_t, 32> magic{};
+            if (probe.read(reinterpret_cast<char*>(magic.data()), static_cast<std::streamsize>(magic.size()))) {
+                is_pdb = has_msf7_signature(magic);
+            }
+        }
+
+        if (is_pdb) {
+            // Verify RSDS GUID/Age match if PE carries non-zero RSDS debug directory
+            for (const PeDebugDirectory& cv : img.pe_debug_directories()) {
+                const bool has_guid = std::ranges::any_of(cv.codeview_guid, [](std::uint8_t b) { return b != 0u; });
+                if (!has_guid) continue;
+                const auto pdb_id = read_pdb_identity(dbg_path);
+                if (!pdb_id.has_value()) {
+                    return std::unexpected(pdb_id.error());
+                }
+                if (!std::ranges::equal(pdb_id->guid, cv.codeview_guid)) {
+                    return make_error(std::format(
+                        "PDB GUID mismatch for '--debug-file {}'", dbg_path.string()));
+                }
+                break;
+            }
+            auto parsed = parse_pdb_file(dbg_path, img.sections(), target_base);
+            if (!parsed.has_value()) {
+                return make_error(std::format(
+                    "Failed to parse PDB debug file '{}': {}",
+                    dbg_path.string(),
+                    parsed.error().message));
+            }
+            for (const PdbSymbol& ps : parsed->symbols) {
+                if (ps.name.empty() || ps.relative_address == 0u) continue;
+                Symbol sym{};
+                sym.name = ps.name;
+                sym.virtual_address = target_base + ps.relative_address;
+                sym.size = ps.byte_size;
+                sym.type = ps.is_function ? 2u : 1u;
+                sym.dynamic = false;
+                report.hydrated_debug_symbols.push_back(std::move(sym));
+            }
+            report.debug_line_count += parsed->lines.size();
+            report.debug_files_loaded.push_back(dbg_path.generic_string());
+            continue;
+        }
+
+        std::filesystem::path eff_path = dbg_path;
+        if (std::filesystem::is_directory(dbg_path, ec) && !ec) {
+            std::filesystem::path dwarf_dir = dbg_path / "Contents" / "Resources" / "DWARF";
+            if (!std::filesystem::is_directory(dwarf_dir, ec) || ec) {
+                ec.clear();
+                dwarf_dir = dbg_path / "Resources" / "DWARF";
+            }
+            bool found = false;
+            if (std::filesystem::is_directory(dwarf_dir, ec) && !ec) {
+                for (const auto& dent : std::filesystem::directory_iterator(dwarf_dir, ec)) {
+                    if (dent.is_regular_file(ec)) {
+                        eff_path = dent.path();
+                        found = true;
+                        break;
+                    }
+                }
+            }
+            if (!found) {
+                return make_error(std::format(
+                    "No DWARF companion file found inside bundle '{}'", dbg_path.string()));
+            }
+        }
+
+        const auto fsz = std::filesystem::file_size(eff_path, ec);
+        if (ec || fsz < 16u || fsz > 512ull * 1024ull * 1024ull) {
+            return make_error(std::format("Unable to read DWARF debug file '{}'", eff_path.string()));
+        }
+        std::vector<std::uint8_t> dbg_bytes(static_cast<std::size_t>(fsz));
+        {
+            std::ifstream ifs(eff_path, std::ios::binary);
+            if (!ifs.read(reinterpret_cast<char*>(dbg_bytes.data()),
+                          static_cast<std::streamsize>(dbg_bytes.size()))) {
+                return make_error(std::format("Failed reading DWARF debug file '{}'", eff_path.string()));
+            }
+        }
+        BinaryOpenOptions open_opts{};
+        if (img.architecture() != Architecture::Unknown) {
+            open_opts.preferred_architecture = img.architecture();
+        }
+        auto dbg_img = open_binary_image(dbg_bytes, open_opts);
+        if (!dbg_img.has_value() && open_opts.preferred_architecture.has_value()) {
+            dbg_img = open_binary_image(dbg_bytes);
+        }
+        if (!dbg_img.has_value()) {
+            return make_error(std::format(
+                "Failed to parse debug file '{}': {}", eff_path.string(), dbg_img.error().message));
+        }
+        if (const auto exp_uuid = img.macho_uuid(), act_uuid = (*dbg_img)->macho_uuid();
+            exp_uuid.has_value() && act_uuid.has_value() && *exp_uuid != *act_uuid) {
+            return make_error(std::format(
+                "Mach-O LC_UUID mismatch for '--debug-file {}'", eff_path.string()));
+        }
+        auto dwarf = parse_dwarf_image(**dbg_img, dbg_bytes);
+        if (!dwarf.has_value()) {
+            return make_error(std::format(
+                "Failed to parse DWARF sections in '{}': {}",
+                eff_path.string(),
+                dwarf.error().message));
+        }
+        const std::uint64_t src_base = (*dbg_img)->image_base();
+        for (const DwarfFunctionSymbol& fn : dwarf->functions) {
+            if (fn.low_pc == 0u) continue;
+            const std::uint64_t rva =
+                (src_base != 0u && fn.low_pc >= src_base) ? (fn.low_pc - src_base) : fn.low_pc;
+            const std::uint64_t va =
+                (target_base != 0u && rva < fn.low_pc) ? (target_base + rva)
+                : ((src_base == 0u && target_base != 0u && fn.low_pc < target_base)
+                       ? (target_base + fn.low_pc)
+                       : fn.low_pc);
+            Symbol sym{};
+            sym.name = !fn.linkage_name.empty() ? fn.linkage_name : fn.name;
+            if (sym.name.empty()) continue;
+            sym.virtual_address = va;
+            sym.size = fn.byte_size;
+            sym.type = 2u;
+            sym.dynamic = false;
+            report.hydrated_debug_symbols.push_back(std::move(sym));
+        }
+        report.debug_line_count += dwarf->lines.size();
+        report.debug_files_loaded.push_back(eff_path.generic_string());
+    }
+    return {};
+}
+
 Result<HeadlessAnalysisReport> analyze_binary_headless(const HeadlessCliOptions& options) {
     if (options.binary_path.empty()) {
         return make_error("No input binary path specified");
@@ -2527,6 +2704,18 @@ Result<HeadlessAnalysisReport> analyze_binary_headless(const HeadlessCliOptions&
             report.clr_included = true;
             report.clr_diagnostic = "CLR metadata extraction requires a static PE binary image";
         }
+        if (options.include_rtti) {
+            report.rtti_included = true;
+            if (report.image != nullptr) {
+                report.rtti = recover_rtti_and_vtables(*report.image);
+                if (report.rtti.classes.empty() && report.rtti.orphan_vtables.empty()) {
+                    report.rtti_diagnostic = "No C++ RTTI or virtual method tables detected";
+                }
+            } else {
+                report.rtti_diagnostic =
+                    "RTTI & vtable recovery requires a hydrated PE, ELF, or Mach-O module image";
+            }
+        }
         return report;
     }
 
@@ -2614,6 +2803,41 @@ Result<HeadlessAnalysisReport> analyze_binary_headless(const HeadlessCliOptions&
             }
         } else {
             report.clr_diagnostic = "Binary does not contain a PE CLR (IMAGE_COR20_HEADER) directory";
+        }
+    }
+
+    if (!options.debug_file_paths.empty()) {
+        if (auto dbg_res = hydrate_headless_report_debug_files(report, options.debug_file_paths);
+            !dbg_res.has_value()) {
+            return std::unexpected(dbg_res.error());
+        }
+    }
+
+    if (options.include_rtti) {
+        report.rtti_included = true;
+        report.rtti = recover_rtti_and_vtables(*report.image);
+        if (!report.hydrated_debug_symbols.empty()) {
+            std::unordered_map<std::uint64_t, std::string> dbg_by_va;
+            for (const Symbol& s : report.hydrated_debug_symbols) {
+                if (s.virtual_address != 0u && !s.name.empty()) {
+                    const DemangleResult dem = demangle_symbol(s.name);
+                    dbg_by_va.try_emplace(s.virtual_address, dem.succeeded ? dem.demangled : s.name);
+                }
+            }
+            for (RecoveredClassRecord& cls : report.rtti.classes) {
+                for (RecoveredVtable& vt : cls.vtables) {
+                    for (VtableMethodSlot& sl : vt.slots) {
+                        if (sl.resolved_symbol_name.empty()) {
+                            if (const auto it = dbg_by_va.find(sl.target_va); it != dbg_by_va.end()) {
+                                sl.resolved_symbol_name = it->second;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if (report.rtti.classes.empty() && report.rtti.orphan_vtables.empty()) {
+            report.rtti_diagnostic = "No C++ RTTI or virtual method tables detected";
         }
     }
 
@@ -2827,9 +3051,23 @@ std::string format_headless_report_json(const HeadlessAnalysisReport& report) {
     if (!report.dependencies.nodes.empty()) out += "\n    ";
     out += "]\n  },\n";
 
-    // Symbols with demangled names (`WU-05`)
+    // Symbols with demangled names (`WU-05` + `--debug-file` hydration)
     out += "  \"symbols\": [";
-    const auto& syms = img != nullptr ? img->symbols() : kEmptySyms;
+    std::vector<Symbol> combined_syms;
+    if (img != nullptr) {
+        combined_syms = img->symbols();
+    }
+    if (!report.hydrated_debug_symbols.empty()) {
+        for (const Symbol& ds : report.hydrated_debug_symbols) {
+            const bool exists = std::ranges::any_of(combined_syms, [&](const Symbol& ex) {
+                return ex.virtual_address == ds.virtual_address && ex.name == ds.name;
+            });
+            if (!exists) {
+                combined_syms.push_back(ds);
+            }
+        }
+    }
+    const auto& syms = combined_syms;
     for (std::size_t i = 0; i < syms.size(); ++i) {
         const Symbol& s = syms[i];
         const DemangleResult dem = demangle_symbol(s.name);
@@ -3172,6 +3410,99 @@ std::string format_headless_report_json(const HeadlessAnalysisReport& report) {
         out += "\n  }";
     }
 
+    // Optional C++ RTTI & VTable Recovery (`--rtti` from `WU-49`)
+    if (report.rtti_included) {
+        const RttiReport& rtti = report.rtti;
+        const bool present = !rtti.classes.empty() || !rtti.orphan_vtables.empty();
+        out += ",\n  \"rtti\": {\n";
+        out += std::format("    \"present\": {},\n", present ? "true" : "false");
+        out += "    "; key("diagnostic"); append_json_escaped(out, report.rtti_diagnostic); out += ",\n";
+        out += std::format("    \"class_count\": {},\n", rtti.classes.size());
+        out += std::format("    \"orphan_vtable_count\": {},\n", rtti.orphan_vtables.size());
+        out += std::format("    \"total_vtable_slots\": {},\n", rtti.total_vtable_slots);
+        out += "    \"warnings\": [";
+        for (std::size_t wi = 0; wi < rtti.warnings.size(); ++wi) {
+            out += (wi == 0u) ? "\n      " : ",\n      ";
+            append_json_escaped(out, rtti.warnings[wi]);
+        }
+        if (!rtti.warnings.empty()) out += "\n    ";
+        out += "],\n";
+
+        auto append_vtable_json = [&](const RecoveredVtable& vt, std::string_view indent) {
+            out += std::format("{}{{ \"vtable_va\": {}, \"vtable_file_offset\": {}, \"meta_or_typeinfo_va\": {}, \"offset_to_top\": {}, \"subobject_offset\": {}, \"slots\": [",
+                               indent,
+                               vt.vtable_va,
+                               vt.vtable_file_offset.has_value() ? std::to_string(*vt.vtable_file_offset) : "null",
+                               vt.meta_or_typeinfo_va,
+                               vt.offset_to_top,
+                               vt.subobject_offset);
+            for (std::size_t si = 0; si < vt.slots.size(); ++si) {
+                const VtableMethodSlot& sl = vt.slots[si];
+                out += (si == 0u) ? "\n" : ",\n";
+                out += std::format("{}  {{ \"slot_index\": {}, \"slot_va\": {}, \"slot_file_offset\": {}, \"target_va\": {}, ",
+                                   indent,
+                                   sl.slot_index,
+                                   sl.slot_va,
+                                   sl.slot_file_offset.has_value() ? std::to_string(*sl.slot_file_offset) : "null",
+                                   sl.target_va);
+                key("resolved_symbol_name"); append_json_escaped(out, sl.resolved_symbol_name); out += ", ";
+                key("synthesized_name"); append_json_escaped(out, sl.synthesized_name);
+                out += std::format(", \"is_pure_virtual\": {} }}", sl.is_pure_virtual ? "true" : "false");
+            }
+            if (!vt.slots.empty()) {
+                out += "\n";
+                out += indent;
+            }
+            out += "] }";
+        };
+
+        out += "    \"classes\": [";
+        for (std::size_t ci = 0; ci < rtti.classes.size(); ++ci) {
+            const RecoveredClassRecord& cls = rtti.classes[ci];
+            out += (ci == 0u) ? "\n" : ",\n";
+            out += "      {\n        ";
+            key("demangled_name"); append_json_escaped(out, cls.demangled_name); out += ",\n        ";
+            key("raw_type_name"); append_json_escaped(out, cls.raw_type_name); out += ",\n        ";
+            key("abi"); append_json_escaped(out, to_string(cls.abi)); out += ",\n";
+            out += std::format("        \"is_struct\": {},\n        ", cls.is_struct ? "true" : "false");
+            key("inheritance"); append_json_escaped(out, to_string(cls.inheritance_kind)); out += ",\n";
+            out += std::format("        \"type_descriptor_va\": {},\n", cls.type_descriptor_va);
+            out += std::format("        \"hierarchy_descriptor_va\": {},\n", cls.hierarchy_descriptor_va);
+            out += "        \"bases\": [";
+            for (std::size_t bi = 0; bi < cls.bases.size(); ++bi) {
+                const RttiBaseClassEntry& b = cls.bases[bi];
+                out += (bi == 0u) ? "\n" : ",\n";
+                out += "          { ";
+                key("base_name"); append_json_escaped(out, b.base_name); out += ", ";
+                key("raw_base_name"); append_json_escaped(out, b.raw_name);
+                out += std::format(", \"type_descriptor_va\": {}, \"offset_bytes\": {}, \"pdisp\": {}, \"vdisp\": {}, \"num_contained_bases\": {}, \"is_virtual\": {}, \"is_public\": {} }}",
+                                   b.type_descriptor_va,
+                                   b.offset_bytes,
+                                   b.pdisp,
+                                   b.vdisp,
+                                   b.num_contained_bases,
+                                   b.is_virtual ? "true" : "false",
+                                   b.is_public ? "true" : "false");
+            }
+            if (!cls.bases.empty()) out += "\n        ";
+            out += "],\n        \"vtables\": [";
+            for (std::size_t vi = 0; vi < cls.vtables.size(); ++vi) {
+                out += (vi == 0u) ? "\n" : ",\n";
+                append_vtable_json(cls.vtables[vi], "          ");
+            }
+            if (!cls.vtables.empty()) out += "\n        ";
+            out += "]\n      }";
+        }
+        if (!rtti.classes.empty()) out += "\n    ";
+        out += "],\n    \"orphan_vtables\": [";
+        for (std::size_t oi = 0; oi < rtti.orphan_vtables.size(); ++oi) {
+            out += (oi == 0u) ? "\n" : ",\n";
+            append_vtable_json(rtti.orphan_vtables[oi], "      ");
+        }
+        if (!rtti.orphan_vtables.empty()) out += "\n    ";
+        out += "]\n  }";
+    }
+
     // Optional binary comparison (`--compare` from `WU-12`)
     if (report.comparison.has_value()) {
         const BinaryDiffReport& c = *report.comparison;
@@ -3212,6 +3543,17 @@ std::string format_headless_report_json(const HeadlessAnalysisReport& report) {
         }
         if (!c.functions.empty()) out += "\n    ";
         out += "]\n  }";
+    }
+
+    if (!report.debug_files_loaded.empty()) {
+        out += ",\n  \"debug_info\": {\n    \"files\": [";
+        for (std::size_t i = 0; i < report.debug_files_loaded.size(); ++i) {
+            out += (i == 0u) ? "\n      " : ",\n      ";
+            append_json_escaped(out, report.debug_files_loaded[i]);
+        }
+        out += std::format("\n    ],\n    \"hydrated_symbol_count\": {},\n    \"line_entry_count\": {}\n  }}",
+                           report.hydrated_debug_symbols.size(),
+                           report.debug_line_count);
     }
 
     out += "\n}\n";
@@ -3291,6 +3633,205 @@ std::string format_headless_report_sarif(const HeadlessAnalysisReport& report) {
                 .help_text = help_str,
                 .default_level = std::string(signature_sarif_level(rm.severity)),
             });
+        }
+    }
+
+    auto ensure_sarif_rule = [&](std::string_view id,
+                                 std::string_view name,
+                                 std::string_view short_desc,
+                                 std::string_view help_txt,
+                                 std::string_view default_lvl) -> std::size_t {
+        const std::string key_id(id);
+        if (const auto it = rule_index_by_id.find(key_id); it != rule_index_by_id.end()) {
+            return it->second;
+        }
+        const std::size_t idx = active_rules.size();
+        rule_index_by_id.emplace(key_id, idx);
+        active_rules.push_back(SarifDriverRuleEntry{
+            .id = key_id,
+            .name = std::string(name),
+            .short_description = std::string(short_desc),
+            .help_text = std::string(help_txt),
+            .default_level = std::string(default_lvl),
+        });
+        return idx;
+    };
+
+    struct ExtraSarifSignal {
+        std::string rule_id{};
+        std::size_t rule_index{0};
+        std::string level{};
+        std::string message{};
+        std::optional<std::uint64_t> virtual_address{};
+        std::optional<std::uint64_t> file_offset{};
+        std::string location_name{};
+        std::string logical_name{};
+        std::string logical_kind{};
+    };
+    std::vector<ExtraSarifSignal> extra_signals;
+
+    const std::uint64_t sarif_image_base = report.image != nullptr ? report.image->image_base() : 0u;
+    if (report.clr_included && report.clr_metadata.has_value()) {
+        const ClrMetadata& clr = *report.clr_metadata;
+        for (const ClrPInvokeEntry& pv : clr.pinvoke_entries) {
+            const bool dangerous = is_dangerous_pinvoke_target(pv.entry_point_name);
+            const std::size_t ridx = dangerous
+                ? ensure_sarif_rule(
+                      "CLR5001",
+                      "ClrDangerousPInvoke",
+                      "Managed-to-native P/Invoke targets a sensitive memory, process, or code-loading API",
+                      "Inspect ECMA-335 ImplMap P/Invoke call sites into native memory allocation, protection, process execution, or dynamic loader APIs for input validation and marshaling safety.",
+                      "warning")
+                : ensure_sarif_rule(
+                      "CLR5002",
+                      "ClrNativePInvokeImport",
+                      "Managed-to-native ECMA-335 ImplMap P/Invoke transition",
+                      "Review marshaling types, buffer bounds, and unmanaged library resolution for managed-to-native P/Invoke imports.",
+                      "note");
+
+            std::optional<std::uint64_t> va;
+            std::optional<std::uint64_t> foff;
+            for (const ClrMethodDef& m : clr.methods) {
+                if (m.token == pv.method_token) {
+                    if (m.rva != 0u) {
+                        va = sarif_image_base + m.rva;
+                    }
+                    foff = m.file_offset;
+                    break;
+                }
+            }
+            if (!va.has_value() && clr.metadata_rva != 0u) {
+                va = sarif_image_base + clr.metadata_rva;
+            }
+            if (!foff.has_value() && clr.metadata_file_offset != 0u) {
+                foff = clr.metadata_file_offset;
+            }
+
+            extra_signals.push_back(ExtraSarifSignal{
+                .rule_id = dangerous ? "CLR5001" : "CLR5002",
+                .rule_index = ridx,
+                .level = dangerous ? "warning" : "note",
+                .message = std::format(
+                    "Managed method '{}' (token 0x{:08X}) imports unmanaged '{}' from '{}' via P/Invoke ({}).",
+                    pv.method_full_name,
+                    pv.method_token,
+                    pv.entry_point_name,
+                    pv.module_name,
+                    pv.flags_summary()),
+                .virtual_address = va,
+                .file_offset = foff,
+                .location_name = std::format("{}!{}", pv.module_name, pv.entry_point_name),
+                .logical_name = pv.method_full_name,
+                .logical_kind = "function",
+            });
+        }
+        for (const std::string& diag : clr.diagnostics) {
+            const std::size_t ridx = ensure_sarif_rule(
+                "CLR5003",
+                "ClrMetadataAnomaly",
+                "ECMA-335 CLR metadata structural diagnostic",
+                "Malformed or truncated ECMA-335 metadata streams or tables were encountered during clean-room parsing.",
+                "warning");
+            extra_signals.push_back(ExtraSarifSignal{
+                .rule_id = "CLR5003",
+                .rule_index = ridx,
+                .level = "warning",
+                .message = std::format("CLR metadata anomaly: {}", diag),
+                .virtual_address = clr.metadata_rva != 0u ? std::optional<std::uint64_t>(sarif_image_base + clr.metadata_rva) : std::nullopt,
+                .file_offset = clr.metadata_file_offset != 0u ? std::optional<std::uint64_t>(clr.metadata_file_offset) : std::nullopt,
+                .location_name = "BSJB",
+                .logical_name = "IMAGE_COR20_HEADER",
+                .logical_kind = "module",
+            });
+        }
+    }
+
+    if (report.rtti_included) {
+        const RttiReport& rtti = report.rtti;
+        constexpr std::size_t kMaxSarifRttiSignals = 64u;
+        for (std::size_t wi = 0u; wi < rtti.warnings.size() && wi < kMaxSarifRttiSignals; ++wi) {
+            const std::size_t ridx = ensure_sarif_rule(
+                "RTTI6001",
+                "RttiStructuralAnomaly",
+                "C++ RTTI or virtual method table structural recovery anomaly",
+                "Recovered C++ RTTI descriptors or vtable chains exhibited cyclic bases, truncated arrays, or out-of-bounds pointers.",
+                "warning");
+            extra_signals.push_back(ExtraSarifSignal{
+                .rule_id = "RTTI6001",
+                .rule_index = ridx,
+                .level = "warning",
+                .message = std::format("C++ RTTI recovery anomaly: {}", rtti.warnings[wi]),
+                .virtual_address = std::nullopt,
+                .file_offset = std::nullopt,
+                .location_name = "rtti",
+                .logical_name = "rtti",
+                .logical_kind = "type",
+            });
+        }
+        for (std::size_t oi = 0u; oi < rtti.orphan_vtables.size() && oi < kMaxSarifRttiSignals; ++oi) {
+            const RecoveredVtable& vt = rtti.orphan_vtables[oi];
+            const std::size_t ridx = ensure_sarif_rule(
+                "RTTI6002",
+                "RttiOrphanVtableRecovered",
+                "Virtual method table recovered without C++ RTTI type descriptor (-fno-rtti)",
+                "Unattributed virtual dispatch tables lack compile-time RTTI type descriptors; audit indirect virtual call sites for type confusion.",
+                "note");
+            const std::string logical = std::format("Orphan_0x{:X}::vftable", vt.vtable_va);
+            extra_signals.push_back(ExtraSarifSignal{
+                .rule_id = "RTTI6002",
+                .rule_index = ridx,
+                .level = "note",
+                .message = std::format(
+                    "Orphan C++ virtual method table at VA 0x{:X} ({} slots, offset_to_top={:+d}) lacks RTTI metadata.",
+                    vt.vtable_va,
+                    vt.slots.size(),
+                    vt.offset_to_top),
+                .virtual_address = vt.vtable_va != 0u ? std::optional<std::uint64_t>(vt.vtable_va) : std::nullopt,
+                .file_offset = vt.vtable_file_offset,
+                .location_name = logical,
+                .logical_name = logical,
+                .logical_kind = "object",
+            });
+        }
+        std::size_t emitted_complex_classes = 0u;
+        for (const RecoveredClassRecord& cls : rtti.classes) {
+            if (emitted_complex_classes >= kMaxSarifRttiSignals) break;
+            if (cls.inheritance_kind != RttiInheritanceKind::Multiple &&
+                cls.inheritance_kind != RttiInheritanceKind::Virtual &&
+                cls.inheritance_kind != RttiInheritanceKind::DiamondOrVmi) {
+                continue;
+            }
+            const std::size_t ridx = ensure_sarif_rule(
+                "RTTI6003",
+                "RttiComplexPolymorphicHierarchy",
+                "C++ multiple, virtual, or diamond inheritance hierarchy with subobject vtables",
+                "Classes using multiple or virtual inheritance adjust 'this' pointers across subobject vtables; verify static_cast/reinterpret_cast safety.",
+                "note");
+            std::optional<std::uint64_t> va =
+                !cls.vtables.empty() ? std::optional<std::uint64_t>(cls.vtables.front().vtable_va)
+                : (cls.type_descriptor_va != 0u ? std::optional<std::uint64_t>(cls.type_descriptor_va) : std::nullopt);
+            std::optional<std::uint64_t> foff =
+                !cls.vtables.empty() ? cls.vtables.front().vtable_file_offset
+                : (va.has_value() && report.image != nullptr ? report.image->virtual_address_to_file_offset(*va) : std::nullopt);
+            extra_signals.push_back(ExtraSarifSignal{
+                .rule_id = "RTTI6003",
+                .rule_index = ridx,
+                .level = "note",
+                .message = std::format(
+                    "Polymorphic C++ {} '{}' ({} ABI) uses {} inheritance ({} bases, {} vtables).",
+                    cls.is_struct ? "struct" : "class",
+                    cls.demangled_name,
+                    to_string(cls.abi),
+                    to_string(cls.inheritance_kind),
+                    cls.bases.size(),
+                    cls.vtables.size()),
+                .virtual_address = va,
+                .file_offset = foff,
+                .location_name = cls.demangled_name,
+                .logical_name = cls.demangled_name,
+                .logical_kind = "type",
+            });
+            ++emitted_complex_classes;
         }
     }
 
@@ -3447,6 +3988,51 @@ std::string format_headless_report_sarif(const HeadlessAnalysisReport& report) {
         out += "          ]\n";
         out += "        }";
     }
+    for (const ExtraSarifSignal& sig : extra_signals) {
+        out += (!emitted_any_result) ? "\n" : ",\n";
+        emitted_any_result = true;
+        out += "        {\n";
+        out += "          "; key("ruleId"); append_json_escaped(out, sig.rule_id); out += ",\n";
+        out += std::format("          \"ruleIndex\": {},\n", sig.rule_index);
+        out += "          \"kind\": \"fail\",\n";
+        out += "          "; key("level"); append_json_escaped(out, sig.level); out += ",\n";
+        out += "          \"message\": { "; key("text"); append_json_escaped(out, sig.message); out += " },\n";
+        out += "          \"locations\": [\n";
+        out += "            {\n";
+        out += "              \"physicalLocation\": {\n";
+        out += "                \"artifactLocation\": { ";
+        key("uri"); append_json_escaped(out, artifact_uri);
+        out += ", \"index\": 0 }";
+        if (sig.virtual_address.has_value() || sig.file_offset.has_value() || !sig.location_name.empty()) {
+            out += ",\n                \"address\": { ";
+            bool need_comma = false;
+            if (sig.virtual_address.has_value()) {
+                out += std::format("\"absoluteAddress\": {}", *sig.virtual_address);
+                need_comma = true;
+            }
+            if (sig.file_offset.has_value()) {
+                if (need_comma) out += ", ";
+                out += std::format("\"offsetFromParent\": {}", *sig.file_offset);
+                need_comma = true;
+            }
+            if (!sig.location_name.empty()) {
+                if (need_comma) out += ", ";
+                key("name"); append_json_escaped(out, sig.location_name);
+            }
+            out += " }";
+        }
+        out += "\n              }";
+        if (!sig.logical_name.empty()) {
+            out += ",\n              \"logicalLocations\": [\n                { ";
+            key("name"); append_json_escaped(out, sig.logical_name); out += ", ";
+            key("fullyQualifiedName"); append_json_escaped(out, sig.logical_name); out += ", ";
+            key("kind"); append_json_escaped(out, sig.logical_kind);
+            out += " }\n              ]";
+        }
+        out += "\n            }\n";
+        out += "          ]\n";
+        out += "        }";
+    }
     if (emitted_any_result) out += "\n      ";
     out += "]";
 
@@ -3462,6 +4048,16 @@ std::string format_headless_report_sarif(const HeadlessAnalysisReport& report) {
     out += std::format("        \"missingLibraries\": {},\n", report.dependencies.summary.missing_libraries);
     out += std::format("        \"architectureMismatches\": {},\n", report.dependencies.summary.architecture_mismatches);
     out += std::format("        \"unresolvedSymbols\": {}", report.dependencies.summary.unresolved_symbols);
+    if (report.clr_included) {
+        out += std::format(",\n        \"clrPInvokeCount\": {}",
+                           report.clr_metadata.has_value() ? report.clr_metadata->pinvoke_entries.size() : 0u);
+    }
+    if (report.rtti_included) {
+        out += std::format(",\n        \"rttiClassCount\": {},\n        \"rttiOrphanVtableCount\": {},\n        \"rttiWarningCount\": {}",
+                           report.rtti.classes.size(),
+                           report.rtti.orphan_vtables.size(),
+                           report.rtti.warnings.size());
+    }
     if (report.comparison.has_value()) {
         out += std::format(",\n        \"comparisonIdenticalFiles\": {},\n",
                            report.comparison->header.identical_files ? "true" : "false");
@@ -3805,6 +4401,138 @@ std::string format_headless_report_csv(const HeadlessAnalysisReport& report) {
         }
     }
 
+    if (report.rtti_included) {
+        const RttiReport& rtti = report.rtti;
+        const bool present = !rtti.classes.empty() || !rtti.orphan_vtables.empty();
+        const std::string abi_str =
+            !rtti.classes.empty() ? std::string(to_string(rtti.classes.front().abi))
+                                  : (!rtti.orphan_vtables.empty() ? std::string("Itanium") : std::string("None"));
+        const std::string summary_detail = std::format(
+            "classes={};orphan_vtables={};total_slots={};warnings={};diagnostic={}",
+            rtti.classes.size(),
+            rtti.orphan_vtables.size(),
+            rtti.total_vtable_slots,
+            rtti.warnings.size(),
+            report.rtti_diagnostic);
+        append_csv_row(out, {
+            "rtti_summary",
+            target_path,
+            fmt_name,
+            arch_name,
+            abi_str,
+            "rtti",
+            present ? "present" : "absent",
+            "0x0",
+            std::to_string(rtti.classes.size()),
+            summary_detail,
+        });
+
+        for (const RecoveredClassRecord& cls : rtti.classes) {
+            const std::string td_hex = std::format("0x{:x}", cls.type_descriptor_va);
+            const std::string cls_detail = std::format(
+                "raw={};kind={};bases={};vtables={}",
+                cls.raw_type_name,
+                cls.is_struct ? "struct" : "class",
+                cls.bases.size(),
+                cls.vtables.size());
+            append_csv_row(out, {
+                "rtti_class",
+                target_path,
+                fmt_name,
+                arch_name,
+                cls.demangled_name,
+                std::string(to_string(cls.abi)),
+                std::string(to_string(cls.inheritance_kind)),
+                td_hex,
+                std::to_string(cls.vtables.size()),
+                cls_detail,
+            });
+
+            for (const RttiBaseClassEntry& b : cls.bases) {
+                const std::string b_va = std::format("0x{:x}", b.type_descriptor_va);
+                const std::string b_flags = std::format(
+                    "{}{}",
+                    b.is_virtual ? "virtual|" : "",
+                    b.is_public ? "public" : "non-public");
+                const std::string b_detail = std::format(
+                    "derived={};offset={};pdisp={};vdisp={}",
+                    cls.demangled_name,
+                    b.offset_bytes,
+                    b.pdisp,
+                    b.vdisp);
+                append_csv_row(out, {
+                    "rtti_base",
+                    target_path,
+                    fmt_name,
+                    arch_name,
+                    b.base_name,
+                    cls.demangled_name,
+                    b_flags,
+                    b_va,
+                    std::to_string(b.num_contained_bases),
+                    b_detail,
+                });
+            }
+
+            for (const RecoveredVtable& vt : cls.vtables) {
+                for (const VtableMethodSlot& sl : vt.slots) {
+                    const std::string_view sym_label =
+                        !sl.resolved_symbol_name.empty()
+                            ? std::string_view(sl.resolved_symbol_name)
+                            : std::string_view(sl.synthesized_name);
+                    const std::string sl_va = std::format("0x{:x}", sl.slot_va);
+                    const std::string sl_detail = std::format(
+                        "vtable=0x{:x};slot={};target=0x{:x};subobject_offset={};offset_to_top={}",
+                        vt.vtable_va,
+                        sl.slot_index,
+                        sl.target_va,
+                        vt.subobject_offset,
+                        vt.offset_to_top);
+                    append_csv_row(out, {
+                        "rtti_vtable_slot",
+                        target_path,
+                        fmt_name,
+                        arch_name,
+                        std::string(sym_label),
+                        cls.demangled_name,
+                        sl.is_pure_virtual ? "pure_virtual" : "virtual_method",
+                        sl_va,
+                        std::to_string(sl.slot_index),
+                        sl_detail,
+                    });
+                }
+            }
+        }
+
+        for (const RecoveredVtable& vt : rtti.orphan_vtables) {
+            for (const VtableMethodSlot& sl : vt.slots) {
+                const std::string_view sym_label =
+                    !sl.resolved_symbol_name.empty()
+                        ? std::string_view(sl.resolved_symbol_name)
+                        : std::string_view(sl.synthesized_name);
+                const std::string sl_va = std::format("0x{:x}", sl.slot_va);
+                const std::string sl_detail = std::format(
+                    "vtable=0x{:x};slot={};target=0x{:x};offset_to_top={}",
+                    vt.vtable_va,
+                    sl.slot_index,
+                    sl.target_va,
+                    vt.offset_to_top);
+                append_csv_row(out, {
+                    "rtti_vtable_slot",
+                    target_path,
+                    fmt_name,
+                    arch_name,
+                    std::string(sym_label),
+                    "<orphan>",
+                    sl.is_pure_virtual ? "pure_virtual" : "virtual_method",
+                    sl_va,
+                    std::to_string(sl.slot_index),
+                    sl_detail,
+                });
+            }
+        }
+    }
+
     return out;
 }
 
@@ -3900,6 +4628,81 @@ std::string format_headless_report_text(const HeadlessAnalysisReport& report) {
         }
     }
 
+    if (report.rtti_included) {
+        const RttiReport& rtti = report.rtti;
+        out += "\n[C++ Classes & VTables]\n";
+        if (rtti.classes.empty() && rtti.orphan_vtables.empty()) {
+            out += std::format("  Status: none ({})\n",
+                               report.rtti_diagnostic.empty()
+                                   ? "no RTTI or vtables detected"
+                                   : report.rtti_diagnostic);
+        } else {
+            out += std::format("  Classes: {} | Orphan VTables: {} | Total Slots: {}\n",
+                               rtti.classes.size(),
+                               rtti.orphan_vtables.size(),
+                               rtti.total_vtable_slots);
+            for (const RecoveredClassRecord& cls : rtti.classes) {
+                out += std::format("  {} {} [ABI={}, Inheritance={}, TD=0x{:X}]\n",
+                                   cls.is_struct ? "struct" : "class",
+                                   cls.demangled_name,
+                                   to_string(cls.abi),
+                                   to_string(cls.inheritance_kind),
+                                   cls.type_descriptor_va);
+                for (const RttiBaseClassEntry& b : cls.bases) {
+                    out += std::format("    base: {} (offset={:+d}, {}{})\n",
+                                       b.base_name,
+                                       b.offset_bytes,
+                                       b.is_virtual ? "virtual " : "",
+                                       b.is_public ? "public" : "non-public");
+                }
+                for (const RecoveredVtable& vt : cls.vtables) {
+                    out += std::format("    vtable @ 0x{:X} (subobject={:+d}, offset_to_top={:+d}, {} slots)\n",
+                                       vt.vtable_va,
+                                       vt.subobject_offset,
+                                       vt.offset_to_top,
+                                       vt.slots.size());
+                    for (const VtableMethodSlot& sl : vt.slots) {
+                        const std::string_view mname =
+                            !sl.resolved_symbol_name.empty()
+                                ? std::string_view(sl.resolved_symbol_name)
+                                : std::string_view(sl.synthesized_name);
+                        out += std::format("      [{}] 0x{:X} -> 0x{:X} {}{}\n",
+                                           sl.slot_index,
+                                           sl.slot_va,
+                                           sl.target_va,
+                                           mname,
+                                           sl.is_pure_virtual ? " [pure]" : "");
+                    }
+                }
+            }
+            for (const RecoveredVtable& vt : rtti.orphan_vtables) {
+                out += std::format("  orphan vtable @ 0x{:X} (offset_to_top={:+d}, {} slots)\n",
+                                   vt.vtable_va,
+                                   vt.offset_to_top,
+                                   vt.slots.size());
+                for (const VtableMethodSlot& sl : vt.slots) {
+                    const std::string_view mname =
+                        !sl.resolved_symbol_name.empty()
+                            ? std::string_view(sl.resolved_symbol_name)
+                            : std::string_view(sl.synthesized_name);
+                    out += std::format("    [{}] 0x{:X} -> 0x{:X} {}{}\n",
+                                       sl.slot_index,
+                                       sl.slot_va,
+                                       sl.target_va,
+                                       mname,
+                                       sl.is_pure_virtual ? " [pure]" : "");
+                }
+            }
+        }
+    }
+
+    if (!report.debug_files_loaded.empty()) {
+        out += std::format("\n[External Debug Files]\n  Loaded: {} | Hydrated Symbols: {} | Line Entries: {}\n",
+                           report.debug_files_loaded.size(),
+                           report.hydrated_debug_symbols.size(),
+                           report.debug_line_count);
+    }
+
     return out;
 }
 
@@ -3980,6 +4783,7 @@ std::optional<int> try_run_headless_or_help_cli(
             << "  --include-strings            Include extracted printable ASCII/UTF-16 strings\n"
             << "  --min-string-len <N>         Minimum character length for extracted strings (default: 4)\n"
             << "  --clr                        Include .NET / CLR ECMA-335 metadata, AssemblyRefs & P/Invoke imports\n"
+            << "  --rtti                       Recover C++ RTTI class hierarchies (MSVC & Itanium) and vtables\n"
             << "  --fail-on <none|error|warning>\n"
             << "                               CI policy gate (exit 2 on security findings or missing deps)\n"
             << "  -V, --version                Print version (peelf_viewer " PEELF_VERSION_STRING ") and exit 0\n"
@@ -4060,6 +4864,14 @@ std::optional<int> try_run_headless_or_help_cli(
             auto val = require_next(a);
             if (!val) return 1;
             opts.search_roots.emplace_back(*val);
+        } else if (a == "--debug-file") {
+            auto val = require_next(a);
+            if (!val) return 1;
+            if (val->empty()) {
+                stderr_stream << "Error: --debug-file requires a non-empty path\n";
+                return 1;
+            }
+            opts.debug_file_paths.emplace_back(*val);
         } else if (a == "--rules") {
             auto val = require_next(a);
             if (!val) return 1;
@@ -4107,6 +4919,12 @@ std::optional<int> try_run_headless_or_help_cli(
                 return 1;
             }
             opts.include_clr = true;
+        } else if (a == "--rtti") {
+            if (inline_val.has_value()) {
+                stderr_stream << "Error: --rtti does not take a value\n";
+                return 1;
+            }
+            opts.include_rtti = true;
         } else if (a.starts_with('-')) {
             stderr_stream << "Error: unknown headless option '" << a << "'\n";
             return 1;

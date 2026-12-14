@@ -296,24 +296,27 @@ SymbolIndex SymbolIndex::build(const peelf::IBinaryImage& image) {
                 dynsyms.push_back(&es);
             }
         }
-        if (!dynsyms.empty()) {
+        {
             const std::uint64_t slot_size = image.is_64bit() ? 8u : 4u;
             for (std::uint64_t rel_idx = 0; rel_idx < image.elf_relocations().size(); ++rel_idx) {
                 const peelf::ElfRelocation& rel =
                     image.elf_relocations()[static_cast<std::size_t>(rel_idx)];
-                if (rel.offset == 0 || rel.symbol_index == 0 ||
-                    rel.symbol_index >= dynsyms.size()) {
+                if (rel.offset == 0) {
                     continue;
                 }
-                const peelf::ElfSymbol& sym = *dynsyms[static_cast<std::size_t>(rel.symbol_index)];
-                if (sym.name.empty()) {
+                std::string sym_name = rel.symbol_name;
+                if (sym_name.empty() && rel.symbol_index > 0 && rel.symbol_index < dynsyms.size()) {
+                    sym_name = dynsyms[static_cast<std::size_t>(rel.symbol_index)]->name;
+                }
+                if (sym_name.empty()) {
                     continue;
                 }
-                if (index.find_exact_address(rel.offset) != nullptr) {
+                if (const SymbolRecord* existing = index.find_exact_address(rel.offset);
+                    existing != nullptr && existing->name == sym_name) {
                     continue;
                 }
                 index.push_record(SymbolRecord{
-                    .name = sym.name,
+                    .name = std::move(sym_name),
                     .source = SymbolSource::Import,
                     .source_index = image.imports().size() + rel_idx,
                     .virtual_address = rel.offset,

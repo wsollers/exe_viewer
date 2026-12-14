@@ -214,6 +214,7 @@ void UiApp::set_workspace_panel_visible(WorkspacePanelId panel, bool visible) no
         case WorkspacePanelId::PeImports:          pe_imports_panel_.set_visible(visible); break;
         case WorkspacePanelId::PeExports:          pe_exports_panel_.set_visible(visible); break;
         case WorkspacePanelId::ClrMetadata:        clr_panel_.set_visible(visible); break;
+        case WorkspacePanelId::RttiAndVtables:     rtti_panel_.set_visible(visible); break;
         case WorkspacePanelId::Disassembly:        show_disassembly_panel_ = visible; break;
         case WorkspacePanelId::FlowGraph:          show_call_graph_panel_ = visible; break;
         case WorkspacePanelId::Log:                log_panel_.set_visible(visible); break;
@@ -259,6 +260,7 @@ bool UiApp::is_workspace_panel_visible(WorkspacePanelId panel) const noexcept {
         case WorkspacePanelId::PeImports:          return pe_imports_panel_.visible();
         case WorkspacePanelId::PeExports:          return pe_exports_panel_.visible();
         case WorkspacePanelId::ClrMetadata:        return clr_panel_.visible();
+        case WorkspacePanelId::RttiAndVtables:     return rtti_panel_.visible();
         case WorkspacePanelId::Disassembly:        return show_disassembly_panel_;
         case WorkspacePanelId::FlowGraph:          return show_call_graph_panel_;
         case WorkspacePanelId::Log:                return log_panel_.visible();
@@ -459,6 +461,10 @@ void UiApp::render_main_menu() {
             activate_panel(functions_panel_.name().c_str());
         }
         if (ImGui::MenuItem("Symbols")) symbols_panel_.set_visible(true);
+        if (ImGui::MenuItem("Classes & VTables", nullptr, false, model_.image() != nullptr)) {
+            rtti_panel_.set_visible(true);
+            activate_panel(rtti_panel_.name().c_str());
+        }
         if (ImGui::MenuItem("Strings", nullptr, false, model_.has_file())) open_strings();
         if (ImGui::MenuItem("Threads & Stack", nullptr, false, model_.is_live_process())) {
             threads_panel_.set_visible(true);
@@ -729,6 +735,12 @@ void UiApp::render_main_menu() {
             bool v = clr_panel_.visible();
             if (ImGui::MenuItem(clr_panel_.name().c_str(), nullptr, &v))
                 clr_panel_.set_visible(v);
+        }
+
+        {
+            bool v = rtti_panel_.visible();
+            if (ImGui::MenuItem(rtti_panel_.name().c_str(), nullptr, &v))
+                rtti_panel_.set_visible(v);
         }
 
         {

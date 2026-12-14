@@ -33,11 +33,33 @@ struct SourceLineMapping {
     bool is_stmt = true;
 };
 
+struct DebugVariableRecord {
+    std::string name{};
+    std::string type_name{};
+    std::uint64_t byte_size = 0;
+    std::string location{};
+    std::optional<std::int64_t> frame_offset{};
+    bool is_parameter = false;
+    bool is_buffer = false;
+};
+
+struct DebugFunctionVariableSet {
+    std::string name{};
+    std::uint64_t virtual_address = 0;
+    std::uint64_t relative_virtual_address = 0;
+    std::uint64_t byte_size = 0;
+    std::string return_or_signature_type{};
+    std::string source_kind{}; // "dwarf" or "pdb"
+    std::vector<DebugVariableRecord> parameters{};
+    std::vector<DebugVariableRecord> locals{};
+};
+
 struct DebugSymbolLoadResult {
     DebugSymbolLoadStatus status = DebugSymbolLoadStatus::BackendError;
     std::vector<DebugSymbol> symbols{};
     std::vector<DataTypeRecord> types{};
     std::vector<SourceLineMapping> lines{};
+    std::vector<DebugFunctionVariableSet> function_variables{};
     std::string diagnostic{};
 };
 

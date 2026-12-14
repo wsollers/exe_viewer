@@ -37,6 +37,7 @@
 #include "ui_panels_memory_heatmap.hpp"
 #include "ui_panels_byte_viz.hpp"
 #include "ui_panels_clr.hpp"
+#include "ui_panels_rtti.hpp"
 #include "decompile/decompile_controller.hpp"
 #include "disasm/disassembler.hpp"
 #include "disasm/linear_disassembly.hpp"
@@ -263,6 +264,7 @@ namespace viewer {
         PeImportsPanel  pe_imports_panel_;
         PeExportsPanel  pe_exports_panel_;
         ClrMetadataPanel clr_panel_;
+        RttiPanel       rtti_panel_;
 
         std::function<void()> on_open_file_;
         std::function<void()> on_open_debug_symbols_;

@@ -48,3 +48,6 @@ cmake-build-*/
 # Local Google Drive upload scratch directories
 .tmp.driveupload/
 **/.tmp.driveupload/
+
+# Dear ImGui runtime layout scratch file
+imgui.ini

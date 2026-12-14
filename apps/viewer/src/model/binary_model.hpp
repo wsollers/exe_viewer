@@ -37,6 +37,7 @@
 #include <peelf/process_internals.hpp>
 #include <peelf/process_snapshot.hpp>
 #include <peelf/provenance.hpp>
+#include <peelf/rtti.hpp>
 #include <peelf/runtime_structures.hpp>
 #include <peelf/scripting.hpp>
 #include <peelf/security_audit.hpp>
@@ -263,6 +264,7 @@ namespace viewer {
         // Unified symbol & function indices (PE/ELF symbols, imports, exports, .pdata, call targets, PDB/DWARF symbols).
         [[nodiscard]] const SymbolIndex& symbol_index() const noexcept { return symbol_index_; }
         [[nodiscard]] const FunctionIndex& function_index() const noexcept { return function_index_; }
+        [[nodiscard]] const peelf::RttiReport& rtti_report() const noexcept { return rtti_report_; }
         void add_debug_symbols(std::span<const DebugSymbol> symbols);
         void apply_debug_symbol_result(const DebugSymbolLoadResult& result);
         [[nodiscard]] std::span<const DataTypeRecord> debug_types() const noexcept { return active_debug_types_; }
@@ -610,6 +612,7 @@ namespace viewer {
         std::optional<peelf::PagedBinaryImage> editable_image_;
         SymbolIndex symbol_index_;
         FunctionIndex function_index_;
+        peelf::RttiReport rtti_report_;
         bool analysis_thumb_mode_ = false;
         bool demangle_symbols_ = true;
         std::map<std::string, std::vector<DebugSymbol>> debug_symbols_by_key_;

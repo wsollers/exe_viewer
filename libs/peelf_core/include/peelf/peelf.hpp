@@ -19,6 +19,7 @@
 #include <peelf/pdb.hpp>
 #include <peelf/signatures.hpp>
 #include <peelf/clr_metadata.hpp>
+#include <peelf/rtti.hpp>
 
 #include <pe/pe_definitions.h>
 #include <elf/elf_definitions.h>

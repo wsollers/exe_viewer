@@ -24,7 +24,10 @@ namespace {
 constexpr std::uint64_t kDW_TAG_array_type            = 0x01;
 constexpr std::uint64_t kDW_TAG_class_type            = 0x02;
 constexpr std::uint64_t kDW_TAG_enumeration_type      = 0x04;
+constexpr std::uint64_t kDW_TAG_formal_parameter      = 0x05;
+constexpr std::uint64_t kDW_TAG_lexical_block         = 0x0b;
 constexpr std::uint64_t kDW_TAG_member                = 0x0d;
+constexpr std::uint64_t kDW_TAG_variable              = 0x34;
 constexpr std::uint64_t kDW_TAG_pointer_type          = 0x0f;
 constexpr std::uint64_t kDW_TAG_reference_type        = 0x10;
 constexpr std::uint64_t kDW_TAG_compile_unit          = 0x11;
@@ -44,6 +47,7 @@ constexpr std::uint64_t kDW_TAG_rvalue_reference_type = 0x42;
 constexpr std::uint64_t kDW_TAG_atomic_type           = 0x47;
 
 // DWARF attributes
+constexpr std::uint64_t kDW_AT_location             = 0x02;
 constexpr std::uint64_t kDW_AT_name                 = 0x03;
 constexpr std::uint64_t kDW_AT_byte_size            = 0x0b;
 constexpr std::uint64_t kDW_AT_low_pc               = 0x11;
@@ -805,9 +809,86 @@ struct DieNode {
     std::vector<std::uint64_t> child_offsets{};
 };
 
+struct DecodedDwarfLocation {
+    std::string description{};
+    std::optional<std::int64_t> frame_offset{};
+};
+
+[[nodiscard]] DecodedDwarfLocation decode_dwarf_var_location(
+    const AttrValue& attr,
+    std::uint8_t address_size) {
+    if (attr.kind == AttrValue::Kind::SecOffset || attr.kind == AttrValue::Kind::Uint) {
+        return DecodedDwarfLocation{.description = "<loclist>", .frame_offset = std::nullopt};
+    }
+    if (attr.kind != AttrValue::Kind::Block || attr.block.empty()) return {};
+
+    auto reg_label = [&](std::uint64_t reg_no) -> std::string {
+        if (address_size == 8u) {
+            switch (reg_no) {
+            case 0: return "rax"; case 1: return "rdx"; case 2: return "rcx"; case 3: return "rbx";
+            case 4: return "rsi"; case 5: return "rdi"; case 6: return "rbp"; case 7: return "rsp";
+            case 8: return "r8";  case 9: return "r9";  default: break;
+            }
+        } else if (address_size == 4u) {
+            switch (reg_no) {
+            case 0: return "eax"; case 1: return "ecx"; case 2: return "edx"; case 3: return "ebx";
+            case 4: return "esp"; case 5: return "ebp"; case 6: return "esi"; case 7: return "edi";
+            default: break;
+            }
+        }
+        return "reg" + std::to_string(reg_no);
+    };
+    auto fmt_disp = [](std::string_view base, std::int64_t off) -> std::string {
+        if (off == 0) return "[" + std::string(base) + "]";
+        if (off < 0) {
+            const std::uint64_t mag = static_cast<std::uint64_t>(-(off + 1)) + 1ULL;
+            return "[" + std::string(base) + "-" + std::to_string(mag) + "]";
+        }
+        return "[" + std::string(base) + "+" + std::to_string(off) + "]";
+    };
+
+    std::size_t c = 0u;
+    const std::uint8_t op = attr.block[c++];
+    if (op == 0x91u) {
+        if (const auto off = read_sleb128(attr.block, c)) {
+            return DecodedDwarfLocation{.description = fmt_disp("fbreg", *off), .frame_offset = *off};
+        }
+    }
+    if (op >= 0x70u && op <= 0x8fu) {
+        const std::uint64_t reg_no = static_cast<std::uint64_t>(op - 0x70u);
+        if (const auto off = read_sleb128(attr.block, c)) {
+            const std::string rname = reg_label(reg_no);
+            const bool frame_like = (rname == "rbp" || rname == "ebp" || rname == "rsp" ||
+                                     rname == "esp" || reg_no == 29u || reg_no == 31u);
+            return DecodedDwarfLocation{
+                .description = fmt_disp(rname, *off),
+                .frame_offset = frame_like ? std::optional<std::int64_t>(*off) : std::nullopt,
+            };
+        }
+    }
+    if (op == 0x92u) {
+        const auto reg_no = read_uleb128(attr.block, c);
+        const auto off = reg_no.has_value() ? read_sleb128(attr.block, c) : std::nullopt;
+        if (reg_no.has_value() && off.has_value()) {
+            return DecodedDwarfLocation{.description = fmt_disp(reg_label(*reg_no), *off), .frame_offset = *off};
+        }
+    }
+    if (op >= 0x50u && op <= 0x6fu) {
+        return DecodedDwarfLocation{.description = reg_label(static_cast<std::uint64_t>(op - 0x50u))};
+    }
+    if (op == 0x90u) {
+        if (const auto reg_no = read_uleb128(attr.block, c)) {
+            return DecodedDwarfLocation{.description = reg_label(*reg_no)};
+        }
+    }
+    if (op == 0x03u) return DecodedDwarfLocation{.description = "<static_addr>"};
+    return DecodedDwarfLocation{.description = "<dwarf_expr>"};
+}
+
 struct ResolvedTypeInfo {
     std::string name{};
     std::uint64_t byte_size = 0;
+    bool is_array = false;
 };
 
 [[nodiscard]] ResolvedTypeInfo resolve_die_type(
@@ -836,15 +917,16 @@ struct ResolvedTypeInfo {
         return ResolvedTypeInfo{
             .name = d.name.empty() ? target.name : d.name,
             .byte_size = d.byte_size.value_or(target.byte_size),
+            .is_array = target.is_array,
         };
     }
     case kDW_TAG_const_type: {
         const auto inner = resolve_die_type(d.type_ref, dies, ptr_size, depth + 1);
-        return ResolvedTypeInfo{.name = "const " + inner.name, .byte_size = inner.byte_size};
+        return ResolvedTypeInfo{.name = "const " + inner.name, .byte_size = inner.byte_size, .is_array = inner.is_array};
     }
     case kDW_TAG_volatile_type: {
         const auto inner = resolve_die_type(d.type_ref, dies, ptr_size, depth + 1);
-        return ResolvedTypeInfo{.name = "volatile " + inner.name, .byte_size = inner.byte_size};
+        return ResolvedTypeInfo{.name = "volatile " + inner.name, .byte_size = inner.byte_size, .is_array = inner.is_array};
     }
     case kDW_TAG_restrict_type:
     case kDW_TAG_atomic_type:
@@ -896,7 +978,7 @@ struct ResolvedTypeInfo {
                 ? checked_mul_u64(elem.byte_size, *total_elems)
                 : std::optional<std::uint64_t>{0};
         const std::uint64_t sz = d.byte_size.value_or(computed_sz.value_or(0));
-        return ResolvedTypeInfo{.name = elem.name + dims, .byte_size = sz};
+        return ResolvedTypeInfo{.name = elem.name + dims, .byte_size = sz, .is_array = true};
     }
     case kDW_TAG_structure_type:
     case kDW_TAG_class_type:
@@ -928,7 +1010,174 @@ void parse_debug_info_units(const DwarfSectionViews& views, DwarfDebugData& out)
 
     EndianReader reader(views.debug_info, views.endian);
     std::unordered_map<std::uint64_t, DieNode> all_dies;
+    std::unordered_map<std::uint64_t, DecodedDwarfLocation> var_locations;
+    std::unordered_map<std::uint64_t, ResolvedTypeInfo> resolved_type_cache;
     std::vector<std::uint64_t> die_order;
+    all_dies.reserve(8192u);
+    var_locations.reserve(2048u);
+    resolved_type_cache.reserve(1024u);
+    die_order.reserve(8192u);
+
+    auto flush_accumulated_dies = [&]() {
+        if (die_order.empty()) return;
+    auto resolve_cached_type = [&](std::optional<std::uint64_t> tref, std::uint8_t addr_sz) -> ResolvedTypeInfo {
+        if (!tref.has_value()) return ResolvedTypeInfo{.name = "void", .byte_size = 0, .is_array = false};
+        if (const auto tit = resolved_type_cache.find(*tref); tit != resolved_type_cache.end()) {
+            return tit->second;
+        }
+        ResolvedTypeInfo r = resolve_die_type(tref, all_dies, addr_sz);
+        resolved_type_cache.emplace(*tref, r);
+        return r;
+    };
+
+    // Materialize `DwarfFunctionSymbol` and `DwarfAggregateType` records in DIE order.
+    for (const std::uint64_t die_off : die_order) {
+        const auto it = all_dies.find(die_off);
+        if (it == all_dies.end()) continue;
+        const DieNode& d = it->second;
+
+        if (d.tag == kDW_TAG_subprogram && d.low_pc.has_value() && *d.low_pc != 0) {
+            std::string name = d.name;
+            std::string linkage = d.linkage_name;
+            std::uint32_t decl_line = d.decl_line;
+
+            // Follow `DW_AT_specification` / `DW_AT_abstract_origin` up to 4 hops if needed.
+            std::optional<std::uint64_t> spec = d.spec_ref;
+            for (unsigned hop = 0; hop < 4 && spec.has_value() && (name.empty() || linkage.empty()); ++hop) {
+                const auto sit = all_dies.find(*spec);
+                if (sit == all_dies.end()) break;
+                if (name.empty() && !sit->second.name.empty()) name = sit->second.name;
+                if (linkage.empty() && !sit->second.linkage_name.empty()) linkage = sit->second.linkage_name;
+                if (decl_line == 0 && sit->second.decl_line != 0) decl_line = sit->second.decl_line;
+                spec = sit->second.spec_ref;
+            }
+
+            if (name.empty() && linkage.empty()) {
+                continue;
+            }
+
+            std::uint64_t fn_size = 0;
+            if (d.high_pc.has_value()) {
+                if (d.high_pc->kind == AttrValue::Kind::Address) {
+                    if (d.high_pc->uval >= *d.low_pc) {
+                        fn_size = d.high_pc->uval - *d.low_pc;
+                    }
+                } else if (d.high_pc->kind == AttrValue::Kind::Uint ||
+                           (d.high_pc->kind == AttrValue::Kind::Int && d.high_pc->sval >= 0)) {
+                    fn_size = d.high_pc->uval;
+                }
+            }
+
+            std::optional<std::uint64_t> eff_ret_type = d.type_ref;
+            if (!eff_ret_type.has_value() && d.spec_ref.has_value()) {
+                std::optional<std::uint64_t> sref = d.spec_ref;
+                for (unsigned hop = 0; hop < 4 && sref.has_value() && !eff_ret_type.has_value(); ++hop) {
+                    const auto sit = all_dies.find(*sref);
+                    if (sit == all_dies.end()) break;
+                    eff_ret_type = sit->second.type_ref;
+                    sref = sit->second.spec_ref;
+                }
+            }
+
+            DwarfFunctionSymbol fn;
+            fn.name = name.empty() ? linkage : name;
+            fn.linkage_name = linkage;
+            fn.comp_unit = d.comp_unit;
+            fn.return_type = eff_ret_type.has_value()
+                ? resolve_cached_type(eff_ret_type, d.address_size).name
+                : std::string("void");
+            fn.low_pc = *d.low_pc;
+            fn.relative_address = (*d.low_pc >= views.static_image_base)
+                ? (*d.low_pc - views.static_image_base)
+                : *d.low_pc;
+            fn.byte_size = fn_size;
+            fn.decl_line = decl_line;
+
+            constexpr std::size_t kMaxFnVars = 128u;
+            auto collect_fn_vars = [&](auto& self, const DieNode& scope_die, unsigned depth, bool top_lvl) -> void {
+                if (depth > 12u) return;
+                for (const std::uint64_t child_off : scope_die.child_offsets) {
+                    if (fn.parameters.size() + fn.locals.size() >= kMaxFnVars) return;
+                    const auto cit = all_dies.find(child_off);
+                    if (cit == all_dies.end()) continue;
+                    const DieNode& ch = cit->second;
+                    if (ch.tag == kDW_TAG_lexical_block) {
+                        self(self, ch, depth + 1u, false);
+                        continue;
+                    }
+                    const bool is_param = (ch.tag == kDW_TAG_formal_parameter && top_lvl);
+                    const bool is_local = (ch.tag == kDW_TAG_variable);
+                    if (!is_param && !is_local) continue;
+
+                    std::string vname = ch.name;
+                    std::optional<std::uint64_t> vtype_ref = ch.type_ref;
+                    std::optional<std::uint64_t> vbyte_sz = ch.byte_size;
+                    std::optional<std::uint64_t> origin = ch.spec_ref;
+                    for (unsigned hop = 0; hop < 4 && origin.has_value(); ++hop) {
+                        const auto oit = all_dies.find(*origin);
+                        if (oit == all_dies.end()) break;
+                        if (vname.empty() && !oit->second.name.empty()) vname = oit->second.name;
+                        if (!vtype_ref.has_value() && oit->second.type_ref.has_value()) vtype_ref = oit->second.type_ref;
+                        if (!vbyte_sz.has_value() && oit->second.byte_size.has_value()) vbyte_sz = oit->second.byte_size;
+                        origin = oit->second.spec_ref;
+                    }
+                    const auto loc_it = var_locations.find(ch.offset);
+                    if (vname.empty() && loc_it == var_locations.end()) continue;
+                    const ResolvedTypeInfo rtype = resolve_cached_type(vtype_ref, d.address_size);
+                    const DecodedDwarfLocation loc =
+                        (loc_it != var_locations.end()) ? loc_it->second : DecodedDwarfLocation{};
+                    DwarfVariableInfo vinfo{
+                        .name = vname.empty() ? std::string("<unnamed>") : std::move(vname),
+                        .type_name = rtype.name,
+                        .byte_size = vbyte_sz.value_or(rtype.byte_size),
+                        .location = loc.description,
+                        .frame_offset = loc.frame_offset,
+                        .is_parameter = is_param,
+                        .is_buffer = rtype.is_array || (rtype.name.find('[') != std::string::npos),
+                    };
+                    if (is_param) fn.parameters.push_back(std::move(vinfo));
+                    else fn.locals.push_back(std::move(vinfo));
+                }
+            };
+            collect_fn_vars(collect_fn_vars, d, 0u, true);
+            out.functions.push_back(std::move(fn));
+            continue;
+        }
+
+        if ((d.tag == kDW_TAG_structure_type || d.tag == kDW_TAG_class_type || d.tag == kDW_TAG_union_type) &&
+            !d.is_declaration && !d.name.empty() && d.byte_size.has_value()) {
+            DwarfAggregateType agg;
+            agg.name = d.name;
+            agg.kind = (d.tag == kDW_TAG_union_type)
+                ? DwarfAggregateKind::Union
+                : (d.tag == kDW_TAG_class_type ? DwarfAggregateKind::Class : DwarfAggregateKind::Struct);
+            agg.byte_size = *d.byte_size;
+
+            for (const std::uint64_t child_off : d.child_offsets) {
+                const auto cit = all_dies.find(child_off);
+                if (cit == all_dies.end() || cit->second.tag != kDW_TAG_member) {
+                    continue;
+                }
+                const DieNode& mem = cit->second;
+                const ResolvedTypeInfo mtype = resolve_cached_type(mem.type_ref, d.address_size);
+                DwarfMemberInfo info;
+                info.name = mem.name.empty() ? "<anon>" : mem.name;
+                info.type_name = mtype.name;
+                info.byte_offset = mem.member_offset.value_or(0);
+                info.byte_size = mem.byte_size.value_or(mtype.byte_size);
+                agg.members.push_back(std::move(info));
+            }
+            out.types.push_back(std::move(agg));
+        }
+    }
+
+
+        all_dies.clear();
+        var_locations.clear();
+        resolved_type_cache.clear();
+        die_order.clear();
+    };
+
 
     std::size_t cursor = 0;
     while (cursor <= views.debug_info.size() && views.debug_info.size() - cursor >= 4u) {
@@ -1029,6 +1278,16 @@ void parse_debug_info_units(const DwarfSectionViews& views, DwarfDebugData& out)
             cursor = cu_end;
             continue;
         }
+        bool cu_uses_ref_addr = false;
+        for (const auto& [_, adecl] : abbrevs) {
+            for (const AbbrevAttrSpec& aspec : adecl.attrs) {
+                if (aspec.form == kDW_FORM_ref_addr) {
+                    cu_uses_ref_addr = true;
+                    break;
+                }
+            }
+            if (cu_uses_ref_addr) break;
+        }
 
         std::vector<std::uint64_t> parent_stack;
         bool is_root_die = true;
@@ -1116,6 +1375,12 @@ void parse_debug_info_units(const DwarfSectionViews& views, DwarfDebugData& out)
                 case kDW_AT_high_pc:
                     node.high_pc = *val;
                     break;
+                case kDW_AT_location:
+                    if (decl.tag == kDW_TAG_formal_parameter || decl.tag == kDW_TAG_variable) {
+                        var_locations.emplace(
+                            die_offset, decode_dwarf_var_location(*val, cu.address_size));
+                    }
+                    break;
                 case kDW_AT_data_member_location:
                     node.member_offset = eval_member_location(*val);
                     break;
@@ -1177,87 +1442,13 @@ void parse_debug_info_units(const DwarfSectionViews& views, DwarfDebugData& out)
             all_dies.try_emplace(offset, std::move(node));
         }
 
+        if (!cu_uses_ref_addr && die_order.size() >= 4096u) {
+            flush_accumulated_dies();
+        }
         cursor = cu_end;
     }
 
-    // Materialize `DwarfFunctionSymbol` and `DwarfAggregateType` records in DIE order.
-    for (const std::uint64_t die_off : die_order) {
-        const auto it = all_dies.find(die_off);
-        if (it == all_dies.end()) continue;
-        const DieNode& d = it->second;
-
-        if (d.tag == kDW_TAG_subprogram && d.low_pc.has_value() && *d.low_pc != 0) {
-            std::string name = d.name;
-            std::string linkage = d.linkage_name;
-            std::uint32_t decl_line = d.decl_line;
-
-            // Follow `DW_AT_specification` / `DW_AT_abstract_origin` up to 4 hops if needed.
-            std::optional<std::uint64_t> spec = d.spec_ref;
-            for (unsigned hop = 0; hop < 4 && spec.has_value() && (name.empty() || linkage.empty()); ++hop) {
-                const auto sit = all_dies.find(*spec);
-                if (sit == all_dies.end()) break;
-                if (name.empty() && !sit->second.name.empty()) name = sit->second.name;
-                if (linkage.empty() && !sit->second.linkage_name.empty()) linkage = sit->second.linkage_name;
-                if (decl_line == 0 && sit->second.decl_line != 0) decl_line = sit->second.decl_line;
-                spec = sit->second.spec_ref;
-            }
-
-            if (name.empty() && linkage.empty()) {
-                continue;
-            }
-
-            std::uint64_t fn_size = 0;
-            if (d.high_pc.has_value()) {
-                if (d.high_pc->kind == AttrValue::Kind::Address) {
-                    if (d.high_pc->uval >= *d.low_pc) {
-                        fn_size = d.high_pc->uval - *d.low_pc;
-                    }
-                } else if (d.high_pc->kind == AttrValue::Kind::Uint ||
-                           (d.high_pc->kind == AttrValue::Kind::Int && d.high_pc->sval >= 0)) {
-                    fn_size = d.high_pc->uval;
-                }
-            }
-
-            DwarfFunctionSymbol fn;
-            fn.name = name.empty() ? linkage : name;
-            fn.linkage_name = linkage;
-            fn.comp_unit = d.comp_unit;
-            fn.low_pc = *d.low_pc;
-            fn.relative_address = (*d.low_pc >= views.static_image_base)
-                ? (*d.low_pc - views.static_image_base)
-                : *d.low_pc;
-            fn.byte_size = fn_size;
-            fn.decl_line = decl_line;
-            out.functions.push_back(std::move(fn));
-            continue;
-        }
-
-        if ((d.tag == kDW_TAG_structure_type || d.tag == kDW_TAG_class_type || d.tag == kDW_TAG_union_type) &&
-            !d.is_declaration && !d.name.empty() && d.byte_size.has_value()) {
-            DwarfAggregateType agg;
-            agg.name = d.name;
-            agg.kind = (d.tag == kDW_TAG_union_type)
-                ? DwarfAggregateKind::Union
-                : (d.tag == kDW_TAG_class_type ? DwarfAggregateKind::Class : DwarfAggregateKind::Struct);
-            agg.byte_size = *d.byte_size;
-
-            for (const std::uint64_t child_off : d.child_offsets) {
-                const auto cit = all_dies.find(child_off);
-                if (cit == all_dies.end() || cit->second.tag != kDW_TAG_member) {
-                    continue;
-                }
-                const DieNode& mem = cit->second;
-                const ResolvedTypeInfo mtype = resolve_die_type(mem.type_ref, all_dies, d.address_size);
-                DwarfMemberInfo info;
-                info.name = mem.name.empty() ? "<anon>" : mem.name;
-                info.type_name = mtype.name;
-                info.byte_offset = mem.member_offset.value_or(0);
-                info.byte_size = mem.byte_size.value_or(mtype.byte_size);
-                agg.members.push_back(std::move(info));
-            }
-            out.types.push_back(std::move(agg));
-        }
-    }
+    flush_accumulated_dies();
 
     // Deduplicate aggregate types by (name, byte_size, member count) while keeping richest definition.
     std::ranges::sort(out.types, [](const DwarfAggregateType& a, const DwarfAggregateType& b) {

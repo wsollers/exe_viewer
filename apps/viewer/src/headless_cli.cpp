@@ -1,4 +1,5 @@
 #include "headless_cli.hpp"
+#include "analysis/binary_dissection.hpp"
 #include "graph/call_graph_internal.hpp"
 #include "symbols/debug_symbols.hpp"
 #include "symbols/symbol_index.hpp"
@@ -832,15 +833,27 @@ void print_help_usage(std::ostream& stdout_stream) {
         << "  --include-strings            Include extracted printable ASCII/UTF-16 strings\n"
         << "  --min-string-len <N>         Minimum character length for extracted strings (default: 4)\n"
         << "  --clr                        Include .NET / CLR ECMA-335 metadata, AssemblyRefs & P/Invoke imports\n"
+        << "  --rtti                       Recover C++ RTTI class hierarchies (MSVC & Itanium) and vtables\n"
+        << "  --debug-file <path>          Explicit external .pdb or DWARF .debug/.dSYM path (repeatable)\n"
         << "  --fail-on <none|error|warning>\n"
         << "                               CI policy gate (exit 2 on security findings or missing deps)\n"
         << "\nHeadless Code-Flow Graph Options (--graph):\n"
-        << "  --graph <entry|fanout|cfg>   Export entry call graph, symbol fan-out, or function CFG\n"
-        << "  --symbol <name-or-va>        Target function name (demangled, mangled, substring) or hex VA (0x...)\n"
+        << "  --graph <entry|fanout|cfg>   Export entry call graph, symbol fan-out, or function CFG (comma-list/repeatable)\n"
+        << "  --symbol <name-or-va>        Target function name or hex VA (0x..., repeatable)\n"
+        << "  --symbols-file <path>        File of target symbols/VAs (one per line, # comments ignored)\n"
         << "  --graph-depth <N>            Call-graph traversal depth for entry/fanout (default: 3)\n"
         << "  --graph-max-nodes <N>        Maximum nodes emitted in exported graph (default: 64)\n"
         << "  --graph-format <dot|svg|png|json>\n"
-        << "                               Graph export format (default: from --output ext, svg with --output, dot to stdout)\n"
+        << "                               Graph export format (default: json for batch, else --output ext / dot)\n"
+        << "\nHeadless Decompilation, Xrefs, Call-Chain Trace & LLM Dissection:\n"
+        << "  --decompile <symbol|0xVA>    Decompile function(s) with built-in StructuredPseudoC (repeatable / --symbols-file)\n"
+        << "  --xrefs <sym|0xVA|substr>    Harvest incoming (xrefs_to) & outgoing (xrefs_from) cross-references\n"
+        << "  --trace-to <sink|0xVA>       Trace shortest call chains from entry points to sink (repeatable)\n"
+        << "  --from <entry|0xVA>          Explicit entry function(s) for --trace-to (repeatable)\n"
+        << "  --max-depth <1..16>          Maximum call-chain depth for --trace-to (default: 8)\n"
+        << "  --dissect <symbol|0xVA>      Emit unified peelf_dissection/1 LLM review bundle (repeatable / --symbols-file)\n"
+        << "  --max-instructions <1..4096> Cap annotated disassembly instructions in --dissect (default: 256)\n"
+        << "  --max-xrefs <1..512>         Cap incoming/outgoing xrefs per target (default: 256 for --xrefs, 64 for --dissect)\n"
         << "\nHeadless Lua Scripting Options (--script):\n"
         << "  --script <file.lua>          Execute sandboxed Lua 5.4 script against <binary> (read-only default)\n"
         << "  --script-allow-mutations     Allow script to stage/commit patches, labels, comments & bookmarks\n"
@@ -1327,6 +1340,7 @@ struct DemangledNameParts {
     const peelf::IBinaryImage& image,
     const SymbolRecord& rec) noexcept {
     int score = 0;
+    if (rec.virtual_address.has_value() && *rec.virtual_address != 0u) score += 80;
     if (symbol_has_code(image, rec)) score += 100;
     if (!rec.external && rec.source != SymbolSource::Import) score += 40;
     if (rec.function.value_or(false)) score += 20;
@@ -1574,31 +1588,7 @@ struct DemangledNameParts {
         "Symbol '{}' not found in '{}'", query, binary_path.string()));
 }
 
-void hydrate_symbol_index_with_debug_info(
-    const peelf::IBinaryImage& image,
-    std::span<const std::uint8_t> raw_bytes,
-    const std::filesystem::path& binary_path,
-    SymbolIndex& symbol_index) {
-    if (image.format() == peelf::Format::ELF) {
-        DebugSymbolLoadResult dwarf =
-            load_dwarf_debug_symbols_from_image(image, raw_bytes, image, binary_path.string());
-        if (dwarf.status != DebugSymbolLoadStatus::Loaded) {
-            if (const auto ext_dbg = find_local_elf_debug_file(image, binary_path)) {
-                dwarf = load_dwarf_debug_symbols(*ext_dbg, image);
-            }
-        }
-        if (dwarf.status == DebugSymbolLoadStatus::Loaded && !dwarf.symbols.empty()) {
-            symbol_index.add_debug_symbols(image, dwarf.symbols);
-        }
-    } else if (image.format() == peelf::Format::PE) {
-        if (const auto pdb = find_local_codeview_pdb(image, binary_path)) {
-            const DebugSymbolLoadResult dbg = load_pdb_debug_symbols(*pdb, image);
-            if (dbg.status == DebugSymbolLoadStatus::Loaded && !dbg.symbols.empty()) {
-                symbol_index.add_debug_symbols(image, dbg.symbols);
-            }
-        }
-    }
-}
+
 
 [[nodiscard]] std::string canonical_node_key(const CallGraphNode& node) {
     if (node.symbol.has_value() && !node.symbol->name.empty() &&
@@ -1760,7 +1750,7 @@ void expand_callees_bfs(
     if (exe_name.empty()) {
         return std::nullopt;
     }
-    const std::filesystem::path direct(exe_name);
+    std::filesystem::path direct(exe_name);
     std::error_code ec{};
     if (direct.has_parent_path() || direct.is_absolute()) {
         if (std::filesystem::is_regular_file(direct, ec) && !ec) {
@@ -1804,7 +1794,7 @@ void expand_callees_bfs(
     }
 
 #if defined(PEELF_GRAPHVIZ_DOT_AVAILABLE) && PEELF_GRAPHVIZ_DOT_AVAILABLE
-    const std::filesystem::path baked(PEELF_GRAPHVIZ_DOT_EXECUTABLE);
+    std::filesystem::path baked(PEELF_GRAPHVIZ_DOT_EXECUTABLE);
     if (std::filesystem::is_regular_file(baked, ec) && !ec) {
         return baked;
     }
@@ -1875,48 +1865,29 @@ HeadlessGraphFormat resolve_headless_graph_format(const HeadlessOptions& options
     }
     return HeadlessGraphFormat::Dot;
 }
-peelf::Result<HeadlessGraphRunReport> build_headless_graph(const HeadlessOptions& options) {
-    if (options.binary_path.empty()) {
-        return peelf::make_error("No input binary path specified for --graph");
-    }
-    if (options.graph_depth == 0u) {
-        return peelf::make_error("--graph-depth must be at least 1");
-    }
-    if (options.graph_max_nodes == 0u) {
-        return peelf::make_error("--graph-max-nodes must be at least 1");
-    }
-    if ((options.graph_kind == HeadlessGraphKind::Fanout ||
-         options.graph_kind == HeadlessGraphKind::Cfg) &&
-        (!options.symbol.has_value() || options.symbol->empty())) {
+namespace {
+
+[[nodiscard]] peelf::Result<HeadlessGraphRunReport> build_single_graph_on_session(
+    const BinaryDissectionSession& session,
+    HeadlessGraphKind graph_kind,
+    const std::optional<std::string>& symbol_query,
+    std::size_t graph_depth,
+    std::size_t graph_max_nodes) {
+    if ((graph_kind == HeadlessGraphKind::Fanout || graph_kind == HeadlessGraphKind::Cfg) &&
+        (!symbol_query.has_value() || symbol_query->empty())) {
         return peelf::make_error(std::format(
-            "--symbol <name-or-va> is required for --graph {}",
-            to_string(options.graph_kind)));
+            "--symbol <name-or-va> is required for --graph {}", to_string(graph_kind)));
     }
 
-    auto raw_bytes = read_binary_file(options.binary_path);
-    if (!raw_bytes.has_value()) {
-        return std::unexpected(raw_bytes.error());
-    }
-    auto open_opts = parse_slice_selector_options(options.slice_selector);
-    if (!open_opts.has_value()) {
-        return std::unexpected(open_opts.error());
-    }
-    auto parsed_image = peelf::open_binary_image(*raw_bytes, *open_opts);
-    if (!parsed_image.has_value()) {
-        return peelf::make_error(std::format(
-            "Failed to parse '{}': {}",
-            options.binary_path.string(),
-            parsed_image.error().message));
-    }
-    const peelf::IBinaryImage& image = **parsed_image;
-
-    SymbolIndex symbol_index = SymbolIndex::build(image);
-    hydrate_symbol_index_with_debug_info(image, *raw_bytes, options.binary_path, symbol_index);
+    const peelf::IBinaryImage& image = session.image();
+    const std::span<const std::uint8_t> raw_bytes = session.raw_bytes();
+    const SymbolIndex& symbol_index = session.symbol_index();
+    const std::filesystem::path& binary_path = session.binary_path();
 
     HeadlessGraphRunReport report{};
-    report.kind = options.graph_kind;
+    report.kind = graph_kind;
 
-    if (options.graph_kind == HeadlessGraphKind::Entry) {
+    if (graph_kind == HeadlessGraphKind::Entry) {
         CallGraph graph = build_entry_call_graph(image, symbol_index);
         report.root = detail::format_hex(image.entry_point());
         for (const CallGraphNode& n : graph.nodes) {
@@ -1926,7 +1897,7 @@ peelf::Result<HeadlessGraphRunReport> build_headless_graph(const HeadlessOptions
             }
         }
 
-        if (options.graph_depth > 1u && graph.nodes.size() < options.graph_max_nodes) {
+        if (graph_depth > 1u && graph.nodes.size() < graph_max_nodes) {
             std::map<std::string, std::string> key_to_id{};
             std::deque<std::tuple<std::string, SymbolRecord, std::size_t>> queue{};
             for (const CallGraphNode& n : graph.nodes) {
@@ -1950,26 +1921,18 @@ peelf::Result<HeadlessGraphRunReport> build_headless_graph(const HeadlessOptions
                 }
             }
             expand_callees_bfs(
-                image,
-                *raw_bytes,
-                symbol_index,
-                graph,
-                key_to_id,
-                queue,
-                options.graph_depth,
-                options.graph_max_nodes);
+                image, raw_bytes, symbol_index, graph, key_to_id, queue, graph_depth, graph_max_nodes);
         }
-        trim_graph_to_max_nodes(graph, options.graph_max_nodes);
+        trim_graph_to_max_nodes(graph, graph_max_nodes);
+        session.hydrate_call_graph_source_lines(graph);
         report.graph = std::move(graph);
         return report;
     }
 
-    if (options.graph_kind == HeadlessGraphKind::Fanout) {
+    if (graph_kind == HeadlessGraphKind::Fanout) {
         auto root_sym = resolve_headless_graph_symbol(
-            image, symbol_index, *options.symbol, false, options.binary_path);
-        if (!root_sym.has_value()) {
-            return std::unexpected(root_sym.error());
-        }
+            image, symbol_index, *symbol_query, false, binary_path);
+        if (!root_sym.has_value()) return std::unexpected(root_sym.error());
         const std::string root_label = root_sym->display_name(true);
         report.root = root_label;
 
@@ -1984,7 +1947,7 @@ peelf::Result<HeadlessGraphRunReport> build_headless_graph(const HeadlessOptions
         key_to_id.emplace(canonical_node_key(root_node), "root");
         graph.nodes.push_back(std::move(root_node));
 
-        if (root_sym->virtual_address.has_value() && graph.nodes.size() < options.graph_max_nodes) {
+        if (root_sym->virtual_address.has_value() && graph.nodes.size() < graph_max_nodes) {
             const std::uint64_t target_va = *root_sym->virtual_address;
             std::vector<const SymbolRecord*> code_ptrs{};
             code_ptrs.reserve(symbol_index.records().size());
@@ -2004,10 +1967,10 @@ peelf::Result<HeadlessGraphRunReport> build_headless_graph(const HeadlessOptions
             });
             const std::size_t max_scan = std::min<std::size_t>(candidates.size(), 256u);
             std::size_t caller_idx = 0u;
-            for (std::size_t i = 0u; i < max_scan && graph.nodes.size() < options.graph_max_nodes; ++i) {
+            for (std::size_t i = 0u; i < max_scan && graph.nodes.size() < graph_max_nodes; ++i) {
                 const SymbolRecord& cand = candidates[i];
                 const CallGraph cand_fanout =
-                    build_symbol_fanout_call_graph(image, *raw_bytes, symbol_index, cand);
+                    build_symbol_fanout_call_graph(image, raw_bytes, symbol_index, cand);
                 bool calls_root = false;
                 for (const CallGraphNode& n : cand_fanout.nodes) {
                     if (n.id != "root" && n.bytes.start.virtual_address.has_value() &&
@@ -2041,55 +2004,44 @@ peelf::Result<HeadlessGraphRunReport> build_headless_graph(const HeadlessOptions
         std::deque<std::tuple<std::string, SymbolRecord, std::size_t>> queue{};
         queue.emplace_back("root", *root_sym, 0u);
         expand_callees_bfs(
-            image,
-            *raw_bytes,
-            symbol_index,
-            graph,
-            key_to_id,
-            queue,
-            options.graph_depth,
-            options.graph_max_nodes);
+            image, raw_bytes, symbol_index, graph, key_to_id, queue, graph_depth, graph_max_nodes);
 
-        trim_graph_to_max_nodes(graph, options.graph_max_nodes);
+        trim_graph_to_max_nodes(graph, graph_max_nodes);
+        session.hydrate_call_graph_source_lines(graph);
         report.graph = std::move(graph);
         return report;
     }
 
     auto root_sym = resolve_headless_graph_symbol(
-        image, symbol_index, *options.symbol, true, options.binary_path);
-    if (!root_sym.has_value()) {
-        return std::unexpected(root_sym.error());
-    }
+        image, symbol_index, *symbol_query, true, binary_path);
+    if (!root_sym.has_value()) return std::unexpected(root_sym.error());
     const std::string root_label = root_sym->display_name(true);
     report.root = root_label;
 
     const auto extent =
-        discover_function_extent(image, symbol_index, *root_sym, raw_bytes->size(), 65536u);
-    if (!extent.has_value() || extent->size == 0u ||
-        extent->file_offset >= raw_bytes->size()) {
+        discover_function_extent(image, symbol_index, *root_sym, raw_bytes.size(), 65536u);
+    if (!extent.has_value() || extent->size == 0u || extent->file_offset >= raw_bytes.size()) {
         return peelf::make_error(std::format(
             "Unable to discover mapped executable bytes for symbol '{}' in '{}'",
-            root_label,
-            options.binary_path.string()));
+            root_label, binary_path.string()));
     }
 
     const std::size_t slice_len = std::min<std::size_t>(
         static_cast<std::size_t>(extent->size),
-        raw_bytes->size() - static_cast<std::size_t>(extent->file_offset));
+        raw_bytes.size() - static_cast<std::size_t>(extent->file_offset));
     const std::span<const std::uint8_t> fn_bytes(
-        raw_bytes->data() + static_cast<std::ptrdiff_t>(extent->file_offset),
-        slice_len);
+        raw_bytes.data() + static_cast<std::ptrdiff_t>(extent->file_offset), slice_len);
 
     const GraphByteReader va_reader = [&](std::uint64_t va, std::size_t size) {
         const auto off = image.virtual_address_to_file_offset(va);
-        if (!off.has_value() || *off >= raw_bytes->size() || size == 0u) {
+        if (!off.has_value() || *off >= raw_bytes.size() || size == 0u) {
             return std::vector<std::uint8_t>{};
         }
         const std::size_t avail = std::min<std::size_t>(
-            size, raw_bytes->size() - static_cast<std::size_t>(*off));
+            size, raw_bytes.size() - static_cast<std::size_t>(*off));
         return std::vector<std::uint8_t>(
-            raw_bytes->begin() + static_cast<std::ptrdiff_t>(*off),
-            raw_bytes->begin() + static_cast<std::ptrdiff_t>(*off + avail));
+            raw_bytes.begin() + static_cast<std::ptrdiff_t>(*off),
+            raw_bytes.begin() + static_cast<std::ptrdiff_t>(*off + avail));
     };
 
     const bool thumb = image.architecture() == peelf::Architecture::ARM &&
@@ -2107,40 +2059,32 @@ peelf::Result<HeadlessGraphRunReport> build_headless_graph(const HeadlessOptions
         false,
         va_reader);
 
-    trim_graph_to_max_nodes(cfg, options.graph_max_nodes);
+    trim_graph_to_max_nodes(cfg, graph_max_nodes);
 
     std::map<std::string, std::string> callee_key_to_id{};
     std::vector<CallGraphNode> extra_callees{};
     std::size_t callee_counter = 0u;
 
     for (CallGraphNode& bb : cfg.nodes) {
-        if (bb.kind != CallGraphNodeKind::BasicBlock) {
-            continue;
-        }
+        if (bb.kind != CallGraphNodeKind::BasicBlock) continue;
         for (GraphInstruction& ins : bb.instructions) {
             const bool is_call =
                 ins.mnemonic == "call" || ins.mnemonic == "bl" ||
                 ins.mnemonic == "blx" || ins.mnemonic == "jal" || ins.mnemonic == "bal";
-            if (!is_call || !ins.branch_target.has_value()) {
-                continue;
-            }
+            if (!is_call || !ins.branch_target.has_value()) continue;
             const SymbolRecord* target_sym = resolve_call_target_for_address(
-                image, *raw_bytes, symbol_index, *ins.branch_target);
-            if (target_sym == nullptr) {
-                continue;
-            }
+                image, raw_bytes, symbol_index, *ins.branch_target);
+            if (target_sym == nullptr) continue;
             const SymbolRecord enriched = enrich_symbol_display(*target_sym);
-            const std::string sym_disp = enriched.display_name(true);
-            if (!sym_disp.empty()) {
-                ins.operands += " ; " + sym_disp;
-            }
+            const std::string& sym_disp = enriched.display_name(true);
+            if (!sym_disp.empty()) ins.operands += " ; " + sym_disp;
             CallGraphNode callee_node =
                 make_symbol_graph_node(enriched, std::format("call_{}", callee_counter));
             const std::string ckey = canonical_node_key(callee_node);
             std::string cid{};
             if (const auto it = callee_key_to_id.find(ckey); it != callee_key_to_id.end()) {
                 cid = it->second;
-            } else if ((cfg.nodes.size() + extra_callees.size()) < options.graph_max_nodes) {
+            } else if ((cfg.nodes.size() + extra_callees.size()) < graph_max_nodes) {
                 cid = std::format("call_{}", callee_counter++);
                 callee_node.id = cid;
                 callee_key_to_id.emplace(ckey, cid);
@@ -2156,68 +2100,70 @@ peelf::Result<HeadlessGraphRunReport> build_headless_graph(const HeadlessOptions
             }
         }
     }
-    for (CallGraphNode& c : extra_callees) {
-        cfg.nodes.push_back(std::move(c));
-    }
-
+    for (CallGraphNode& c : extra_callees) cfg.nodes.push_back(std::move(c));
+    session.hydrate_call_graph_source_lines(cfg);
     report.graph = std::move(cfg);
     return report;
 }
-std::string format_headless_graph_json(
+
+void append_headless_graph_json_object(
+    std::string& out,
     HeadlessGraphKind kind,
     std::string_view root,
-    const CallGraph& graph) {
-    std::string out{};
-    out.reserve(1024u + graph.nodes.size() * 256u + graph.edges.size() * 128u);
-
+    const CallGraph& graph,
+    std::string_view base_indent) {
     auto key = [&out](std::string_view k) {
         append_json_escaped(out, k);
         out += ": ";
     };
 
     out += "{\n";
-    out += "  "; key("kind"); append_json_escaped(out, to_string(kind)); out += ",\n";
-    out += "  "; key("root"); append_json_escaped(out, root); out += ",\n";
-    out += "  "; key("graph_id"); append_json_escaped(out, graph.id); out += ",\n";
-    out += "  "; key("label"); append_json_escaped(out, graph.label); out += ",\n";
-    out += "  "; key("architecture"); append_json_escaped(out, peelf::to_string(graph.architecture)); out += ",\n";
+    out += base_indent; out += "  "; key("kind"); append_json_escaped(out, to_string(kind)); out += ",\n";
+    out += base_indent; out += "  "; key("root"); append_json_escaped(out, root); out += ",\n";
+    out += base_indent; out += "  "; key("graph_id"); append_json_escaped(out, graph.id); out += ",\n";
+    out += base_indent; out += "  "; key("label"); append_json_escaped(out, graph.label); out += ",\n";
+    out += base_indent; out += "  "; key("architecture"); append_json_escaped(out, peelf::to_string(graph.architecture)); out += ",\n";
 
-    out += "  \"nodes\": [";
+    out += base_indent; out += "  \"nodes\": [";
     for (std::size_t i = 0u; i < graph.nodes.size(); ++i) {
         const CallGraphNode& node = graph.nodes[i];
         out += (i == 0u) ? "\n" : ",\n";
-        out += "    {\n";
-        out += "      "; key("id"); append_json_escaped(out, node.id); out += ",\n";
-        out += "      "; key("label"); append_json_escaped(out, node.label); out += ",\n";
-        out += "      "; key("kind"); append_json_escaped(out, node_kind_json_name(node.kind)); out += ",\n";
-        out += "      "; key("virtual_address");
+        out += base_indent; out += "    {\n";
+        out += base_indent; out += "      "; key("id"); append_json_escaped(out, node.id); out += ",\n";
+        out += base_indent; out += "      "; key("label"); append_json_escaped(out, node.label); out += ",\n";
+        out += base_indent; out += "      "; key("kind"); append_json_escaped(out, node_kind_json_name(node.kind)); out += ",\n";
+        out += base_indent; out += "      "; key("virtual_address");
         if (node.bytes.start.virtual_address.has_value()) {
             append_json_escaped(out, detail::format_hex(*node.bytes.start.virtual_address));
         } else {
             out += "null";
         }
         out += ",\n";
-        out += "      "; key("file_offset");
+        out += base_indent; out += "      "; key("file_offset");
         if (node.bytes.start.file_offset.has_value()) {
             append_json_escaped(out, detail::format_hex(*node.bytes.start.file_offset));
         } else {
             out += "null";
         }
         out += ",\n";
-        out += std::format("      \"size\": {},\n", node.bytes.size);
-        out += "      "; key("symbol");
+        out += base_indent; out += std::format("      \"size\": {},\n", node.bytes.size);
+        out += base_indent; out += "      "; key("symbol");
         if (node.symbol.has_value() && !node.symbol->name.empty()) {
             append_json_escaped(out, node.symbol->name);
         } else {
             out += "null";
         }
         out += ",\n";
-        out += std::format("      \"instruction_count\": {},\n", node.instruction_count);
-        out += "      \"instructions\": [";
+        if (!node.source_file.empty() && node.source_line > 0u) {
+            out += base_indent; out += "      "; key("source_file"); append_json_escaped(out, node.source_file); out += ",\n";
+            out += base_indent; out += std::format("      \"source_line\": {},\n", node.source_line);
+        }
+        out += base_indent; out += std::format("      \"instruction_count\": {},\n", node.instruction_count);
+        out += base_indent; out += "      \"instructions\": [";
         for (std::size_t j = 0u; j < node.instructions.size(); ++j) {
             const GraphInstruction& ins = node.instructions[j];
             out += (j == 0u) ? "\n" : ",\n";
-            out += "        { ";
+            out += base_indent; out += "        { ";
             key("address"); append_json_escaped(out, detail::format_hex(ins.address)); out += ", ";
             key("mnemonic"); append_json_escaped(out, ins.mnemonic); out += ", ";
             key("operands"); append_json_escaped(out, ins.operands); out += ", ";
@@ -2227,24 +2173,33 @@ std::string format_headless_graph_json(
             } else {
                 out += "null";
             }
+            if (!ins.source_file.empty() && ins.source_line > 0u) {
+                out += ", ";
+                key("source_file"); append_json_escaped(out, ins.source_file);
+                out += std::format(", \"source_line\": {}", ins.source_line);
+            }
             out += " }";
         }
         if (!node.instructions.empty()) {
-            out += "\n      ";
+            out += "\n";
+            out += base_indent;
+            out += "      ";
         }
         out += "]\n";
-        out += "    }";
+        out += base_indent; out += "    }";
     }
     if (!graph.nodes.empty()) {
-        out += "\n  ";
+        out += "\n";
+        out += base_indent;
+        out += "  ";
     }
     out += "],\n";
 
-    out += "  \"edges\": [";
+    out += base_indent; out += "  \"edges\": [";
     for (std::size_t i = 0u; i < graph.edges.size(); ++i) {
         const CallGraphEdge& edge = graph.edges[i];
         out += (i == 0u) ? "\n" : ",\n";
-        out += "    { ";
+        out += base_indent; out += "    { ";
         key("from"); append_json_escaped(out, edge.from_node_id); out += ", ";
         key("to"); append_json_escaped(out, edge.to_node_id); out += ", ";
         key("kind"); append_json_escaped(out, edge_kind_json_name(edge.kind)); out += ", ";
@@ -2252,10 +2207,53 @@ std::string format_headless_graph_json(
         out += " }";
     }
     if (!graph.edges.empty()) {
-        out += "\n  ";
+        out += "\n";
+        out += base_indent;
+        out += "  ";
     }
     out += "]\n";
-    out += "}\n";
+    out += base_indent; out += "}";
+}
+
+} // namespace
+
+peelf::Result<HeadlessGraphRunReport> build_headless_graph(const HeadlessOptions& options) {
+    if (options.binary_path.empty()) {
+        return peelf::make_error("No input binary path specified for --graph");
+    }
+    if (options.graph_depth == 0u) {
+        return peelf::make_error("--graph-depth must be at least 1");
+    }
+    if (options.graph_max_nodes == 0u) {
+        return peelf::make_error("--graph-max-nodes must be at least 1");
+    }
+    const HeadlessGraphKind eff_kind =
+        !options.graph_kinds.empty() ? options.graph_kinds.front() : options.graph_kind;
+    const std::optional<std::string> eff_sym =
+        !options.symbols.empty() ? std::optional<std::string>(options.symbols.front()) : options.symbol;
+    if ((eff_kind == HeadlessGraphKind::Fanout || eff_kind == HeadlessGraphKind::Cfg) &&
+        (!eff_sym.has_value() || eff_sym->empty())) {
+        return peelf::make_error(std::format(
+            "--symbol <name-or-va> is required for --graph {}", to_string(eff_kind)));
+    }
+
+    auto session = BinaryDissectionSession::open(
+        options.binary_path, options.slice_selector, options.debug_file_paths);
+    if (!session.has_value()) {
+        return std::unexpected(session.error());
+    }
+    return build_single_graph_on_session(
+        *session, eff_kind, eff_sym, options.graph_depth, options.graph_max_nodes);
+}
+
+std::string format_headless_graph_json(
+    HeadlessGraphKind kind,
+    std::string_view root,
+    const CallGraph& graph) {
+    std::string out{};
+    out.reserve(1024u + graph.nodes.size() * 256u + graph.edges.size() * 128u);
+    append_headless_graph_json_object(out, kind, root, graph, "");
+    out.push_back('\n');
     return out;
 }
 
@@ -2263,6 +2261,135 @@ peelf::Result<void> export_headless_graph(
     const HeadlessOptions& options,
     std::ostream& stdout_stream,
     const IProcessRunner* runner_override) {
+    std::vector<HeadlessGraphKind> eff_kinds = options.graph_kinds;
+    if (eff_kinds.empty()) {
+        eff_kinds.push_back(options.graph_kind);
+    }
+
+    std::vector<std::string> eff_symbols = options.symbols;
+    if (eff_symbols.empty() && options.symbol.has_value() && !options.symbol->empty()) {
+        eff_symbols.push_back(*options.symbol);
+    }
+    if (options.symbols_file.has_value()) {
+        auto file_syms = parse_symbols_list_file(*options.symbols_file);
+        if (!file_syms.has_value()) {
+            return std::unexpected(file_syms.error());
+        }
+        for (std::string& s : *file_syms) {
+            eff_symbols.push_back(std::move(s));
+        }
+    }
+
+    const bool is_batch =
+        eff_kinds.size() > 1u || eff_symbols.size() > 1u || options.symbols_file.has_value();
+
+    if (is_batch) {
+        if (options.binary_path.empty()) {
+            return peelf::make_error("No input binary path specified for --graph");
+        }
+        if (options.graph_depth == 0u) {
+            return peelf::make_error("--graph-depth must be at least 1");
+        }
+        if (options.graph_max_nodes == 0u) {
+            return peelf::make_error("--graph-max-nodes must be at least 1");
+        }
+
+        HeadlessGraphFormat batch_fmt = HeadlessGraphFormat::Json;
+        if (options.graph_format.has_value()) {
+            batch_fmt = *options.graph_format;
+        } else if (options.output_path.has_value()) {
+            const std::string ext = lower_ascii(options.output_path->extension().string());
+            if (ext == ".dot" || ext == ".gv") batch_fmt = HeadlessGraphFormat::Dot;
+        }
+        if (batch_fmt != HeadlessGraphFormat::Json && batch_fmt != HeadlessGraphFormat::Dot) {
+            return peelf::make_error(
+                "Batch --graph mode (multiple --graph kinds, multiple --symbol values, or --symbols-file) requires --graph-format json or dot");
+        }
+
+        auto session = BinaryDissectionSession::open(
+            options.binary_path, options.slice_selector, options.debug_file_paths);
+        if (!session.has_value()) {
+            return std::unexpected(session.error());
+        }
+
+        struct BatchErr {
+            HeadlessGraphKind kind{HeadlessGraphKind::Entry};
+            std::string symbol{};
+            std::string error{};
+        };
+        std::vector<HeadlessGraphRunReport> built_graphs{};
+        std::vector<BatchErr> errors{};
+
+        for (const HeadlessGraphKind k : eff_kinds) {
+            if (k == HeadlessGraphKind::Entry) {
+                auto g = build_single_graph_on_session(
+                    *session, k, std::nullopt, options.graph_depth, options.graph_max_nodes);
+                if (g.has_value()) {
+                    built_graphs.push_back(std::move(*g));
+                } else {
+                    errors.push_back(BatchErr{k, {}, g.error().message});
+                }
+            } else {
+                if (eff_symbols.empty()) {
+                    errors.push_back(BatchErr{
+                        k, {}, std::format("--symbol or --symbols-file is required for --graph {}", to_string(k))});
+                    continue;
+                }
+                for (const std::string& sym_q : eff_symbols) {
+                    auto g = build_single_graph_on_session(
+                        *session, k, sym_q, options.graph_depth, options.graph_max_nodes);
+                    if (g.has_value()) {
+                        built_graphs.push_back(std::move(*g));
+                    } else {
+                        errors.push_back(BatchErr{k, sym_q, g.error().message});
+                    }
+                }
+            }
+        }
+
+        std::string payload{};
+        if (batch_fmt == HeadlessGraphFormat::Dot) {
+            for (std::size_t i = 0u; i < built_graphs.size(); ++i) {
+                if (i > 0u) payload += "\n";
+                payload += to_dot(built_graphs[i].graph);
+            }
+        } else {
+            payload.reserve(1024u + built_graphs.size() * 1024u);
+            payload += "{\n  \"schema\": \"peelf_graph_batch/1\",\n  \"binary\": ";
+            append_json_escaped(payload, options.binary_path.generic_string());
+            payload += ",\n  \"architecture\": ";
+            append_json_escaped(payload, peelf::to_string(session->image().architecture()));
+            payload += ",\n  \"graphs\": [";
+            for (std::size_t i = 0u; i < built_graphs.size(); ++i) {
+                payload += (i == 0u) ? "\n    " : ",\n    ";
+                append_headless_graph_json_object(
+                    payload, built_graphs[i].kind, built_graphs[i].root, built_graphs[i].graph, "    ");
+            }
+            if (!built_graphs.empty()) payload += "\n  ";
+            payload += "],\n  \"errors\": [";
+            for (std::size_t i = 0u; i < errors.size(); ++i) {
+                payload += (i == 0u) ? "\n    " : ",\n    ";
+                payload += "{ \"kind\": ";
+                append_json_escaped(payload, to_string(errors[i].kind));
+                payload += ", \"symbol\": ";
+                if (!errors[i].symbol.empty()) append_json_escaped(payload, errors[i].symbol);
+                else payload += "null";
+                payload += ", \"error\": ";
+                append_json_escaped(payload, errors[i].error);
+                payload += " }";
+            }
+            if (!errors.empty()) payload += "\n  ";
+            payload += "]\n}\n";
+        }
+
+        if (options.output_path.has_value()) {
+            return write_text_file_atomically(*options.output_path, payload);
+        }
+        stdout_stream << payload;
+        stdout_stream.flush();
+        return {};
+    }
+
     const HeadlessGraphFormat fmt = resolve_headless_graph_format(options);
 
     std::optional<HeadlessDotProcessRunner> default_dot_runner{};
@@ -2272,7 +2399,7 @@ peelf::Result<void> export_headless_graph(
         const char* env_dot = std::getenv("PEELF_DOT_EXECUTABLE");
         const std::string_view dot_query =
             (env_dot != nullptr && *env_dot != '\0') ? std::string_view{env_dot}
-                                                     : std::string_view{"dot"};
+                                                      : std::string_view{"dot"};
         auto resolved_dot = find_executable_in_path(dot_query);
         if (!resolved_dot.has_value()) {
             return peelf::make_error(std::format(
@@ -2314,9 +2441,7 @@ peelf::Result<void> export_headless_graph(
             std::filesystem::create_directories(parent, fs_ec);
             if (fs_ec) {
                 return peelf::make_error(std::format(
-                    "Failed to create parent directory '{}': {}",
-                    parent.string(),
-                    fs_ec.message()));
+                    "Failed to create parent directory '{}': {}", parent.string(), fs_ec.message()));
             }
         }
     } else {
@@ -2338,9 +2463,7 @@ peelf::Result<void> export_headless_graph(
     std::filesystem::remove(sidecar_dot, fs_ec);
 
     if (!rendered.success) {
-        if (stream_to_stdout) {
-            std::filesystem::remove(target_path, fs_ec);
-        }
+        if (stream_to_stdout) std::filesystem::remove(target_path, fs_ec);
         return peelf::make_error(std::format(
             "Graphviz '{}' rendering failed: {}",
             to_string(fmt),
@@ -2350,9 +2473,7 @@ peelf::Result<void> export_headless_graph(
     if (stream_to_stdout) {
         auto rendered_bytes = read_binary_file(target_path);
         std::filesystem::remove(target_path, fs_ec);
-        if (!rendered_bytes.has_value()) {
-            return std::unexpected(rendered_bytes.error());
-        }
+        if (!rendered_bytes.has_value()) return std::unexpected(rendered_bytes.error());
         stdout_stream.write(
             reinterpret_cast<const char*>(rendered_bytes->data()),
             static_cast<std::streamsize>(rendered_bytes->size()));
@@ -2369,7 +2490,12 @@ std::optional<int> try_run_headless_or_help_cli(
     bool help = false;
     bool version = false;
     bool has_script_flag = false;
-    bool has_graph_flag = false;
+    bool has_explicit_graph_flag = false;
+    bool has_symbol_selector_flag = false;
+    bool has_decompile_flag = false;
+    bool has_xrefs_flag = false;
+    bool has_trace_flag = false;
+    bool has_dissect_flag = false;
 
     for (const std::string_view arg : args) {
         if (arg == "--headless") {
@@ -2389,12 +2515,23 @@ std::optional<int> try_run_headless_or_help_cli(
                    arg == "--script-timeout-ms" || arg.starts_with("--script-timeout-ms=")) {
             has_script_flag = true;
         } else if (arg == "--graph" || arg.starts_with("--graph=") ||
-                   arg == "--symbol" || arg.starts_with("--symbol=") ||
-                   arg == "--function" || arg.starts_with("--function=") ||
                    arg == "--graph-depth" || arg.starts_with("--graph-depth=") ||
                    arg == "--graph-max-nodes" || arg.starts_with("--graph-max-nodes=") ||
                    arg == "--graph-format" || arg.starts_with("--graph-format=")) {
-            has_graph_flag = true;
+            has_explicit_graph_flag = true;
+        } else if (arg == "--symbol" || arg.starts_with("--symbol=") ||
+                   arg == "--function" || arg.starts_with("--function=") ||
+                   arg == "--symbols-file" || arg.starts_with("--symbols-file=")) {
+            has_symbol_selector_flag = true;
+        } else if (arg == "--decompile" || arg.starts_with("--decompile=")) {
+            has_decompile_flag = true;
+        } else if (arg == "--xrefs" || arg.starts_with("--xrefs=")) {
+            has_xrefs_flag = true;
+        } else if (arg == "--trace-to" || arg.starts_with("--trace-to=") ||
+                   arg == "--from" || arg.starts_with("--from=")) {
+            has_trace_flag = true;
+        } else if (arg == "--dissect" || arg.starts_with("--dissect=")) {
+            has_dissect_flag = true;
         }
     }
 
@@ -2409,6 +2546,11 @@ std::optional<int> try_run_headless_or_help_cli(
         return 0;
     }
 
+    const bool has_graph_flag =
+        has_explicit_graph_flag ||
+        (has_symbol_selector_flag && !has_decompile_flag && !has_dissect_flag &&
+         !has_xrefs_flag && !has_trace_flag);
+
     if (!headless) {
         if (has_script_flag) {
             stderr_stream << "Error: --script options require --headless\n";
@@ -2418,11 +2560,31 @@ std::optional<int> try_run_headless_or_help_cli(
             stderr_stream << "Error: --graph options require --headless\n";
             return 1;
         }
+        if (has_decompile_flag) {
+            stderr_stream << "Error: --decompile requires --headless\n";
+            return 1;
+        }
+        if (has_xrefs_flag) {
+            stderr_stream << "Error: --xrefs requires --headless\n";
+            return 1;
+        }
+        if (has_trace_flag) {
+            stderr_stream << "Error: --trace-to requires --headless\n";
+            return 1;
+        }
+        if (has_dissect_flag) {
+            stderr_stream << "Error: --dissect requires --headless\n";
+            return 1;
+        }
         return std::nullopt;
     }
 
-    if (has_script_flag && has_graph_flag) {
-        stderr_stream << "Error: --graph and --script options cannot be combined\n";
+    const int mode_count =
+        (has_script_flag ? 1 : 0) + (has_graph_flag ? 1 : 0) +
+        (has_decompile_flag ? 1 : 0) + (has_xrefs_flag ? 1 : 0) +
+        (has_trace_flag ? 1 : 0) + (has_dissect_flag ? 1 : 0);
+    if (mode_count > 1) {
+        stderr_stream << "Error: conflicting headless primary modes (--graph, --script, --decompile, --xrefs, --trace-to, --dissect cannot be combined)\n";
         return 1;
     }
 
@@ -2433,9 +2595,7 @@ std::optional<int> try_run_headless_or_help_cli(
 
         for (std::size_t i = 0u; i < args.size(); ++i) {
             const std::string_view raw_arg = args[i];
-            if (raw_arg == "--headless") {
-                continue;
-            }
+            if (raw_arg == "--headless") continue;
             std::string_view flag = raw_arg;
             std::optional<std::string_view> inline_val{};
             if (raw_arg.starts_with("--")) {
@@ -2446,9 +2606,7 @@ std::optional<int> try_run_headless_or_help_cli(
             }
 
             auto require_next = [&](std::string_view name) -> std::optional<std::string_view> {
-                if (inline_val.has_value()) {
-                    return *inline_val;
-                }
+                if (inline_val.has_value()) return *inline_val;
                 if ((i + 1u) >= args.size()) {
                     stderr_stream << "Error: missing value after " << name << "\n";
                     return std::nullopt;
@@ -2459,14 +2617,29 @@ std::optional<int> try_run_headless_or_help_cli(
             if (flag == "--graph") {
                 auto val = require_next(flag);
                 if (!val.has_value()) return 1;
-                auto parsed_kind = parse_headless_graph_kind(*val);
-                if (!parsed_kind.has_value()) {
-                    stderr_stream << "Error: unsupported --graph '" << *val
-                                  << "' (expected entry, fanout, or cfg)\n";
+                if (val->empty()) {
+                    stderr_stream << "Error: --graph requires at least one kind (entry, fanout, or cfg)\n";
                     return 1;
                 }
-                gopts.graph_kind = *parsed_kind;
-                saw_graph_kind = true;
+                std::string_view rem = *val;
+                while (!rem.empty()) {
+                    const std::size_t cm = rem.find(',');
+                    const std::string_view tok =
+                        (cm == std::string_view::npos) ? rem : rem.substr(0u, cm);
+                    auto parsed_kind = parse_headless_graph_kind(tok);
+                    if (!parsed_kind.has_value()) {
+                        stderr_stream << "Error: unsupported --graph '" << tok
+                                      << "' (expected entry, fanout, or cfg)\n";
+                        return 1;
+                    }
+                    if (std::ranges::find(gopts.graph_kinds, *parsed_kind) == gopts.graph_kinds.end()) {
+                        gopts.graph_kinds.push_back(*parsed_kind);
+                    }
+                    gopts.graph_kind = gopts.graph_kinds.front();
+                    saw_graph_kind = true;
+                    if (cm == std::string_view::npos) break;
+                    rem.remove_prefix(cm + 1u);
+                }
             } else if (flag == "--symbol" || flag == "--function") {
                 auto val = require_next(flag);
                 if (!val.has_value()) return 1;
@@ -2475,19 +2648,34 @@ std::optional<int> try_run_headless_or_help_cli(
                     return 1;
                 }
                 gopts.symbol = std::string(*val);
+                gopts.symbols.emplace_back(*val);
+            } else if (flag == "--symbols-file") {
+                auto val = require_next(flag);
+                if (!val.has_value()) return 1;
+                if (val->empty()) {
+                    stderr_stream << "Error: --symbols-file requires a file path\n";
+                    return 1;
+                }
+                gopts.symbols_file = std::filesystem::path(*val);
+            } else if (flag == "--debug-file") {
+                auto val = require_next(flag);
+                if (!val.has_value()) return 1;
+                if (val->empty()) {
+                    stderr_stream << "Error: --debug-file requires a file path\n";
+                    return 1;
+                }
+                gopts.debug_file_paths.emplace_back(*val);
             } else if (flag == "--graph-depth") {
                 auto val = require_next(flag);
                 if (!val.has_value()) return 1;
                 if (val->starts_with('-')) {
-                    stderr_stream << "Error: invalid --graph-depth '" << *val
-                                  << "' (expected positive integer)\n";
+                    stderr_stream << "Error: invalid --graph-depth '" << *val << "' (expected positive integer)\n";
                     return 1;
                 }
                 std::size_t parsed = 0u;
                 const auto [ptr, ec] = std::from_chars(val->data(), val->data() + val->size(), parsed);
                 if (ec != std::errc{} || ptr != val->data() + val->size() || parsed == 0u || parsed > 64u) {
-                    stderr_stream << "Error: invalid --graph-depth '" << *val
-                                  << "' (expected integer in 1..64)\n";
+                    stderr_stream << "Error: invalid --graph-depth '" << *val << "' (expected integer in 1..64)\n";
                     return 1;
                 }
                 gopts.graph_depth = parsed;
@@ -2495,15 +2683,13 @@ std::optional<int> try_run_headless_or_help_cli(
                 auto val = require_next(flag);
                 if (!val.has_value()) return 1;
                 if (val->starts_with('-')) {
-                    stderr_stream << "Error: invalid --graph-max-nodes '" << *val
-                                  << "' (expected positive integer)\n";
+                    stderr_stream << "Error: invalid --graph-max-nodes '" << *val << "' (expected positive integer)\n";
                     return 1;
                 }
                 std::size_t parsed = 0u;
                 const auto [ptr, ec] = std::from_chars(val->data(), val->data() + val->size(), parsed);
                 if (ec != std::errc{} || ptr != val->data() + val->size() || parsed == 0u || parsed > 8192u) {
-                    stderr_stream << "Error: invalid --graph-max-nodes '" << *val
-                                  << "' (expected integer in 1..8192)\n";
+                    stderr_stream << "Error: invalid --graph-max-nodes '" << *val << "' (expected integer in 1..8192)\n";
                     return 1;
                 }
                 gopts.graph_max_nodes = parsed;
@@ -2559,6 +2745,272 @@ std::optional<int> try_run_headless_or_help_cli(
             return 1;
         }
         return 0;
+    }
+
+    if (has_decompile_flag || has_xrefs_flag || has_trace_flag || has_dissect_flag) {
+        std::filesystem::path binary_path{};
+        bool has_positional_binary = false;
+        std::optional<std::string> slice_selector{};
+        std::vector<std::filesystem::path> debug_files{};
+        std::optional<std::filesystem::path> symbols_file{};
+        std::optional<std::filesystem::path> output_path{};
+        std::optional<std::string> raw_format{};
+        std::vector<std::string> targets{};
+        std::vector<std::string> from_entries{};
+        std::size_t max_depth = 8u;
+        std::size_t max_instructions = 256u;
+        std::optional<std::size_t> max_xrefs_override{};
+
+        for (std::size_t i = 0u; i < args.size(); ++i) {
+            const std::string_view raw_arg = args[i];
+            if (raw_arg == "--headless") continue;
+            std::string_view flag = raw_arg;
+            std::optional<std::string_view> inline_val{};
+            if (raw_arg.starts_with("--")) {
+                if (const std::size_t eq = raw_arg.find('='); eq != std::string_view::npos) {
+                    flag = raw_arg.substr(0u, eq);
+                    inline_val = raw_arg.substr(eq + 1u);
+                }
+            }
+
+            auto require_next = [&](std::string_view name) -> std::optional<std::string_view> {
+                if (inline_val.has_value()) return *inline_val;
+                if ((i + 1u) >= args.size()) {
+                    stderr_stream << "Error: missing value after " << name << "\n";
+                    return std::nullopt;
+                }
+                return args[++i];
+            };
+
+            auto parse_bounded_size = [&](std::string_view name,
+                                          std::size_t min_v,
+                                          std::size_t max_v,
+                                          std::size_t& dst) -> bool {
+                auto val = require_next(name);
+                if (!val.has_value()) return false;
+                if (val->starts_with('-')) {
+                    stderr_stream << "Error: invalid " << name << " '" << *val << "'\n";
+                    return false;
+                }
+                std::size_t parsed = 0u;
+                const auto [ptr, ec] = std::from_chars(val->data(), val->data() + val->size(), parsed);
+                if (ec != std::errc{} || ptr != val->data() + val->size() ||
+                    parsed < min_v || parsed > max_v) {
+                    stderr_stream << "Error: invalid " << name << " '" << *val
+                                  << "' (expected integer in " << min_v << ".." << max_v << ")\n";
+                    return false;
+                }
+                dst = parsed;
+                return true;
+            };
+
+            if (flag == "--decompile" || flag == "--dissect") {
+                if (inline_val.has_value()) {
+                    if (inline_val->empty()) {
+                        stderr_stream << "Error: " << flag << " requires a non-empty symbol or 0xVA\n";
+                        return 1;
+                    }
+                    targets.emplace_back(*inline_val);
+                } else if ((i + 1u) < args.size() && !args[i + 1u].starts_with('-')) {
+                    targets.emplace_back(args[++i]);
+                }
+                // Bare `--decompile` / `--dissect` followed by `--symbols-file` is allowed!
+            } else if (flag == "--xrefs" || flag == "--trace-to" ||
+                       flag == "--symbol" || flag == "--function") {
+                auto val = require_next(flag);
+                if (!val.has_value()) return 1;
+                if (val->empty()) {
+                    stderr_stream << "Error: " << flag << " requires a non-empty target\n";
+                    return 1;
+                }
+                targets.emplace_back(*val);
+            } else if (flag == "--from") {
+                auto val = require_next(flag);
+                if (!val.has_value()) return 1;
+                if (val->empty()) {
+                    stderr_stream << "Error: --from requires a symbol name or 0xVA\n";
+                    return 1;
+                }
+                from_entries.emplace_back(*val);
+            } else if (flag == "--symbols-file") {
+                auto val = require_next(flag);
+                if (!val.has_value()) return 1;
+                if (val->empty()) {
+                    stderr_stream << "Error: --symbols-file requires a file path\n";
+                    return 1;
+                }
+                symbols_file = std::filesystem::path(*val);
+            } else if (flag == "--debug-file") {
+                auto val = require_next(flag);
+                if (!val.has_value()) return 1;
+                if (val->empty()) {
+                    stderr_stream << "Error: --debug-file requires a file path\n";
+                    return 1;
+                }
+                debug_files.emplace_back(*val);
+            } else if (flag == "--slice") {
+                auto val = require_next(flag);
+                if (!val.has_value()) return 1;
+                if (val->empty()) {
+                    stderr_stream << "Error: --slice requires a slice index or architecture name\n";
+                    return 1;
+                }
+                slice_selector = std::string(*val);
+            } else if (flag == "--output") {
+                auto val = require_next(flag);
+                if (!val.has_value()) return 1;
+                if (val->empty()) {
+                    stderr_stream << "Error: --output requires a file path\n";
+                    return 1;
+                }
+                output_path = std::filesystem::path(*val);
+            } else if (flag == "--format") {
+                auto val = require_next(flag);
+                if (!val.has_value()) return 1;
+                raw_format = lower_ascii(*val);
+            } else if (flag == "--max-depth") {
+                if (!parse_bounded_size(flag, 1u, 16u, max_depth)) return 1;
+            } else if (flag == "--max-instructions") {
+                if (!parse_bounded_size(flag, 1u, 4096u, max_instructions)) return 1;
+            } else if (flag == "--max-xrefs") {
+                std::size_t mx = 0u;
+                if (!parse_bounded_size(flag, 1u, 512u, mx)) return 1;
+                max_xrefs_override = mx;
+            } else if (flag.starts_with('-')) {
+                stderr_stream << "Error: unknown or incompatible headless option '" << flag << "'\n";
+                return 1;
+            } else if (!has_positional_binary) {
+                binary_path = std::filesystem::path(raw_arg);
+                has_positional_binary = true;
+            } else {
+                stderr_stream << "Error: unexpected extra positional argument '" << raw_arg << "'\n";
+                return 1;
+            }
+        }
+
+        if (!has_positional_binary) {
+            stderr_stream << "Error: missing target <binary> path\n";
+            return 1;
+        }
+
+        if (symbols_file.has_value()) {
+            auto file_syms = parse_symbols_list_file(*symbols_file);
+            if (!file_syms.has_value()) {
+                stderr_stream << "Error: " << file_syms.error().message << "\n";
+                return 1;
+            }
+            for (std::string& s : *file_syms) {
+                targets.push_back(std::move(s));
+            }
+        }
+
+        if (targets.empty()) {
+            stderr_stream << "Error: at least one target symbol/VA (or --symbols-file) is required\n";
+            return 1;
+        }
+
+        bool want_json = true;
+        if (has_decompile_flag) {
+            want_json = false;
+            if (output_path.has_value() && lower_ascii(output_path->extension().string()) == ".json") {
+                want_json = true;
+            }
+        }
+        if (raw_format.has_value()) {
+            if (*raw_format == "json") {
+                want_json = true;
+            } else if (*raw_format == "text" || (has_decompile_flag && *raw_format == "c")) {
+                want_json = false;
+            } else {
+                stderr_stream << "Error: unsupported --format '" << *raw_format
+                              << "' (expected json" << (has_decompile_flag ? ", text, or c" : " or text") << ")\n";
+                return 1;
+            }
+        }
+
+        auto session = BinaryDissectionSession::open(binary_path, slice_selector, debug_files);
+        if (!session.has_value()) {
+            stderr_stream << "Error: " << session.error().message << "\n";
+            return 1;
+        }
+
+        std::string payload{};
+        bool all_failed = false;
+        std::string first_error{};
+
+        if (has_decompile_flag) {
+            HeadlessDecompileReport rpt{};
+            rpt.binary_path = binary_path;
+            rpt.architecture = session->image().architecture();
+            for (const std::string& q : targets) {
+                auto item = session->decompile_function(q);
+                if (item.has_value()) {
+                    rpt.functions.push_back(std::move(*item));
+                } else {
+                    if (first_error.empty()) first_error = item.error().message;
+                    rpt.errors.push_back(XrefsQueryError{.query = q, .error = item.error().message});
+                }
+            }
+            all_failed = rpt.functions.empty() && !rpt.errors.empty();
+            payload = want_json ? format_decompile_report_json(rpt)
+                                : format_decompile_report_text(rpt);
+        } else if (has_xrefs_flag) {
+            HeadlessXrefsReport rpt{};
+            rpt.binary_path = binary_path;
+            rpt.architecture = session->image().architecture();
+            const std::size_t mx = max_xrefs_override.value_or(256u);
+            for (const std::string& q : targets) {
+                auto item = session->harvest_xrefs(q, mx);
+                if (item.has_value()) {
+                    rpt.targets.push_back(std::move(*item));
+                } else {
+                    if (first_error.empty()) first_error = item.error().message;
+                    rpt.errors.push_back(XrefsQueryError{.query = q, .error = item.error().message});
+                }
+            }
+            all_failed = rpt.targets.empty() && !rpt.errors.empty();
+            payload = want_json ? format_xrefs_report_json(rpt)
+                                : format_xrefs_report_text(rpt);
+        } else if (has_trace_flag) {
+            HeadlessTraceReport rpt = session->trace_to_sinks(targets, from_entries, max_depth, 32u);
+            if (!rpt.errors.empty()) first_error = rpt.errors.front().error;
+            all_failed = rpt.traces.empty() && !rpt.errors.empty();
+            payload = want_json ? format_trace_report_json(rpt)
+                                : format_trace_report_text(rpt);
+        } else {
+            HeadlessDissectionReport rpt{};
+            rpt.binary_path = binary_path;
+            rpt.architecture = session->image().architecture();
+            const std::size_t mx = max_xrefs_override.value_or(64u);
+            for (const std::string& q : targets) {
+                auto item = session->dissect_function(q, max_instructions, mx);
+                if (item.has_value()) {
+                    rpt.functions.push_back(std::move(*item));
+                } else {
+                    if (first_error.empty()) first_error = item.error().message;
+                    rpt.errors.push_back(XrefsQueryError{.query = q, .error = item.error().message});
+                }
+            }
+            all_failed = rpt.functions.empty() && !rpt.errors.empty();
+            payload = want_json ? format_dissection_report_json(rpt)
+                                : format_dissection_report_text(rpt);
+        }
+
+        if (all_failed && !symbols_file.has_value() && targets.size() == 1u) {
+            stderr_stream << "Error: " << first_error << "\n";
+            return 1;
+        }
+
+        if (output_path.has_value()) {
+            if (auto wr = write_text_file_atomically(*output_path, payload); !wr.has_value()) {
+                stderr_stream << "Error: " << wr.error().message << "\n";
+                return 1;
+            }
+        } else {
+            stdout_stream << payload;
+            stdout_stream.flush();
+        }
+        return all_failed ? 1 : 0;
     }
 
     if (!has_script_flag) {

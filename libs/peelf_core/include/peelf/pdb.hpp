@@ -62,6 +62,16 @@ struct PdbEnumType {
     std::vector<PdbEnumeratorInfo> enumerators{};
 };
 
+struct PdbVariableInfo {
+    std::string name{};
+    std::string type_name{};
+    std::uint64_t byte_size = 0;
+    std::string location{};
+    std::optional<std::int64_t> frame_offset{};
+    bool is_parameter = false;
+    bool is_buffer = false;
+};
+
 struct PdbSymbol {
     std::string name{};
     std::uint64_t relative_address = 0;
@@ -72,6 +82,9 @@ struct PdbSymbol {
     bool is_public = false;
     std::string module_name{};
     std::string library_name{};
+    std::string signature_type{};
+    std::vector<PdbVariableInfo> parameters{};
+    std::vector<PdbVariableInfo> locals{};
 };
 
 struct PdbLineEntry {

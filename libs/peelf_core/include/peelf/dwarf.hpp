@@ -19,14 +19,27 @@ struct ElfDebugLinkInfo {
     bool has_debuglink = false;
 };
 
+struct DwarfVariableInfo {
+    std::string name{};
+    std::string type_name{};
+    std::uint64_t byte_size = 0;
+    std::string location{};
+    std::optional<std::int64_t> frame_offset{};
+    bool is_parameter = false;
+    bool is_buffer = false;
+};
+
 struct DwarfFunctionSymbol {
     std::string name{};
     std::string linkage_name{};
     std::string comp_unit{};
+    std::string return_type{};
     std::uint64_t low_pc = 0;
     std::uint64_t relative_address = 0;
     std::uint64_t byte_size = 0;
     std::uint32_t decl_line = 0;
+    std::vector<DwarfVariableInfo> parameters{};
+    std::vector<DwarfVariableInfo> locals{};
 };
 
 enum class DwarfAggregateKind : std::uint8_t {

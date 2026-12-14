@@ -1326,6 +1326,70 @@ std::vector<DetailPropertyRow> build_selection_detail_properties(
             }
             break;
         }
+        case SelectionKind::RttiClass: {
+            const peelf::RttiReport& rtti = model.rtti_report();
+            if (selection.object_index == std::numeric_limits<std::uint64_t>::max()) {
+                std::string abi_label = "None";
+                if (!rtti.classes.empty()) {
+                    abi_label = std::string(peelf::to_string(rtti.classes.front().abi));
+                }
+                std::size_t total_vtables = rtti.orphan_vtables.size();
+                for (const peelf::RecoveredClassRecord& cls : rtti.classes) {
+                    total_vtables += cls.vtables.size();
+                }
+                add_prop(rows, "Primary ABI", abi_label);
+                add_prop(rows, "Recovered Classes", std::format("{}", rtti.classes.size()));
+                add_prop(rows, "Recovered VTables", std::format("{}", total_vtables));
+                add_prop(rows, "Orphan VTables", std::format("{}", rtti.orphan_vtables.size()));
+                add_prop(rows, "Total Virtual Slots", std::format("{}", rtti.total_vtable_slots));
+                if (!rtti.warnings.empty()) {
+                    add_prop(rows, "Warnings", std::format("{}", rtti.warnings.size()));
+                }
+                break;
+            }
+            if (idx >= rtti.classes.size()) {
+                break;
+            }
+            const peelf::RecoveredClassRecord& cls = rtti.classes[idx];
+            add_prop(rows, "Demangled Name", cls.demangled_name);
+            if (!cls.raw_type_name.empty()) {
+                add_prop(rows, "Raw Type Name", cls.raw_type_name);
+            }
+            add_prop(rows, "ABI", std::string(peelf::to_string(cls.abi)));
+            add_prop(rows, "Type Kind", cls.is_struct ? "struct" : "class");
+            add_prop(rows, "Inheritance", std::string(peelf::to_string(cls.inheritance_kind)));
+            if (cls.type_descriptor_va != 0u) {
+                add_prop(rows, "Type Descriptor VA", std::format("0x{:X}", cls.type_descriptor_va));
+            }
+            if (cls.hierarchy_descriptor_va != 0u) {
+                add_prop(rows,
+                         "Hierarchy Descriptor VA",
+                         std::format("0x{:X}", cls.hierarchy_descriptor_va));
+            }
+            add_prop(rows, "Base Classes", std::format("{}", cls.bases.size()));
+            for (std::size_t bi = 0; bi < cls.bases.size() && bi < 16u; ++bi) {
+                const peelf::RttiBaseClassEntry& base = cls.bases[bi];
+                add_prop(rows,
+                         std::format("Base [{}]", bi),
+                         std::format("{} (off={}, {}{})",
+                                     base.base_name,
+                                     base.offset_bytes,
+                                     base.is_virtual ? "virtual " : "",
+                                     base.is_public ? "public" : "non-public"));
+            }
+            add_prop(rows, "VTables", std::format("{}", cls.vtables.size()));
+            for (std::size_t vi = 0; vi < cls.vtables.size() && vi < 8u; ++vi) {
+                const peelf::RecoveredVtable& vt = cls.vtables[vi];
+                add_prop(rows,
+                         std::format("VTable [{}]", vi),
+                         std::format("0x{:X} ({} slots, top_off={}, sub_off={})",
+                                     vt.vtable_va,
+                                     vt.slots.size(),
+                                     vt.offset_to_top,
+                                     vt.subobject_offset));
+            }
+            break;
+        }
         case SelectionKind::CallGraphNode:
         case SelectionKind::Patch:
         case SelectionKind::ByteRange: {

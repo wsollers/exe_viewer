@@ -49,6 +49,7 @@ namespace {
         case SelectionKind::ProcessThread:    return "Process Thread";
         case SelectionKind::ProcessHandle:    return "Handle / FD";
         case SelectionKind::SecurityFinding:  return "Security Finding";
+        case SelectionKind::RttiClass:        return "C++ Class / VTable";
     }
     return "Unknown";
 }
@@ -62,6 +63,8 @@ namespace {
         case SelectionKind::ClrHeader:
         case SelectionKind::Interpreter:
             return ImVec4(0.76f, 0.72f, 0.98f, 1.0f);
+        case SelectionKind::RttiClass:
+            return ImVec4(0.84f, 0.68f, 1.00f, 1.0f);
         case SelectionKind::Section:
         case SelectionKind::Segment:
         case SelectionKind::MemoryRegion:

@@ -3,6 +3,7 @@
 #include <peelf/binary_image.hpp>
 #include <peelf/clr_metadata.hpp>
 #include <peelf/executable_settings.hpp>
+#include <peelf/rtti.hpp>
 #include <peelf/security_audit.hpp>
 #include <peelf/signatures.hpp>
 
@@ -155,6 +156,15 @@ void exercise_binary_image(const IBinaryImage& img,
 
     const auto crypto_hits = scan_crypto_and_packer_constants(raw_bytes, &img);
     acc ^= crypto_hits.size();
+
+    RttiScanOptions rtti_opts{};
+    rtti_opts.max_classes = 64u;
+    rtti_opts.max_vtables_per_class = 8u;
+    rtti_opts.max_slots_per_vtable = 64u;
+    rtti_opts.max_bases_per_class = 32u;
+    const auto rtti = recover_rtti_and_vtables(img, rtti_opts);
+    acc ^= rtti.classes.size() ^ rtti.orphan_vtables.size() ^ rtti.total_vtable_slots ^
+           rtti.warnings.size();
 
     sink_u64(acc);
 }

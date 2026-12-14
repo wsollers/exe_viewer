@@ -12,6 +12,7 @@
 #include <peelf/process.hpp>
 #include <peelf/process_internals.hpp>
 #include <peelf/provenance.hpp>
+#include <peelf/rtti.hpp>
 #include <peelf/signatures.hpp>
 
 #include <cstddef>
@@ -163,11 +164,13 @@ struct HeadlessCliOptions {
     std::optional<std::string> slice_selector{};
     std::vector<std::filesystem::path> search_roots{};
     std::vector<std::filesystem::path> rule_paths{};
+    std::vector<std::filesystem::path> debug_file_paths{};
     HeadlessExportFormat format{HeadlessExportFormat::Json};
     HeadlessFailPolicy fail_on{HeadlessFailPolicy::None};
     bool include_builtin_rules{true};
     bool include_strings{false};
     bool include_clr{false};
+    bool include_rtti{false};
     std::size_t min_string_length{4};
     std::size_t max_strings{4096};
 };
@@ -196,6 +199,12 @@ struct HeadlessAnalysisReport {
     bool clr_included{false};
     std::optional<ClrMetadata> clr_metadata{};
     std::string clr_diagnostic{};
+    bool rtti_included{false};
+    RttiReport rtti{};
+    std::string rtti_diagnostic{};
+    std::vector<std::string> debug_files_loaded{};
+    std::vector<Symbol> hydrated_debug_symbols{};
+    std::size_t debug_line_count{0};
     std::optional<BinaryDiffReport> comparison{};
 };
 

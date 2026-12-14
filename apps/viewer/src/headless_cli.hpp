@@ -89,7 +89,11 @@ struct HeadlessOptions {
     std::filesystem::path binary_path{};
     std::optional<std::string> slice_selector{};
     HeadlessGraphKind graph_kind{HeadlessGraphKind::Entry};
+    std::vector<HeadlessGraphKind> graph_kinds{};
     std::optional<std::string> symbol{};
+    std::vector<std::string> symbols{};
+    std::optional<std::filesystem::path> symbols_file{};
+    std::vector<std::filesystem::path> debug_file_paths{};
     std::size_t graph_depth{3u};
     std::size_t graph_max_nodes{64u};
     std::optional<HeadlessGraphFormat> graph_format{};

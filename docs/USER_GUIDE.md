@@ -233,7 +233,7 @@ Projects also preserve navigation history, ARM/Thumb mode, debug-symbol paths, a
 
 ### 2.4 Panel directory
 
-All 40 workspace panels are listed below (`kWorkspaceLayoutSchemaVersion = 13`). Open them through **View** or `Ctrl+K`; **Navigate > Symbols** opens **Functions & Names**, and **Navigate > Structure** opens the tree rather than the typed **Structure View**.
+All 41 workspace panels are listed below (`kWorkspaceLayoutSchemaVersion = 14`). Open them through **View** or `Ctrl+K`; **Navigate > Symbols** opens **Functions & Names**, and **Navigate > Structure** opens the tree rather than the typed **Structure View**.
 
 | Panel | What to use it for |
 |---|---|
@@ -253,6 +253,7 @@ All 40 workspace panels are listed below (`kWorkspaceLayoutSchemaVersion = 13`).
 | PE Imports | Inspect PE import descriptors and their entries. |
 | PE Exports | Inspect the PE export directory and filter its entries. |
 | .NET / CLR | Inspect ECMA-335 `BSJB` metadata, `Assembly`/`AssemblyRef` identities, `TypeDef`/`MethodDef`/`Field` signatures, Tiny/Fat CIL bytecode & EH clauses, `ImplMap` P/Invoke imports, and `#US` user strings. |
+| Classes & VTables | Recover C++ MSVC (`vftable` / `CompleteObjectLocator`) and Itanium (`__type_info` / `_ZTV`) class hierarchies, base-class subobject offsets, and virtual method tables with one-click jumps to **Disassembly**, **Decompiler**, **Hex View**, and **Structure View**. |
 | References & Notes | Follow incoming/outgoing references; edit names, comments, and categorized bookmarks. |
 | Strings | Filter extracted text by encoding, region, length, and reference count. |
 | Data Structures | Search recovered structures, members, and types; **Apply** a layout or browse **Data symbols**. |
@@ -320,6 +321,13 @@ When a PE binary contains Data Directory 14 (`IMAGE_COR20_HEADER` + ECMA-335 `BS
 
 - **Streams & Assembly Identity**: Displays CLR runtime version, `COMIMAGE_FLAGS_*` (`ILONLY`, `32BITREQUIRED`, `32BITPREFERRED`, `STRONGNAMESIGNED`, `NATIVE_ENTRYPOINT`), `BSJB` metadata streams (`#~`/`#-`, `#Strings`, `#US`, `#GUID`, `#Blob`), `Assembly` identity, and `AssemblyRef` versioned dependencies.
 - **Types, Methods, P/Invoke & `#US` Literals**: Browse `TypeDef` / `MethodDef` / `Field` tables with decoded `#Blob` signatures, `ImplMap` unmanaged P/Invoke DLL/symbol bindings, and UTF-16 `#US` user strings; click any RVA-backed method to inspect its Tiny or Fat header (`max_stack`, local-var token, EH clauses) and full **CIL bytecode disassembly** (single-byte + `0xFE` two-byte opcodes, resolved metadata tokens, and `switch` branch targets) synchronized with **Hex View**.
+
+### 3.5 C++ RTTI & Virtual Method Table (`vftable` / `_ZTV`) Inspector (`WU-49`)
+
+Open **View > Classes & VTables** (or **Navigate > Classes & VTables**, or run `peelf_viewer --headless <binary> --rtti`) to inspect recovered C++ polymorphic types across stripped and symbol-backed binaries:
+
+- **MSVC & Itanium C++ ABI Recovery**: Recovers PE32 (`signature == 0`) & PE32+ x64/ARM64 (`signature == 1`, `pSelf`-validated) `_RTTICompleteObjectLocator` / `_RTTITypeDescriptor` / `_RTTIClassHierarchyDescriptor` chains and ELF/Mach-O 32/64 LE/BE `__class_type_info`, `__si_class_type_info`, and `__vmi_class_type_info` hierarchies (plus `-fno-rtti` `_ZTV` orphan vtables).
+- **Subobject VTables, `SymbolIndex` & `Structure View` Synthesis**: Distinguishes single, multiple, virtual, and diamond/VMI inheritance, lists base-class byte/vbase offsets (`mdisp`, `pdisp`, `vdisp`), tags pure-virtual slots (`_purecall` / `__cxa_pure_virtual`), registers unnamed virtual methods into `SymbolIndex`, and synthesizes `<Class>::vftable` `DataTypeRecord` structs usable directly in **Structure View** and **Decompiler** `Y` type overrides.
 
 ---
 
@@ -846,11 +854,19 @@ peelf_viewer --headless [<binary_or_dump>] [options]
 | `--compare <other_binary>` | Run structural, function, and byte-hunk `BinaryDiff` against `<other_binary>` (static binaries only; matches Universal Mach-O slices automatically or via `--slice`) |
 | `--format <json\|sarif\|csv\|text>` | Output format: structured `json` (default for audits), **OASIS SARIF 2.1.0** (`sarif`), **RFC 4180 CSV** (`csv`, emitting properly quoted `summary`, `section`, `import`, `export`, `finding`, `yara_match`, `crypto_packer`, and `diff` rows), or human-readable `text` for scripts. Audits accept `json` (default), `sarif`, or `csv`; scripts accept `text` (default) or `json` |
 | `--output <path>` | Write audit report, `--graph` artifact, or `--script` output atomically to `<path>` instead of `stdout` |
-| `--graph <entry\|fanout\|cfg>` | Export a static code-flow graph:<br/>• `entry`: entry-point reachability call graph (resolving PE CRT->`main`/`WinMain` and ELF `_start -> __libc_start_main -> main` chains plus multi-hop callees)<br/>• `fanout`: caller/callee neighborhood slice (1-hop incoming callers + multi-hop outgoing callees) centered on `--symbol`<br/>• `cfg`: intra-procedural basic-block control-flow graph for `--symbol` with conditional/fallthrough/jump-table edges and resolved call targets |
-| `--symbol <name_or_addr>` | Target function selector (required for `--graph fanout` and `--graph cfg`; alias `--function`): accepts `0x...` hex VA (synthesizing `sub_<VA>` on stripped executable bytes), exact mangled/unversioned/demangled name, C++ qualified/unqualified base name, or unique substring (hydrating local DWARF/`.debug` and CodeView `.pdb` symbols; exits `1` with candidates if ambiguous) |
+| `--debug-file <path>` | Repeatable explicit external `.pdb` (MSF 7.00, RSDS GUID/Age verified) or DWARF `.debug` / `.dSYM` bundle path located outside the target binary directory; hydrates symbols, C13/DWARF `source_file`/`source_line` tables, and DWARF/PDB parameters & local variables across `--headless`, `--graph`, `--decompile`, `--xrefs`, `--trace-to`, and `--dissect` |
+| `--graph <entry\|fanout\|cfg[,...]>` | Export one or more static code-flow graphs (repeatable or comma-separated, e.g. `--graph fanout,cfg`): `entry` (entry-point reachability call graph), `fanout` (1-hop incoming callers + multi-hop outgoing callees centered on `--symbol`), and `cfg` (basic-block CFG for `--symbol` with resolved call targets). With `--graph-format json`, resolved DWARF/PDB `source_file` & `source_line` are emitted on nodes and instructions; requesting multiple `--graph` kinds, multiple `--symbol`s, or `--symbols-file` emits `peelf_graph_batch/1` in a single parse pass |
+| `--symbol <name_or_addr>` | Repeatable target function selector (alias `--function`) for `--graph`, `--decompile`, and `--dissect`: accepts `0x...` hex VA, exact mangled/unversioned/demangled name, C++ base name, or unique substring |
+| `--symbols-file <path>` | Newline-delimited list of symbol names or `0xVA` addresses (`#` comments and blank lines ignored) for batch `--graph`, `--decompile`, and `--dissect` |
 | `--graph-depth <N>` | Outgoing BFS call-graph traversal depth for `--graph entry` and `--graph fanout` (`1..64`, default `3`) |
-| `--graph-max-nodes <N>` | Maximum nodes emitted in the exported graph (`1..8192`, default `64`; edges to trimmed nodes are pruned deterministically) |
-| `--graph-format <dot\|svg\|png\|json>` | Graph export format (alias `--format` in `--graph` mode). When omitted, inferred from `--output` extension (`.dot`/`.gv`, `.svg`, `.png`, `.json`; defaults to `svg` for other `--output` paths and `dot` on `stdout`). `svg` and `png` invoke Graphviz `dot` (`$PEELF_DOT_EXECUTABLE` or `PATH`) |
+| `--graph-max-nodes <N>` | Maximum nodes emitted in each exported graph (`1..8192`, default `64`) |
+| `--graph-format <dot\|svg\|png\|json>` | Graph export format (alias `--format` in `--graph` mode; defaults to `json` in batch mode, else inferred from `--output` extension or `dot` on `stdout`) |
+| `--decompile <symbol\|0xVA>` | Repeatable headless native `StructuredPseudoC` decompilation (compatible with `--symbols-file`); supports `--format text`/`c` (annotated C with source provenance) and `--format json` (`peelf_decompile/1`), automatically applying DWARF/PDB parameter & stack-buffer variable names/types when present |
+| `--xrefs <sym\|0xVA\|substr>` | Repeatable cross-reference harvester (`peelf_xrefs/1` JSON or `text`) emitting incoming `xrefs_to` (`call`/`jump`/`data_ref` + vtable slots + PLT/IAT thunk aliases + `source_file`/`source_line`) and outgoing `xrefs_from` (`calls`, `imports`, decoded `strings`, `globals`) for functions, imports, vtables, or string literal substrings |
+| `--trace-to <sink\|0xVA>` | Repeatable entry-to-sink shortest call-chain tracer (`peelf_trace/1` JSON or `text`) from public entry roots (`main`, exports, `.init_array`/TLS callbacks, RTTI vtable methods, or explicit `--from <entry>`) up to `--max-depth <1..16>` (default `8`), summarizing dominating CFG conditional guard instructions (`cmp`/`test` + branch + arm) at every hop |
+| `--from <entry\|0xVA>` | Repeatable explicit entry function selector for `--trace-to` |
+| `--max-depth <1..16>` | Maximum call-chain depth for `--trace-to` (default `8`) |
+| `--dissect <symbol\|0xVA>` | Repeatable unified `peelf_dissection/1` LLM function dissection bundle (compatible with `--symbols-file`, `--max-instructions <1..4096>`, `--max-xrefs <1..512>`), combining `posture` (`stack_frame_bytes`, `has_stack_canary`, `has_indirect_branch_tracking`, `dangerous_callees`), DWARF/PDB/stack `parameters` & `locals` (`is_buffer`), `xrefs_to`, `xrefs_from`, `cfg_summary` (`loop_headers`, `guard_branches`), `pseudo_c`, and `annotated_disassembly` in a single pass |
 | `--script <file.lua>` | Execute a sandboxed Lua 5.4 script (`peelf.*` API) against `<binary_or_dump>` in **read-only mode by default** |
 | `--script-allow-mutations` | Explicitly permit `--script` to stage and `peelf.commit()` byte patches and workspace annotations on static binaries |
 | `--output-binary <path>` | Write committed `--script` byte patches to `<path>` (requires `--script-allow-mutations` and `peelf.commit()`; never overwrites input by default) |
@@ -860,7 +876,8 @@ peelf_viewer --headless [<binary_or_dump>] [options]
 | `--search-root <dir>` | Repeatable sysroot / staging directory prefix for resolving `DT_NEEDED` / DLL dependencies |
 | `--include-strings` | Extract and embed printable ASCII/UTF-8/UTF-16 strings in the JSON report |
 | `--min-string-len <N>` | Minimum character length for `--include-strings` (default `4`) |
-| `--clr` | Parse `.NET` / CLR ECMA-335 metadata and export runtime version, assembly identity, `AssemblyRef` list, `TypeDef`/`MethodDef` counts, and `ImplMap` P/Invoke imports across `text`, `json`, and RFC 4180 `csv` |
+| `--clr` | Parse `.NET` / CLR ECMA-335 metadata across `text`, `json`, RFC 4180 `csv`, and **SARIF 2.1.0** (`CLR5001` sensitive native P/Invoke warnings, `CLR5002` P/Invoke boundary notes, `CLR5003` metadata anomalies) |
+| `--rtti` | Recover C++ RTTI class hierarchies (MSVC & Itanium ABIs), base-class subobjects, and virtual method tables (`vftable` / `_ZTV`) across `text`, `json`, RFC 4180 `csv`, and **SARIF 2.1.0** (`RTTI6001` anomalies, `RTTI6002` `-fno-rtti` orphan vtables, `RTTI6003` multiple/virtual/diamond hierarchies) |
 | `--fail-on <none\|error\|warning>` | CI policy gate (`none` default):<br/>• `error`: exits `2` on any security `Error` finding, missing library, arch mismatch, or unresolved symbol<br/>• `warning`: exits `2` on those dependency errors or any security `Error` **or** `Warning` finding |
 | `-V`, `--version` | Print deterministic version string (`peelf_viewer 1.0.0`) and exit `0` |
 | `-h`, `--help` | Print CLI usage and exit `0` |
@@ -917,6 +934,18 @@ peelf_viewer --headless ./build/my_service \
 # 8. Export intra-procedural function CFG by symbol name or stripped hex VA (DOT / PNG)
 peelf_viewer --headless ./build/my_service \
   --graph cfg --symbol 0x4012a0 --graph-format dot --output sub_4012a0.dot
+
+# 9. Batch multi-kind / multi-symbol graph export + external read-only debug symbols
+peelf_viewer --headless ./sandbox/my_service.stripped \
+  --debug-file ./symstore/my_service.debug \
+  --graph fanout,cfg --symbols-file ./targets.txt \
+  --graph-format json --output batch_graphs.json
+
+# 10. Headless native StructuredPseudoC decompilation, xrefs, sink call-chain trace & LLM dissection
+peelf_viewer --headless ./build/my_service --decompile handle_request --format json
+peelf_viewer --headless ./build/my_service --xrefs popen --format json
+peelf_viewer --headless ./build/my_service --trace-to popen --max-depth 8 --format json
+peelf_viewer --headless ./build/my_service --dissect handle_request --output dissect.json
 ```
 
 ### 14.3 GitHub Actions workflow example

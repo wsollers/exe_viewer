@@ -60,6 +60,8 @@ struct GraphInstruction {
     std::string mnemonic{};
     std::string operands{};
     std::optional<std::uint64_t> branch_target{};
+    std::string source_file{};
+    std::uint32_t source_line = 0;
 };
 
 enum class FunctionExtentSource : std::uint8_t { Symbol, RuntimeMetadata, NextSymbol, ExecutableRegion };
@@ -87,6 +89,8 @@ struct CallGraphNode {
     std::uint64_t first_instruction_index = 0;
     std::uint64_t instruction_count = 0;
     std::vector<GraphInstruction> instructions{};
+    std::string source_file{};
+    std::uint32_t source_line = 0;
 };
 
 struct CallGraphEdge {

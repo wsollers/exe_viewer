@@ -14,6 +14,7 @@
 #include <peelf/patching.hpp>
 #include <peelf/process.hpp>
 #include <peelf/process_internals.hpp>
+#include <peelf/rtti.hpp>
 #include <peelf/security_audit.hpp>
 
 #include "symbols/symbol_index.hpp"
@@ -59,10 +60,11 @@ enum class SelectionKind : std::uint8_t {
     Group,
     ProcessThread,
     ProcessHandle,
-    SecurityFinding
+    SecurityFinding,
+    RttiClass
 };
 
-inline constexpr SelectionKind kMaxSelectionKind = SelectionKind::SecurityFinding;
+inline constexpr SelectionKind kMaxSelectionKind = SelectionKind::RttiClass;
 
 struct ViewerSelection {
     SelectionKind kind = SelectionKind::None;
@@ -184,13 +186,15 @@ struct StructureNode {
     const StructureNode& root,
     std::string_view query);
 
-[[nodiscard]] StructureNode build_structure_tree(const peelf::IBinaryImage& image);
+[[nodiscard]] StructureNode build_structure_tree(const peelf::IBinaryImage& image,
+                                                 const peelf::RttiReport* rtti = nullptr);
 [[nodiscard]] StructureNode build_live_process_structure_tree(
     const peelf::ProcessInfo& process,
     std::span<const peelf::ModuleInfo> modules,
     std::span<const peelf::MemoryRegion> regions,
     const peelf::IBinaryImage* active_image,
-    std::optional<std::size_t> active_module_index = std::nullopt);
+    std::optional<std::size_t> active_module_index = std::nullopt,
+    const peelf::RttiReport* rtti = nullptr);
 [[nodiscard]] StructureNode build_live_process_structure_tree(
     const peelf::ProcessInfo& process,
     std::span<const peelf::ModuleInfo> modules,
@@ -199,7 +203,8 @@ struct StructureNode {
     std::optional<std::size_t> active_module_index,
     std::span<const peelf::ThreadInfo> threads,
     std::span<const peelf::HandleInfo> handles = {},
-    std::span<const peelf::SecurityFinding> findings = {});
+    std::span<const peelf::SecurityFinding> findings = {},
+    const peelf::RttiReport* rtti = nullptr);
 struct CallGraphNode;
 [[nodiscard]] ViewerSelection selection_from_call_graph_node(const CallGraphNode& node,
                                                             const peelf::IBinaryImage& image);

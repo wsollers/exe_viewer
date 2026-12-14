@@ -216,6 +216,86 @@ TEST(FuzzCorpusRegressionTest, AdversarialBinaryContainerAndRichHeaders) {
         elf[57] = 0xFFu;
         peelf::fuzz::fuzz_binary_image_one_input(elf);
     }
+
+    // 4. Valid-header ELF64 with cyclic/overflowing Itanium __vmi_class_type_info (`base_count =
+    // 0xFFFFFFFF`) and out-of-bounds `_ZTV` pointers in `.data.rel.ro`.
+    {
+        std::vector<std::uint8_t> elf(0x500u, 0u);
+        elf[0] = 0x7Fu;
+        elf[1] = 'E';
+        elf[2] = 'L';
+        elf[3] = 'F';
+        elf[4] = 2u; // ELFCLASS64
+        elf[5] = 1u; // ELFDATA2LSB
+        elf[6] = 1u;
+        elf[16] = 2u;    // ET_EXEC
+        elf[18] = 0x3Eu; // EM_X86_64
+        elf[20] = 1u;
+        elf[24] = 0x00u;
+        elf[25] = 0x10u;
+        elf[26] = 0x40u; // e_entry = 0x401000
+        elf[40] = 0x40u; // e_shoff = 0x40
+        elf[52] = 64u;   // e_ehsize
+        elf[58] = 64u;   // e_shentsize
+        elf[60] = 4u;    // e_shnum = 4 (NULL, .text, .data.rel.ro, .shstrtab)
+        elf[62] = 3u;    // e_shstrndx = 3
+
+        auto put_shdr64 = [&](std::size_t idx,
+                              std::uint32_t sh_name,
+                              std::uint32_t sh_type,
+                              std::uint64_t sh_flags,
+                              std::uint64_t sh_addr,
+                              std::uint64_t sh_offset,
+                              std::uint64_t sh_size) {
+            const std::size_t base = 0x40u + idx * 64u;
+            auto wr32 = [&](std::size_t o, std::uint32_t v) {
+                elf[o + 0u] = static_cast<std::uint8_t>(v & 0xFFu);
+                elf[o + 1u] = static_cast<std::uint8_t>((v >> 8u) & 0xFFu);
+                elf[o + 2u] = static_cast<std::uint8_t>((v >> 16u) & 0xFFu);
+                elf[o + 3u] = static_cast<std::uint8_t>((v >> 24u) & 0xFFu);
+            };
+            auto wr64 = [&](std::size_t o, std::uint64_t v) {
+                wr32(o, static_cast<std::uint32_t>(v & 0xFFFFFFFFull));
+                wr32(o + 4u, static_cast<std::uint32_t>((v >> 32u) & 0xFFFFFFFFull));
+            };
+            wr32(base + 0u, sh_name);
+            wr32(base + 4u, sh_type);
+            wr64(base + 8u, sh_flags);
+            wr64(base + 16u, sh_addr);
+            wr64(base + 24u, sh_offset);
+            wr64(base + 32u, sh_size);
+            wr64(base + 48u, 8u);
+        };
+
+        // .shstrtab at 0x180
+        const std::string_view shstr = "\0.text\0.data.rel.ro\0.shstrtab\0";
+        std::copy(shstr.begin(), shstr.end(), elf.begin() + 0x180);
+        put_shdr64(1u, 1u, 1u, 0x6u, 0x401000ull, 0x200ull, 0x80ull);  // .text (AX)
+        put_shdr64(2u, 7u, 1u, 0x3u, 0x402000ull, 0x280ull, 0x180ull); // .data.rel.ro (WA)
+        put_shdr64(3u, 20u, 3u, 0x0u, 0ull, 0x180ull, shstr.size());   // .shstrtab
+
+        elf[0x200] = 0xC3u; // ret instruction at 0x401000
+        auto wr64_d = [&](std::size_t foff, std::uint64_t v) {
+            for (std::size_t b = 0u; b < 8u; ++b) {
+                elf[foff + b] = static_cast<std::uint8_t>((v >> (8u * b)) & 0xFFu);
+            }
+        };
+        // Type name "4Evil\0" at 0x280 (VA 0x402000)
+        const std::string_view tname = "4Evil\0";
+        std::copy(tname.begin(), tname.end(), elf.begin() + 0x280);
+        // Self-cyclic / huge base_count __vmi_class_type_info at 0x290 (VA 0x402010)
+        wr64_d(0x290u, 0x402080ull);            // vptr
+        wr64_d(0x298u, 0x402000ull);            // __name -> "4Evil"
+        wr64_d(0x2A0u, 0xFFFFFFFF00000002ull);  // flags=2, base_count=0xFFFFFFFF!
+        wr64_d(0x2A8u, 0x402010ull);            // self-cycle base_type!
+        wr64_d(0x2B0u, 0x0000000000000203ull);  // virtual | public
+        // Candidate _ZTV at 0x2C0 (VA 0x402040): offset_to_top=0, typeinfo=0x402010, vfunc0=0x401000
+        wr64_d(0x2C0u, 0ull);
+        wr64_d(0x2C8u, 0x402010ull);
+        wr64_d(0x2D0u, 0x401000ull);
+        wr64_d(0x2D8u, 0xFFFFFFFFFFFFFFF8ull); // out-of-bounds slot
+        peelf::fuzz::fuzz_binary_image_one_input(elf);
+    }
 }
 
 TEST(FuzzCorpusRegressionTest, AdversarialMsf7DwarfAndDemanglerInputs) {
