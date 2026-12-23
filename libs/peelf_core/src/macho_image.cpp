@@ -3,6 +3,7 @@
 #include <peelf/endian_reader.hpp>
 
 #include "image_internal.hpp"
+#include "parse_budget.hpp"
 
 #include <algorithm>
 #include <array>
@@ -683,6 +684,9 @@ Result<std::unique_ptr<MachOImage>> MachOImage::parse_thin_slice(
 
     img->load_commands_.reserve(std::min<std::size_t>(img->header_.ncmds, 256u));
 
+    // Signature blobs never overlap in a well-formed file, so together they fit in the slice.
+    // Shared by every LC_CODE_SIGNATURE command, because they can also repeat the same payload.
+    detail::ParseBudget signature_bytes(slice.size());
     for (std::uint32_t cmd_idx = 0u; cmd_idx < img->header_.ncmds; ++cmd_idx) {
         if (cmd_off > cmds_end || (cmds_end - cmd_off) < 8u) {
             return make_error(std::format(
@@ -1288,7 +1292,18 @@ Result<std::unique_ptr<MachOImage>> MachOImage::parse_thin_slice(
                 }
 
                 bool blobs_valid = true;
+                const auto charge_signature_bytes = [&](std::uint64_t size) {
+                    if (signature_bytes.charge(size)) {
+                        return true;
+                    }
+                    img->add_warning("Mach-O: CodeSignature sub-blobs overlap; remaining blobs skipped");
+                    blobs_valid = false;
+                    return false;
+                };
                 for (std::uint32_t bi = 0u; bi < sb_count; ++bi) {
+                    if (!charge_signature_bytes(8u)) {
+                        break;
+                    }
                     const std::size_t idx_off = 12u + static_cast<std::size_t>(bi) * 8u;
                     const std::uint32_t slot_type   = *cs_be.read_u32(idx_off + 0u);
                     const std::uint32_t blob_offset = *cs_be.read_u32(idx_off + 4u);
@@ -1304,6 +1319,9 @@ Result<std::unique_ptr<MachOImage>> MachOImage::parse_thin_slice(
                         img->add_warning("Mach-O: CodeSignature sub-blob exceeds SuperBlob bounds");
                         blobs_valid = false;
                         continue;
+                    }
+                    if (!charge_signature_bytes(sub_len)) {
+                        break;
                     }
 
                     const auto sub_span = cs_span.subspan(

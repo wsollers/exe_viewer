@@ -203,6 +203,7 @@ struct HeadlessAnalysisReport {
     RttiReport rtti{};
     std::string rtti_diagnostic{};
     std::vector<std::string> debug_files_loaded{};
+    std::vector<std::string> debug_file_warnings{};
     std::vector<Symbol> hydrated_debug_symbols{};
     std::size_t debug_line_count{0};
     std::optional<BinaryDiffReport> comparison{};

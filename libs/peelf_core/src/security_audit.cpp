@@ -2445,6 +2445,9 @@ std::vector<HeadlessExtractedString> extract_headless_strings(
             }
             report.debug_line_count += parsed->lines.size();
             report.debug_files_loaded.push_back(dbg_path.generic_string());
+            for (const std::string& warning : parsed->warnings) {
+                report.debug_file_warnings.push_back(dbg_path.generic_string() + ": " + warning);
+            }
             continue;
         }
 
@@ -3550,6 +3553,13 @@ std::string format_headless_report_json(const HeadlessAnalysisReport& report) {
         for (std::size_t i = 0; i < report.debug_files_loaded.size(); ++i) {
             out += (i == 0u) ? "\n      " : ",\n      ";
             append_json_escaped(out, report.debug_files_loaded[i]);
+        }
+        if (!report.debug_file_warnings.empty()) {
+            out += "\n    ],\n    \"warnings\": [";
+            for (std::size_t i = 0; i < report.debug_file_warnings.size(); ++i) {
+                out += (i == 0u) ? "\n      " : ",\n      ";
+                append_json_escaped(out, report.debug_file_warnings[i]);
+            }
         }
         out += std::format("\n    ],\n    \"hydrated_symbol_count\": {},\n    \"line_entry_count\": {}\n  }}",
                            report.hydrated_debug_symbols.size(),

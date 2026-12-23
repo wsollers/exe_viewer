@@ -1,6 +1,7 @@
 #include "peelf/crash_dump.hpp"
 
 #include "image_internal.hpp"
+#include "parse_budget.hpp"
 #include "peelf/sha256.hpp"
 
 #include <algorithm>
@@ -58,6 +59,18 @@ constexpr std::uint32_t kPageExecuteReadWrite = 0x40u;
 constexpr std::uint32_t kPageExecuteWriteCopy = 0x80u;
 constexpr std::uint32_t kPageGuard            = 0x100u;
 
+// Rough in-memory cost of one parsed record, including any warning it can raise.
+constexpr std::uint64_t kSmallRecordCost = 512u;
+constexpr std::uint64_t kThreadRecordCost = 8192u;  // ThreadInfo plus its decoded registers
+
+// Limit on region/module/slice comparisons, which grow with the product of their counts.
+constexpr std::uint64_t kMaxCorrelationSteps = 1ull << 30u;
+
+[[nodiscard]] constexpr std::uint64_t minidump_output_limit(std::uint64_t dump_bytes) noexcept {
+    return detail::scaled_parse_limit(
+        dump_bytes, 64ull * 1024u * 1024u, 16u, 1024ull * 1024u * 1024u);
+}
+
 struct DumpMemorySlice {
     std::uint64_t va_start{0};
     std::uint64_t size{0};
@@ -97,7 +110,8 @@ struct DumpMemorySlice {
 }
 
 [[nodiscard]] std::optional<std::string> read_minidump_string(const EndianReader& rd,
-                                                              std::uint32_t rva) {
+                                                              std::uint32_t rva,
+                                                              detail::ParseBudget& output) {
     if (rva == 0u || !rd.can_read(rva, 4u)) {
         return std::nullopt;
     }
@@ -107,6 +121,10 @@ struct DumpMemorySlice {
     }
     const std::uint32_t byte_len = *byte_len_res;
     if (byte_len > 65536u || !rd.can_read(static_cast<std::size_t>(rva) + 4u, byte_len)) {
+        return std::nullopt;
+    }
+    // Many records can name the same string, and UTF-8 can be 1.5 times the UTF-16 size.
+    if (!output.charge(2ull * byte_len)) {
         return std::nullopt;
     }
     const std::size_t units = static_cast<std::size_t>(byte_len / 2u);
@@ -668,6 +686,11 @@ Result<std::unique_ptr<ICrashDumpSession>> open_minidump_bytes(
         return make_error("minidump stream directory exceeds file bounds");
     }
 
+    // Directory entries can repeat a stream and records can repeat a string, so every record and
+    // string copied out of the dump is charged here.
+    detail::ParseBudget output(minidump_output_limit(bytes.size()));
+    detail::ParseBudget correlation(kMaxCorrelationSteps);
+
     struct DirEntry {
         std::uint32_t type{0};
         std::uint32_t size{0};
@@ -743,7 +766,7 @@ Result<std::unique_ptr<ICrashDumpSession>> open_minidump_bytes(
                 cpu_summary += std::format(" ({} cores)", num_cpus);
             }
             os_summary = std::format("Windows {}.{}.{}", maj, min, bld);
-            if (const auto csd = read_minidump_string(rd, csd_rva); csd && !csd->empty()) {
+            if (const auto csd = read_minidump_string(rd, csd_rva, output); csd && !csd->empty()) {
                 os_summary += " (" + *csd + ")";
             }
         } else if (s.type == kStreamMiscInfo && s.size >= 12u) {
@@ -812,7 +835,7 @@ Result<std::unique_ptr<ICrashDumpSession>> open_minidump_bytes(
                     num_ranges, max_entries));
             }
             const std::uint64_t count = std::min<std::uint64_t>(num_ranges, max_entries);
-            for (std::uint64_t i = 0; i < count; ++i) {
+            for (std::uint64_t i = 0; i < count && output.charge(kSmallRecordCost); ++i) {
                 const std::size_t desc_off = static_cast<std::size_t>(s.rva) + 16u + static_cast<std::size_t>(i) * 16u;
                 const std::uint64_t start_va = rd.read_u64(desc_off).value_or(0);
                 const std::uint64_t range_sz = rd.read_u64(desc_off + 8u).value_or(0);
@@ -837,7 +860,7 @@ Result<std::unique_ptr<ICrashDumpSession>> open_minidump_bytes(
                     num_ranges, max_entries));
             }
             const std::uint32_t count = std::min(num_ranges, max_entries);
-            for (std::uint32_t i = 0; i < count; ++i) {
+            for (std::uint32_t i = 0; i < count && output.charge(kSmallRecordCost); ++i) {
                 const std::size_t desc_off = static_cast<std::size_t>(s.rva) + 4u + static_cast<std::size_t>(i) * 16u;
                 const std::uint64_t start_va = rd.read_u64(desc_off).value_or(0);
                 const std::uint32_t range_sz = rd.read_u32(desc_off + 8u).value_or(0);
@@ -865,8 +888,7 @@ Result<std::unique_ptr<ICrashDumpSession>> open_minidump_bytes(
                 num_mods, max_mods));
         }
         const std::uint32_t count = std::min(num_mods, max_mods);
-        modules.reserve(count);
-        for (std::uint32_t i = 0; i < count; ++i) {
+        for (std::uint32_t i = 0; i < count && output.charge(kSmallRecordCost); ++i) {
             const std::size_t moff = static_cast<std::size_t>(s.rva) + 4u + static_cast<std::size_t>(i) * 108u;
             const std::uint64_t base_va = rd.read_u64(moff).value_or(0);
             const std::uint32_t size_img = rd.read_u32(moff + 8u).value_or(0);
@@ -878,7 +900,10 @@ Result<std::unique_ptr<ICrashDumpSession>> open_minidump_bytes(
                     i, base_va, size_img));
                 continue;
             }
-            const auto mod_path_opt = read_minidump_string(rd, name_rva);
+            const auto mod_path_opt = read_minidump_string(rd, name_rva, output);
+            if (output.exhausted()) {
+                break;
+            }
             if (name_rva != 0u && !mod_path_opt.has_value()) {
                 mod_warnings.push_back(std::format(
                     "ModuleListStream entry {} at 0x{:X} has truncated ModuleNameRva 0x{:X}",
@@ -928,7 +953,7 @@ Result<std::unique_ptr<ICrashDumpSession>> open_minidump_bytes(
                 num_threads, max_threads));
         }
         const std::uint32_t count = std::min(num_threads, max_threads);
-        for (std::uint32_t i = 0; i < count; ++i) {
+        for (std::uint32_t i = 0; i < count && output.charge(kThreadRecordCost); ++i) {
             const std::size_t toff = static_cast<std::size_t>(s.rva) + 4u + static_cast<std::size_t>(i) * stride;
             const ThreadId tid = rd.read_u32(toff).value_or(0);
             const std::uint32_t suspend_cnt = rd.read_u32(toff + 4u).value_or(0);
@@ -1033,9 +1058,11 @@ Result<std::unique_ptr<ICrashDumpSession>> open_minidump_bytes(
 
     const auto captured_bytes_in_span = [&](std::uint64_t start_va, std::uint64_t end_va) -> std::uint64_t {
         std::uint64_t total = 0u;
-        for (const DumpMemorySlice& sl : clean_slices) {
-            if (sl.va_end() <= start_va) continue;
-            if (sl.va_start >= end_va) break;
+        // `clean_slices` is sorted and does not overlap, so skip straight to the first match.
+        const auto first = std::ranges::partition_point(
+            clean_slices, [&](const DumpMemorySlice& sl) { return sl.va_end() <= start_va; });
+        for (const DumpMemorySlice& sl : std::ranges::subrange(first, clean_slices.end())) {
+            if (sl.va_start >= end_va || !correlation.charge(1u)) break;
             const std::uint64_t lo = std::max(start_va, sl.va_start);
             const std::uint64_t hi = std::min(end_va, sl.va_end());
             if (hi > lo) total += (hi - lo);
@@ -1153,8 +1180,7 @@ Result<std::unique_ptr<ICrashDumpSession>> open_minidump_bytes(
                 num_entries, max_entries));
         }
         const std::uint64_t count = std::min<std::uint64_t>(num_entries, max_entries);
-        regions.reserve(static_cast<std::size_t>(count));
-        for (std::uint64_t i = 0; i < count; ++i) {
+        for (std::uint64_t i = 0; i < count && output.charge(kSmallRecordCost); ++i) {
             const std::size_t eoff =
                 static_cast<std::size_t>(s.rva) + hdr_sz + static_cast<std::size_t>(i) * entry_sz;
             const std::uint64_t base_addr = rd.read_u64(eoff).value_or(0);
@@ -1219,9 +1245,12 @@ Result<std::unique_ptr<ICrashDumpSession>> open_minidump_bytes(
             if (mod.size == 0u) continue;
             const auto mod_end = checked_add_u64(mod.base_address, mod.size);
             if (!mod_end.has_value()) continue;
+            if (!correlation.charge(regions.size())) break;
+            const std::uint64_t name_bytes = mod.name.size() + mod.path.native().size();
             bool covered = false;
             for (MemoryRegion& reg : regions) {
                 if (reg.start_address >= mod.base_address && reg.end_address <= *mod_end) {
+                    if (!output.charge(name_bytes)) break;
                     reg.kind = MemoryRegionKind::Image;
                     reg.protection.executable = true;
                     reg.protection.writable = false;
@@ -1230,7 +1259,7 @@ Result<std::unique_ptr<ICrashDumpSession>> open_minidump_bytes(
                     covered = true;
                 }
             }
-            if (!covered) {
+            if (!covered && output.charge(name_bytes + kSmallRecordCost)) {
                 MemoryRegion mod_reg{};
                 mod_reg.start_address = mod.base_address;
                 mod_reg.end_address = *mod_end;
@@ -1247,8 +1276,14 @@ Result<std::unique_ptr<ICrashDumpSession>> open_minidump_bytes(
 
     // Annotate regions with module names & thread stack ownership.
     for (MemoryRegion& reg : regions) {
+        if (!correlation.charge(modules.size() + stack_hints.size())) {
+            break;
+        }
         for (const ModuleInfo& mod : modules) {
             if (mod.contains(reg.start_address)) {
+                if (!output.charge(mod.name.size() + mod.path.native().size())) {
+                    break;
+                }
                 reg.kind = MemoryRegionKind::Image;
                 reg.module_name = mod.name;
                 if (reg.pathname.empty()) {
@@ -1302,16 +1337,18 @@ Result<std::unique_ptr<ICrashDumpSession>> open_minidump_bytes(
                 num_desc, max_desc));
         }
         const std::uint32_t count = std::min(num_desc, max_desc);
-        handle_entries.reserve(count);
-        for (std::uint32_t i = 0; i < count; ++i) {
+        for (std::uint32_t i = 0; i < count && output.charge(kSmallRecordCost); ++i) {
             const std::size_t hoff =
                 static_cast<std::size_t>(s.rva) + hdr_sz + static_cast<std::size_t>(i) * desc_sz;
             const std::uint64_t hval = rd.read_u64(hoff).value_or(0);
             const std::uint32_t type_rva = rd.read_u32(hoff + 8u).value_or(0);
             const std::uint32_t obj_rva = rd.read_u32(hoff + 12u).value_or(0);
             const std::uint32_t access = rd.read_u32(hoff + 20u).value_or(0);
-            std::string type_name = read_minidump_string(rd, type_rva).value_or("Handle");
-            std::string obj_name = read_minidump_string(rd, obj_rva).value_or("");
+            std::string type_name = read_minidump_string(rd, type_rva, output).value_or("Handle");
+            std::string obj_name = read_minidump_string(rd, obj_rva, output).value_or("");
+            if (output.exhausted()) {
+                break;
+            }
             handle_entries.push_back(ProcessHandleEntry{
                 .handle_or_fd = hval,
                 .kind = classify_win32_handle_type(type_name),
@@ -1320,6 +1357,14 @@ Result<std::unique_ptr<ICrashDumpSession>> open_minidump_bytes(
                 .access_or_flags = std::format("0x{:08X}", access),
             });
         }
+    }
+    if (output.exhausted() || correlation.exhausted()) {
+        // Streams are parsed in turn against one shared limit, so any of them may be incomplete.
+        const std::string msg = "Minidump records exceed the output limit; remaining records skipped";
+        mem_warnings.push_back(msg);
+        mod_warnings.push_back(msg);
+        thread_warnings.push_back(msg);
+        handle_warnings.push_back(msg);
     }
     if (has_handle_stream) {
         internals.total_os_handle_count = static_cast<std::uint32_t>(handle_entries.size());

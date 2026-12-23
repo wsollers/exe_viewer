@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause
 #include <peelf/clr_metadata.hpp>
+
+#include "parse_budget.hpp"
 #include <peelf/endian_reader.hpp>
 
 #include <algorithm>
@@ -28,12 +30,20 @@ constexpr std::uint32_t kMaxDecodedRowsPerTable = 200'000u;
 constexpr std::size_t kMaxUserStrings = 65'536u;
 constexpr std::size_t kMaxSignatureParams = 256u;
 constexpr std::size_t kMaxSignatureDepth = 16u;
+constexpr std::size_t kMaxSignatureTextBytes = 64u * 1024u;
 constexpr std::size_t kMaxDiagnostics = 64u;
 constexpr std::size_t kMaxCilInstructions = 100'000u;
 constexpr std::uint32_t kMaxCilCodeSize = 4u * 1024u * 1024u;
 constexpr std::size_t kMaxEhSections = 64u;
 constexpr std::size_t kMaxEhClauses = 4096u;
 constexpr std::uint32_t kMaxSwitchTargets = 16'384u;
+
+// Rows share names and signatures, and a TypeSpec can use earlier TypeSpecs several times over, so
+// decoded text can dwarf the metadata. Past the limit rows are kept but their text reads "...".
+[[nodiscard]] constexpr std::uint64_t clr_text_limit(std::uint64_t metadata_bytes) noexcept {
+    return detail::scaled_parse_limit(
+        metadata_bytes, 64ull * 1024u * 1024u, 64u, 2048ull * 1024u * 1024u);
+}
 
 void push_diagnostic(std::vector<std::string>& diags, std::string msg) {
     if (diags.size() < kMaxDiagnostics) {
@@ -383,6 +393,12 @@ struct HeapView {
     std::span<const std::uint8_t> blob{};
     std::vector<std::string>* diagnostics{nullptr};
     bool* degraded{nullptr};
+    detail::ParseBudget* text{nullptr};
+
+    // Returns `value` if there is budget to keep another copy of it, otherwise "...".
+    [[nodiscard]] std::string keep(std::string value) const {
+        return text == nullptr || text->charge(value.size()) ? std::move(value) : std::string("...");
+    }
 
     void mark_degraded(std::string msg) const {
         if (degraded != nullptr) {
@@ -403,6 +419,9 @@ struct HeapView {
                                       strings.size()));
             return "<invalid-string>";
         }
+        if (text != nullptr && text->exhausted()) {
+            return "...";
+        }
         const std::size_t max_rem = std::min<std::size_t>(strings.size() - index, kMaxStringBytes);
         std::size_t len = 0u;
         while (len < max_rem && strings[index + len] != 0u) {
@@ -410,6 +429,9 @@ struct HeapView {
         }
         if (index + len >= strings.size() && (len == 0u || strings.back() != 0u)) {
             mark_degraded(std::format("Unterminated #Strings entry at offset 0x{:X}", index));
+        }
+        if (text != nullptr && !text->charge(len)) {
+            return "...";
         }
         return std::string(reinterpret_cast<const char*>(strings.data() + index), len);
     }
@@ -659,6 +681,7 @@ struct SignatureReader {
     std::span<const std::uint8_t> bytes{};
     std::size_t pos{0u};
     const ClrMetadata& md;
+    detail::ParseBudget& text;
 
     [[nodiscard]] std::optional<std::uint8_t> read_byte() noexcept {
         if (pos >= bytes.size()) {
@@ -677,9 +700,26 @@ struct SignatureReader {
     }
 
     [[nodiscard]] std::string decode_type(std::size_t depth = 0u) {
-        if (depth > kMaxSignatureDepth) {
+        if (depth > kMaxSignatureDepth || text.exhausted()) {
             return "...";
         }
+        std::string decoded = decode_type_text(depth);
+        if (decoded.size() > kMaxSignatureTextBytes || !text.charge(decoded.size())) {
+            return "...";
+        }
+        return decoded;
+    }
+
+private:
+    // Appends one list element. Once the list is too long it stops growing, and decode_type()
+    // then replaces it; the element is still decoded so the reader stays in step.
+    static void append_bounded(std::string& list, std::string_view element) {
+        if (list.size() <= kMaxSignatureTextBytes) {
+            list += element;
+        }
+    }
+
+    [[nodiscard]] std::string decode_type_text(std::size_t depth) {
         // Strip custom modifiers (`CMOD_REQD`, `CMOD_OPT`) and `PINNED`.
         bool is_pinned = false;
         std::size_t mod_steps = 0u;
@@ -784,7 +824,7 @@ struct SignatureReader {
                 gname.push_back('<');
                 for (std::uint32_t i = 0u; i < *argc; ++i) {
                     if (i > 0u) gname += ", ";
-                    gname += decode_type(depth + 1u);
+                    append_bounded(gname, decode_type(depth + 1u));
                 }
                 gname.push_back('>');
                 base = std::move(gname);
@@ -803,7 +843,7 @@ struct SignatureReader {
                 std::string fn = "fnptr " + ret + "(";
                 for (std::uint32_t i = 0u; i < *pcount; ++i) {
                     if (i > 0u) fn += ", ";
-                    fn += decode_type(depth + 1u);
+                    append_bounded(fn, decode_type(depth + 1u));
                 }
                 fn.push_back(')');
                 base = std::move(fn);
@@ -840,12 +880,13 @@ struct DecodedMethodSig {
 
 [[nodiscard]] DecodedMethodSig decode_method_or_member_sig(
     std::span<const std::uint8_t> blob,
-    const ClrMetadata& md) {
+    const ClrMetadata& md,
+    detail::ParseBudget& text) {
     DecodedMethodSig out{};
     if (blob.empty()) {
         return out;
     }
-    SignatureReader sr{.bytes = blob, .pos = 0u, .md = md};
+    SignatureReader sr{.bytes = blob, .pos = 0u, .md = md, .text = text};
     const auto cc_opt = sr.read_byte();
     if (!cc_opt.has_value()) {
         return out;
@@ -876,6 +917,10 @@ struct DecodedMethodSig {
             ++sr.pos; // vararg SENTINEL before optional vararg types
             out.param_types.emplace_back("...");
         }
+        // Each parameter also gets a name slot, even when the signature runs out early.
+        if (!text.charge(2u * sizeof(std::string))) {
+            break;
+        }
         out.param_types.push_back(sr.decode_type(0u));
     }
     return out;
@@ -891,6 +936,10 @@ struct DecodedMethodSig {
     for (std::size_t i = 0u; i < param_types.size(); ++i) {
         if (i > 0u) {
             out += ", ";
+        }
+        if (out.size() > kMaxSignatureTextBytes) {
+            out += "...";
+            break;
         }
         out += param_types[i];
         if (i < param_names.size() && !param_names[i].empty()) {
@@ -1419,9 +1468,11 @@ Result<ClrMetadata> parse_clr_metadata(
 
     std::span<const std::uint8_t> tables_stream{};
     bool saw_tables_stream = false;
+    detail::ParseBudget text(clr_text_limit(meta_bytes.size()));
     HeapView heaps{
         .diagnostics = &out.diagnostics,
         .degraded = &degraded,
+        .text = &text,
     };
 
     out.streams.reserve(stream_count);
@@ -1656,6 +1707,14 @@ Result<ClrMetadata> parse_clr_metadata(
                     };
                 };
 
+                const auto resolve_display = [&](std::uint32_t token) -> std::string {
+                    if (text.exhausted()) {
+                        return "...";
+                    }
+                    return heaps.keep(
+                        out.resolve_token(token).value_or(std::format("0x{:08X}", token)));
+                };
+
                 // 1. Module (`0x00`), Assembly (`0x20`), AssemblyRef (`0x23`), ModuleRef (`0x1A`)
                 if (slices[0x00u].present && slices[0x00u].available_rows >= 1u) {
                     RowCursor rc = row_cursor(slices[0x00u], 0u);
@@ -1742,9 +1801,7 @@ Result<ClrMetadata> parse_clr_metadata(
                     }
                     for (ClrTypeRef& tr : out.type_refs) {
                         if (tr.resolution_scope_token != 0u) {
-                            tr.resolution_scope_summary =
-                                out.resolve_token(tr.resolution_scope_token)
-                                    .value_or(std::format("0x{:08X}", tr.resolution_scope_token));
+                            tr.resolution_scope_summary = resolve_display(tr.resolution_scope_token);
                         }
                     }
                 }
@@ -1796,7 +1853,7 @@ Result<ClrMetadata> parse_clr_metadata(
                         const std::uint32_t sig_idx = rc.idx(layout_ctx.blob_index_size);
                         if (const auto sig_blob = heaps.read_blob(sig_idx);
                             sig_blob.has_value() && !sig_blob->empty()) {
-                            SignatureReader sr{.bytes = *sig_blob, .pos = 0u, .md = out};
+                            SignatureReader sr{.bytes = *sig_blob, .pos = 0u, .md = out, .text = text};
                             out.type_specs.push_back(sr.decode_type(0u));
                         } else {
                             out.type_specs.emplace_back("...");
@@ -1810,8 +1867,7 @@ Result<ClrMetadata> parse_clr_metadata(
                 for (std::size_t ti = 0u; ti < out.type_defs.size(); ++ti) {
                     ClrTypeDef& td = out.type_defs[ti];
                     if (td.extends_token != 0u) {
-                        td.extends_name = out.resolve_token(td.extends_token)
-                                              .value_or(std::format("0x{:08X}", td.extends_token));
+                        td.extends_name = resolve_display(td.extends_token);
                     }
                     td.kind_summary = describe_typedef_kind(td.flags, td.extends_name);
 
@@ -1887,14 +1943,14 @@ Result<ClrMetadata> parse_clr_metadata(
                         if (field_owner_idx[r] < out.type_defs.size()) {
                             const ClrTypeDef& owner = out.type_defs[field_owner_idx[r]];
                             fld.owning_type_token = owner.token;
-                            fld.owning_type_name = owner.full_name();
+                            fld.owning_type_name = heaps.keep(owner.full_name());
                         }
                         fld.flags = fflags;
                         fld.flags_summary = describe_field_flags(fflags);
                         fld.name = heaps.read_string(name_idx);
                         if (const auto sig_blob = heaps.read_blob(sig_idx);
                             sig_blob.has_value() && !sig_blob->empty()) {
-                            const DecodedMethodSig dsig = decode_method_or_member_sig(*sig_blob, out);
+                            const DecodedMethodSig dsig = decode_method_or_member_sig(*sig_blob, out, text);
                             fld.type_signature = dsig.return_type;
                         } else {
                             fld.type_signature = "...";
@@ -1951,7 +2007,7 @@ Result<ClrMetadata> parse_clr_metadata(
                         if (method_owner_idx[r] < out.type_defs.size()) {
                             const ClrTypeDef& owner = out.type_defs[method_owner_idx[r]];
                             mdef.owning_type_token = owner.token;
-                            mdef.owning_type_name = owner.full_name();
+                            mdef.owning_type_name = heaps.keep(owner.full_name());
                         }
                         mdef.name = heaps.read_string(rm.name_idx);
                         mdef.rva = rm.rva;
@@ -1965,7 +2021,7 @@ Result<ClrMetadata> parse_clr_metadata(
                         DecodedMethodSig dsig{};
                         if (const auto sig_blob = heaps.read_blob(rm.sig_idx);
                             sig_blob.has_value() && !sig_blob->empty()) {
-                            dsig = decode_method_or_member_sig(*sig_blob, out);
+                            dsig = decode_method_or_member_sig(*sig_blob, out, text);
                         }
                         mdef.return_type = dsig.return_type;
                         mdef.parameter_types = std::move(dsig.param_types);
@@ -1982,12 +2038,12 @@ Result<ClrMetadata> parse_clr_metadata(
                             const ClrParamDef& pd = out.params[pi];
                             if (pd.sequence >= 1u &&
                                 static_cast<std::size_t>(pd.sequence - 1u) < mdef.parameter_names.size()) {
-                                mdef.parameter_names[pd.sequence - 1u] = pd.name;
+                                mdef.parameter_names[pd.sequence - 1u] = heaps.keep(pd.name);
                             }
                         }
 
-                        mdef.signature_summary = format_method_sig_summary(
-                            mdef.return_type, mdef.parameter_types, mdef.parameter_names);
+                        mdef.signature_summary = heaps.keep(format_method_sig_summary(
+                            mdef.return_type, mdef.parameter_types, mdef.parameter_names));
                         out.methods.push_back(std::move(mdef));
                     }
                 }
@@ -2008,19 +2064,18 @@ Result<ClrMetadata> parse_clr_metadata(
                         mref.parent_token = TableLayoutContext::decode_coded_token(
                             CodedIndexKind::MemberRefParent, raw_parent);
                         if (mref.parent_token != 0u) {
-                            mref.declaring_parent =
-                                out.resolve_token(mref.parent_token)
-                                    .value_or(std::format("0x{:08X}", mref.parent_token));
+                            mref.declaring_parent = resolve_display(mref.parent_token);
                         }
                         mref.name = heaps.read_string(name_idx);
                         if (const auto sig_blob = heaps.read_blob(sig_idx);
                             sig_blob.has_value() && !sig_blob->empty()) {
-                            const DecodedMethodSig dsig = decode_method_or_member_sig(*sig_blob, out);
+                            const DecodedMethodSig dsig = decode_method_or_member_sig(*sig_blob, out, text);
                             mref.is_field_ref = dsig.is_field;
                             mref.signature_summary =
                                 dsig.is_field
                                     ? dsig.return_type
-                                    : format_method_sig_summary(dsig.return_type, dsig.param_types);
+                                    : heaps.keep(format_method_sig_summary(
+                                          dsig.return_type, dsig.param_types));
                         } else {
                             mref.signature_summary = "...";
                         }
@@ -2052,17 +2107,16 @@ Result<ClrMetadata> parse_clr_metadata(
                             if (m_rid >= 1u && m_rid <= out.methods.size()) {
                                 const ClrMethodDef& md = out.methods[m_rid - 1u];
                                 fallback_method_name = md.name;
-                                pi.method_full_name = !md.owning_type_name.empty()
-                                                          ? std::format("{}::{}", md.owning_type_name, md.name)
-                                                          : md.name;
+                                pi.method_full_name = heaps.keep(
+                                    !md.owning_type_name.empty()
+                                        ? std::format("{}::{}", md.owning_type_name, md.name)
+                                        : md.name);
                             }
                         } else if (pi.method_token != 0u) {
-                            pi.method_full_name =
-                                out.resolve_token(pi.method_token)
-                                    .value_or(std::format("0x{:08X}", pi.method_token));
+                            pi.method_full_name = resolve_display(pi.method_token);
                         }
                         if (scope_rid >= 1u && scope_rid <= out.module_refs.size()) {
-                            pi.module_name = out.module_refs[scope_rid - 1u];
+                            pi.module_name = heaps.keep(out.module_refs[scope_rid - 1u]);
                         } else {
                             degraded = true;
                             push_diagnostic(out.diagnostics,
@@ -2073,7 +2127,7 @@ Result<ClrMetadata> parse_clr_metadata(
                         }
                         pi.entry_point_name = heaps.read_string(import_name_idx);
                         if (pi.entry_point_name.empty()) {
-                            pi.entry_point_name = fallback_method_name;
+                            pi.entry_point_name = heaps.keep(std::move(fallback_method_name));
                         }
                         pi.calling_convention = describe_pinvoke_callconv(mflags);
                         pi.char_set = describe_pinvoke_charset(mflags);
@@ -2083,6 +2137,12 @@ Result<ClrMetadata> parse_clr_metadata(
                 }
             }
         }
+    }
+
+    if (text.exhausted()) {
+        degraded = true;
+        push_diagnostic(out.diagnostics,
+                        "CLR metadata text exceeds the output limit; remaining names shown as \"...\"");
     }
 
     if (degraded) {

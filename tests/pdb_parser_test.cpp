@@ -1537,3 +1537,129 @@ TEST(PdbParserTest, ExtractsProcedureParametersAndLocalBuffersFromSLocalRegRelAn
     EXPECT_EQ(fn.locals[0].location, "[rbp-0x290]");
     EXPECT_TRUE(fn.locals[0].is_buffer);
 }
+
+namespace {
+
+[[nodiscard]] std::vector<std::uint8_t> make_struct_record(std::uint32_t field_list, std::string_view name) {
+    ByteWriter b{};
+    b.u16(1u);
+    b.u16(0u);
+    b.u32(field_list);
+    b.u32(0u);
+    b.u32(0u);
+    b.u16(8u);
+    b.cstr(name);
+    return make_cv_record(0x1505u, b.data());
+}
+
+void append_member(ByteWriter& fields, std::uint32_t type, std::string_view name) {
+    fields.u16(0x150Du);
+    fields.u16(0x0003u);
+    fields.u32(type);
+    fields.u16(0u);
+    fields.cstr(name);
+    fields.align4_cv_pad();
+}
+
+} // namespace
+
+TEST(PdbParserTest, HostileNestedProcedureTypesHaveBoundedNames) {
+    // Every procedure takes the previous one 16 times, so names grow 17-fold per level.
+    std::vector<std::vector<std::uint8_t>> tpi;
+    std::uint32_t previous = 0x0074u; // int
+    for (int level = 0; level < 8; ++level) {
+        ByteWriter args{};
+        args.u32(16u);
+        for (int i = 0; i < 16; ++i) {
+            args.u32(previous);
+        }
+        const auto args_index = 0x1000u + static_cast<std::uint32_t>(tpi.size());
+        tpi.push_back(make_cv_record(0x1201u, args.data()));
+        ByteWriter proc{};
+        proc.u32(previous);
+        proc.u8(0u);
+        proc.u8(0u);
+        proc.u16(16u);
+        proc.u32(args_index);
+        previous = 0x1000u + static_cast<std::uint32_t>(tpi.size());
+        tpi.push_back(make_cv_record(0x1008u, proc.data()));
+    }
+    ByteWriter fields{};
+    append_member(fields, previous, "bomb");
+    append_member(fields, 0x0074u, "plain");
+    const auto fields_index = 0x1000u + static_cast<std::uint32_t>(tpi.size());
+    tpi.push_back(make_cv_record(0x1203u, fields.data()));
+    tpi.push_back(make_struct_record(fields_index, "Holder"));
+
+    Msf7Builder msf(4096u);
+    msf.set_stream(1u, make_pdb_info_stream({2u}, 1u));
+    msf.set_stream(2u, make_tpi_stream(tpi));
+    msf.set_stream(3u, make_dbi_stream(1u, 0xFFFFu, {}));
+    const auto parsed = peelf::parse_pdb_bytes(msf.build());
+    ASSERT_TRUE(parsed.has_value()) << parsed.error().message;
+    ASSERT_EQ(parsed->types.size(), 1u);
+    ASSERT_EQ(parsed->types[0].members.size(), 2u);
+    EXPECT_LE(parsed->types[0].members[0].type_name.size(), 512u * 1024u);
+    // One oversized type does not affect its neighbours.
+    EXPECT_EQ(parsed->types[0].members[1].type_name, "int32_t");
+    EXPECT_TRUE(parsed->warnings.empty());
+}
+
+TEST(PdbParserTest, HostileSharedFieldListStopsAtOutputLimitAndWarns) {
+    std::vector<std::vector<std::uint8_t>> tpi;
+    ByteWriter fields{};
+    while (fields.size() < 60'000u) {
+        append_member(fields, 0x0074u, "m");
+    }
+    tpi.push_back(make_cv_record(0x1203u, fields.data()));
+    constexpr std::size_t kStructs = 2000u;
+    for (std::size_t i = 0; i < kStructs; ++i) {
+        tpi.push_back(make_struct_record(0x1000u, "S" + std::to_string(i)));
+    }
+
+    Msf7Builder msf(4096u);
+    msf.set_stream(1u, make_pdb_info_stream({2u}, 1u));
+    msf.set_stream(2u, make_tpi_stream(tpi));
+    msf.set_stream(3u, make_dbi_stream(1u, 0xFFFFu, {}));
+    const auto bytes = msf.build();
+    const auto parsed = peelf::parse_pdb_bytes(bytes);
+    ASSERT_TRUE(parsed.has_value()) << parsed.error().message;
+    EXPECT_GT(parsed->types.size(), 1u);
+    EXPECT_LT(parsed->types.size(), kStructs);
+    EXPECT_EQ(parsed->warnings.size(), 1u);
+    std::size_t members = 0u;
+    for (const auto& type : parsed->types) {
+        members += type.members.size();
+    }
+    EXPECT_LE(members * sizeof(peelf::PdbMemberInfo), 64u * 1024u * 1024u + 64u * bytes.size());
+}
+
+TEST(PdbParserTest, HostileSharedModuleNameStopsAtOutputLimitAndWarns) {
+    ByteWriter symbols{};
+    symbols.u32(4u); // CV_SIGNATURE_C13
+    constexpr std::uint32_t kProcs = 4000u;
+    for (std::uint32_t i = 0; i < kProcs; ++i) {
+        symbols.bytes(make_proc32_sym(0x1110u, 1u, 0x10u + i * 16u, 16u, 0u, "f"));
+    }
+    const auto symbol_bytes = static_cast<std::uint32_t>(symbols.size());
+
+    Msf7Builder msf(4096u);
+    msf.set_stream(1u, make_pdb_info_stream({2u}, 1u));
+    msf.set_stream(2u, make_tpi_stream({}));
+    const auto module_stream = msf.add_stream(symbols.take());
+    const auto section_stream =
+        msf.add_stream(make_image_section_header(".text", 0x100000u, 0x1000u, 0x100000u, 0x400u));
+    const std::array<ModInfoSpec, 1> modules{ModInfoSpec{
+        .stream_index = static_cast<std::uint16_t>(module_stream),
+        .sym_byte_size = symbol_bytes,
+        .module_name = std::string(60'000u, 'm'),
+        .obj_file_name = "a.obj",
+    }};
+    msf.set_stream(3u, make_dbi_stream(1u, 0xFFFFu, modules, static_cast<std::uint16_t>(section_stream)));
+
+    const auto parsed = peelf::parse_pdb_bytes(msf.build());
+    ASSERT_TRUE(parsed.has_value()) << parsed.error().message;
+    EXPECT_GT(parsed->symbols.size(), 1u);
+    EXPECT_LT(parsed->symbols.size(), kProcs);
+    EXPECT_EQ(parsed->warnings.size(), 1u);
+}

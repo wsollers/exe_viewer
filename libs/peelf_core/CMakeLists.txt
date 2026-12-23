@@ -20,6 +20,7 @@ add_library(peelf_core ${_peelf_core_lib_type}
   src/sha256.cpp
   src/endian_reader.cpp
   src/image_internal.hpp
+  src/parse_budget.hpp
   src/image_mapping.cpp
   src/pe_image.cpp
   src/elf_image.cpp

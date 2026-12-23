@@ -1,4 +1,5 @@
 #include "image_internal.hpp"
+#include "parse_budget.hpp"
 
 #include <algorithm>
 #include <cstddef>
@@ -34,16 +35,34 @@ struct ElfParseBudget {
     static constexpr std::size_t kMaxTotalNoteBytes = 16u * 1024u * 1024u;
     static constexpr std::size_t kMaxTotalDynamicEntries = 65536u;
 
+    // Hash tables never overlap in a well-formed file, so together they fit in the file itself.
+    explicit ElfParseBudget(std::size_t file_size) noexcept : hash_table_bytes(file_size) {}
+
     std::size_t remaining_symbols = kMaxTotalSymbols;
     std::size_t remaining_relocations = kMaxTotalRelocations;
     std::size_t remaining_notes = kMaxTotalNotes;
     std::size_t remaining_note_bytes = kMaxTotalNoteBytes;
     std::size_t remaining_dynamic_entries = kMaxTotalDynamicEntries;
+    detail::ParseBudget hash_table_bytes;
     bool warned_symbols = false;
     bool warned_relocations = false;
     bool warned_notes = false;
     bool warned_dynamic = false;
+    bool warned_hash_tables = false;
 };
+
+[[nodiscard]] bool charge_hash_table(ElfParseBudget& budget, std::uint64_t table_bytes,
+                                     std::vector<std::string>* warnings_out) {
+    if (budget.hash_table_bytes.charge(table_bytes)) {
+        return true;
+    }
+    if (warnings_out != nullptr && !budget.warned_hash_tables) {
+        warnings_out->push_back(
+            "ELF hash tables overlap and exceed the file size; remaining tables skipped");
+        budget.warned_hash_tables = true;
+    }
+    return false;
+}
 
 class ElfImage final : public detail::ImageBase {
 public:
@@ -210,6 +229,7 @@ void parse_elf_notes(std::span<const std::uint8_t> b, bool big, std::uint64_t of
 void parse_elf_sysv_hash(std::span<const std::uint8_t> b, bool big,
                          const ElfSectionHeader& sh,
                          std::vector<ElfSysvHashTable>& hash_tables_out,
+                         ElfParseBudget& budget,
                          std::vector<std::string>* warnings_out = nullptr) {
     if (!fits_range(sh.offset, sh.size, static_cast<std::uint64_t>(b.size())) || sh.size < 8) {
         if (warnings_out != nullptr) {
@@ -236,6 +256,10 @@ void parse_elf_sysv_hash(std::span<const std::uint8_t> b, bool big,
         return;
     }
 
+    if (!charge_hash_table(budget, 8u + bucket_bytes + chain_bytes, warnings_out)) {
+        return;
+    }
+
     ElfSysvHashTable table;
     table.section_name = sh.name;
     table.bucket_count = bucket_count;
@@ -255,6 +279,7 @@ void parse_elf_sysv_hash(std::span<const std::uint8_t> b, bool big,
 void parse_elf_gnu_hash(std::span<const std::uint8_t> b, bool is64, bool big,
                         const ElfSectionHeader& sh,
                         std::vector<ElfGnuHashTable>& hash_tables_out,
+                        ElfParseBudget& budget,
                         std::vector<std::string>* warnings_out = nullptr) {
     if (!fits_range(sh.offset, sh.size, static_cast<std::uint64_t>(b.size())) || sh.size < 16) {
         if (warnings_out != nullptr) {
@@ -281,6 +306,11 @@ void parse_elf_gnu_hash(std::span<const std::uint8_t> b, bool is64, bool big,
                 "ELF SHT_GNU_HASH section '{}' header counts exceed section size ({} bytes)",
                 sh.name.empty() ? ".gnu.hash" : sh.name, sh.size));
         }
+        return;
+    }
+
+    // The chains run to the end of the section, so the whole section is copied.
+    if (!charge_hash_table(budget, sh.size, warnings_out)) {
         return;
     }
 
@@ -399,7 +429,9 @@ void parse_elf_segments(std::span<const std::uint8_t> b, bool is64, bool big,
         segments_out.push_back(seg);
         if (phdr.type == 3) {
             if (fits_range(phdr.offset, phdr.file_size, static_cast<std::uint64_t>(b.size()))) {
-                interpreter_out = read_c_string(b, phdr.offset, phdr.file_size);
+                constexpr std::uint64_t kMaxInterpreterPathBytes = 4096u;  // Linux PATH_MAX
+                interpreter_out = read_c_string(
+                    b, phdr.offset, std::min(phdr.file_size, kMaxInterpreterPathBytes));
             } else {
                 warnings_out.push_back("ELF PT_INTERP segment payload is truncated or out of file bounds");
             }
@@ -775,9 +807,9 @@ void parse_elf_sections(std::span<const std::uint8_t> b, bool is64, bool big,
 
     for (const auto& sh : headers) {
         if (sh.type == 5) {  // SHT_HASH
-            parse_elf_sysv_hash(b, big, sh, sysv_hash_tables_out, &warnings_out);
+            parse_elf_sysv_hash(b, big, sh, sysv_hash_tables_out, budget, &warnings_out);
         } else if (sh.type == 0x6FFF'FFF6u) {  // SHT_GNU_HASH
-            parse_elf_gnu_hash(b, is64, big, sh, gnu_hash_tables_out, &warnings_out);
+            parse_elf_gnu_hash(b, is64, big, sh, gnu_hash_tables_out, budget, &warnings_out);
         }
     }
 
@@ -1039,7 +1071,7 @@ Result<std::unique_ptr<ElfImage>> ElfImage::parse(std::span<const std::uint8_t> 
         .effective_shstrndx = eff_shstrndx,
     };
 
-    ElfParseBudget budget{};
+    ElfParseBudget budget(b.size());
 
     // Sections (P2-1), best-effort: identity above is already valid.
     parse_elf_segments(b, is64, big, e_phoff, e_phentsize, eff_phnum,
@@ -1436,7 +1468,7 @@ void ElfImage::recover_dynamic_from_program_headers(
             synthetic_sh.name = ".hash";
             synthetic_sh.offset = *sysv_hash_off;
             synthetic_sh.size = b.size() - *sysv_hash_off;
-            parse_elf_sysv_hash(b, big, synthetic_sh, sysv_hash_tables_);
+            parse_elf_sysv_hash(b, big, synthetic_sh, sysv_hash_tables_, budget);
         }
 
         std::uint32_t gnu_sym_end = 0u;
@@ -1456,7 +1488,7 @@ void ElfImage::recover_dynamic_from_program_headers(
                     synthetic_sh.name = ".gnu.hash";
                     synthetic_sh.offset = *gnu_hash_off;
                     synthetic_sh.size = total_sz;
-                    parse_elf_gnu_hash(b, is64, big, synthetic_sh, gnu_hash_tables_);
+                    parse_elf_gnu_hash(b, is64, big, synthetic_sh, gnu_hash_tables_, budget);
                 }
             }
         }
@@ -1801,7 +1833,7 @@ Result<std::unique_ptr<IBinaryImage>> ElfImage::parse_mapped(
         elf->dynamic_entries_.clear();
         elf->imports_.clear();
         elf->exports_.clear();
-        ElfParseBudget mapped_budget{};
+        ElfParseBudget mapped_budget(norm.size());
         elf->recover_dynamic_from_program_headers(
             norm, is64, big, live_base, static_base, mapped_budget, true);
         elf->append_symbol_imports_and_exports();

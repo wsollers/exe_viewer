@@ -1,6 +1,7 @@
 #include "peelf/crash_dump.hpp"
 
 #include "image_internal.hpp"
+#include "parse_budget.hpp"
 #include "peelf/sha256.hpp"
 
 #include <algorithm>
@@ -56,6 +57,9 @@ struct CoreLoadSegment {
                    : std::numeric_limits<std::uint64_t>::max();
     }
 };
+
+// Limit on segment/mapping comparisons, which grow with the product of their counts.
+constexpr std::uint64_t kMaxCorrelationSteps = 1ull << 30u;
 
 struct CoreMappedFileEntry {
     std::uint64_t start_va{0};
@@ -903,7 +907,16 @@ Result<std::unique_ptr<ICrashDumpSession>> open_elf_core_bytes(
     std::vector<std::uint8_t> auxv_bytes;
     std::vector<CoreMappedFileEntry> mapped_files;
 
+    // PT_NOTE segments never overlap in a well-formed core, so together they fit in the file.
+    detail::ParseBudget note_bytes(bytes.size());
     for (const NoteSpan& ns : note_spans) {
+        if (!note_bytes.charge(ns.size)) {
+            const std::string msg = "PT_NOTE segments overlap and exceed the file size; remaining notes skipped";
+            reg_warnings.push_back(msg);
+            mod_warnings.push_back(msg);
+            thread_warnings.push_back(msg);
+            break;
+        }
         std::size_t cur = ns.offset;
         const auto end_u64 = checked_add_u64(ns.offset, ns.size);
         if (!end_u64.has_value() || *end_u64 > bytes.size()) {
@@ -1081,6 +1094,10 @@ Result<std::unique_ptr<ICrashDumpSession>> open_elf_core_bytes(
     // Build `MemoryRegion`s from `PT_LOAD` segments + `NT_FILE` correlation.
     std::vector<MemoryRegion> regions;
     regions.reserve(load_segments.size());
+    // Many segments can fall inside one mapping and each copies its path.
+    detail::ParseBudget path_bytes(detail::scaled_parse_limit(
+        bytes.size(), 64ull * 1024u * 1024u, 16u, 1024ull * 1024u * 1024u));
+    detail::ParseBudget correlation(kMaxCorrelationSteps);
     for (const CoreLoadSegment& seg : load_segments) {
         MemoryRegion reg{};
         reg.start_address = seg.vaddr;
@@ -1102,7 +1119,13 @@ Result<std::unique_ptr<ICrashDumpSession>> open_elf_core_bytes(
         }
 
         for (const CoreMappedFileEntry& mf : mapped_files) {
+            if (!correlation.charge(1u)) {
+                break;
+            }
             if (reg.start_address >= mf.start_va && reg.start_address < mf.end_va) {
+                if (!path_bytes.charge(mf.filename.size())) {
+                    break;
+                }
                 if (const auto reg_foff = checked_add_u64(mf.byte_offset, reg.start_address - mf.start_va)) {
                     reg.pathname = strip_deleted_proc_suffix(mf.filename);
                     reg.file_offset = *reg_foff;
@@ -1123,10 +1146,16 @@ Result<std::unique_ptr<ICrashDumpSession>> open_elf_core_bytes(
         }
         bool covered = false;
         for (const MemoryRegion& existing : regions) {
+            if (!correlation.charge(1u)) {
+                break;
+            }
             if (existing.start_address < mf.end_va && existing.end_address > mf.start_va) {
                 covered = true;
                 break;
             }
+        }
+        if (correlation.exhausted() || (!covered && !path_bytes.charge(mf.filename.size()))) {
+            break;
         }
         if (!covered) {
             MemoryRegion synth{};
@@ -1140,6 +1169,12 @@ Result<std::unique_ptr<ICrashDumpSession>> open_elf_core_bytes(
             synth.usage.rss_bytes = 0u;
             regions.push_back(std::move(synth));
         }
+    }
+
+    if (path_bytes.exhausted() || correlation.exhausted()) {
+        const std::string msg = "Mapped-file names exceed the output limit; some regions have no path";
+        reg_warnings.push_back(msg);
+        mod_warnings.push_back(msg);
     }
 
     std::ranges::sort(regions, [](const MemoryRegion& a, const MemoryRegion& b) {
