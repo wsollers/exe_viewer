@@ -1212,10 +1212,18 @@ TEST(DemanglerTest, RejectsSubstitutionBombsBeforeTheSystemDemanglerExpandsThem)
 }
 
 TEST(DemanglerTest, SubstitutionLimitKeepsGenuineHeavilyTemplatedNames) {
-    const std::string_view name =
+    const peelf::DemangleResult map_index = peelf::demangle_symbol(
+        "_ZNSt3mapINSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEES5_St4lessIS5_E"
+        "SaISt4pairIKS5_S5_EEEixERS9_");
+    EXPECT_TRUE(map_index.succeeded);
+    EXPECT_NE(map_index.demangled.find("operator[]"), std::string::npos);
+
+#if __has_include(<cxxabi.h>)
+    // Only the system demangler reads pack expansions, so this name must still reach it.
+    const peelf::DemangleResult pack = peelf::demangle_symbol(
         "_ZNSt6vectorINSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEESaIS5_EE"
-        "17_M_realloc_insertIJRKS5_S8_S8_EEEvN9__gnu_cxx17__normal_iteratorIPS5_S7_EEDpOT_";
-    const peelf::DemangleResult res = peelf::demangle_symbol(name);
-    EXPECT_TRUE(res.succeeded);
-    EXPECT_NE(res.demangled.find("_M_realloc_insert"), std::string::npos);
+        "17_M_realloc_insertIJRKS5_S8_S8_EEEvN9__gnu_cxx17__normal_iteratorIPS5_S7_EEDpOT_");
+    EXPECT_TRUE(pack.succeeded);
+    EXPECT_NE(pack.demangled.find("_M_realloc_insert"), std::string::npos);
+#endif
 }
