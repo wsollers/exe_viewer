@@ -11,6 +11,7 @@
 #include <fstream>
 #include <limits>
 #include <map>
+#include <span>
 #include <sstream>
 #include <string>
 #include <string_view>
@@ -703,6 +704,52 @@ void add_dia_types(IDiaSymbol& global, std::vector<DataTypeRecord>& out) {
     return out;
 }
 
+[[nodiscard]] std::vector<DebugFunctionVariableSet> convert_pdb_function_variables(
+    std::span<const peelf::PdbSymbol> symbols,
+    std::uint64_t image_base) {
+    std::vector<DebugFunctionVariableSet> out;
+    for (const peelf::PdbSymbol& ps : symbols) {
+        if (!ps.is_function || ps.relative_address == 0u ||
+            (ps.parameters.empty() && ps.locals.empty() && ps.signature_type.empty())) {
+            continue;
+        }
+        const auto va = checked_add_rva(image_base, ps.relative_address);
+        if (!va.has_value()) continue;
+        DebugFunctionVariableSet fset{
+            .name = ps.name,
+            .virtual_address = *va,
+            .relative_virtual_address = ps.relative_address,
+            .byte_size = ps.byte_size,
+            .return_or_signature_type = ps.signature_type,
+            .source_kind = "pdb",
+        };
+        for (const peelf::PdbVariableInfo& pv : ps.parameters) {
+            fset.parameters.push_back(DebugVariableRecord{
+                .name = pv.name,
+                .type_name = pv.type_name,
+                .byte_size = pv.byte_size,
+                .location = pv.location,
+                .frame_offset = pv.frame_offset,
+                .is_parameter = true,
+                .is_buffer = pv.is_buffer,
+            });
+        }
+        for (const peelf::PdbVariableInfo& lv : ps.locals) {
+            fset.locals.push_back(DebugVariableRecord{
+                .name = lv.name,
+                .type_name = lv.type_name,
+                .byte_size = lv.byte_size,
+                .location = lv.location,
+                .frame_offset = lv.frame_offset,
+                .is_parameter = false,
+                .is_buffer = lv.is_buffer,
+            });
+        }
+        out.push_back(std::move(fset));
+    }
+    return out;
+}
+
 [[nodiscard]] DebugSymbolLoadResult load_pdb_via_peelf_parser(
     const std::filesystem::path& pdb_path,
     const peelf::IBinaryImage& image) {
@@ -771,46 +818,7 @@ void add_dia_types(IDiaSymbol& global, std::vector<DataTypeRecord>& out) {
     const auto dup_types = std::ranges::unique(result.types, {}, &DataTypeRecord::name);
     result.types.erase(dup_types.begin(), dup_types.end());
 
-    for (const peelf::PdbSymbol& ps : parsed->symbols) {
-        if (!ps.is_function || ps.relative_address == 0u ||
-            (ps.parameters.empty() && ps.locals.empty() && ps.signature_type.empty())) {
-            continue;
-        }
-        const auto va = checked_add_rva(image_base, ps.relative_address);
-        if (!va.has_value()) continue;
-        DebugFunctionVariableSet fset{
-            .name = ps.name,
-            .virtual_address = *va,
-            .relative_virtual_address = ps.relative_address,
-            .byte_size = ps.byte_size,
-            .return_or_signature_type = ps.signature_type,
-            .source_kind = "pdb",
-        };
-        for (const peelf::PdbVariableInfo& pv : ps.parameters) {
-            fset.parameters.push_back(DebugVariableRecord{
-                .name = pv.name,
-                .type_name = pv.type_name,
-                .byte_size = pv.byte_size,
-                .location = pv.location,
-                .frame_offset = pv.frame_offset,
-                .is_parameter = true,
-                .is_buffer = pv.is_buffer,
-            });
-        }
-        for (const peelf::PdbVariableInfo& lv : ps.locals) {
-            fset.locals.push_back(DebugVariableRecord{
-                .name = lv.name,
-                .type_name = lv.type_name,
-                .byte_size = lv.byte_size,
-                .location = lv.location,
-                .frame_offset = lv.frame_offset,
-                .is_parameter = false,
-                .is_buffer = lv.is_buffer,
-            });
-        }
-        result.function_variables.push_back(std::move(fset));
-    }
-
+    result.function_variables = convert_pdb_function_variables(parsed->symbols, image_base);
     result.lines = convert_pdb_lines(parsed->lines, image_base);
     return result;
 }
@@ -963,6 +971,8 @@ DebugSymbolLoadResult load_pdb_debug_symbols(const std::filesystem::path& pdb_pa
     if (auto native_pdb = peelf::parse_pdb_file(pdb_path, image.sections(), image_base);
         native_pdb.has_value()) {
         result.lines = convert_pdb_lines(native_pdb->lines, image_base);
+        result.function_variables =
+            convert_pdb_function_variables(native_pdb->symbols, image_base);
     }
 
     result.status = DebugSymbolLoadStatus::Loaded;
