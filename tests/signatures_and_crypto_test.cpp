@@ -491,6 +491,56 @@ TEST(SignaturesAndCryptoTest, DetectsStaticCryptoHashCrcPackerAndHighEntropyCons
     EXPECT_EQ(zstd->file_offset, std::optional<std::uint64_t>(0xD20u));
 }
 
+TEST(SignaturesAndCryptoTest, RepeatedMagicBytesAreCappedPerSignatureAndSaySo) {
+    // 4 MiB of back-to-back zstd magics, then one ChaCha20 constant that must still be reported.
+    constexpr std::size_t kMagicBytes = 4u * 1024u * 1024u;
+    std::vector<std::uint8_t> bytes(kMagicBytes);
+    for (std::size_t off = 0u; off < bytes.size(); off += 4u) {
+        put32_le(bytes, off, 0xFD2FB528u);
+    }
+    for (const char ch : std::string_view("expand 32-byte k")) {
+        bytes.push_back(static_cast<std::uint8_t>(ch));
+    }
+
+    const auto hits = peelf::scan_crypto_and_packer_constants(bytes);
+    const auto zstd_count = std::ranges::count(
+        hits, std::string("COMPRESS_ZSTD_MAGIC"), &peelf::CryptoSignatureHit::id);
+    EXPECT_EQ(static_cast<std::size_t>(zstd_count), peelf::kMaxHitsPerCryptoSignature);
+    ASSERT_EQ(hits.size(), peelf::kMaxHitsPerCryptoSignature + 1u);
+    EXPECT_EQ(hits.back().id, "CRYPTO_CHACHA20_SIGMA");
+    EXPECT_EQ(hits.back().file_offset, kMagicBytes);
+
+    EXPECT_EQ(hits.front().summary.find("limit of"), std::string::npos);
+    EXPECT_NE(hits[peelf::kMaxHitsPerCryptoSignature - 1u].summary.find("limit of 4096"),
+              std::string::npos);
+    EXPECT_EQ(hits.back().summary.find("limit of"), std::string::npos);
+}
+
+TEST(SignaturesAndCryptoTest, ExactlyTheHitLimitIsNotReportedAsCapped) {
+    std::vector<std::uint8_t> bytes(peelf::kMaxHitsPerCryptoSignature * 4u);
+    for (std::size_t off = 0u; off < bytes.size(); off += 4u) {
+        put32_le(bytes, off, 0xFD2FB528u);
+    }
+    const auto hits = peelf::scan_crypto_and_packer_constants(bytes);
+    ASSERT_EQ(hits.size(), peelf::kMaxHitsPerCryptoSignature);
+    EXPECT_EQ(hits.back().summary.find("limit of"), std::string::npos);
+}
+
+TEST(SignaturesAndCryptoTest, RepeatedRc5ConstantsDoNotAlsoReportTea) {
+    // Alternating P32 and Q32, ending with P32. Every Q32 is then inside an RC5 window, so none
+    // is a separate TEA delta.
+    std::vector<std::uint8_t> bytes(8u * 1024u * 1024u + 4u);
+    put32_le(bytes, bytes.size() - 4u, 0xB7E15163u);
+    for (std::size_t off = 0u; off + 8u <= bytes.size(); off += 8u) {
+        put32_le(bytes, off, 0xB7E15163u);
+        put32_le(bytes, off + 4u, 0x9E3779B9u);
+    }
+    const auto hits = peelf::scan_crypto_and_packer_constants(bytes);
+    EXPECT_FALSE(hits.empty());
+    EXPECT_TRUE(std::ranges::all_of(
+        hits, [](const auto& h) { return h.id == "CRYPTO_RC5_RC6_PQ32"; }));
+}
+
 TEST(SignaturesAndCryptoTest, DetectsUpxSectionAndHighEntropyPackedExecutableSection) {
     // Build a PE64 whose executable section is named "UPX1" and has 4096 bytes of uniform
     // pseudo-random (8.0 bits/byte) packed data.

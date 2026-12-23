@@ -12,11 +12,14 @@
 #include <format>
 #include <fstream>
 #include <limits>
+#include <map>
 #include <memory>
 #include <optional>
+#include <set>
 #include <span>
 #include <string>
 #include <string_view>
+#include <tuple>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -467,9 +470,45 @@ struct ScanAddressContext {
            hit_id == "PACKER_THEMIDA_SECTION";
 }
 
+/// Collects scan hits, keeping at most `kMaxHitsPerCryptoSignature` for each signature id so
+/// that a file full of one magic value cannot grow the report without limit.
+class CryptoHitCollector {
+public:
+    [[nodiscard]] bool admit(const std::string& id) {
+        std::size_t& seen = seen_by_id_[id];
+        if (seen <= kMaxHitsPerCryptoSignature) {
+            ++seen;
+        }
+        return seen <= kMaxHitsPerCryptoSignature;
+    }
+
+    void add(CryptoSignatureHit hit) { hits_.push_back(std::move(hit)); }
+
+    /// Returns the sorted, de-duplicated hits. The last hit of each capped signature says so.
+    [[nodiscard]] std::vector<CryptoSignatureHit> finish() &&;
+
+private:
+    std::map<std::string, std::size_t> seen_by_id_{};
+    std::vector<CryptoSignatureHit> hits_{};
+};
+
+/// Sorts `[first, second)` ranges and joins the ones that touch or overlap.
+void merge_ranges(std::vector<std::pair<std::size_t, std::size_t>>& ranges) {
+    std::ranges::sort(ranges);
+    std::size_t kept = 0u;
+    for (const auto& range : ranges) {
+        if (kept > 0u && range.first <= ranges[kept - 1u].second) {
+            ranges[kept - 1u].second = std::max(ranges[kept - 1u].second, range.second);
+        } else {
+            ranges[kept++] = range;
+        }
+    }
+    ranges.resize(kept);
+}
+
 void scan_buffer_crypto_and_packers(std::span<const std::uint8_t> raw_bytes,
                                     const ScanAddressContext& ctx,
-                                    std::vector<CryptoSignatureHit>& raw_hits) {
+                                    CryptoHitCollector& collector) {
     if (raw_bytes.empty()) {
         return;
     }
@@ -481,6 +520,9 @@ void scan_buffer_crypto_and_packers(std::span<const std::uint8_t> raw_bytes,
                         std::string confidence,
                         std::size_t offset,
                         std::size_t byte_len) {
+        if (!collector.admit(id)) {
+            return;
+        }
         ResolvedLocation loc = resolve_location_at(ctx, offset);
         CryptoSignatureHit hit{};
         hit.id = std::move(id);
@@ -492,7 +534,7 @@ void scan_buffer_crypto_and_packers(std::span<const std::uint8_t> raw_bytes,
         hit.virtual_address = loc.virtual_address;
         hit.byte_length = static_cast<std::uint64_t>(byte_len);
         hit.section_name = std::move(loc.section_name);
-        raw_hits.push_back(std::move(hit));
+        collector.add(std::move(hit));
     };
 
     constexpr std::string_view kChaChaSigma = "expand 32-byte k";
@@ -543,6 +585,8 @@ void scan_buffer_crypto_and_packers(std::span<const std::uint8_t> raw_bytes,
         }
     }
 
+    merge_ranges(rc5_windows);
+    std::size_t rc5_index = 0u;
     std::optional<std::size_t> last_tea_off{};
 
     // Main linear constant & table scan
@@ -824,9 +868,12 @@ void scan_buffer_crypto_and_packers(std::span<const std::uint8_t> raw_bytes,
             const std::uint32_t le = read_u32_le(raw_bytes, i);
             const std::uint32_t be = read_u32_be(raw_bytes, i);
             if (le == 0x9E3779B9u || be == 0x9E3779B9u) {
-                const bool in_rc5 = std::ranges::any_of(
-                    rc5_windows,
-                    [i](const auto& w) noexcept { return i >= w.first && i < w.second; });
+                // `i` only moves forward, so windows that end before it are finished with.
+                while (rc5_index < rc5_windows.size() && rc5_windows[rc5_index].second <= i) {
+                    ++rc5_index;
+                }
+                const bool in_rc5 =
+                    rc5_index < rc5_windows.size() && i >= rc5_windows[rc5_index].first;
                 const bool near_prev_tea =
                     last_tea_off.has_value() && (i - *last_tea_off) < 64u;
                 if (!in_rc5 && !near_prev_tea) {
@@ -988,7 +1035,7 @@ void scan_buffer_crypto_and_packers(std::span<const std::uint8_t> raw_bytes,
 
 void scan_image_sections_for_packers(std::span<const std::uint8_t> raw_bytes,
                                      const IBinaryImage& image,
-                                     std::vector<CryptoSignatureHit>& raw_hits) {
+                                     CryptoHitCollector& collector) {
     for (const Section& sec : image.sections()) {
         const std::string low = to_lower_ascii(sec.name);
         const std::optional<std::uint64_t> sec_off =
@@ -1000,6 +1047,9 @@ void scan_image_sections_for_packers(std::span<const std::uint8_t> raw_bytes,
         const std::uint64_t sec_len = std::max<std::uint64_t>(sec.file_size, sec.virtual_size);
 
         auto emit_sec_packer = [&](std::string id, std::string algo, std::string summary) {
+            if (!collector.admit(id)) {
+                return;
+            }
             CryptoSignatureHit hit{};
             hit.id = std::move(id);
             hit.category = "Packer";
@@ -1010,7 +1060,7 @@ void scan_image_sections_for_packers(std::span<const std::uint8_t> raw_bytes,
             hit.virtual_address = sec_va;
             hit.byte_length = sec_len;
             hit.section_name = sec.name;
-            raw_hits.push_back(std::move(hit));
+            collector.add(std::move(hit));
         };
 
         if (low == "upx0" || low == "upx1" || low == "upx2" || low == ".upx0" ||
@@ -1044,7 +1094,7 @@ void scan_image_sections_for_packers(std::span<const std::uint8_t> raw_bytes,
                 const auto span =
                     raw_bytes.subspan(static_cast<std::size_t>(sec.file_offset), avail);
                 const double ent = compute_shannon_entropy(span);
-                if (ent >= 7.2) {
+                if (ent >= 7.2 && collector.admit("PACKER_HIGH_ENTROPY_EXEC")) {
                     CryptoSignatureHit hit{};
                     hit.id = "PACKER_HIGH_ENTROPY_EXEC";
                     hit.category = "Packer";
@@ -1059,7 +1109,7 @@ void scan_image_sections_for_packers(std::span<const std::uint8_t> raw_bytes,
                     hit.virtual_address = sec_va;
                     hit.byte_length = static_cast<std::uint64_t>(avail);
                     hit.section_name = sec.name;
-                    raw_hits.push_back(std::move(hit));
+                    collector.add(std::move(hit));
                 }
             }
         }
@@ -1097,44 +1147,54 @@ void scan_image_sections_for_packers(std::span<const std::uint8_t> raw_bytes,
     std::vector<CryptoSignatureHit> deduped{};
     deduped.reserve(hits.size());
 
-    for (CryptoSignatureHit& cand : hits) {
-        const bool cand_env = is_section_envelope_hit(cand.id);
-        const std::uint64_t c_start = primary_pos(cand);
-        const std::uint64_t c_end =
-            (c_start <= std::numeric_limits<std::uint64_t>::max() - cand.byte_length)
-                ? (c_start + cand.byte_length)
-                : std::numeric_limits<std::uint64_t>::max();
+    // Hits are visited in order of start position, so a kept hit with the same category and the
+    // same id or algorithm contains this one exactly when it ends at or after this one's end.
+    // Remembering the furthest end for each key therefore replaces a scan of all kept hits.
+    constexpr std::uint64_t kNoPosition = std::numeric_limits<std::uint64_t>::max();
+    using LabelKey = std::pair<std::string, std::string>;
+    std::set<std::tuple<std::string, std::uint64_t, std::optional<std::uint64_t>>> kept_exact{};
+    std::map<LabelKey, std::uint64_t> furthest_end_by_id{};
+    std::map<LabelKey, std::uint64_t> furthest_end_by_algorithm{};
 
-        bool redundant = false;
-        for (const CryptoSignatureHit& kept : deduped) {
-            const std::uint64_t k_start = primary_pos(kept);
-            if (cand.id == kept.id && c_start == k_start &&
-                cand.virtual_address == kept.virtual_address) {
-                redundant = true;
-                break;
-            }
-            const bool kept_env = is_section_envelope_hit(kept.id);
-            if (cand_env != kept_env) {
+    for (CryptoSignatureHit& cand : hits) {
+        const std::uint64_t start = primary_pos(cand);
+        if (!kept_exact.emplace(cand.id, start, cand.virtual_address).second) {
+            continue;
+        }
+        if (!is_section_envelope_hit(cand.id) && start != kNoPosition) {
+            const std::uint64_t end =
+                start <= kNoPosition - cand.byte_length ? start + cand.byte_length : kNoPosition;
+            const auto id_it =
+                furthest_end_by_id.try_emplace(LabelKey{cand.category, cand.id}, 0u).first;
+            const auto algorithm_it =
+                furthest_end_by_algorithm.try_emplace(LabelKey{cand.category, cand.algorithm}, 0u)
+                    .first;
+            // Drop overlapping sub-table hits within the same category
+            if (end <= std::max(id_it->second, algorithm_it->second)) {
                 continue;
             }
-            if (!cand_env && cand.category == kept.category && c_start != std::numeric_limits<std::uint64_t>::max()) {
-                const std::uint64_t k_end =
-                    (k_start <= std::numeric_limits<std::uint64_t>::max() - kept.byte_length)
-                        ? (k_start + kept.byte_length)
-                        : std::numeric_limits<std::uint64_t>::max();
-                // Drop overlapping sub-table hits within the same category
-                if (c_start >= k_start && c_end <= k_end &&
-                    (cand.id == kept.id || cand.algorithm == kept.algorithm)) {
-                    redundant = true;
-                    break;
-                }
-            }
+            id_it->second = end;
+            algorithm_it->second = end;
         }
-        if (!redundant) {
-            deduped.push_back(std::move(cand));
-        }
+        deduped.push_back(std::move(cand));
     }
     return deduped;
+}
+
+std::vector<CryptoSignatureHit> CryptoHitCollector::finish() && {
+    std::vector<CryptoSignatureHit> result = deduplicate_crypto_hits(std::move(hits_));
+    for (const auto& [id, seen] : seen_by_id_) {
+        if (seen <= kMaxHitsPerCryptoSignature) {
+            continue;
+        }
+        const auto last = std::ranges::find(
+            result.rbegin(), result.rend(), id, &CryptoSignatureHit::id);
+        if (last != result.rend()) {
+            last->summary += std::format(" [limit of {} matches reached; later ones are not listed]",
+                                         kMaxHitsPerCryptoSignature);
+        }
+    }
+    return result;
 }
 
 } // namespace
@@ -1426,7 +1486,7 @@ double compute_shannon_entropy(std::span<const std::uint8_t> bytes) noexcept {
 std::vector<CryptoSignatureHit> scan_crypto_and_packer_constants(
     std::span<const std::uint8_t> raw_bytes,
     const IBinaryImage* image) {
-    std::vector<CryptoSignatureHit> hits{};
+    CryptoHitCollector hits{};
     ScanAddressContext ctx{};
     ctx.image = image;
     ctx.has_file_offsets = true;
@@ -1436,16 +1496,16 @@ std::vector<CryptoSignatureHit> scan_crypto_and_packer_constants(
     if (image != nullptr) {
         scan_image_sections_for_packers(raw_bytes, *image, hits);
     }
-    return deduplicate_crypto_hits(std::move(hits));
+    return std::move(hits).finish();
 }
 
 std::vector<CryptoSignatureHit> scan_crypto_and_packer_constants(
     IProcessSession& session,
     std::size_t max_bytes_per_region) {
-    std::vector<CryptoSignatureHit> hits{};
+    CryptoHitCollector hits{};
     const auto regions_res = session.memory_regions();
     if (!regions_res.has_value() || max_bytes_per_region == 0u) {
-        return hits;
+        return {};
     }
 
     constexpr std::size_t kChunkBytes = 256u * 1024u;
@@ -1486,7 +1546,7 @@ std::vector<CryptoSignatureHit> scan_crypto_and_packer_constants(
             if (!checked_exec_entropy && reg.protection.executable && valid_span.size() >= 4096u) {
                 checked_exec_entropy = true;
                 const double ent = compute_shannon_entropy(valid_span);
-                if (ent >= 7.2) {
+                if (ent >= 7.2 && hits.admit("PACKER_HIGH_ENTROPY_EXEC")) {
                     CryptoSignatureHit h{};
                     h.id = "PACKER_HIGH_ENTROPY_EXEC";
                     h.category = "Packer";
@@ -1501,7 +1561,7 @@ std::vector<CryptoSignatureHit> scan_crypto_and_packer_constants(
                     h.virtual_address = reg.start_address;
                     h.byte_length = static_cast<std::uint64_t>(valid_span.size());
                     h.section_name = reg_label;
-                    hits.push_back(std::move(h));
+                    hits.add(std::move(h));
                 }
             }
 
@@ -1513,7 +1573,7 @@ std::vector<CryptoSignatureHit> scan_crypto_and_packer_constants(
         }
     }
 
-    return deduplicate_crypto_hits(std::move(hits));
+    return std::move(hits).finish();
 }
 
 // ---------------------------------------------------------------------------
