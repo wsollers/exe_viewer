@@ -59,6 +59,8 @@ namespace {
 
 constexpr std::size_t kMaxProjectFileBytes = 64u * 1024u * 1024u;
 constexpr std::size_t kMaxProjectItems = 100'000u;
+// Matches viewer::kMaxReadableProjectSymbols in analysis/project.hpp.
+constexpr std::size_t kMaxReadableProjectSymbols = 1'000'000u;
 
 [[nodiscard]] std::string lower_ascii(std::string_view s) {
     std::string out(s);
@@ -620,7 +622,7 @@ struct HeadlessProjectData {
     }
 
     std::size_t sym_count = 0u;
-    if (!(in >> sym_count) || sym_count > kMaxProjectItems) {
+    if (!(in >> sym_count) || sym_count > kMaxReadableProjectSymbols) {
         return peelf::make_error("Invalid symbol table in project file");
     }
     for (std::size_t i = 0u; i < sym_count; ++i) {
@@ -695,7 +697,7 @@ struct HeadlessProjectData {
     return out;
 }
 
-[[nodiscard]] std::string encode_headless_peproj(
+[[nodiscard]] peelf::Result<std::string> encode_headless_peproj(
     const std::filesystem::path& binary_path,
     const std::filesystem::path& peproj_path,
     std::span<const std::uint8_t> raw_binary_bytes,
@@ -738,6 +740,12 @@ struct HeadlessProjectData {
         if (!comment.empty()) {
             note_addrs.insert(addr);
         }
+    }
+
+    if (data.patches.size() > kMaxProjectItems || note_addrs.size() > kMaxProjectItems ||
+        data.preserved_offset_bookmarks.size() + ws_bookmarks.size() > kMaxProjectItems) {
+        return peelf::make_error(std::format(
+            "Project not saved: more than {} patches, annotations or bookmarks", kMaxProjectItems));
     }
 
     std::ostringstream out{};
@@ -1050,15 +1058,18 @@ peelf::Result<HeadlessScriptRunReport> run_headless_script(
             if (paged_img.has_value()) {
                 proj_data.patches = paged_img->changed_intervals();
             }
-            const std::string encoded = encode_headless_peproj(
+            const auto encoded = encode_headless_peproj(
                 options.binary_path,
                 *options.project_path,
                 *raw_bytes,
                 proj_data);
-            if (encoded.size() > kMaxProjectFileBytes) {
+            if (!encoded) {
+                return std::unexpected(encoded.error());
+            }
+            if (encoded->size() > kMaxProjectFileBytes) {
                 return peelf::make_error("Project exceeds 64 MiB limit");
             }
-            if (auto wr = write_text_file_atomically(*options.project_path, encoded);
+            if (auto wr = write_text_file_atomically(*options.project_path, *encoded);
                 !wr.has_value()) {
                 return std::unexpected(wr.error());
             }
