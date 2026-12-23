@@ -1725,3 +1725,39 @@ TEST(ScriptingTest, HeadlessCliScriptTransactionalCommitVsDryRunWritesOutputAndP
 }
 #endif
 
+TEST(ScriptingTest, HeadlessRefusesToWriteAProjectWithTooManyAnnotations) {
+    const TempDirGuard tmp{};
+    const std::filesystem::path bin = tmp.write_bytes("many_notes.macho", make_synthetic_x86_64_macho());
+    const std::filesystem::path peproj = tmp.path() / "many_notes.peproj";
+    {
+        viewer::BinaryModel seed;
+        ASSERT_TRUE(seed.load_file(bin.string()));
+        std::map<std::uint64_t, viewer::Annotation> notes;
+        for (std::uint64_t i = 0; i < viewer::kMaxProjectItems; ++i) {
+            notes.emplace(0x200000000ULL + i, viewer::Annotation{"n", ""});
+        }
+        const auto encoded =
+            viewer::encode_project_for_save(viewer::build_analysis_project(seed, peproj, notes));
+        ASSERT_TRUE(encoded.has_value()) << encoded.error().message;
+        ASSERT_TRUE(viewer::write_analysis_file(peproj, encoded->text).has_value());
+    }
+    const auto before = viewer::read_project_file(peproj);
+    ASSERT_TRUE(before.has_value());
+
+    viewer::HeadlessScriptCliOptions opts;
+    opts.binary_path = bin;
+    opts.project_path = peproj;
+    opts.allow_mutations = true;
+    opts.script_path = tmp.write_text("one_more.lua", R"lua(
+        peelf.set_comment(peelf.target_info().entry_point, "one too many")
+        assert(peelf.commit() == true)
+    )lua");
+    const auto report = viewer::run_headless_script(opts);
+    ASSERT_FALSE(report.has_value());
+    EXPECT_NE(report.error().message.find("Project not saved"), std::string::npos)
+        << report.error().message;
+
+    const auto after = viewer::read_project_file(peproj);
+    ASSERT_TRUE(after.has_value());
+    EXPECT_EQ(*after, *before);
+}
