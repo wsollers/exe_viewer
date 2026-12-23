@@ -1238,6 +1238,7 @@ struct ProcSyscallSnapshot {
 class PtraceThread {
 public:
     PtraceThread() : thread_([this](std::stop_token stop) { run(stop); }) {}
+    ~PtraceThread() = default;
 
     PtraceThread(const PtraceThread&) = delete;
     PtraceThread& operator=(const PtraceThread&) = delete;
