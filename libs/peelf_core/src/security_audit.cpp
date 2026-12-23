@@ -3058,12 +3058,12 @@ std::string format_headless_report_json(const HeadlessAnalysisReport& report) {
         combined_syms = img->symbols();
     }
     if (!report.hydrated_debug_symbols.empty()) {
-        for (const Symbol& ds : report.hydrated_debug_symbols) {
+        for (const Symbol& debug_sym : report.hydrated_debug_symbols) {
             const bool exists = std::ranges::any_of(combined_syms, [&](const Symbol& ex) {
-                return ex.virtual_address == ds.virtual_address && ex.name == ds.name;
+                return ex.virtual_address == debug_sym.virtual_address && ex.name == debug_sym.name;
             });
             if (!exists) {
-                combined_syms.push_back(ds);
+                combined_syms.push_back(debug_sym);
             }
         }
     }
@@ -4407,7 +4407,7 @@ std::string format_headless_report_csv(const HeadlessAnalysisReport& report) {
         const std::string abi_str =
             !rtti.classes.empty() ? std::string(to_string(rtti.classes.front().abi))
                                   : (!rtti.orphan_vtables.empty() ? std::string("Itanium") : std::string("None"));
-        const std::string summary_detail = std::format(
+        const std::string rtti_summary_detail = std::format(
             "classes={};orphan_vtables={};total_slots={};warnings={};diagnostic={}",
             rtti.classes.size(),
             rtti.orphan_vtables.size(),
@@ -4424,7 +4424,7 @@ std::string format_headless_report_csv(const HeadlessAnalysisReport& report) {
             present ? "present" : "absent",
             "0x0",
             std::to_string(rtti.classes.size()),
-            summary_detail,
+            rtti_summary_detail,
         });
 
         for (const RecoveredClassRecord& cls : rtti.classes) {
