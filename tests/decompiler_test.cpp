@@ -868,6 +868,7 @@ TEST(DecompileController, BurstOfRequestsCancelsIntermediatesAndDeliversLatest) 
     std::mutex gate_mutex;
     std::condition_variable_any gate_cv;
     bool first_job_started = false;
+    bool burst_submitted = false;
     std::vector<std::uint64_t> executed_addresses;
 
     DecompileController controller(
@@ -884,6 +885,9 @@ TEST(DecompileController, BurstOfRequestsCancelsIntermediatesAndDeliversLatest) 
                 std::unique_lock lock(gate_mutex);
                 gate_cv.wait_for(lock, stop_token, std::chrono::seconds(5), [] { return false; });
                 if (stop_token.stop_requested()) {
+                    // Keep the worker busy until the whole burst is queued, so none of
+                    // the superseded requests can be picked up between two submits.
+                    gate_cv.wait_for(lock, std::chrono::seconds(5), [&] { return burst_submitted; });
                     return DecompiledUnit{
                         .status = DecompileStatus::Cancelled,
                         .provider = "Mock",
@@ -932,6 +936,11 @@ TEST(DecompileController, BurstOfRequestsCancelsIntermediatesAndDeliversLatest) 
         final_seq = controller.submit(std::move(spec));
     }
     EXPECT_EQ(final_seq, 10u);
+    {
+        std::scoped_lock lock(gate_mutex);
+        burst_submitted = true;
+    }
+    gate_cv.notify_all();
 
     controller.wait_for_idle();
     EXPECT_FALSE(controller.is_busy());
@@ -946,10 +955,9 @@ TEST(DecompileController, BurstOfRequestsCancelsIntermediatesAndDeliversLatest) 
 
     {
         std::scoped_lock lock(gate_mutex);
-        ASSERT_GE(executed_addresses.size(), 2u);
+        ASSERT_EQ(executed_addresses.size(), 2u);
         EXPECT_EQ(executed_addresses.front(), 0x1001u);
         EXPECT_EQ(executed_addresses.back(), 0x100Au);
-        EXPECT_LT(executed_addresses.size(), 10u);
     }
 }
 
