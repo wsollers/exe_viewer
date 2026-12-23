@@ -107,8 +107,11 @@ void UiApp::apply_loaded_project_metadata(const AnalysisProject& project) {
         model_.set_analysis_thumb_mode(thumb_mode_);
         linear_disasm_.set_thumb_mode(thumb_mode_, thumb_mode_user_forced_);
     }
-    if (!project.symbols.empty()) {
-        model_.add_debug_symbols(project.symbols);
+    // Opening the binary already loads the debug symbols it can find. Adding the saved copies
+    // on top would double the symbol table on every save and reopen.
+    if (const auto symbols = project_symbols_missing_from_index(project, model_.symbol_index());
+        !symbols.empty()) {
+        model_.add_debug_symbols(symbols);
     }
     model_.clear_bookmarks();
     for (const Bookmark& bm : project.bookmarks) {
@@ -213,8 +216,16 @@ peelf::Result<void> UiApp::save_project(const std::filesystem::path& path) {
         std::move(layout_str),
         thumb_mode_,
         decomp_ov);
-    auto written = write_analysis_file(path, encode_project(project));
+    const auto encoded = encode_project_for_save(project);
+    if (!encoded) return std::unexpected(encoded.error());
+    auto written = write_analysis_file(path, encoded->text);
     if (written) {
+        if (encoded->omitted_symbols > 0) {
+            Log().warn("Project saved without its {} debug symbols, which are too many to store. "
+                       "Symbols found next to the binary load again when the project opens; "
+                       "otherwise use File > Open Debug Symbols...",
+                       encoded->omitted_symbols);
+        }
         current_project_path_ = path;
         current_project_saved_ms_ = project.saved_unix_ms;
         clear_recovery_journal(path);

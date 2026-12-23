@@ -15,6 +15,12 @@
 namespace viewer {
 
 inline constexpr std::size_t kMaxProjectFileBytes = 64u * 1024u * 1024u;
+// Patches, annotations, bookmarks and structure bindings: enforced on save and on load.
+inline constexpr std::size_t kMaxProjectItems = 100'000u;
+// Debug symbols can be loaded again from the binary or its symbol file, so a save omits a
+// table larger than kMaxProjectItems instead of failing. Loading accepts more, so that
+// projects saved before that rule existed can still be opened.
+inline constexpr std::size_t kMaxReadableProjectSymbols = 1'000'000u;
 
 struct AnalysisProject {
     static constexpr int kCurrentSchemaVersion = 2;
@@ -73,8 +79,21 @@ struct ProjectBinaryResolution {
     bool thumb = false,
     std::span<const DecompilerFunctionOverride> decompiler_overrides = {});
 
+struct EncodedProject {
+    std::string text;
+    std::size_t omitted_symbols{};
+};
+
 [[nodiscard]] std::string encode_project(const AnalysisProject&);
+// Encodes a project for writing to disk and proves that decode_project accepts the result.
+// Fails, naming the cause, rather than return text that could not be opened again.
+[[nodiscard]] peelf::Result<EncodedProject> encode_project_for_save(const AnalysisProject&);
 [[nodiscard]] peelf::Result<AnalysisProject> decode_project(std::string_view);
+
+// Saved symbols that the index does not already hold as debug symbols, without repeats.
+[[nodiscard]] std::vector<DebugSymbol> project_symbols_missing_from_index(
+    const AnalysisProject& project,
+    const SymbolIndex& index);
 
 [[nodiscard]] ProjectBinaryResolution resolve_project_binary_path(
     const AnalysisProject& project,
