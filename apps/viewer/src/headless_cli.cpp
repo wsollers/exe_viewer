@@ -1745,6 +1745,22 @@ void expand_callees_bfs(
     }
 }
 
+[[nodiscard]] std::string read_env_var(const char* name) {
+#ifdef _WIN32
+    char* value = nullptr;
+    std::size_t len = 0u;
+    if (_dupenv_s(&value, &len, name) != 0 || value == nullptr) {
+        return {};
+    }
+    std::string out(value);
+    std::free(value);
+    return out;
+#else
+    const char* value = std::getenv(name);
+    return value != nullptr ? std::string(value) : std::string{};
+#endif
+}
+
 [[nodiscard]] std::optional<std::filesystem::path> find_executable_in_path(
     std::string_view exe_name) {
     if (exe_name.empty()) {
@@ -1759,8 +1775,8 @@ void expand_callees_bfs(
         return std::nullopt;
     }
 
-    const char* raw_path = std::getenv("PATH");
-    if (raw_path != nullptr && *raw_path != '\0') {
+    const std::string raw_path = read_env_var("PATH");
+    if (!raw_path.empty()) {
 #ifdef _WIN32
         constexpr char kPathSep = ';';
 #else
@@ -2396,10 +2412,9 @@ peelf::Result<void> export_headless_graph(
     const IProcessRunner* active_runner = runner_override;
     if ((fmt == HeadlessGraphFormat::Svg || fmt == HeadlessGraphFormat::Png) &&
         active_runner == nullptr) {
-        const char* env_dot = std::getenv("PEELF_DOT_EXECUTABLE");
+        const std::string env_dot = read_env_var("PEELF_DOT_EXECUTABLE");
         const std::string_view dot_query =
-            (env_dot != nullptr && *env_dot != '\0') ? std::string_view{env_dot}
-                                                      : std::string_view{"dot"};
+            !env_dot.empty() ? std::string_view{env_dot} : std::string_view{"dot"};
         auto resolved_dot = find_executable_in_path(dot_query);
         if (!resolved_dot.has_value()) {
             return peelf::make_error(std::format(
