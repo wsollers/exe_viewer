@@ -345,7 +345,10 @@ TEST(HeadlessDissectionCli, DissectEmitsUnifiedPeelfDissectionV1BundleWithPostur
     ASSERT_TRUE(rec.has_value()) << rec.error().message;
     EXPECT_GE(rec->posture.stack_frame_bytes, 640u);
     EXPECT_TRUE(rec->posture.has_stack_canary);
-#if defined(__x86_64__) || defined(_M_X64)
+#if defined(_MSC_VER)
+    // MSVC never emits ENDBR64, so the /Od fixture has no IBT landing pad to detect.
+    EXPECT_FALSE(rec->posture.has_indirect_branch_tracking);
+#elif defined(__x86_64__)
     EXPECT_TRUE(rec->posture.has_indirect_branch_tracking);
 #endif
 }
