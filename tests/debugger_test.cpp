@@ -6,6 +6,7 @@
 #include <peelf/process.hpp>
 
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <cstring>
@@ -17,6 +18,7 @@
 #include <vector>
 
 #if defined(__linux__)
+#include <cerrno>
 #include <csignal>
 #include <sys/prctl.h>
 #include <sys/types.h>
@@ -727,6 +729,356 @@ TEST(DebuggerLinuxLiveTest, StepOffBreakpointOnFaultingInstructionReportsSigsegv
     EXPECT_EQ(WEXITSTATUS(unrelated_st), 42);
 }
 
+// ---------------------------------------------------------------------------
+// Multi-threaded targets
+// ---------------------------------------------------------------------------
+
+/// Forked debuggee running `body(go_fd)`. `go_fd` reaches EOF once the test calls `release()`.
+class ForkedDebuggee {
+public:
+    template <typename Body>
+    explicit ForkedDebuggee(Body body) {
+        int ready[2]{-1, -1};
+        int go[2]{-1, -1};
+        if (::pipe(ready) != 0 || ::pipe(go) != 0) {
+            return;
+        }
+        ready_r_.reset(ready[0]);
+        ScopedFd ready_w(ready[1]);
+        ScopedFd go_r(go[0]);
+        go_w_.reset(go[1]);
+        pid_ = ::fork();
+        if (pid_ == 0) {
+            ready_r_.reset();
+            go_w_.reset();
+#ifdef PR_SET_PTRACER
+            (void)::prctl(PR_SET_PTRACER, PR_SET_PTRACER_ANY, 0, 0, 0);
+#endif
+            const char byte = 'R';
+            (void)::write(ready_w.fd, &byte, 1);
+            ::_exit(body(go_r.fd));
+        }
+        char byte = 0;
+        ready_ = pid_ > 0 && ::read(ready_r_.fd, &byte, 1) == 1;
+    }
+    ForkedDebuggee(const ForkedDebuggee&) = delete;
+    ForkedDebuggee& operator=(const ForkedDebuggee&) = delete;
+    ~ForkedDebuggee() {
+        if (pid_ > 0) {
+            (void)::kill(pid_, SIGKILL);
+            (void)wait_exit(std::chrono::seconds(5));
+        }
+    }
+
+    [[nodiscard]] bool ready() const noexcept { return ready_; }
+    [[nodiscard]] ProcessId pid() const noexcept { return static_cast<ProcessId>(pid_); }
+    void release() { go_w_.reset(); }
+
+    /// Exit code, `-signal` when killed, or nullopt when it is still alive after `timeout`.
+    [[nodiscard]] std::optional<int> wait_exit(std::chrono::milliseconds timeout) {
+        const auto deadline = std::chrono::steady_clock::now() + timeout;
+        do {
+            int st = 0;
+            const pid_t got = ::waitpid(pid_, &st, WNOHANG);
+            if (got == pid_) {
+                pid_ = -1;
+                return WIFEXITED(st) ? WEXITSTATUS(st) : -WTERMSIG(st);
+            }
+            if (got < 0 && errno == ECHILD) {
+                pid_ = -1;  // The debugger already collected the exit.
+                return std::nullopt;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        } while (std::chrono::steady_clock::now() < deadline);
+        return std::nullopt;
+    }
+
+private:
+    ScopedFd ready_r_{};
+    ScopedFd go_w_{};
+    pid_t pid_{-1};
+    bool ready_{false};
+};
+
+void wait_for_go(int go_fd) {
+    char byte = 0;
+    while (::read(go_fd, &byte, 1) < 0 && errno == EINTR) {
+    }
+}
+
+TEST(DebuggerLinuxLiveTest, SimultaneousBreakpointHitsAreAllReportedAndTargetSurvives) {
+    constexpr int kThreads = 6;
+    constexpr int kIterations = 40;
+    ForkedDebuggee target([](int go_fd) {
+        wait_for_go(go_fd);
+        std::atomic<int> waiting{0};
+        std::atomic<bool> wrong{false};
+        std::vector<std::thread> threads;
+        for (int t = 0; t < kThreads; ++t) {
+            threads.emplace_back([&] {
+                ++waiting;
+                while (waiting.load() < kThreads) {
+                }
+                for (int i = 0; i < kIterations; ++i) {
+                    if (peelf_dbg_test_sequence() != 0x1234567AULL) {
+                        wrong = true;
+                    }
+                }
+            });
+        }
+        for (std::thread& t : threads) {
+            t.join();
+        }
+        return wrong ? 3 : 0;
+    });
+    ASSERT_TRUE(target.ready());
+
+    auto attached = create_native_debug_backend()->attach(target.pid());
+    ASSERT_TRUE(attached.has_value()) << attached.error().message;
+    IDebugSession& dbg = **attached;
+    const auto bp_va = reinterpret_cast<std::uint64_t>(peelf_dbg_bp_entry);
+    ASSERT_TRUE(dbg.add_software_breakpoint(bp_va).has_value());
+    target.release();
+
+    int stops = 0;
+    while (stops <= kThreads * kIterations) {
+        ASSERT_TRUE(dbg.continue_execution(false).has_value());
+        const auto stop = dbg.wait_for_stop(std::chrono::milliseconds(10000));
+        ASSERT_TRUE(stop.has_value()) << stop.error().message;
+        ASSERT_TRUE(stop->last_event.has_value());
+        if (stop->state == DebugSessionState::Exited) {
+            EXPECT_EQ(stop->last_event->exit_code, std::optional<std::int32_t>{0})
+                << stop->last_event->summary;
+            break;
+        }
+        ASSERT_EQ(stop->last_event->kind, DebugEventKind::BreakpointHit) << stop->last_event->summary;
+        ASSERT_EQ(stop->instruction_pointer, bp_va);
+        ++stops;
+    }
+    EXPECT_EQ(stops, kThreads * kIterations);
+    EXPECT_EQ(dbg.state(), DebugSessionState::Exited);
+}
+
+std::atomic<int> g_usr1_seen{0};
+
+TEST(DebuggerLinuxLiveTest, SignalsRaisedTogetherAreAllReportedAndDelivered) {
+    constexpr int kThreads = 6;
+    constexpr int kIterations = 20;
+    ForkedDebuggee target([](int go_fd) {
+        (void)std::signal(SIGUSR1, [](int) { ++g_usr1_seen; });
+        wait_for_go(go_fd);
+        std::vector<std::thread> threads;
+        for (int t = 0; t < kThreads; ++t) {
+            threads.emplace_back([] {
+                for (int i = 0; i < kIterations; ++i) {
+                    (void)::raise(SIGUSR1);
+                }
+            });
+        }
+        for (std::thread& t : threads) {
+            t.join();
+        }
+        return g_usr1_seen.load() == kThreads * kIterations ? 0 : 3;
+    });
+    ASSERT_TRUE(target.ready());
+
+    auto attached = create_native_debug_backend()->attach(target.pid());
+    ASSERT_TRUE(attached.has_value()) << attached.error().message;
+    IDebugSession& dbg = **attached;
+    target.release();
+
+    int stops = 0;
+    while (stops <= kThreads * kIterations) {
+        ASSERT_TRUE(dbg.continue_execution(/*pass_signal_or_exception=*/true).has_value());
+        const auto stop = dbg.wait_for_stop(std::chrono::milliseconds(10000));
+        ASSERT_TRUE(stop.has_value()) << stop.error().message;
+        ASSERT_TRUE(stop->last_event.has_value());
+        if (stop->state == DebugSessionState::Exited) {
+            EXPECT_EQ(stop->last_event->exit_code, std::optional<std::int32_t>{0})
+                << stop->last_event->summary;
+            break;
+        }
+        ASSERT_EQ(stop->last_event->signal_or_exception_code, std::optional<std::int64_t>{SIGUSR1})
+            << stop->last_event->summary;
+        ++stops;
+    }
+    EXPECT_EQ(stops, kThreads * kIterations);
+}
+
+TEST(DebuggerLinuxLiveTest, RepeatedAttachAndDetachLeavesBusyThreadsRunning) {
+    ForkedDebuggee target([](int go_fd) {
+        std::atomic<bool> stop{false};
+        std::atomic<bool> wrong{false};
+        std::vector<std::thread> threads;
+        for (int t = 0; t < 4; ++t) {
+            threads.emplace_back([&] {
+                while (!stop) {
+                    if (peelf_dbg_test_sequence() != 0x1234567AULL) {
+                        wrong = true;
+                    }
+                }
+            });
+        }
+        wait_for_go(go_fd);
+        stop = true;
+        for (std::thread& t : threads) {
+            t.join();
+        }
+        return wrong ? 3 : 0;
+    });
+    ASSERT_TRUE(target.ready());
+
+    const auto bp_va = reinterpret_cast<std::uint64_t>(peelf_dbg_bp_entry);
+    for (int round = 0; round < 15; ++round) {
+        auto attached = create_native_debug_backend()->attach(target.pid());
+        ASSERT_TRUE(attached.has_value()) << attached.error().message;
+        IDebugSession& dbg = **attached;
+        ASSERT_TRUE(dbg.add_software_breakpoint(bp_va).has_value());
+        ASSERT_TRUE(dbg.continue_execution(false).has_value());
+        if (round % 2 == 0) {
+            ASSERT_TRUE(dbg.wait_for_stop(std::chrono::milliseconds(10000)).has_value());
+        }
+        const auto detached = dbg.detach();
+        ASSERT_TRUE(detached.has_value()) << detached.error().message;
+    }
+    target.release();
+    EXPECT_EQ(target.wait_exit(std::chrono::seconds(10)), std::optional<int>{0});
+}
+
+TEST(DebuggerLinuxLiveTest, TerminateMultiThreadedTargetReturnsPromptly) {
+    for (const bool while_running : {false, true}) {
+        ForkedDebuggee target([](int go_fd) {
+            std::vector<std::jthread> threads;
+            for (int t = 0; t < 6; ++t) {
+                threads.emplace_back([] { std::this_thread::sleep_for(std::chrono::seconds(60)); });
+            }
+            wait_for_go(go_fd);
+            return 0;
+        });
+        ASSERT_TRUE(target.ready());
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+
+        auto attached = create_native_debug_backend()->attach(target.pid());
+        ASSERT_TRUE(attached.has_value()) << attached.error().message;
+        IDebugSession& dbg = **attached;
+        if (while_running) {
+            ASSERT_TRUE(dbg.continue_execution(false).has_value());
+        }
+        const auto started = std::chrono::steady_clock::now();
+        const auto terminated = dbg.terminate();
+        EXPECT_TRUE(terminated.has_value()) << terminated.error().message;
+        EXPECT_LT(std::chrono::steady_clock::now() - started, std::chrono::seconds(2));
+        EXPECT_EQ(dbg.state(), DebugSessionState::Exited);
+    }
+}
+
+extern "C" void peelf_dbg_nofp_outer();
+extern "C" const std::uint8_t peelf_dbg_nofp_inner[];
+extern "C" const std::uint8_t peelf_dbg_nofp_body[];
+extern "C" const std::uint8_t peelf_dbg_nofp_return[];
+extern "C" std::uint64_t peelf_dbg_nofp_data[];
+
+// `inner` keeps no frame pointer and rbp holds an ordinary data address: the slot a frame-pointer
+// walk would take for the return address holds a pointer to data instead.
+asm(
+    ".data\n"
+    ".balign 16\n"
+    ".globl peelf_dbg_nofp_data\n"
+    "peelf_dbg_nofp_data:\n"
+    "    .quad 0x1111111111111111\n"
+    "    .quad peelf_dbg_nofp_data\n"
+    ".text\n"
+    ".globl peelf_dbg_nofp_outer\n"
+    ".globl peelf_dbg_nofp_inner\n"
+    ".globl peelf_dbg_nofp_body\n"
+    ".globl peelf_dbg_nofp_return\n"
+    ".type peelf_dbg_nofp_outer, @function\n"
+    "peelf_dbg_nofp_outer:\n"
+    "    push %rbp\n"
+    "    lea peelf_dbg_nofp_data(%rip), %rbp\n"
+    "    call peelf_dbg_nofp_inner\n"
+    "peelf_dbg_nofp_return:\n"
+    "    pop %rbp\n"
+    "    ret\n"
+    ".size peelf_dbg_nofp_outer, .-peelf_dbg_nofp_outer\n"
+    ".type peelf_dbg_nofp_inner, @function\n"
+    "peelf_dbg_nofp_inner:\n"
+    "    sub $0x18, %rsp\n"
+    "    movq $0, (%rsp)\n"
+    "    movq $0, 8(%rsp)\n"
+    "    movq $0, 16(%rsp)\n"
+    "peelf_dbg_nofp_body:\n"
+    "    nop\n"
+    "    add $0x18, %rsp\n"
+    "    ret\n"
+    ".size peelf_dbg_nofp_inner, .-peelf_dbg_nofp_inner\n"
+);
+
+TEST(DebuggerLinuxLiveTest, StepOutWithoutFramePointerReturnsToCallerAndLeavesDataIntact) {
+    // Stop both at the function's first instruction and in the middle of its body.
+    for (const std::uint8_t* stop_at : {peelf_dbg_nofp_inner, peelf_dbg_nofp_body}) {
+        ForkedDebuggee target([](int go_fd) {
+            wait_for_go(go_fd);
+            const auto self = reinterpret_cast<std::uint64_t>(peelf_dbg_nofp_data);
+            peelf_dbg_nofp_outer();
+            return peelf_dbg_nofp_data[0] == 0x1111111111111111ULL && peelf_dbg_nofp_data[1] == self ? 0 : 3;
+        });
+        ASSERT_TRUE(target.ready());
+
+        auto attached = create_native_debug_backend()->attach(target.pid());
+        ASSERT_TRUE(attached.has_value()) << attached.error().message;
+        IDebugSession& dbg = **attached;
+        ASSERT_TRUE(dbg.add_software_breakpoint(reinterpret_cast<std::uint64_t>(stop_at)).has_value());
+        target.release();
+        ASSERT_TRUE(dbg.continue_execution(false).has_value());
+        ASSERT_TRUE(dbg.wait_for_stop(std::chrono::milliseconds(10000)).has_value());
+
+        const auto stepped = dbg.step_out();
+        ASSERT_TRUE(stepped.has_value()) << stepped.error().message;
+        const auto stop = dbg.wait_for_stop(std::chrono::milliseconds(10000));
+        ASSERT_TRUE(stop.has_value()) << stop.error().message;
+        EXPECT_EQ(stop->state, DebugSessionState::Paused);
+        EXPECT_EQ(stop->instruction_pointer, reinterpret_cast<std::uint64_t>(peelf_dbg_nofp_return));
+        ASSERT_TRUE(dbg.detach().has_value());
+        EXPECT_EQ(target.wait_exit(std::chrono::seconds(10)), std::optional<int>{0});
+    }
+}
+
 #endif  // defined(__linux__) && defined(__x86_64__)
+
+#if defined(_WIN32) && defined(_M_X64)
+
+TEST(DebuggerWin32LiveTest, SteppingAnotherThreadKeepsTheTargetUnderControl) {
+    const std::vector<std::string> args{"spin"};
+    auto launched = create_native_debug_backend()->launch(PEELF_BACKEND_FIXTURE, args);
+    ASSERT_TRUE(launched.has_value()) << launched.error().message;
+    IDebugSession& dbg = **launched;
+    const ThreadId main_tid = dbg.stop_status().active_tid;
+    ASSERT_TRUE(dbg.continue_execution(false).has_value());
+    std::this_thread::sleep_for(std::chrono::milliseconds(300));
+
+    // Pausing stops on a helper thread that Windows injects, so stepping the main thread always
+    // steps a different thread from the one that raised the debug event.
+    for (int round = 0; round < 3; ++round) {
+        ASSERT_TRUE(dbg.pause_execution().has_value());
+        const auto paused = dbg.wait_for_stop(std::chrono::milliseconds(10000));
+        ASSERT_TRUE(paused.has_value()) << paused.error().message;
+        ASSERT_EQ(paused->state, DebugSessionState::Paused);
+        ASSERT_NE(paused->active_tid, main_tid);
+
+        const auto stepped = dbg.step_into(main_tid);
+        ASSERT_TRUE(stepped.has_value()) << stepped.error().message;
+        const auto stop = dbg.wait_for_stop(std::chrono::milliseconds(10000));
+        ASSERT_TRUE(stop.has_value()) << stop.error().message;
+        EXPECT_EQ(stop->state, DebugSessionState::Paused);
+        EXPECT_EQ(stop->active_tid, main_tid);
+
+        const auto continued = dbg.continue_execution(false);
+        ASSERT_TRUE(continued.has_value()) << continued.error().message;
+    }
+    EXPECT_TRUE(dbg.terminate().has_value());
+}
+
+#endif  // defined(_WIN32) && defined(_M_X64)
 
 }  // namespace

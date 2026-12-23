@@ -29,6 +29,17 @@ int main(int argc, char** argv) {
         std::this_thread::sleep_for(std::chrono::seconds(30));
         return 0;
     }
+    if (argc == 2 && std::string(argv[1]) == "spin") {
+        // Stay in user code so a debugger can single-step this thread at any moment.
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(60);
+        volatile unsigned counter = 0;
+        while (std::chrono::steady_clock::now() < deadline) {
+            for (unsigned i = 0; i < 1'000'000u; ++i) {
+                counter = counter + 1u;
+            }
+        }
+        return 0;
+    }
     if (argc == 2 && std::string(argv[1]) == "flood-io") {
         // Emit 512 KiB to stderr and 512 KiB to stdout BEFORE draining stdin.
         // Any caller that writes large stdin synchronously before reading pipes, or

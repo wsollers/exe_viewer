@@ -17,17 +17,26 @@
 #include <cerrno>
 #include <charconv>
 #include <chrono>
+#include <condition_variable>
 #include <cstring>
 #include <filesystem>
 #include <format>
 #include <fstream>
+#include <functional>
+#include <future>
 #include <limits>
+#include <memory>
 #include <mutex>
+#include <optional>
 #include <sstream>
+#include <stop_token>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <thread>
+#include <type_traits>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include <dirent.h>
@@ -1222,6 +1231,47 @@ struct ProcSyscallSnapshot {
     return false;
 }
 
+/// Runs ptrace requests on one dedicated thread. ptrace ties a tracee to the thread that seized it,
+/// and the kernel releases every tracee when that thread exits, including one whose requested stop
+/// has not happened yet and which therefore cannot be detached explicitly. Destroying this object
+/// is thus guaranteed not to leave a target thread frozen.
+class PtraceThread {
+public:
+    PtraceThread() : thread_([this](std::stop_token stop) { run(stop); }) {}
+
+    PtraceThread(const PtraceThread&) = delete;
+    PtraceThread& operator=(const PtraceThread&) = delete;
+
+    /// Runs `fn` on the ptrace thread and waits for its result.
+    template <typename Fn>
+    [[nodiscard]] auto call(Fn&& fn) -> std::invoke_result_t<Fn&> {
+        std::packaged_task<std::invoke_result_t<Fn&>()> task(std::ref(fn));
+        auto result = task.get_future();
+        {
+            const std::lock_guard<std::mutex> lk(mutex_);
+            job_ = [&task] { task(); };
+        }
+        cv_.notify_one();
+        return result.get();
+    }
+
+private:
+    void run(const std::stop_token& stop) {
+        std::unique_lock<std::mutex> lk(mutex_);
+        while (cv_.wait(lk, stop, [this] { return static_cast<bool>(job_); })) {
+            const std::function<void()> job = std::exchange(job_, nullptr);
+            lk.unlock();
+            job();
+            lk.lock();
+        }
+    }
+
+    std::mutex mutex_;
+    std::condition_variable_any cv_;
+    std::function<void()> job_;
+    std::jthread thread_;  // Last member: starts after, and joins before, the state it uses.
+};
+
 class LinuxProcessSession final : public IProcessSession {
 public:
     explicit LinuxProcessSession(ProcessInfo info) : info_(std::move(info)) {}
@@ -1557,7 +1607,8 @@ public:
 
         for (std::size_t i = 0; i < suspended_tids_.size(); ++i) {
             const SuspendedThreadEntry entry = suspended_tids_[i];
-            if (auto r = resume_single_entry(entry); !r.has_value()) {
+            if (auto r = resume_single_entry(entry, 0);
+                !r.has_value() && entry.mechanism != StopMechanism::PtraceSeize) {
                 suspended_tids_[write_idx++] = entry;
                 ++failed_count;
                 if (detail.empty()) {
@@ -1568,6 +1619,9 @@ public:
             }
         }
         suspended_tids_.resize(write_idx);
+        // Ending the ptrace thread releases any seized thread that could not be detached because it
+        // had not reached its stop yet; otherwise it would freeze later with nobody to resume it.
+        tracer_.reset();
 
         if (process_sigstopped_) {
             const bool any_sigstop_left = std::ranges::any_of(
@@ -1761,7 +1815,7 @@ public:
                 ThreadContext stopped_ctx;
                 stopped_ctx.tid = tid;
                 stopped_ctx.layout = target_layout();
-                if (capture_ptrace_regsets(tid, stopped_ctx)) {
+                if (capture_suspended_regsets(tid, stopped_ctx)) {
                     if (stopped_ctx.instruction_pointer != 0) {
                         ti.instruction_pointer = stopped_ctx.instruction_pointer;
                     }
@@ -1840,42 +1894,24 @@ public:
         // Tier 1: Thread is already ptrace-seized by this session.
         if (const auto it = find_suspended_tid(tid);
             it != suspended_tids_.end() && it->mechanism == StopMechanism::PtraceSeize) {
-            if (capture_ptrace_regsets(tid, ctx)) {
+            if (capture_suspended_regsets(tid, ctx)) {
                 ctx.status = SubsystemStatus::available("ptrace(NT_PRSTATUS)", "full register set");
                 return ctx;
             }
         }
 
-        // Tier 2: Transient PTRACE_SEIZE + PTRACE_INTERRUPT + PTRACE_GETREGSET + RAII PTRACE_DETACH.
+        // Tier 2: Transient PTRACE_SEIZE + PTRACE_INTERRUPT + PTRACE_GETREGSET + PTRACE_DETACH.
         std::string ptrace_reason = "ptrace unavailable";
-        if (::ptrace(PTRACE_SEIZE, static_cast<pid_t>(tid), nullptr, nullptr) == 0) {
-            struct ScopedDetach {
-                pid_t target_tid;
-                explicit ScopedDetach(pid_t t) noexcept : target_tid(t) {}
-                ScopedDetach(const ScopedDetach&) = delete;
-                ScopedDetach& operator=(const ScopedDetach&) = delete;
-                ~ScopedDetach() { (void)::ptrace(PTRACE_DETACH, target_tid, nullptr, nullptr); }
-            } detach_guard{static_cast<pid_t>(tid)};
-
-            if (::ptrace(PTRACE_INTERRUPT, static_cast<pid_t>(tid), nullptr, nullptr) == 0 &&
-                wait_for_ptrace_stop(tid, 250)) {
-                if (capture_ptrace_regsets(tid, ctx)) {
-                    ctx.status = SubsystemStatus::available(
-                        "ptrace(NT_PRSTATUS)", "captured register snapshot via transient seize");
-                    return ctx;
-                }
-                ptrace_reason = "PTRACE_GETREGSET failed for target architecture";
-            } else {
-                ptrace_reason = std::string("PTRACE_INTERRUPT failed: ") + std::strerror(errno);
+        try {
+            // A tracer of its own: if the thread does not stop in time, the tracer's exit releases it.
+            PtraceThread tracer;
+            if (tracer.call([&] { return capture_transient_regsets(tid, ctx, ptrace_reason); })) {
+                ctx.status = SubsystemStatus::available(
+                    "ptrace(NT_PRSTATUS)", "captured register snapshot via transient seize");
+                return ctx;
             }
-        } else {
-            const int saved_err = errno;
-            if (saved_err == EPERM || saved_err == EACCES) {
-                ptrace_reason =
-                    "ptrace denied (check /proc/sys/kernel/yama/ptrace_scope or CAP_SYS_PTRACE)";
-            } else {
-                ptrace_reason = std::string("PTRACE_SEIZE failed: ") + std::strerror(saved_err);
-            }
+        } catch (const std::system_error& e) {
+            ptrace_reason = std::string("could not start a ptrace thread: ") + e.what();
         }
 
         // Tier 3: Forgiving fallback to /proc/<pid>/task/<tid>/syscall + stat.
@@ -2043,21 +2079,61 @@ private:
         return tids;
     }
 
-    [[nodiscard]] static bool wait_for_ptrace_stop(ThreadId tid, int timeout_ms) {
+    /// Waits for a seized thread to stop. Returns the signal the stop intercepted, which
+    /// `PTRACE_DETACH` must hand back to the target (0 for the stop we asked for), or nullopt when
+    /// the thread did not stop in time.
+    [[nodiscard]] static std::optional<int> wait_for_ptrace_stop(ThreadId tid, int timeout_ms) {
         const auto deadline =
             std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
-        while (std::chrono::steady_clock::now() < deadline) {
+        while (true) {
             int wstatus = 0;
             const pid_t w = ::waitpid(static_cast<pid_t>(tid), &wstatus, __WALL | WNOHANG);
             if (w == static_cast<pid_t>(tid)) {
-                return WIFSTOPPED(wstatus);
+                if (!WIFSTOPPED(wstatus)) {
+                    return std::nullopt;
+                }
+                return (wstatus >> 16) == 0 ? WSTOPSIG(wstatus) : 0;
             }
             if (w < 0 && errno != EINTR) {
-                return false;
+                return std::nullopt;
+            }
+            if (std::chrono::steady_clock::now() >= deadline) {
+                errno = ETIMEDOUT;
+                return std::nullopt;
             }
             std::this_thread::sleep_for(std::chrono::milliseconds(1));
         }
-        return false;
+    }
+
+    /// Seizes `tid`, reads its registers and lets it go. Must run on a `PtraceThread`.
+    [[nodiscard]] bool capture_transient_regsets(ThreadId tid, ThreadContext& ctx, std::string& reason) const {
+        const auto target = static_cast<pid_t>(tid);
+        if (::ptrace(PTRACE_SEIZE, target, nullptr, nullptr) != 0) {
+            const int err = errno;
+            reason = (err == EPERM || err == EACCES)
+                ? "ptrace denied (check /proc/sys/kernel/yama/ptrace_scope or CAP_SYS_PTRACE)"
+                : std::string("PTRACE_SEIZE failed: ") + std::strerror(err);
+            return false;
+        }
+        if (::ptrace(PTRACE_INTERRUPT, target, nullptr, nullptr) != 0) {
+            reason = std::string("PTRACE_INTERRUPT failed: ") + std::strerror(errno);
+            return false;
+        }
+        const std::optional<int> signal = wait_for_ptrace_stop(tid, 250);
+        if (!signal.has_value()) {
+            reason = std::string("thread did not stop for inspection: ") + std::strerror(errno);
+            return false;
+        }
+        const bool captured = capture_ptrace_regsets(tid, ctx);
+        if (!captured) {
+            reason = "PTRACE_GETREGSET failed for target architecture";
+        }
+        (void)::ptrace(PTRACE_DETACH, target, nullptr, reinterpret_cast<void*>(static_cast<long>(*signal)));
+        return captured;
+    }
+
+    [[nodiscard]] bool capture_suspended_regsets(ThreadId tid, ThreadContext& ctx) {
+        return tracer_ != nullptr && tracer_->call([&] { return capture_ptrace_regsets(tid, ctx); });
     }
 
     [[nodiscard]] bool wait_for_proc_stop_state(ThreadId tid, int timeout_ms) const {
@@ -2081,6 +2157,8 @@ private:
     struct SuspendedThreadEntry {
         ThreadId tid{0};
         StopMechanism mechanism{StopMechanism::PtraceSeize};
+        int intercepted_signal{0};  ///< Signal to hand back to the target on detach
+        bool stopped{true};         ///< False while a seized thread has not reached its stop yet
     };
 
     [[nodiscard]] std::vector<SuspendedThreadEntry>::iterator find_suspended_tid(
@@ -2108,15 +2186,27 @@ private:
         return st.state_char != 'Z' && st.state_char != 'X' && st.state_char != 'x';
     }
 
-    [[nodiscard]] Result<void> resume_single_entry(const SuspendedThreadEntry& entry) {
+    [[nodiscard]] Result<void> resume_single_entry(const SuspendedThreadEntry& entry,
+                                                   int stop_timeout_ms = 250) {
         if (entry.mechanism == StopMechanism::PreExistingJobStop) {
             return {};
         }
         if (entry.mechanism == StopMechanism::PtraceSeize) {
-            if (::ptrace(PTRACE_DETACH, static_cast<pid_t>(entry.tid), nullptr, nullptr) == 0) {
+            const int err = tracer_ == nullptr ? 0 : tracer_->call([&entry, stop_timeout_ms] {
+                int signal = entry.intercepted_signal;
+                if (!entry.stopped) {
+                    signal = wait_for_ptrace_stop(entry.tid, stop_timeout_ms).value_or(0);
+                }
+                return ::ptrace(PTRACE_DETACH,
+                                static_cast<pid_t>(entry.tid),
+                                nullptr,
+                                reinterpret_cast<void*>(static_cast<long>(signal))) == 0
+                    ? 0
+                    : errno;
+            });
+            if (err == 0) {
                 return {};
             }
-            const int err = errno;
             if (err == ESRCH && !is_thread_still_present(entry.tid)) {
                 return {};
             }
@@ -2151,14 +2241,32 @@ private:
         // Pre-reserve contiguous capacity BEFORE OS ptrace/tgkill so tracking push_back cannot throw.
         suspended_tids_.reserve(suspended_tids_.size() + 1u);
 
-        if (::ptrace(PTRACE_SEIZE, static_cast<pid_t>(tid), nullptr, nullptr) == 0) {
-            if (::ptrace(PTRACE_INTERRUPT, static_cast<pid_t>(tid), nullptr, nullptr) == 0 &&
-                wait_for_ptrace_stop(tid, 250)) {
-                suspended_tids_.push_back(SuspendedThreadEntry{tid, StopMechanism::PtraceSeize});
-                return {};
+        if (tracer_ == nullptr) {
+            try {
+                tracer_ = std::make_unique<PtraceThread>();
+            } catch (const std::system_error& e) {
+                return make_error(std::string("could not start a ptrace thread: ") + e.what());
             }
-            (void)::ptrace(PTRACE_DETACH, static_cast<pid_t>(tid), nullptr, nullptr);
-        } else if (errno == ESRCH) {
+        }
+        SuspendedThreadEntry entry{.tid = tid, .mechanism = StopMechanism::PtraceSeize};
+        const int seize_err = tracer_->call([&entry] {
+            const auto target = static_cast<pid_t>(entry.tid);
+            if (::ptrace(PTRACE_SEIZE, target, nullptr, nullptr) != 0 ||
+                ::ptrace(PTRACE_INTERRUPT, target, nullptr, nullptr) != 0) {
+                return errno;
+            }
+            // A thread that misses the deadline is busy inside the kernel. It stops before running
+            // any more of its own code, so it is suspended and only its registers are out of reach.
+            const std::optional<int> signal = wait_for_ptrace_stop(entry.tid, 250);
+            entry.stopped = signal.has_value();
+            entry.intercepted_signal = signal.value_or(0);
+            return 0;
+        });
+        if (seize_err == 0) {
+            suspended_tids_.push_back(entry);
+            return {};
+        }
+        if (seize_err == ESRCH) {
             return make_error("thread has already exited");
         }
 
@@ -2334,6 +2442,7 @@ private:
     mutable std::mutex mem_fd_mutex_;
     int mem_read_fd_{-1};
     std::vector<SuspendedThreadEntry> suspended_tids_;
+    std::unique_ptr<PtraceThread> tracer_;  ///< Owns every ptrace seize in `suspended_tids_`
     bool process_sigstopped_{false};
     bool had_pre_existing_job_stop_{false};
     bool suspended_{false};
