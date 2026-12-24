@@ -4,6 +4,10 @@
 #include <peelf/analysis/dissection/binary_dissection.hpp>
 #include <peelf/cli/headless_cli.hpp>
 #include <peelf/analysis/operations/function_resolver.hpp>
+#include <peelf/analysis/operations/decompile.hpp>
+#include <chrono>
+#include <future>
+#include <stdexcept>
 #include <iterator>
 #include <limits>
 #include "test_temp_dir.hpp"
@@ -402,6 +406,263 @@ std::filesystem::path matrix_elf(std::string_view arch) {
            ("elf-linux-" + std::string(arch) + "-le-callgraph.elf");
 }
 
+TEST(OfflineDecompile, SharedItemMatchesCliTextAndKeepsAddressRanges) {
+    for (const auto& path : {matrix_elf("x86_64-64"), std::filesystem::path(PEELF_CALLGRAPH_FIXTURE_EXE)}) {
+        auto session = viewer::BinaryDissectionSession::open(path);
+        ASSERT_TRUE(session) << session.error().message;
+        OperationRequest<FunctionDecompile> req{
+            .request_id = "one", .snapshot = session->snapshot(), .input = NameSelector{"main"}};
+        const auto result = decompile_function(req);
+        ASSERT_TRUE(result.valid_outcome());
+        ASSERT_TRUE(result.value) << result.error->message;
+        EXPECT_EQ(result.request_id, "one");
+        EXPECT_EQ(result.snapshot, req.snapshot->id());
+        EXPECT_EQ(result.value->provider.id, "structured");
+        EXPECT_FALSE(result.value->provider.version.empty());
+        EXPECT_EQ(result.value->provider.options_sha256.size(), 64u);
+        const auto& unit = result.value->unit;
+        EXPECT_EQ(unit.status, viewer::DecompileStatus::Ready);
+        EXPECT_TRUE(std::ranges::any_of(unit.lines, [](const auto& line) {
+            return line.address && !line.ranges.empty();
+        }));
+        std::string text;
+        for (const auto& line : unit.lines) text += line.text + "\n";
+        const auto legacy = session->decompile_function("main");
+        ASSERT_TRUE(legacy) << legacy.error().message;
+        EXPECT_EQ(legacy->pseudo_c, text);
+        EXPECT_EQ(legacy->virtual_address, result.value->function.entry_va());
+
+        req.options.provider.clear();
+        req.input = AddressSelector{.value = result.value->function.entry_va() + 1u, .match = AddressMatch::Containing};
+        const auto ordinal = decompile_item(req, 7);
+        ASSERT_TRUE(ordinal.item.unit);
+        EXPECT_EQ(ordinal.item.ordinal, 7u);
+        EXPECT_EQ(ordinal.provider.options_sha256, result.value->provider.options_sha256);
+        EXPECT_EQ(ordinal.item.unit->lines.size(), unit.lines.size());
+    }
+}
+
+TEST(OfflineDecompile, SnapshotNamesTypesAndRevisionSurviveTheOperation) {
+    auto image = peelf::storage::load_file(std::filesystem::path(PEELF_TEST_FIXTURES_DIR) /
+                                           "known-win-x64.exe", peelf::storage::image_limit);
+    ASSERT_TRUE(image);
+    const auto original = AnalysisSnapshot::from_bytes(*image);
+    ASSERT_TRUE(original);
+    SnapshotAnnotations annotations;
+    annotations.names.emplace((*original)->image().entry_point(), "custom_entry");
+    annotations.types.emplace_back().name = "CustomRecord";
+    const auto edited = AnalysisSnapshot::from_bytes(*image, {}, 9, std::move(annotations));
+    ASSERT_TRUE(edited);
+    OperationRequest<FunctionDecompile> request{.snapshot = *edited, .input = NameSelector{"custom_entry"}};
+    const auto renamed = decompile_function(request);
+    ASSERT_TRUE(renamed.value) << renamed.error->message;
+    EXPECT_EQ(renamed.snapshot.edit_revision, 9u);
+    EXPECT_EQ(renamed.value->function.name, "custom_entry");
+    ASSERT_FALSE(renamed.value->unit.types.empty());
+    EXPECT_EQ(renamed.value->unit.types.front().name, "CustomRecord");
+    EXPECT_TRUE(std::ranges::any_of(renamed.value->unit.lines, [](const auto& line) {
+        return line.text.contains("custom_entry");
+    }));
+    request.snapshot = *original;
+    const auto unchanged = decompile_function(request);
+    ASSERT_TRUE(unchanged.error);
+    EXPECT_EQ(unchanged.error->code, ErrorCode::SelectorNotFound);
+}
+
+TEST(OfflineDecompile, LimitsReturnOnlyWholeLinesAndKeepInstructionDiagnostics) {
+    auto session = viewer::BinaryDissectionSession::open(matrix_elf("x86_64-64"));
+    ASSERT_TRUE(session);
+    OperationRequest<FunctionDecompile> req{.snapshot = session->snapshot(), .input = NameSelector{"first"}};
+    const auto full = decompile_function(req);
+    ASSERT_TRUE(full.value);
+    ASSERT_GT(full.value->unit.lines.size(), 1u);
+    const auto& first = full.value->unit.lines.front();
+    req.limits.pseudo_c_bytes_per_item = first.text.size() + 1u;
+    const auto one = decompile_function(req);
+    ASSERT_TRUE(one.value);
+    EXPECT_EQ(one.status, OutcomeStatus::Partial);
+    ASSERT_EQ(one.value->unit.lines.size(), 1u);
+    EXPECT_EQ(one.value->unit.lines.front().address, first.address);
+    EXPECT_EQ(one.value->unit.lines.front().text, first.text);
+    ASSERT_FALSE(one.diagnostics.empty());
+    EXPECT_EQ(one.diagnostics.front().code, "limit.exceeded");
+    req.limits.result_bytes = 0;
+    const auto empty = decompile_function(req);
+    ASSERT_TRUE(empty.value);
+    EXPECT_TRUE(empty.value->unit.lines.empty());
+    EXPECT_TRUE(empty.value->unit.types.empty());
+
+    req.limits = {};
+    req.limits.instructions = 1;
+    const auto prefix = decompile_function(req);
+    ASSERT_TRUE(prefix.value);
+    EXPECT_EQ(prefix.status, OutcomeStatus::Partial);
+    EXPECT_FALSE(prefix.diagnostics.empty());
+    req.limits.instructions = 0;
+    const auto zero = decompile_function(req);
+    ASSERT_TRUE(zero.error);
+    EXPECT_EQ(zero.error->code, ErrorCode::LimitExceeded);
+}
+
+class StubDecompiler final : public viewer::IDecompiler {
+public:
+    viewer::DecompileStatus status{viewer::DecompileStatus::Ready};
+    bool throws{};
+    std::stop_source* cancel{};
+    Snapshot expected_image{};
+    viewer::DecompiledUnit decompile(const viewer::DecompileRequest& input, std::stop_token token) const override {
+        EXPECT_FALSE(input.fallback_graph.nodes.empty());
+        EXPECT_FALSE(input.binary_sha256.empty());
+        EXPECT_FALSE(input.symbols.empty());
+        EXPECT_TRUE(input.force_reanalyze);
+        if (expected_image) {
+            const auto bytes = expected_image->raw_bytes();
+            EXPECT_TRUE(std::ranges::equal(input.image_bytes, bytes));
+            EXPECT_NE(input.image_bytes.data(), bytes.data());
+        } else {
+            EXPECT_TRUE(input.image_bytes.empty());
+        }
+        if (throws) throw std::runtime_error("backend error");
+        if (cancel) {
+            cancel->request_stop();
+            EXPECT_TRUE(token.stop_requested());
+        }
+        return {.status = status, .provider = "stub", .diagnostic = "provider message",
+                .lines = {{.address = input.address, .text = "test", .ranges = {{input.address, 1}}}},
+                .types = {{.name = "T"}}};
+    }
+};
+
+TEST(OfflineDecompile, OnlyCompleteRecordsConsumeTheSharedPayloadBudget) {
+    auto session = viewer::BinaryDissectionSession::open(matrix_elf("x86_64-64"));
+    ASSERT_TRUE(session);
+    OperationRequest<FunctionDecompile> req{.snapshot = session->snapshot(), .input = NameSelector{"first"}};
+    req.options = {.provider = "stub", .force_reanalyze = true};
+    StubDecompiler stub;
+    stub.expected_image = req.snapshot;
+    DecompileBinding binding{.info = {"stub", "2", ProviderState::Usable, {}},
+                              .implementation = &stub, .needs_image_bytes = true};
+    // "test" and newline + address + one range. Type T has a size, four flags and one name byte.
+    constexpr auto line_bytes = 5u + 8u + 16u;
+    constexpr auto type_bytes = 8u + 4u + 1u;
+    for (const auto budget : {type_bytes - 1, type_bytes, line_bytes - 1, line_bytes,
+                              line_bytes + type_bytes - 1, line_bytes + type_bytes}) {
+        req.limits.result_bytes = budget;
+        const auto result = decompile_function(req, {}, &binding);
+        ASSERT_TRUE(result.value);
+        const auto& unit = result.value->unit;
+        EXPECT_EQ(unit.lines.size(), budget >= line_bytes ? 1u : 0u);
+        const auto remaining = budget >= line_bytes ? budget - line_bytes : budget;
+        EXPECT_EQ(unit.types.size(), remaining >= type_bytes ? 1u : 0u);
+        if (budget < line_bytes + type_bytes) EXPECT_EQ(result.status, OutcomeStatus::Partial);
+    }
+}
+
+TEST(OfflineDecompile, ExplicitProviderNeverFallsBackAndErrorsKeepTheirStage) {
+    using enum viewer::DecompileStatus;
+    auto session = viewer::BinaryDissectionSession::open(matrix_elf("x86_64-64"));
+    ASSERT_TRUE(session);
+    OperationRequest<FunctionDecompile> req{.snapshot = session->snapshot(), .input = NameSelector{"first"}};
+    req.options = {.provider = "stub", .force_reanalyze = true};
+    const auto missing = decompile_function(req);
+    ASSERT_TRUE(missing.error);
+    EXPECT_EQ(missing.error->code, ErrorCode::ProviderUnavailable);
+    StubDecompiler stub;
+    DecompileBinding binding{.info = {"stub", "2", ProviderState::Unsupported, "wrong ISA"},
+                              .implementation = &stub};
+    const auto unsupported = decompile_function(req, {}, &binding);
+    ASSERT_TRUE(unsupported.error);
+    EXPECT_EQ(unsupported.error->code, ErrorCode::ProviderUnsupported);
+    binding.info.state = ProviderState::Usable;
+    for (const auto& [native, code] : std::array{
+             std::pair{Unavailable, ErrorCode::ProviderUnavailable},
+             std::pair{Unsupported, ErrorCode::ProviderUnsupported},
+             std::pair{NoFunction, ErrorCode::ProviderNoFunction},
+             std::pair{Timeout, ErrorCode::ProviderTimeout},
+             std::pair{Cancelled, ErrorCode::JobCancelled},
+             std::pair{Failed, ErrorCode::ProviderFailed}}) {
+        stub.status = native;
+        const auto result = decompile_item(req, 3, {}, &binding);
+        ASSERT_TRUE(result.item.function);
+        ASSERT_TRUE(result.item.unit);
+        ASSERT_TRUE(result.item.error);
+        EXPECT_EQ(result.item.unit->status, native);
+        EXPECT_EQ(result.item.error->code, code);
+        EXPECT_EQ(result.item.error->provider, "stub");
+        EXPECT_EQ(result.item.error->stage, "function.decompile");
+        EXPECT_EQ(result.item.error->message, "provider message");
+        EXPECT_EQ(result.provider.version, "2");
+    }
+    stub.status = Ready;
+    req.options.settings["flavor"] = "second";
+    const auto unmatched = decompile_function(req, {}, &binding);
+    ASSERT_TRUE(unmatched.error);
+    EXPECT_EQ(unmatched.error->code, ErrorCode::RequestInvalid);
+    binding.settings = req.options.settings;
+    const auto configured = decompile_function(req, {}, &binding);
+    ASSERT_TRUE(configured.value);
+    req.options.settings.clear();
+    binding.settings.clear();
+    const auto defaults = decompile_function(req, {}, &binding);
+    ASSERT_TRUE(defaults.value);
+    EXPECT_NE(configured.value->provider.options_sha256, defaults.value->provider.options_sha256);
+    stub.throws = true;
+    const auto failure = decompile_function(req, {}, &binding);
+    ASSERT_TRUE(failure.error);
+    EXPECT_EQ(failure.error->code, ErrorCode::ProviderFailed);
+    EXPECT_FALSE(failure.value);
+    stub.throws = false;
+    stub.status = Ready;
+    std::stop_source cancel;
+    stub.cancel = &cancel;
+    const auto late = decompile_function(req, cancel.get_token(), &binding);
+    EXPECT_EQ(late.status, OutcomeStatus::Cancelled);
+    EXPECT_FALSE(late.value);
+}
+
+TEST(OfflineDecompile, RequestErrorsAndConcurrentSnapshotReaders) {
+    OperationRequest<FunctionDecompile> req{.input = NameSelector{"first"}};
+    const auto invalid = decompile_function(req);
+    ASSERT_TRUE(invalid.error);
+    EXPECT_EQ(invalid.error->code, ErrorCode::RequestInvalid);
+    {
+        auto session = viewer::BinaryDissectionSession::open(matrix_elf("x86_64-64"));
+        ASSERT_TRUE(session);
+        req.snapshot = session->snapshot();
+    }
+    std::stop_source source;
+    source.request_stop();
+    const auto cancelled = decompile_function(req, source.get_token());
+    ASSERT_TRUE(cancelled.error);
+    EXPECT_EQ(cancelled.error->code, ErrorCode::JobCancelled);
+    req.limits.per_item_timeout = std::chrono::milliseconds{0};
+    const auto expired = decompile_function(req);
+    ASSERT_TRUE(expired.error);
+    EXPECT_EQ(expired.error->code, ErrorCode::JobDeadlineExceeded);
+    req.limits = {};
+    req.input = NameSelector{"this_name_does_not_exist"};
+    const auto absent = decompile_function(req);
+    ASSERT_TRUE(absent.error);
+    EXPECT_EQ(absent.error->code, ErrorCode::SelectorNotFound);
+    req.input = NameSelector{"first"};
+    std::array<std::future<OperationResult<FunctionDecompile>>, 8> readers;
+    for (auto& reader : readers)
+        reader = std::async(std::launch::async, [req] { return decompile_function(req); });
+    const auto expected = decompile_function(req);
+    ASSERT_TRUE(expected.value);
+    for (auto& reader : readers) {
+        const auto result = reader.get();
+        ASSERT_TRUE(result.value);
+        EXPECT_EQ(result.snapshot, expected.snapshot);
+        const auto& lines = result.value->unit.lines;
+        ASSERT_EQ(lines.size(), expected.value->unit.lines.size());
+        for (std::size_t i = 0; i < lines.size(); ++i) {
+            EXPECT_EQ(lines[i].address, expected.value->unit.lines[i].address);
+            EXPECT_EQ(lines[i].text, expected.value->unit.lines[i].text);
+        }
+    }
+}
+
 TEST(FunctionResolve, DuplicateExactEntriesAreOrderedAndFailAcrossConsumers) {
     const peelf_test::ScopedTempDir dir("duplicate_function");
     const auto path = dir.path() / "duplicates.elf";
@@ -428,6 +689,14 @@ TEST(FunctionResolve, DuplicateExactEntriesAreOrderedAndFailAcrossConsumers) {
         EXPECT_EQ(candidate.name, "leaf");
         EXPECT_NE(candidate.extent.size, 0u);
     }
+    const auto rejected = decompile_function({.snapshot = request.snapshot, .input = request.input});
+    ASSERT_TRUE(rejected.error);
+    EXPECT_FALSE(rejected.value);
+    EXPECT_EQ(rejected.error->code, ErrorCode::SelectorAmbiguous);
+    ASSERT_EQ(rejected.error->candidates.size(), result.error->candidates.size());
+    for (std::size_t i = 0; i < result.error->candidates.size(); ++i)
+        EXPECT_EQ(rejected.error->candidates[i].entry_va(), result.error->candidates[i].entry_va());
+
     request.limits.unique_functions = 1;
     const auto limited = resolve_function(request);
     ASSERT_TRUE(limited.error);
@@ -541,6 +810,28 @@ TEST(FunctionResolve, SyntheticEntryIsBoundedByTheNextKnownSymbol) {
     EXPECT_EQ(result.value->extent.source, viewer::FunctionExtentSource::Synthetic);
     EXPECT_LE(result.value->extent.size, 8u);
     EXPECT_GT(result.value->extent.size, 0u);
+}
+
+TEST(OfflineDecompile, ThumbAddressSelectsTheSameBytesAsExplicitMode) {
+    auto session = viewer::BinaryDissectionSession::open(matrix_elf("arm-32"));
+    ASSERT_TRUE(session);
+    const auto entry = session->image().entry_point() & ~std::uint64_t{1};
+    OperationRequest<FunctionDecompile> req{.snapshot = session->snapshot(),
+                                            .input = AddressSelector{.value = entry | 1u}};
+    const auto tagged = decompile_function(req);
+    ASSERT_TRUE(tagged.value) << tagged.error->message;
+    EXPECT_EQ(tagged.value->function.entry_va(), entry);
+    EXPECT_EQ(tagged.value->function.decode_mode, DecodeMode::Thumb);
+    req.input = AddressSelector{.value = entry, .decode_mode = DecodeMode::Thumb};
+    const auto explicit_mode = decompile_function(req);
+    ASSERT_TRUE(explicit_mode.value) << explicit_mode.error->message;
+    const auto& lines = tagged.value->unit.lines;
+    ASSERT_FALSE(lines.empty());
+    ASSERT_EQ(lines.size(), explicit_mode.value->unit.lines.size());
+    for (std::size_t i = 0; i < lines.size(); ++i) {
+        EXPECT_EQ(lines[i].address, explicit_mode.value->unit.lines[i].address);
+        EXPECT_EQ(lines[i].text, explicit_mode.value->unit.lines[i].text);
+    }
 }
 
 TEST(FunctionResolve, ArmLowBitSelectsThumbWithoutShiftingTheBytes) {
