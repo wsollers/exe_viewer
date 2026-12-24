@@ -22,6 +22,7 @@
 #include <optional>
 #include <ranges>
 #include <thread>
+#include <type_traits>
 #include <utility>
 
 namespace peelf::autostart {
@@ -104,8 +105,9 @@ struct FolderFiles {
     if (link->GetIDList(&raw_target) != S_OK) {
         return {};
     }
-    const std::unique_ptr<ITEMIDLIST, decltype(&::CoTaskMemFree)> target(raw_target,
-                                                                         &::CoTaskMemFree);
+    // The type of the list is not aligned, and MSVC insists on keeping that.
+    const std::unique_ptr<std::remove_pointer_t<PIDLIST_ABSOLUTE>, decltype(&::CoTaskMemFree)>
+        target(raw_target, &::CoTaskMemFree);
     PWSTR raw_name = nullptr;
     if (FAILED(::SHGetNameFromIDList(raw_target, SIGDN_PARENTRELATIVEPARSING, &raw_name))) {
         return {};
