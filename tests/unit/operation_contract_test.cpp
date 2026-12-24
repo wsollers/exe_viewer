@@ -11,13 +11,18 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
+#include <array>
 #include <chrono>
 #include <filesystem>
 #include <fstream>
+#include <future>
 #include <iterator>
 #include <memory>
+#include <stdexcept>
 #include <string>
 #include <string_view>
+#include <tuple>
 #include <type_traits>
 #include <utility>
 
@@ -471,6 +476,293 @@ class DispatchFixture : public ::testing::Test {
         snapshot = opened.value->snapshot;
     }
 };
+
+class FixtureByteSource final : public storage::IByteSource {
+  public:
+    explicit FixtureByteSource(storage::ByteLease bytes) : bytes_(std::move(bytes)) {}
+    storage::SourceRevision revision() const noexcept override { return {bytes_.size(), {}}; }
+    storage::StorageResult<storage::RangeRead> read(storage::ByteRange range,
+                                                   std::stop_token stop) const override {
+        if (stop.stop_requested())
+            return std::unexpected(storage::StorageError{storage::StorageErrc::cancelled});
+        auto part = bytes_.slice(range);
+        if (!part) return std::unexpected(part.error());
+        return storage::RangeRead{{storage::Segment{range, std::move(*part)}}};
+    }
+
+  private:
+    storage::ByteLease bytes_;
+};
+
+// Change only the magic byte, keeping offsets, addresses and executable bytes intact.
+class FixtureBytes final : public storage::IByteReader {
+  public:
+    explicit FixtureBytes(std::span<const std::uint8_t> elf) {
+        std::vector<std::uint8_t> encoded(elf.begin(), elf.end());
+        encoded.at(0) = '!';
+        bytes_ = storage::ByteLease::adopt(std::move(encoded));
+    }
+
+    storage::StorageResult<std::unique_ptr<storage::IByteSource>>
+    open(const storage::SourceRef& source, storage::ReadPolicy policy, std::stop_token) const override {
+        const auto* artifact = std::get_if<peelf::ArtifactId>(&source);
+        if (!artifact || artifact->text() != "artifact:fixture")
+            return std::unexpected(storage::StorageError{storage::StorageErrc::access_denied});
+        if (bytes_.size() > policy.max_bytes())
+            return std::unexpected(storage::StorageError{storage::StorageErrc::too_large});
+        return std::make_unique<FixtureByteSource>(bytes_);
+    }
+
+  private:
+    storage::ByteLease bytes_;
+};
+
+op::ImageReader fixture_image(std::string id = "image.fixture") {
+    return {
+        .identity = {std::move(id)},
+        .probe = [](std::span<const std::uint8_t> prefix) {
+            return prefix.size() >= 4 && prefix.front() == '!';
+        },
+        .open = [](std::span<const std::uint8_t> file, const peelf::BinaryOpenOptions& options,
+                   std::stop_token) -> peelf::Result<op::ImageRead> {
+            std::vector<std::uint8_t> decoded(file.begin(), file.end());
+            decoded.at(0) = 0x7f;
+            auto image = peelf::open_binary_image(decoded, options);
+            if (!image) return std::unexpected(image.error());
+            auto metadata = peelf::inspect_binary_container(decoded);
+            if (!metadata) return std::unexpected(metadata.error());
+            return op::ImageRead{std::move(*image), std::move(*metadata)};
+        }};
+}
+
+op::SidecarReader fixture_sidecar(std::string name) {
+    return {
+        .identity = {"symbols." + name, 3},
+        .load = [name](const std::filesystem::path& path, const peelf::IBinaryImage& image,
+                       std::stop_token) {
+            viewer::DebugSymbolLoadResult result;
+            result.status = viewer::DebugSymbolLoadStatus::Loaded;
+            result.identity = path == "wrong" ? peelf::IdentityVerdict::Mismatched
+                                              : peelf::IdentityVerdict::Verified;
+            if (path != "missing-digest") result.source_sha256 = peelf::sha256_hex("same sidecar");
+            result.symbols.push_back({.name = name, .virtual_address = image.entry_point()});
+            return result;
+        }};
+}
+
+op::OperationRequest<op::ImageOpen> fixture_request() {
+    return {.input = peelf::ArtifactId::parse("artifact:fixture").value()};
+}
+
+TEST_F(DispatchFixture, CustomReaderOwnsContainerAndSurvivesCatalogLifetime) {
+    op::Snapshot opened;
+    {
+        FixtureBytes bytes(snapshot->raw_bytes());
+        auto catalog = op::ReaderCatalog::create({fixture_image()});
+        ASSERT_TRUE(catalog);
+        op::OfflineDispatcher local{{.executor = serial, .reader = bytes, .output = output,
+                                     .readers = std::move(*catalog)}};
+        const auto result = local.run(fixture_request());
+        ASSERT_TRUE(result.value) << result.error->message;
+        EXPECT_EQ(result.value->format, peelf::Format::ELF);
+        ASSERT_EQ(result.value->container.slices.size(), 1u);
+        opened = result.value->snapshot;
+        ASSERT_TRUE(opened->image_reader());
+        EXPECT_EQ(opened->image_reader()->identity.id, "image.fixture");
+        EXPECT_EQ(opened->id().image_sha256, peelf::sha256_hex(opened->raw_bytes()));
+        EXPECT_EQ(peelf::detect_format(opened->raw_bytes()), peelf::Format::Unknown);
+    }
+    const auto selected = dispatcher.run(op::OperationRequest<op::ImageSelectSlice>{.snapshot = opened});
+    ASSERT_TRUE(selected.value) << selected.error->message;
+    EXPECT_EQ(selected.snapshot, opened->id());
+    const auto page = dispatcher.run(op::OperationRequest<op::SymbolsList>{
+        .snapshot = selected.value->snapshot, .input = {.filter = "first"}});
+    ASSERT_TRUE(page.value);
+    EXPECT_GT(page.value->total, 0u);
+}
+
+TEST_F(DispatchFixture, CatalogRejectsDuplicatesAmbiguityAndIncompatibleOverrides) {
+    EXPECT_FALSE(op::ReaderCatalog::create({fixture_image(), fixture_image()}));
+    EXPECT_FALSE(op::ReaderCatalog::create({fixture_image()}, {}, "absent"));
+    auto invalid = fixture_image();
+    invalid.identity.contract = 2;
+    EXPECT_FALSE(op::ReaderCatalog::create({invalid}));
+    invalid = fixture_image();
+    invalid.open = {};
+    EXPECT_FALSE(op::ReaderCatalog::create({invalid}));
+
+    FixtureBytes bytes(snapshot->raw_bytes());
+    auto images = std::vector{fixture_image(), fixture_image("image.other")};
+    const auto catalog = op::ReaderCatalog::create(images).value();
+    op::OfflineDispatcher local{{.executor = serial, .reader = bytes, .output = output,
+                                 .readers = catalog}};
+    const auto conflict = local.run(fixture_request());
+    ASSERT_TRUE(conflict.error);
+    EXPECT_EQ(conflict.error->code, op::ErrorCode::RequestInvalid);
+    EXPECT_NE(conflict.error->message.find("image.other"), std::string::npos);
+    auto chosen = op::ReaderCatalog::create(images, {}, "image.other").value();
+    const auto incompatible = chosen.select(snapshot->raw_bytes());
+    ASSERT_FALSE(incompatible);
+    EXPECT_EQ(incompatible.error().code, op::ErrorCode::ProviderUnsupported);
+    op::OfflineDispatcher pinned{{.executor = serial, .reader = bytes, .output = output,
+                                  .readers = std::move(chosen)}};
+    const auto opened = pinned.run(fixture_request());
+    ASSERT_TRUE(opened.value);
+    EXPECT_EQ(opened.value->snapshot->image_reader()->identity.id, "image.other");
+}
+
+TEST_F(DispatchFixture, ReaderRemovalStorageErrorsAndCancellationNeverPublish) {
+    FixtureBytes bytes(snapshot->raw_bytes());
+    op::OfflineDispatcher empty{{serial, bytes, output}};
+    const auto unsupported = empty.run(fixture_request());
+    ASSERT_TRUE(unsupported.error);
+    EXPECT_EQ(unsupported.error->code, op::ErrorCode::InputUnsupportedFormat);
+    EXPECT_FALSE(unsupported.value);
+
+    std::stop_source stop;
+    auto custom = fixture_image();
+    std::size_t observed{};
+    custom.probe = [&](auto prefix) {
+        observed = prefix.size();
+        stop.request_stop();
+        return true;
+    };
+    op::OfflineDispatcher local{{.executor = serial, .reader = bytes, .output = output,
+        .readers = op::ReaderCatalog::create({custom}).value()}};
+    auto denied = fixture_request();
+    denied.input = peelf::ArtifactId::parse("artifact:denied").value();
+    const auto failed = local.run(denied);
+    ASSERT_TRUE(failed.error);
+    EXPECT_EQ(failed.error->code, op::ErrorCode::InputUnreadable);
+    EXPECT_EQ(observed, 0u);
+    const auto cancelled = local.run(fixture_request(), stop.get_token());
+    EXPECT_EQ(observed, std::min<std::size_t>(snapshot->raw_bytes().size(), 4096));
+    EXPECT_EQ(cancelled.status, op::OutcomeStatus::Cancelled);
+    EXPECT_FALSE(cancelled.value);
+}
+
+TEST_F(DispatchFixture, InvalidImageAndThrowingProbeReturnProviderErrors) {
+    FixtureBytes bytes(snapshot->raw_bytes());
+    auto custom = fixture_image();
+    custom.open = [](auto, const auto&, auto) -> peelf::Result<op::ImageRead> {
+        return op::ImageRead{};
+    };
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        op::OfflineDispatcher local{{.executor = serial, .reader = bytes, .output = output,
+            .readers = op::ReaderCatalog::create({custom}).value()}};
+        const auto invalid = local.run(fixture_request());
+        ASSERT_TRUE(invalid.error);
+        EXPECT_EQ(invalid.error->code, op::ErrorCode::ProviderFailed);
+        EXPECT_EQ(invalid.error->provider, "image.fixture");
+        EXPECT_FALSE(invalid.value);
+        custom.probe = [](auto) -> bool { throw std::runtime_error("probe failure"); };
+    }
+}
+
+TEST_F(DispatchFixture, SidecarReaderHandlesDiscoveryVerificationAndIdentityFailures) {
+    auto symbols = fixture_sidecar("custom_name");
+    symbols.find = [](const auto&, const auto&, auto) { return std::filesystem::path{"custom.sym"}; };
+    op::OfflineDispatcher local{{.executor = serial, .reader = reader, .output = output,
+        .readers = op::ReaderCatalog::create({}, symbols).value()}};
+    const auto verified = local.run(op::OperationRequest<op::SymbolsVerify>{
+        .snapshot = snapshot, .input = "custom.sym"});
+    ASSERT_TRUE(verified.value);
+    EXPECT_EQ(verified.value->provider, "symbols.custom_name");
+    EXPECT_EQ(verified.value->provider_version, 3u);
+    EXPECT_EQ(verified.snapshot, snapshot->id());
+    const auto found = local.run(op::OperationRequest<op::SymbolsDiscover>{.snapshot = snapshot}, image);
+    ASSERT_TRUE(found.value);
+    ASSERT_EQ(found.value->files.size(), 1u);
+    EXPECT_EQ(found.value->files.front().path, "custom.sym");
+    EXPECT_NE(found.snapshot, snapshot->id());
+    const auto mismatch = local.run(op::OperationRequest<op::SymbolsLoad>{
+        .snapshot = snapshot, .input = {"custom.sym", "wrong"}});
+    ASSERT_TRUE(mismatch.error);
+    EXPECT_EQ(mismatch.error->code, op::ErrorCode::SymbolsIdentityMismatch);
+    EXPECT_EQ(mismatch.snapshot, snapshot->id());
+    EXPECT_FALSE(mismatch.value);
+    const auto bad = local.run(op::OperationRequest<op::SymbolsVerify>{
+        .snapshot = snapshot, .input = "missing-digest"});
+    ASSERT_TRUE(bad.error);
+    EXPECT_EQ(bad.error->code, op::ErrorCode::ProviderFailed);
+    EXPECT_TRUE(snapshot->loaded_debug_files().empty());
+}
+
+TEST_F(DispatchFixture, AutomaticSelectionPreservesBuiltInErrorsAndRejectsOutOfRangeSlices) {
+    auto custom = fixture_image();
+    custom.probe = [](auto) { return true; };
+    custom.open = [open = custom.open](auto file, const auto& options, auto stop) {
+        auto result = open(file, options, stop);
+        if (result) result->container.slices.front().container_offset = file.size();
+        return result;
+    };
+    auto catalog = op::ReaderCatalog::create({custom}).value();
+    const std::array<std::uint8_t, 4> malformed{0x7f, 'E', 'L', 'F'};
+    const auto builtin = catalog.select(malformed);
+    ASSERT_TRUE(builtin);
+    EXPECT_FALSE(*builtin);
+
+    FixtureBytes bytes(snapshot->raw_bytes());
+    op::OfflineDispatcher local{{.executor = serial, .reader = bytes, .output = output,
+                                 .readers = std::move(catalog)}};
+    const auto invalid = local.run(fixture_request());
+    ASSERT_TRUE(invalid.error);
+    EXPECT_EQ(invalid.error->code, op::ErrorCode::ProviderFailed);
+    EXPECT_EQ(invalid.error->provider, "image.fixture");
+    EXPECT_FALSE(invalid.value);
+}
+
+TEST_F(DispatchFixture, MissingSymbolBackendCannotFallBackToAnInstalledReader) {
+    auto unavailable = fixture_sidecar("optional");
+    unavailable.load = [](const auto&, const auto&, auto) {
+        viewer::DebugSymbolLoadResult result;
+        result.status = viewer::DebugSymbolLoadStatus::BackendUnavailable;
+        result.diagnostic = "Optional SDK missing";
+        return result;
+    };
+    op::OfflineDispatcher local{{.executor = serial, .reader = reader, .output = output,
+        .readers = op::ReaderCatalog::create({}, unavailable).value()}};
+    const op::OperationRequest<op::SymbolsLoad> request{.snapshot = snapshot, .input = {debug}};
+    ASSERT_TRUE(dispatcher.run(request).value);
+    const auto result = local.run(request);
+    ASSERT_TRUE(result.error);
+    EXPECT_EQ(result.error->code, op::ErrorCode::ProviderUnavailable);
+    EXPECT_EQ(result.error->provider, "symbols.optional");
+    EXPECT_EQ(result.error->message, "Optional SDK missing");
+    EXPECT_EQ(result.snapshot, snapshot->id());
+    EXPECT_FALSE(result.value);
+    const auto discovery = local.run(op::OperationRequest<op::SymbolsDiscover>{.snapshot = snapshot}, image);
+    ASSERT_TRUE(discovery.value);
+    EXPECT_TRUE(discovery.value->files.empty());
+}
+
+TEST_F(DispatchFixture, ConcurrentCatalogsIsolateImageAndSidecarReaders) {
+    FixtureBytes bytes(snapshot->raw_bytes());
+    const auto run = [&bytes](const std::string& name) {
+        exec::SerialExecutor executor;
+        storage::NativeOutputStore store;
+        op::OfflineDispatcher local{{.executor = executor, .reader = bytes, .output = store,
+            .readers = op::ReaderCatalog::create({fixture_image("image." + name)},
+                                                  fixture_sidecar(name)).value()}};
+        auto opened = local.run(fixture_request()).value.value().snapshot;
+        auto loaded = local.run(op::OperationRequest<op::SymbolsLoad>{
+            .snapshot = opened, .input = {"same.sym"}}).value.value().snapshot;
+        auto page = local.run(op::OperationRequest<op::SymbolsList>{
+            .snapshot = loaded, .input = {.filter = "catalog_only_"}}).value.value();
+        return std::tuple{opened, loaded, page};
+    };
+    auto pending = std::async(std::launch::async, run, "catalog_only_alpha");
+    const auto [second, beta, right] = run("catalog_only_beta");
+    const auto [first, alpha, left] = pending.get();
+    EXPECT_EQ(first->id().image_sha256, second->id().image_sha256);
+    EXPECT_NE(first->id(), second->id());
+    EXPECT_NE(alpha->id(), beta->id());
+    EXPECT_EQ(alpha->image_reader(), first->image_reader());
+    ASSERT_EQ(left.entries.size(), 1u);
+    ASSERT_EQ(right.entries.size(), 1u);
+    EXPECT_EQ(left.entries.front().name, "catalog_only_alpha");
+    EXPECT_EQ(right.entries.front().name, "catalog_only_beta");
+}
 
 TEST_F(DispatchFixture, SerialAndThreadedWorkflowPublishIdenticalMixedResults) {
     const auto original = snapshot->id();

@@ -67,20 +67,24 @@ OperationResult<Op> compute(const OperationRequest<Op>& request, std::stop_token
     return result;
 }
 
-OpenedImage describe_image(Result<Snapshot> snapshot, const Checkpoint& check) {
+OpenedImage describe_image(Result<Snapshot> snapshot, const Checkpoint& check,
+                           const ImageBinding& reader) {
     check();
+    if (!snapshot && reader)
+        throw OperationError{.code = ErrorCode::ProviderFailed, .message = snapshot.error().message,
+                             .provider = reader->identity.id};
     if (!snapshot) reject(ErrorCode::InputUnsupportedFormat, snapshot.error().message);
-    auto container = inspect_binary_container((*snapshot)->raw_bytes());
+    auto container = (*snapshot)->container_info();
     if (!container) reject(ErrorCode::InputUnsupportedFormat, container.error().message);
     const auto& image = (*snapshot)->image();
     return {*snapshot, std::move(*container), image.format(), image.architecture()};
 }
 
 LoadedSymbols load(const Snapshot& source, std::span<const std::filesystem::path> paths,
-                   const Checkpoint& check) {
+                   const Checkpoint& check, const SidecarReader* reader) {
     if (paths.empty()) reject(ErrorCode::RequestInvalid, "No symbol files specified");
     LoadedSymbols result;
-    auto loaded = source->with_symbols(paths, check.stop, &result.files);
+    auto loaded = source->with_symbols(paths, check.stop, &result.files, reader);
     check();
     if (!loaded) {
         if (!result.files.empty() && result.files.back().error)
@@ -120,28 +124,33 @@ OperationResult<ImageOpen> OfflineDispatcher::run(const OperationRequest<ImageOp
         auto bytes = storage::read_file(services_.reader.get(), request.input, storage::image_limit, stop);
         check();
         if (!bytes) reject(ErrorCode::InputUnreadable, storage::to_error(bytes.error()).message);
-        return describe_image(AnalysisSnapshot::from_bytes(std::move(*bytes), request.options, 0, {}, stop), check);
+        auto reader = services_.readers.select(bytes->bytes(), stop);
+        check();
+        if (!reader) throw std::move(reader.error());
+        return describe_image(AnalysisSnapshot::from_bytes(std::move(*bytes), request.options,
+                                                           0, {}, stop, *reader), check, *reader);
     });
 }
 
 OperationResult<ImageSelectSlice> OfflineDispatcher::run(const OperationRequest<ImageSelectSlice>& request,
                                                          std::stop_token stop) const {
     return compute(request, stop, [&](const Checkpoint& check) {
-        return describe_image(request.snapshot->select_slice(request.input, stop), check);
+        return describe_image(request.snapshot->select_slice(request.input, stop), check,
+                              request.snapshot->image_reader());
     });
 }
 
 OperationResult<SymbolsLoad> OfflineDispatcher::run(const OperationRequest<SymbolsLoad>& request,
                                                     std::stop_token stop) const {
     return compute(request, stop, [&](const Checkpoint& check) {
-        return load(request.snapshot, request.input, check);
+        return load(request.snapshot, request.input, check, services_.readers.sidecar());
     });
 }
 
 OperationResult<SymbolsVerify> OfflineDispatcher::run(const OperationRequest<SymbolsVerify>& request,
                                                       std::stop_token stop) const {
     return compute(request, stop, [&](const Checkpoint& check) {
-        auto file = request.snapshot->verify_symbols(request.input);
+        auto file = request.snapshot->verify_symbols(request.input, services_.readers.sidecar(), stop);
         check();
         if (file.error) throw std::move(*file.error);
         return file;
@@ -155,9 +164,17 @@ OperationResult<SymbolsDiscover> OfflineDispatcher::run(const OperationRequest<S
         const auto& options = request.options;
         if (options.search == SearchPolicy::Disabled) return LoadedSymbols{.snapshot = request.snapshot};
         const auto& image = request.snapshot->image();
-        auto probe = [&](const std::filesystem::path& path) {
+        const auto* reader = services_.readers.sidecar();
+        auto probe = [&](const std::filesystem::path& path) -> std::optional<std::filesystem::path> {
             check();
-            return viewer::find_local_debug_symbols_file(image, path);
+            if (!reader) return viewer::find_local_debug_symbols_file(image, path);
+            if (!reader->find) return std::nullopt;
+            try {
+                return reader->find(image, path, stop);
+            } catch (...) {
+                throw OperationError{.code = ErrorCode::ProviderFailed,
+                    .message = "Sidecar discovery failed", .provider = reader->identity.id};
+            }
         };
         std::optional<std::filesystem::path> candidate;
         if (options.search == SearchPolicy::BesideImage) {
@@ -179,7 +196,7 @@ OperationResult<SymbolsDiscover> OfflineDispatcher::run(const OperationRequest<S
         }
         check();
         if (!candidate) return LoadedSymbols{.snapshot = request.snapshot};
-        return load(request.snapshot, std::span{&*candidate, 1}, check);
+        return load(request.snapshot, std::span{&*candidate, 1}, check, reader);
     });
 }
 

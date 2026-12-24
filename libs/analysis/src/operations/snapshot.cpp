@@ -91,8 +91,60 @@ std::string fingerprint(const SnapshotAnnotations& annotations) {
     return hash.finish();
 }
 
+viewer::DebugSymbolLoadResult read_sidecar(const std::filesystem::path& path,
+        const IBinaryImage& image, const SidecarReader* reader, std::stop_token stop) {
+    if (!reader) return viewer::load_debug_symbols_file(path, image);
+    viewer::DebugSymbolLoadResult debug;
+    using enum viewer::DebugSymbolLoadStatus;
+    try {
+        debug = reader->load(path, image, stop);
+    } catch (...) {
+        debug.status = BackendError;
+        debug.diagnostic = "Sidecar reader failed";
+    }
+    debug.provider = reader->identity.id;
+    debug.provider_version = reader->identity.version;
+    if (debug.identity == IdentityVerdict::Mismatched) {
+        debug.status = IdentityMismatch;
+        if (debug.diagnostic.empty()) debug.diagnostic = "Symbol identity mismatch";
+    } else if (debug.status == Loaded && (debug.source_sha256.size() != 64 ||
+               debug.source_sha256.find_first_not_of("0123456789abcdef") != std::string::npos)) {
+        debug.status = BackendError;
+        debug.diagnostic = "Missing or invalid symbol source digest";
+    }
+    return debug;
+}
+
+Result<ImageRead> read_image(const ImageReader& reader, std::span<const std::uint8_t> bytes,
+                             const BinaryOpenOptions& options, std::stop_token stop) {
+    try {
+        auto result = reader.open(bytes, options, stop);
+        if (!result) return result;
+        const auto& img = result->image;
+        const auto& info = result->container;
+        if (!img || img->format() != info.format || info.slices.empty() || info.slices.size() > 4096)
+            return make_error("Invalid reader image or container");
+        const auto selected = img->container_slice_index();
+        if (selected >= info.slices.size() ||
+            (options.selected_slice_index && selected != *options.selected_slice_index) ||
+            (options.preferred_architecture && img->architecture() != *options.preferred_architecture))
+            return make_error("Reader returned an incompatible slice");
+        for (std::size_t i = 0; i < info.slices.size(); ++i) {
+            const auto& slice = info.slices[i];
+            if (slice.slice_index != i || slice.container_offset > bytes.size() ||
+                slice.slice_size > bytes.size() - slice.container_offset ||
+                (i == selected && slice.arch != img->architecture()))
+                return make_error("Invalid reader slice metadata");
+        }
+        return result;
+    } catch (...) {
+        return make_error("Image reader failed");
+    }
+}
+
 SymbolFile describe_file(const std::filesystem::path& path, const viewer::DebugSymbolLoadResult& debug) {
-    SymbolFile file{.path = path, .identity_basis = debug.diagnostic};
+    SymbolFile file{.path = path, .identity_basis = debug.diagnostic,
+                    .provider = debug.provider, .provider_version = debug.provider_version};
     switch (debug.identity) {
         case IdentityVerdict::Verified: file.identity = SymbolIdentity::Verified; break;
         case IdentityVerdict::Mismatched: file.identity = SymbolIdentity::Mismatched; break;
@@ -118,8 +170,14 @@ SymbolFile describe_file(const std::filesystem::path& path, const viewer::DebugS
 
 } // namespace
 
-SymbolFile AnalysisSnapshot::verify_symbols(const std::filesystem::path& path) const {
-    return describe_file(path, viewer::load_debug_symbols_file(path, image()));
+SymbolFile AnalysisSnapshot::verify_symbols(const std::filesystem::path& path,
+        const SidecarReader* reader, std::stop_token stop) const {
+    return describe_file(path, read_sidecar(path, image(), reader, stop));
+}
+
+Result<BinaryContainerInfo> AnalysisSnapshot::container_info() const {
+    if (container_) return *container_;
+    return inspect_binary_container(raw_bytes());
 }
 
 Result<Snapshot> AnalysisSnapshot::open(const storage::IByteReader& reader,
@@ -133,8 +191,9 @@ Result<Snapshot> AnalysisSnapshot::open(const storage::IByteReader& reader,
 
 Result<Snapshot> AnalysisSnapshot::from_bytes(storage::ByteLease file, const BinaryOpenOptions& options,
                                                std::uint64_t revision, SnapshotAnnotations annotations,
-                                               std::stop_token stop) {
+                                               std::stop_token stop, ImageBinding reader) {
     auto draft = std::make_shared<AnalysisSnapshot>(ConstructionKey{});
+    draft->reader_ = std::move(reader);
     if (auto result = draft->initialize(std::move(file), options, revision, std::move(annotations), stop);
         !result) return std::unexpected(result.error());
     draft->finish();
@@ -164,9 +223,17 @@ Result<void> AnalysisSnapshot::initialize(storage::ByteLease file, const BinaryO
     if (stop.stop_requested()) return make_error("Snapshot cancelled");
     if (file.size() > storage::image_limit.max_bytes()) return make_error("Image exceeds snapshot limit");
     bytes_ = std::move(file);
-    auto parsed = open_binary_image(raw_bytes(), options);
-    if (!parsed) return std::unexpected(parsed.error());
-    image_ = std::move(*parsed);
+    if (reader_) {
+        auto parsed = read_image(*reader_, raw_bytes(), options, stop);
+        if (!parsed) return std::unexpected(parsed.error());
+        image_ = std::move(parsed->image);
+        container_ = std::make_shared<const BinaryContainerInfo>(std::move(parsed->container));
+    } else {
+        auto parsed = open_binary_image(raw_bytes(), options);
+        if (!parsed) return std::unexpected(parsed.error());
+        image_ = std::move(*parsed);
+    }
+    if (stop.stop_requested()) return make_error("Snapshot cancelled");
     const auto slice = image_->container_slice_index();
     if (!std::in_range<std::uint32_t>(slice)) return make_error("Slice index exceeds snapshot limit");
     id_.slice_index = static_cast<std::uint32_t>(slice);
@@ -174,7 +241,15 @@ Result<void> AnalysisSnapshot::initialize(storage::ByteLease file, const BinaryO
     id_.edit_revision = revision;
     annotations_ = std::move(annotations);
     id_.annotations_sha256 = fingerprint(annotations_);
-    id_.symbols_sha256 = sha256_hex("peelf.symbols.v1");
+    if (reader_) {
+        // Image readers supply the initial symbol index. Keep the raw file digest portable.
+        Fingerprint hash("peelf.image-reader.v1");
+        hash.text(reader_->identity.id);
+        hash.number(reader_->identity.version);
+        id_.symbols_sha256 = hash.finish();
+    } else {
+        id_.symbols_sha256 = sha256_hex("peelf.symbols.v1");
+    }
     if (stop.stop_requested()) return make_error("Snapshot cancelled");
     symbols_ = viewer::SymbolIndex::build(image());
     if (has_embedded_dwarf(image())) {
@@ -208,10 +283,11 @@ void AnalysisSnapshot::absorb(viewer::DebugSymbolLoadResult debug) {
 }
 
 Result<void> AnalysisSnapshot::load(std::span<const std::filesystem::path> paths, std::stop_token stop,
-                                    std::vector<SymbolFile>* attempts) {
+                                    std::vector<SymbolFile>* attempts, const SidecarReader* reader) {
     for (const auto& path : paths) {
         if (stop.stop_requested()) return make_error("Snapshot cancelled");
-        auto debug = viewer::load_debug_symbols_file(path, image());
+        auto debug = read_sidecar(path, image(), reader, stop);
+        if (stop.stop_requested()) return make_error("Snapshot cancelled");
         const auto before = symbols_.size();
         if (attempts) attempts->push_back(describe_file(path, debug));
         if (debug.status != viewer::DebugSymbolLoadStatus::Loaded) {
@@ -246,6 +322,8 @@ std::shared_ptr<AnalysisSnapshot> AnalysisSnapshot::fork_inputs() const {
     draft->id_ = id_;
     draft->annotations_ = annotations_;
     draft->bytes_ = bytes_;
+    draft->reader_ = reader_;
+    draft->container_ = container_;
     draft->image_ = image_;
     draft->embedded_ = embedded_;
     draft->files_ = files_;
@@ -258,12 +336,13 @@ std::shared_ptr<AnalysisSnapshot> AnalysisSnapshot::fork_inputs() const {
 }
 
 Result<Snapshot> AnalysisSnapshot::with_symbols(std::span<const std::filesystem::path> paths,
-                                                 std::stop_token stop, std::vector<SymbolFile>* attempts) const {
+                                                 std::stop_token stop, std::vector<SymbolFile>* attempts,
+                                                 const SidecarReader* reader) const {
     if (attempts) attempts->clear();
     if (paths.empty()) return make_error("No symbol files specified");
     if (stop.stop_requested()) return make_error("Snapshot cancelled");
     auto draft = fork_inputs();
-    if (auto result = draft->load(paths, stop, attempts); !result) return std::unexpected(result.error());
+    if (auto result = draft->load(paths, stop, attempts, reader); !result) return std::unexpected(result.error());
     draft->finish();
     if (stop.stop_requested()) return make_error("Snapshot cancelled");
     return draft;
@@ -284,7 +363,7 @@ Result<Snapshot> AnalysisSnapshot::discover_symbols(const std::filesystem::path&
 Result<Snapshot> AnalysisSnapshot::select_slice(const BinaryOpenOptions& options,
                                                 std::stop_token stop) const {
     // Sidecars and address annotations belong to the old slice.
-    return from_bytes(bytes_, options, id_.edit_revision, {}, stop);
+    return from_bytes(bytes_, options, id_.edit_revision, {}, stop, reader_);
 }
 
 void AnalysisSnapshot::finish() {
