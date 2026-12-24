@@ -963,6 +963,39 @@ TEST(GdbRemoteDebugTest, AArch64WatchpointStopEmptyReplyDegradationStepOverAndSt
     EXPECT_FALSE(hw_cap.provider_available);
 }
 
+// Other callers must get their turn while one thread waits for a stop. Otherwise a pause request
+// can be locked out until the wait times out.
+TEST(GdbRemoteDebugTest, WaitForStopLetsOtherCallersInBeforeItTimesOut) {
+    auto stub = make_riscv64_stub();
+    stub->hold_running_until_interrupt = true;
+
+    auto opened = GdbRemoteBackend::open_debug(
+        std::make_unique<FakeDebugRspTransport>(stub),
+        ExplicitDebugConsent{.acknowledged_target_mutation = true});
+    ASSERT_TRUE(opened.has_value()) << opened.error().message;
+    auto& dbg = **opened;
+    ASSERT_TRUE(dbg.continue_execution(false).has_value());
+
+    constexpr std::chrono::seconds kWait{10};
+    std::optional<Result<debugger::DebugStopStatus>> stop;
+    std::jthread waiter([&] { stop.emplace(dbg.wait_for_stop(kWait)); });
+    std::this_thread::sleep_for(std::chrono::milliseconds{30});
+
+    // Each call waits for at most one 10 ms poll. A locked-out caller only gets in as the wait ends.
+    const auto started = std::chrono::steady_clock::now();
+    for (int i = 0; i < 20; ++i) {
+        static_cast<void>(dbg.stop_status());
+    }
+    EXPECT_TRUE(dbg.pause_execution().has_value());
+    EXPECT_LT(std::chrono::steady_clock::now() - started, std::chrono::milliseconds{1500});
+
+    waiter.join();
+    ASSERT_TRUE(stop.has_value());
+    ASSERT_TRUE(stop->has_value()) << stop->error().message;
+    EXPECT_EQ((*stop)->state, debugger::DebugSessionState::Paused);
+    EXPECT_EQ(stub->interrupt_count, 1u);
+}
+
 TEST(GdbRemoteDebugTest, Riscv64LegacyContinueStepFallbackAndCtrlCAsyncInterrupt) {
     auto stub = make_riscv64_stub();
     // Force legacy `Hc` + `c`/`s` path by returning empty `""` to `vCont?`.

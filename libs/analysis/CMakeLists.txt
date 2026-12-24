@@ -16,6 +16,7 @@ peelf_module(peelf_analysis
     src/graphs/call_neighborhood.cpp
     src/graphs/call_graph_cfg.cpp
     src/languages/clr_metadata.cpp
+    src/operations/decompile.cpp
     src/operations/disassembly.cpp
     src/operations/function_resolver.cpp
     src/operations/snapshot.cpp
