@@ -342,3 +342,66 @@ flowchart TD
      - Extend `peelf_viewer --headless <binary> --script <file.lua> [--save-patched <output_binary>] [--format json]` so automated analysis and reproducible binary patching pipelines run in CI without Vulkan/GUI dependencies (`--save-patched` writes atomically only after a committed transaction; original `<binary>` is never overwritten in place).
 - **Verification**:
   - Comprehensive `tests/scripting_lua_test.cpp` under `clang18-asan-ubsan` and MSVC covering: RAII destructor execution across Lua runtime errors, `io`/`os`/`package`/`debug`/`dofile` sandbox absence, infinite-loop instruction/timeout termination, `max_memory_bytes` OOM handling (`local s = "x"; while true do s = s .. s end`), read-your-writes visibility, uncommitted exit rollback, error-after-write rollback, committed `PatchTransaction` + undo/redo integration, read-only live-session write rejection, and `--headless --script` CLI round-trips.
+
+---
+
+## 4. Wave 7 — Explaining the Binary (`WU-51..WU-52`)
+
+The viewer already shows most of what is in an executable. These two units explain it, for someone learning how executables work.
+
+File names below describe the tree at `f4b4b1d`. A code reorganisation was in progress when this was written, so follow the new location of each component where it has moved. Both units keep their logic free of ImGui so it can be unit tested.
+
+### `WU-51` — Explain What I Clicked
+- **Depends on**: `WU-50`
+- **Goal**: select an instruction or a header field and read, in plain English, what it does and why it is there.
+- **Builds on**: Capstone detail mode (already enabled in `Disassembler::init`), `ViewerSelection`, `build_selection_detail_properties` and `StructureCatalog`.
+- **Design & Requirements**:
+  1. **Instruction explanations**:
+     - *Summary*: one sentence using the real operands, for example `lea rax, [rbx+8]` gives "Computes the address `rbx + 8` and stores it in `rax`. It does not read memory."
+     - *Effects*: registers read and written, memory read and written, and flags changed. Take these from Capstone detail rather than hand-written text, and copy them into plain viewer types so no Capstone pointer outlives its instruction. Show "not available" where Capstone has no data for an architecture; an empty list must mean "none".
+     - *Likely purpose*: a short note for common idioms, worded as an inference. The first set is function prologue and epilogue, `xor reg, reg` zeroing, `test reg, reg` before a branch, stack canary load and check, `endbr64`, import thunks, and alignment padding.
+     - *Coverage*: x86 and x86-64 summaries first. Other architectures show effects, plus the line "No description for this instruction yet." Never guess from the mnemonic.
+  2. **Header-field explanations**:
+     - Entries are keyed by structure and field, such as `IMAGE_OPTIONAL_HEADER64.AddressOfEntryPoint`. Each has a meaning, why it matters, and optional value decoding for flags and enums.
+     - The first release covers every field of `IMAGE_DOS_HEADER`, the PE file and optional headers, `IMAGE_SECTION_HEADER`, `Elf32_Ehdr`/`Elf64_Ehdr`, `Elf32_Phdr`/`Elf64_Phdr` and the ELF section headers. Mach-O headers can follow, since the built-in catalogue has no Mach-O schemas yet.
+  3. **Where it appears**: an **Explain** section in `Details`, updated on selection, and a short hover tooltip on mnemonics in `Disassembly`. A **View > Explanations** toggle hides both. No new dockable panel is needed.
+  4. **Content**: write the text for this project and compile it in. It must work offline. Do not copy vendor manuals or other tools' descriptions without a compatible licence.
+  5. **Cost**: explain only the selected or hovered item, never a whole listing.
+- **Out of scope**: AI-generated text, whole-function summaries and translations.
+- **Verification**:
+  - Golden tests for the most common x86-64 instructions, including `mov` against `lea`, sign and zero extension, conditional jumps, implicit operands (`push`, `call`, `mul`, `rep movsb`) and partial-register writes.
+  - Idiom tests with a near miss for each, such as `xor eax, ebx` not being reported as zeroing.
+  - A completeness test that fails if a field in a covered schema has no explanation.
+  - Every supported architecture returns either effects or an explicit "not available", without crashing on undecodable bytes.
+- **Done when**: with a stripped PE and a stripped ELF open, clicking any covered header field, or any instruction in the tested x86-64 set, shows a correct explanation without network access.
+
+---
+
+### `WU-52` — Structure-Coloured Hex View
+- **Depends on**: `WU-51` (hover text reuses its field explanations)
+- **Goal**: see at a glance which header, table or field every byte in `Hex View` belongs to.
+- **Builds on**: `HexViewPanel` (which currently colours only selection, unreadable and patched bytes), `StructureCatalog`/`evaluate_structure`, and the file offsets and sizes already on `IBinaryImage`.
+- **Design & Requirements**:
+  1. **Byte ownership map**:
+     - Add a `ByteOwnershipMap` of sorted file ranges. Each entry has an offset, size, category, structure name, field name, and a parent for nesting. Lookup returns the most specific owner in `O(log N)`.
+     - Categories: file header, section/program header table, imports, exports, relocations, resources, debug and symbols, code, data, padding, and data past the last section (overlay).
+     - Store large tables as one range plus an entry size, and work out the entry on lookup. Do not create a range per relocation or symbol.
+     - Malformed files can have overlapping or out-of-range structures. Clamp ranges to the file, keep a deterministic winner, and mark overlaps instead of hiding them.
+  2. **Rendering**:
+     - Tint the cell background by category. Adjacent fields alternate between two shades so their edges are visible.
+     - Keep the existing text colours. Patch and selection highlighting draw above the tint and must stay readable.
+     - Look up only visible rows, so scrolling cost does not depend on file size.
+     - Add palette entries to `theme.ini`, and a legend that names each category so colour is never the only cue.
+  3. **Interaction**:
+     - Hover shows the path (`Optional Header > AddressOfEntryPoint`), decoded value, and the `WU-51` explanation. For a patched byte, show this below the existing original-versus-patched details.
+     - Add **Select whole field** to the byte context menu. Clicking a legend item jumps to the next range in that category.
+     - A **Colour by structure** toggle in the panel toolbar, on by default and remembered between sessions.
+  4. **Updates**: build off the UI thread with cancellation, tied to the file generation and edit revision, so header edits recolour the view and results for an old file are dropped.
+  5. **Targets**: static PE and ELF in the first release. Mach-O gets category tints from its segments and sections. Live processes and crash dumps keep today's view until their mapped headers are supported, and the toggle explains why it is disabled.
+- **Out of scope**: a user-written pattern language. Colouring pinned `Structure View` bindings is a natural follow-up.
+- **Verification**:
+  - Ownership tests on the existing PE32, PE32+, ELF32 and ELF64 fixtures, including big-endian: known offsets map to the expected field, and ranges stay in bounds.
+  - Hostile-input tests for overlapping sections, truncated tables, wrapped offsets and huge entry counts, with the builder added to an existing fuzz harness.
+  - Revision tests: a header patch changes the decoded value, and a stale build is discarded.
+  - A lookup benchmark on a large generated map, plus a manual contrast check with the shipped theme.
+- **Done when**: opening a PE or ELF shows its headers and tables tinted, hovering any covered header byte names its field and value, and patch editing behaves as it did before.

@@ -203,9 +203,30 @@ Full data structures, capability defaults, security rules, and sandboxing contra
 - [x] **WU-50** - **Headless Static Release Preset (`clang18-headless-release`), External `--debug-file` Hydration, Batch `--graph`, Native `--decompile`, `--xrefs`, `--trace-to`, `--dissect` (`peelf_dissection/1`), & `--clr`/`--rtti` SARIF Signals.** *(Depends on: `WU-49`)*
   - Added `clang18-headless-release` CMake preset (`PEELF_BUILD_GUI=OFF`, `PEELF_BUILD_SHARED=OFF`, `-ffunction-sections -fdata-sections -Wl,--gc-sections,-s`) producing a self-contained ~9.0 MiB stripped `peelf_viewer` binary (only standard C/C++ runtime `.so`s) and compact `cmake --install` prefix.
   - Extended `peelf/dwarf.hpp` (`DW_TAG_formal_parameter`/`DW_TAG_variable`/`DW_AT_location`) and `peelf/pdb.hpp` (`S_LOCAL`/`S_REGREL32`/`S_BPREL32` + `S_DEFRANGE_*`) to recover function parameter & local stack-buffer types/sizes/offsets, added repeatable `--debug-file <path>`, hydrated `source_file`/`source_line` in `--graph-format json`, added `peelf_graph_batch/1` (`--symbols-file` + multi-symbol/multi-kind `--graph`), exposed `--decompile` (`peelf_decompile/1` & C text), `--xrefs` (`peelf_xrefs/1`), `--trace-to` (`peelf_trace/1` with CFG dominator guards), `--dissect` (`peelf_dissection/1`), and `--clr` (`CLR5001..5003`) + `--rtti` (`RTTI6001..6003`) SARIF 2.1.0 serialization (`tests/headless_dissection_test.cpp`, 664 registered CTests).
-- [ ] **WU-51** — **Pending Wave 7 Work Unit.** *(Depends on: `WU-50`)*
-- [ ] **WU-52** — **Pending Wave 7 Work Unit.** *(Depends on: `WU-51`)*
+- [ ] **WU-51** — **Explain What I Clicked: Plain-English Instruction & Header-Field Explanations.** *(Depends on: `WU-50`)*
+  - Selecting an instruction shows what it does, which registers and flags it reads and writes, and what it is likely there for; selecting a header field shows what the field means and what its current value implies. Works offline from in-tree text. Full spec: [`docs/ROADMAP_DESIGN.md` §4](docs/ROADMAP_DESIGN.md#wu-51--explain-what-i-clicked).
+- [ ] **WU-52** — **Structure-Coloured Hex View.** *(Depends on: `WU-51`)*
+  - Tint each byte in `Hex View` by the header, table or field that owns it, with the field name, decoded value and explanation on hover. Full spec: [`docs/ROADMAP_DESIGN.md` §4](docs/ROADMAP_DESIGN.md#wu-52--structure-coloured-hex-view).
 - [ ] **WU-53** — **Pending Wave 7 Work Unit (`v1.1.0` Release Gate).** *(Depends on: `WU-52`)*
+
+## 1k. Wave 8 — Learn From the Binary (`WU-54 .. WU-60`)
+
+Not started, and in suggested build order. Each unit needs a design section in `docs/ROADMAP_DESIGN.md` before work begins.
+
+- [ ] **WU-54** — **Source Beside Assembly.** *(Depends on: `WU-50`)*
+  - Show the source text next to `Disassembly`, with matching lines highlighted in both. PDB/DWARF line mappings are already loaded, but only `file:line` is displayed. Needs source search paths/path remapping for binaries built on another machine, and a clear notice when the file is missing or does not match the debug information.
+- [ ] **WU-55** — **Safe Function Sandbox.** *(Depends on: `WU-51`)*
+  - Step through one function with user-supplied registers, arguments and memory, without running the program. Emulated code must have no access to host files, network, processes or memory; imported calls stop or use explicit stubs; instruction and memory limits apply. Start with a bounded x86-64 integer subset and stop with a clear message on anything unsupported. Do not link Unicorn: it is GPL and this repository is BSD-2-Clause.
+- [ ] **WU-56** — **Recognise Library Functions in Stripped Files.** *(Depends on: `WU-50`)*
+  - Label statically linked functions such as `memcpy` and `printf` by matching them against signatures generated from known library builds. Evaluate reusing the relocation-tolerant function fingerprints in `binary_diff`. Show the confidence and signature source for each match, never replace a user-supplied name, and check the licence of any signature data before shipping it.
+- [ ] **WU-57** — **PE Resource Previews.** *(Depends on: `WU-50`)*
+  - Preview icons, bitmaps, dialogs, string tables and text, and export a resource to a file. `Structure` currently lists resources by numeric type/name/language ID and opens them as raw hex. Treat resource data as hostile input: bounded decoding plus fuzz coverage.
+- [ ] **WU-58** — **Symbol Server Downloads.** *(Depends on: `WU-50`)*
+  - Fetch matching PDBs from the Microsoft symbol server into a local cache, verified by the existing RSDS GUID+Age check. Off by default, because a request reveals which file is being inspected; keep the offline guarantee covered by `P7-11`.
+- [ ] **WU-59** — **Conditional Breakpoints.** *(Depends on: `WU-50`)*
+  - Stop only when an expression over registers, memory or `hit_count` is true. Cover the `ptrace`, Win32 and GDB remote sessions, and pause with a diagnostic if a condition cannot be evaluated.
+- [ ] **WU-60** — **Lua Access to Functions & Cross-References.** *(Depends on: `WU-50`)*
+  - Add read-only `peelf.functions()`, `peelf.xrefs_to(va)` and `peelf.xrefs_from(va)` over `FunctionIndex` and `ReferenceIndex`, in both the `Scripting` console and `--headless --script`, reporting partial scan coverage and respecting `ScriptLimits`.
 
 ## 2. Key decisions & open questions
 
