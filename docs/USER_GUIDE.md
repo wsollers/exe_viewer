@@ -787,7 +787,7 @@ peelf_viewer monitor --replay import.peelfrec --from 35s --to 48s --format csv
 peelf_viewer monitor --script watch.lua --duration 60s
 ```
 
-**Who is using this file or port?** `who` searches every process once. The panel has the same search above the table (**View > Who Uses a File or Port...**), and in the terminal dashboard press `f`.
+**Who is using this file or port?** `who` searches every process once. The panel has the same search above the table (**Navigate > Who Uses a File or Port...**), and in the terminal dashboard press `f`.
 
 ```sh
 peelf_viewer who C:\data\report.xlsx            # who keeps this file open

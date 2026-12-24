@@ -3,6 +3,7 @@
 #include <peelf/runtime/processes/common/resource_match.hpp>
 
 #include <array>
+#include <map>
 #include <utility>
 
 namespace peelf {
@@ -65,6 +66,17 @@ std::size_t extra(const ProcessSocketEntry& e) {
 }
 std::size_t extra(const MemoryRegion& m) {
     return m.pathname.size() + m.module_name.size() + m.usage.vm_flags.size();
+}
+
+/// Few accounts own all the processes, so each one is looked up once.
+void name_owners(std::vector<ResourceUse>& rows, const std::stop_token& stop) {
+    std::map<std::string, std::string> names;
+    for (auto& row : rows) {
+        if (row.owner.empty() || stop.stop_requested()) { continue; }
+        const auto [it, added] = names.try_emplace(row.owner);
+        if (added) { it->second = account_name(row.owner); }
+        row.owner = it->second;
+    }
 }
 
 class NativeObserver final : public IProcessObserver {
@@ -266,6 +278,7 @@ public:
             return std::unexpected(done.error());
         }
         if (stop.stop_requested()) { return make_error("process.cancelled"); }
+        name_owners(out.rows, stop);
         sort_uses(out.rows);
         out.read.end_ns = now_ns();
         return out;

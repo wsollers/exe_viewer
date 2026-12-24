@@ -325,7 +325,7 @@ void MonitorPanel::draw_search() {
     const bool entered = ImGui::InputTextWithHint(
         "##who", "Who uses this file, folder or :port", search_text_.data(), search_text_.size(),
         ImGuiInputTextFlags_EnterReturnsTrue);
-    if (ImGui::IsItemHovered()) {
+    if (ImGui::IsItemHovered() && !search_->result()) {
         ImGui::SetTooltip("A path      a file, or a folder with everything below it\n"
                           ":8080       a port of this machine\n"
                           "remote:443  a port on the other side\n"

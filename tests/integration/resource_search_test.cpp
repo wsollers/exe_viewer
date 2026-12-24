@@ -313,6 +313,11 @@ TEST(ResourceSearchTest, FindsAnOpenFileByPathFolderAndText) {
     EXPECT_FALSE(rows[0].process.empty());
     EXPECT_FALSE(rows[0].owner.empty());
     EXPECT_FALSE(rows[0].owner.starts_with("S-1-")) << rows[0].owner;
+#ifdef __linux__
+    if (::getuid() == 0) {
+        EXPECT_EQ(rows[0].owner, "root");
+    }
+#endif
     EXPECT_TRUE(rows[0].target.ends_with(utf8(path.filename()))) << rows[0].target;
     EXPECT_FALSE(by_path.path_missing);
     EXPECT_GT(by_path.processes, 0u);

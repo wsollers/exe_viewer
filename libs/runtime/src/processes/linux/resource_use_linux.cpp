@@ -13,6 +13,7 @@
 #include <map>
 #include <memory>
 #include <optional>
+#include <pwd.h>
 #include <set>
 #include <string>
 #include <string_view>
@@ -447,6 +448,21 @@ private:
 };
 
 }  // namespace
+
+std::string account_name(const std::string& identifier) {
+    uid_t uid{};
+    const auto* end = identifier.data() + identifier.size();
+    if (const auto parsed = std::from_chars(identifier.data(), end, uid);
+        parsed.ec != std::errc{} || parsed.ptr != end) {
+        return identifier;
+    }
+    std::vector<char> buffer(16u << 10u);
+    passwd entry{};
+    passwd* found = nullptr;
+    return ::getpwuid_r(uid, &entry, buffer.data(), buffer.size(), &found) == 0 && found != nullptr
+               ? std::string{found->pw_name}
+               : identifier;
+}
 
 Result<void> collect_uses(ResourceUses& out, const ResourceQuery& query, const CounterFrame& frame,
                           const ProcessTable& processes, std::stop_token stop) {
