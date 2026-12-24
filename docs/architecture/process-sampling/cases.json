@@ -1,0 +1,1676 @@
+{
+  "schema_version": 1,
+  "baseline": "3b22896fad26388b338c9b7d41610468ba1bcc16",
+  "data": "synthetic",
+  "policy": {"rate_decimals": 3, "rounding": "half to even", "continuity_limit_intervals": "2.5"},
+  "cases": [
+    {
+      "name": "first-sample",
+      "shows": "Counters and memory are usable at once. A rate needs two samples and is not zero.",
+      "target_os": "linux",
+      "scopes": {"default": {"host": "host:lab-linux", "boot": "boot-a", "pid_ns": "4026531836"}},
+      "cpu_units_per_second": 100,
+      "interval_ns": 1000000000,
+      "metrics": ["cpu.user_time", "cpu.one_core_percent", "cpu.host_percent", "mem.resident"],
+      "events": [
+        {
+          "op": "sample",
+          "at_ns": 1000100000,
+          "begin_ns": 999800000,
+          "end_ns": 1000000000,
+          "generation": 1,
+          "subject": {"pid": 977, "creation": "4200"},
+          "reads": {"cpu.user_time": {"outcome": "ok", "raw": "1250"}, "cpu.kernel_time": {"outcome": "ok", "raw": "400"}, "mem.resident": {"outcome": "ok", "raw": "8388608"}},
+          "logical_cpus": 8
+        }
+      ],
+      "expect": {
+        "records": [
+          {
+            "seq": 1,
+            "generation": 1,
+            "instance": "host:lab-linux/boot-a/4026531836/pid 977@4200",
+            "lifecycle": "running",
+            "interval_ns": [999800000, 1000000000],
+            "missed_before": 0,
+            "metrics": {
+              "cpu.user_time": {"value": "1250", "unit": "clock ticks", "source": "linux.procfs.stat", "validity": "complete", "reason": "none"},
+              "cpu.one_core_percent": {"value": null, "unit": "percent of one logical CPU", "source": "linux.derived.cpu", "validity": "unavailable", "reason": "first_sample"},
+              "cpu.host_percent": {"value": null, "unit": "percent of host capacity", "source": "linux.derived.cpu_share", "validity": "unavailable", "reason": "first_sample"},
+              "mem.resident": {"value": "8388608", "unit": "bytes", "source": "linux.procfs.statm", "validity": "complete", "reason": "none"}
+            }
+          }
+        ],
+        "collections": 1
+      }
+    },
+    {
+      "name": "measured-zero",
+      "shows": "An idle process has a measured 0.000 and a fully swapped process a measured 0 bytes. Both are complete.",
+      "target_os": "linux",
+      "scopes": {"default": {"host": "host:lab-linux", "boot": "boot-a", "pid_ns": "4026531836"}},
+      "cpu_units_per_second": 100,
+      "interval_ns": 1000000000,
+      "metrics": ["cpu.one_core_percent", "mem.resident"],
+      "events": [
+        {
+          "op": "sample",
+          "at_ns": 1000100000,
+          "begin_ns": 999800000,
+          "end_ns": 1000000000,
+          "generation": 1,
+          "subject": {"pid": 977, "creation": "4200"},
+          "reads": {"cpu.user_time": {"outcome": "ok", "raw": "1250"}, "cpu.kernel_time": {"outcome": "ok", "raw": "400"}, "mem.resident": {"outcome": "ok", "raw": "8388608"}},
+          "logical_cpus": 8
+        },
+        {
+          "op": "sample",
+          "at_ns": 2000100000,
+          "begin_ns": 1999800000,
+          "end_ns": 2000000000,
+          "generation": 1,
+          "subject": {"pid": 977, "creation": "4200"},
+          "reads": {"cpu.user_time": {"outcome": "ok", "raw": "1250"}, "cpu.kernel_time": {"outcome": "ok", "raw": "400"}, "mem.resident": {"outcome": "ok", "raw": "0"}},
+          "logical_cpus": 8
+        }
+      ],
+      "expect": {
+        "records": [
+          {
+            "seq": 1,
+            "generation": 1,
+            "instance": "host:lab-linux/boot-a/4026531836/pid 977@4200",
+            "lifecycle": "running",
+            "interval_ns": [999800000, 1000000000],
+            "missed_before": 0,
+            "metrics": {
+              "cpu.one_core_percent": {"value": null, "unit": "percent of one logical CPU", "source": "linux.derived.cpu", "validity": "unavailable", "reason": "first_sample"},
+              "mem.resident": {"value": "8388608", "unit": "bytes", "source": "linux.procfs.statm", "validity": "complete", "reason": "none"}
+            }
+          },
+          {
+            "seq": 2,
+            "generation": 1,
+            "instance": "host:lab-linux/boot-a/4026531836/pid 977@4200",
+            "lifecycle": "running",
+            "interval_ns": [1999800000, 2000000000],
+            "missed_before": 0,
+            "metrics": {
+              "cpu.one_core_percent": {"value": "0.000", "unit": "percent of one logical CPU", "source": "linux.derived.cpu", "validity": "complete", "reason": "none", "baseline_seq": 1},
+              "mem.resident": {"value": "0", "unit": "bytes", "source": "linux.procfs.statm", "validity": "complete", "reason": "none"}
+            }
+          }
+        ],
+        "collections": 2
+      }
+    },
+    {
+      "name": "worked-linux",
+      "shows": "75 ticks at 100 per second is 750 ms of CPU in 1.002 s. 74.850 percent of one CPU, 9.356 percent of eight.",
+      "target_os": "linux",
+      "scopes": {"default": {"host": "host:lab-linux", "boot": "boot-a", "pid_ns": "4026531836"}},
+      "cpu_units_per_second": 100,
+      "interval_ns": 1000000000,
+      "metrics": ["cpu.one_core_percent", "cpu.host_percent"],
+      "events": [
+        {
+          "op": "sample",
+          "at_ns": 1000100000,
+          "begin_ns": 999800000,
+          "end_ns": 1000000000,
+          "generation": 1,
+          "subject": {"pid": 977, "creation": "4200"},
+          "reads": {"cpu.user_time": {"outcome": "ok", "raw": "1250"}, "cpu.kernel_time": {"outcome": "ok", "raw": "400"}},
+          "logical_cpus": 8
+        },
+        {
+          "op": "sample",
+          "at_ns": 2002100000,
+          "begin_ns": 2001800000,
+          "end_ns": 2002000000,
+          "generation": 1,
+          "subject": {"pid": 977, "creation": "4200"},
+          "reads": {"cpu.user_time": {"outcome": "ok", "raw": "1310"}, "cpu.kernel_time": {"outcome": "ok", "raw": "415"}},
+          "logical_cpus": 8
+        }
+      ],
+      "expect": {
+        "records": [
+          {
+            "seq": 1,
+            "generation": 1,
+            "instance": "host:lab-linux/boot-a/4026531836/pid 977@4200",
+            "lifecycle": "running",
+            "interval_ns": [999800000, 1000000000],
+            "missed_before": 0,
+            "metrics": {
+              "cpu.one_core_percent": {"value": null, "unit": "percent of one logical CPU", "source": "linux.derived.cpu", "validity": "unavailable", "reason": "first_sample"},
+              "cpu.host_percent": {"value": null, "unit": "percent of host capacity", "source": "linux.derived.cpu_share", "validity": "unavailable", "reason": "first_sample"}
+            }
+          },
+          {
+            "seq": 2,
+            "generation": 1,
+            "instance": "host:lab-linux/boot-a/4026531836/pid 977@4200",
+            "lifecycle": "running",
+            "interval_ns": [2001800000, 2002000000],
+            "missed_before": 0,
+            "metrics": {
+              "cpu.one_core_percent": {"value": "74.850", "unit": "percent of one logical CPU", "source": "linux.derived.cpu", "validity": "complete", "reason": "none", "baseline_seq": 1},
+              "cpu.host_percent": {"value": "9.356", "unit": "percent of host capacity", "source": "linux.derived.cpu_share", "validity": "complete", "reason": "none", "baseline_seq": 1}
+            }
+          }
+        ],
+        "collections": 2
+      }
+    },
+    {
+      "name": "worked-windows-multi-core",
+      "shows": "24,218,750 units of 100 ns is 2.421875 s of CPU in 1.015 s. More than 100 percent is correct for one-core percent.",
+      "target_os": "windows",
+      "scopes": {"default": {"host": "host:lab-windows", "boot": "boot-w", "pid_ns": null}},
+      "cpu_units_per_second": 10000000,
+      "interval_ns": 1000000000,
+      "metrics": ["cpu.one_core_percent", "cpu.host_percent"],
+      "events": [
+        {
+          "op": "sample",
+          "at_ns": 1000100000,
+          "begin_ns": 999800000,
+          "end_ns": 1000000000,
+          "generation": 1,
+          "subject": {"pid": 4312, "creation": "133800000000000000"},
+          "reads": {"cpu.user_time": {"outcome": "ok", "raw": "140625000"}, "cpu.kernel_time": {"outcome": "ok", "raw": "31250000"}},
+          "logical_cpus": 16
+        },
+        {
+          "op": "sample",
+          "at_ns": 2015100000,
+          "begin_ns": 2014800000,
+          "end_ns": 2015000000,
+          "generation": 1,
+          "subject": {"pid": 4312, "creation": "133800000000000000"},
+          "reads": {"cpu.user_time": {"outcome": "ok", "raw": "162500000"}, "cpu.kernel_time": {"outcome": "ok", "raw": "33593750"}},
+          "logical_cpus": 16
+        }
+      ],
+      "expect": {
+        "records": [
+          {
+            "seq": 1,
+            "generation": 1,
+            "instance": "host:lab-windows/boot-w/no-pid-ns/pid 4312@133800000000000000",
+            "lifecycle": "running",
+            "interval_ns": [999800000, 1000000000],
+            "missed_before": 0,
+            "metrics": {
+              "cpu.one_core_percent": {"value": null, "unit": "percent of one logical CPU", "source": "windows.derived.cpu", "validity": "unavailable", "reason": "first_sample"},
+              "cpu.host_percent": {"value": null, "unit": "percent of host capacity", "source": "windows.derived.cpu_share", "validity": "unavailable", "reason": "first_sample"}
+            }
+          },
+          {
+            "seq": 2,
+            "generation": 1,
+            "instance": "host:lab-windows/boot-w/no-pid-ns/pid 4312@133800000000000000",
+            "lifecycle": "running",
+            "interval_ns": [2014800000, 2015000000],
+            "missed_before": 0,
+            "metrics": {
+              "cpu.one_core_percent": {"value": "238.608", "unit": "percent of one logical CPU", "source": "windows.derived.cpu", "validity": "complete", "reason": "none", "baseline_seq": 1},
+              "cpu.host_percent": {"value": "14.913", "unit": "percent of host capacity", "source": "windows.derived.cpu_share", "validity": "complete", "reason": "none", "baseline_seq": 1}
+            }
+          }
+        ],
+        "collections": 2
+      }
+    },
+    {
+      "name": "denied-reads",
+      "shows": "Another user owns the process. Denied fields stay unavailable and the readable CPU counters still work.",
+      "target_os": "linux",
+      "scopes": {"default": {"host": "host:lab-linux", "boot": "boot-a", "pid_ns": "4026531836"}},
+      "cpu_units_per_second": 100,
+      "interval_ns": 1000000000,
+      "metrics": ["io.read_bytes", "io.read_rate", "objects.fd_count", "cpu.one_core_percent"],
+      "events": [
+        {
+          "op": "sample",
+          "at_ns": 1000100000,
+          "begin_ns": 999800000,
+          "end_ns": 1000000000,
+          "generation": 1,
+          "subject": {"pid": 977, "creation": "4200"},
+          "reads": {
+            "cpu.user_time": {"outcome": "ok", "raw": "10"},
+            "cpu.kernel_time": {"outcome": "ok", "raw": "5"},
+            "io.read_bytes": {"outcome": "denied"},
+            "objects.fd_count": {"outcome": "denied"}
+          }
+        },
+        {
+          "op": "sample",
+          "at_ns": 2000100000,
+          "begin_ns": 1999800000,
+          "end_ns": 2000000000,
+          "generation": 1,
+          "subject": {"pid": 977, "creation": "4200"},
+          "reads": {
+            "cpu.user_time": {"outcome": "ok", "raw": "20"},
+            "cpu.kernel_time": {"outcome": "ok", "raw": "5"},
+            "io.read_bytes": {"outcome": "denied"},
+            "objects.fd_count": {"outcome": "denied"}
+          }
+        }
+      ],
+      "expect": {
+        "records": [
+          {
+            "seq": 1,
+            "generation": 1,
+            "instance": "host:lab-linux/boot-a/4026531836/pid 977@4200",
+            "lifecycle": "running",
+            "interval_ns": [999800000, 1000000000],
+            "missed_before": 0,
+            "metrics": {
+              "io.read_bytes": {"value": null, "unit": "bytes", "source": "linux.procfs.io", "validity": "unavailable", "reason": "denied"},
+              "io.read_rate": {"value": null, "unit": "bytes/s", "source": "linux.derived.io_read", "validity": "unavailable", "reason": "denied"},
+              "objects.fd_count": {"value": null, "unit": "count", "source": "linux.procfs.fd", "validity": "unavailable", "reason": "denied"},
+              "cpu.one_core_percent": {"value": null, "unit": "percent of one logical CPU", "source": "linux.derived.cpu", "validity": "unavailable", "reason": "first_sample"}
+            }
+          },
+          {
+            "seq": 2,
+            "generation": 1,
+            "instance": "host:lab-linux/boot-a/4026531836/pid 977@4200",
+            "lifecycle": "running",
+            "interval_ns": [1999800000, 2000000000],
+            "missed_before": 0,
+            "metrics": {
+              "io.read_bytes": {"value": null, "unit": "bytes", "source": "linux.procfs.io", "validity": "unavailable", "reason": "denied"},
+              "io.read_rate": {"value": null, "unit": "bytes/s", "source": "linux.derived.io_read", "validity": "unavailable", "reason": "denied"},
+              "objects.fd_count": {"value": null, "unit": "count", "source": "linux.procfs.fd", "validity": "unavailable", "reason": "denied"},
+              "cpu.one_core_percent": {"value": "10.000", "unit": "percent of one logical CPU", "source": "linux.derived.cpu", "validity": "complete", "reason": "none", "baseline_seq": 1}
+            }
+          }
+        ],
+        "collections": 2
+      }
+    },
+    {
+      "name": "partial-memory",
+      "shows": "The RT-02 shape. 4,096 of 6,144 pages were visited and none was resident. The zero is a lower bound, not a total.",
+      "target_os": "windows",
+      "scopes": {"default": {"host": "host:lab-windows", "boot": "boot-w", "pid_ns": null}},
+      "cpu_units_per_second": 10000000,
+      "interval_ns": 1000000000,
+      "metrics": ["mem.region_resident", "mem.private_dirty", "mem.resident"],
+      "events": [
+        {
+          "op": "sample",
+          "at_ns": 1000100000,
+          "begin_ns": 999800000,
+          "end_ns": 1000000000,
+          "generation": 1,
+          "subject": {"pid": 4312, "creation": "133800000000000000"},
+          "reads": {
+            "mem.region_resident": {"outcome": "ok", "raw": "0", "covered": 4096, "total": 6144},
+            "mem.private_dirty": {"outcome": "unsupported"},
+            "mem.resident": {"outcome": "ok", "raw": "8388608"}
+          }
+        }
+      ],
+      "expect": {
+        "records": [
+          {
+            "seq": 1,
+            "generation": 1,
+            "instance": "host:lab-windows/boot-w/no-pid-ns/pid 4312@133800000000000000",
+            "lifecycle": "running",
+            "interval_ns": [999800000, 1000000000],
+            "missed_before": 0,
+            "metrics": {
+              "mem.region_resident": {"value": "0", "unit": "bytes", "source": "win32.QueryWorkingSetEx", "validity": "partial", "reason": "source_capped", "coverage": "4096/6144"},
+              "mem.private_dirty": {"value": null, "unit": "bytes", "source": "none", "validity": "unavailable", "reason": "unsupported"},
+              "mem.resident": {"value": "8388608", "unit": "bytes", "source": "win32.GetProcessMemoryInfo", "validity": "complete", "reason": "none"}
+            }
+          }
+        ],
+        "collections": 1
+      }
+    },
+    {
+      "name": "counter-decrease",
+      "shows": "A decrease under the same identity gives no rate and starts a new baseline. The next interval is good.",
+      "target_os": "linux",
+      "scopes": {"default": {"host": "host:lab-linux", "boot": "boot-a", "pid_ns": "4026531836"}},
+      "cpu_units_per_second": 100,
+      "interval_ns": 1000000000,
+      "metrics": ["cpu.user_time", "cpu.one_core_percent"],
+      "events": [
+        {
+          "op": "sample",
+          "at_ns": 1000100000,
+          "begin_ns": 999800000,
+          "end_ns": 1000000000,
+          "generation": 1,
+          "subject": {"pid": 977, "creation": "4200"},
+          "reads": {"cpu.user_time": {"outcome": "ok", "raw": "500"}, "cpu.kernel_time": {"outcome": "ok", "raw": "100"}}
+        },
+        {
+          "op": "sample",
+          "at_ns": 2000100000,
+          "begin_ns": 1999800000,
+          "end_ns": 2000000000,
+          "generation": 1,
+          "subject": {"pid": 977, "creation": "4200"},
+          "reads": {"cpu.user_time": {"outcome": "ok", "raw": "300"}, "cpu.kernel_time": {"outcome": "ok", "raw": "100"}}
+        },
+        {
+          "op": "sample",
+          "at_ns": 3000100000,
+          "begin_ns": 2999800000,
+          "end_ns": 3000000000,
+          "generation": 1,
+          "subject": {"pid": 977, "creation": "4200"},
+          "reads": {"cpu.user_time": {"outcome": "ok", "raw": "350"}, "cpu.kernel_time": {"outcome": "ok", "raw": "100"}}
+        }
+      ],
+      "expect": {
+        "records": [
+          {
+            "seq": 1,
+            "generation": 1,
+            "instance": "host:lab-linux/boot-a/4026531836/pid 977@4200",
+            "lifecycle": "running",
+            "interval_ns": [999800000, 1000000000],
+            "missed_before": 0,
+            "metrics": {
+              "cpu.user_time": {"value": "500", "unit": "clock ticks", "source": "linux.procfs.stat", "validity": "complete", "reason": "none"},
+              "cpu.one_core_percent": {"value": null, "unit": "percent of one logical CPU", "source": "linux.derived.cpu", "validity": "unavailable", "reason": "first_sample"}
+            }
+          },
+          {
+            "seq": 2,
+            "generation": 1,
+            "instance": "host:lab-linux/boot-a/4026531836/pid 977@4200",
+            "lifecycle": "running",
+            "interval_ns": [1999800000, 2000000000],
+            "missed_before": 0,
+            "metrics": {
+              "cpu.user_time": {"value": "300", "unit": "clock ticks", "source": "linux.procfs.stat", "validity": "complete", "reason": "none"},
+              "cpu.one_core_percent": {"value": null, "unit": "percent of one logical CPU", "source": "linux.derived.cpu", "validity": "unavailable", "reason": "counter_decreased"}
+            }
+          },
+          {
+            "seq": 3,
+            "generation": 1,
+            "instance": "host:lab-linux/boot-a/4026531836/pid 977@4200",
+            "lifecycle": "running",
+            "interval_ns": [2999800000, 3000000000],
+            "missed_before": 0,
+            "metrics": {
+              "cpu.user_time": {"value": "350", "unit": "clock ticks", "source": "linux.procfs.stat", "validity": "complete", "reason": "none"},
+              "cpu.one_core_percent": {"value": "50.000", "unit": "percent of one logical CPU", "source": "linux.derived.cpu", "validity": "complete", "reason": "none", "baseline_seq": 2}
+            }
+          }
+        ],
+        "collections": 3
+      }
+    },
+    {
+      "name": "fault-counter-wraps",
+      "shows": "The Windows fault counter has 32 bits. The raw value is published as read. No wrap is guessed.",
+      "target_os": "windows",
+      "scopes": {"default": {"host": "host:lab-windows", "boot": "boot-w", "pid_ns": null}},
+      "cpu_units_per_second": 10000000,
+      "interval_ns": 1000000000,
+      "metrics": ["mem.page_faults"],
+      "events": [
+        {
+          "op": "sample",
+          "at_ns": 1000100000,
+          "begin_ns": 999800000,
+          "end_ns": 1000000000,
+          "generation": 1,
+          "subject": {"pid": 4312, "creation": "133800000000000000"},
+          "reads": {"mem.page_faults": {"outcome": "ok", "raw": "4294967290"}}
+        },
+        {
+          "op": "sample",
+          "at_ns": 2000100000,
+          "begin_ns": 1999800000,
+          "end_ns": 2000000000,
+          "generation": 1,
+          "subject": {"pid": 4312, "creation": "133800000000000000"},
+          "reads": {"mem.page_faults": {"outcome": "ok", "raw": "14"}}
+        }
+      ],
+      "expect": {
+        "records": [
+          {
+            "seq": 1,
+            "generation": 1,
+            "instance": "host:lab-windows/boot-w/no-pid-ns/pid 4312@133800000000000000",
+            "lifecycle": "running",
+            "interval_ns": [999800000, 1000000000],
+            "missed_before": 0,
+            "metrics": {"mem.page_faults": {"value": "4294967290", "unit": "count", "source": "win32.GetProcessMemoryInfo", "validity": "complete", "reason": "none"}}
+          },
+          {
+            "seq": 2,
+            "generation": 1,
+            "instance": "host:lab-windows/boot-w/no-pid-ns/pid 4312@133800000000000000",
+            "lifecycle": "running",
+            "interval_ns": [1999800000, 2000000000],
+            "missed_before": 0,
+            "metrics": {"mem.page_faults": {"value": "14", "unit": "count", "source": "win32.GetProcessMemoryInfo", "validity": "complete", "reason": "none"}}
+          }
+        ],
+        "collections": 2
+      }
+    },
+    {
+      "name": "equal-timestamps",
+      "shows": "Two reads with one time stamp give no rate. The first stays the baseline for the third.",
+      "target_os": "linux",
+      "scopes": {"default": {"host": "host:lab-linux", "boot": "boot-a", "pid_ns": "4026531836"}},
+      "cpu_units_per_second": 100,
+      "interval_ns": 1000000000,
+      "metrics": ["cpu.one_core_percent"],
+      "events": [
+        {
+          "op": "sample",
+          "at_ns": 1000100000,
+          "begin_ns": 999800000,
+          "end_ns": 1000000000,
+          "generation": 1,
+          "subject": {"pid": 977, "creation": "4200"},
+          "reads": {"cpu.user_time": {"outcome": "ok", "raw": "500"}, "cpu.kernel_time": {"outcome": "ok", "raw": "100"}}
+        },
+        {
+          "op": "sample",
+          "at_ns": 1000150000,
+          "begin_ns": 999800000,
+          "end_ns": 1000000000,
+          "generation": 1,
+          "subject": {"pid": 977, "creation": "4200"},
+          "reads": {"cpu.user_time": {"outcome": "ok", "raw": "510"}, "cpu.kernel_time": {"outcome": "ok", "raw": "100"}}
+        },
+        {
+          "op": "sample",
+          "at_ns": 2000100000,
+          "begin_ns": 1999800000,
+          "end_ns": 2000000000,
+          "generation": 1,
+          "subject": {"pid": 977, "creation": "4200"},
+          "reads": {"cpu.user_time": {"outcome": "ok", "raw": "550"}, "cpu.kernel_time": {"outcome": "ok", "raw": "100"}}
+        }
+      ],
+      "expect": {
+        "records": [
+          {
+            "seq": 1,
+            "generation": 1,
+            "instance": "host:lab-linux/boot-a/4026531836/pid 977@4200",
+            "lifecycle": "running",
+            "interval_ns": [999800000, 1000000000],
+            "missed_before": 0,
+            "metrics": {"cpu.one_core_percent": {"value": null, "unit": "percent of one logical CPU", "source": "linux.derived.cpu", "validity": "unavailable", "reason": "first_sample"}}
+          },
+          {
+            "seq": 2,
+            "generation": 1,
+            "instance": "host:lab-linux/boot-a/4026531836/pid 977@4200",
+            "lifecycle": "running",
+            "interval_ns": [999800000, 1000000000],
+            "missed_before": 0,
+            "metrics": {"cpu.one_core_percent": {"value": null, "unit": "percent of one logical CPU", "source": "linux.derived.cpu", "validity": "unavailable", "reason": "nonpositive_interval"}}
+          },
+          {
+            "seq": 3,
+            "generation": 1,
+            "instance": "host:lab-linux/boot-a/4026531836/pid 977@4200",
+            "lifecycle": "running",
+            "interval_ns": [1999800000, 2000000000],
+            "missed_before": 0,
+            "metrics": {"cpu.one_core_percent": {"value": "50.000", "unit": "percent of one logical CPU", "source": "linux.derived.cpu", "validity": "complete", "reason": "none", "baseline_seq": 1}}
+          }
+        ],
+        "collections": 3
+      }
+    },
+    {
+      "name": "exit-during-sampling",
+      "shows": "The CPU read finished on the pinned process, so its rate stands. The later memory read found the process gone.",
+      "target_os": "linux",
+      "scopes": {"default": {"host": "host:lab-linux", "boot": "boot-a", "pid_ns": "4026531836"}},
+      "cpu_units_per_second": 100,
+      "interval_ns": 1000000000,
+      "metrics": ["cpu.one_core_percent", "mem.resident"],
+      "events": [
+        {
+          "op": "sample",
+          "at_ns": 1000100000,
+          "begin_ns": 999800000,
+          "end_ns": 1000000000,
+          "generation": 1,
+          "subject": {"pid": 977, "creation": "4200"},
+          "reads": {"cpu.user_time": {"outcome": "ok", "raw": "500"}, "cpu.kernel_time": {"outcome": "ok", "raw": "100"}, "mem.resident": {"outcome": "ok", "raw": "4096"}}
+        },
+        {
+          "op": "sample",
+          "at_ns": 2000100000,
+          "begin_ns": 1999800000,
+          "end_ns": 2000000000,
+          "generation": 1,
+          "subject": {"pid": 977, "creation": "4200"},
+          "reads": {"cpu.user_time": {"outcome": "ok", "raw": "520"}, "cpu.kernel_time": {"outcome": "ok", "raw": "100"}, "mem.resident": {"outcome": "exited"}},
+          "identity_after": "exited"
+        }
+      ],
+      "expect": {
+        "records": [
+          {
+            "seq": 1,
+            "generation": 1,
+            "instance": "host:lab-linux/boot-a/4026531836/pid 977@4200",
+            "lifecycle": "running",
+            "interval_ns": [999800000, 1000000000],
+            "missed_before": 0,
+            "metrics": {
+              "cpu.one_core_percent": {"value": null, "unit": "percent of one logical CPU", "source": "linux.derived.cpu", "validity": "unavailable", "reason": "first_sample"},
+              "mem.resident": {"value": "4096", "unit": "bytes", "source": "linux.procfs.statm", "validity": "complete", "reason": "none"}
+            }
+          },
+          {
+            "seq": 2,
+            "generation": 1,
+            "instance": "host:lab-linux/boot-a/4026531836/pid 977@4200",
+            "lifecycle": "exited",
+            "interval_ns": [1999800000, 2000000000],
+            "missed_before": 0,
+            "metrics": {
+              "cpu.one_core_percent": {"value": "20.000", "unit": "percent of one logical CPU", "source": "linux.derived.cpu", "validity": "complete", "reason": "none", "baseline_seq": 1},
+              "mem.resident": {"value": null, "unit": "bytes", "source": "linux.procfs.statm", "validity": "unavailable", "reason": "exited"}
+            }
+          }
+        ],
+        "collections": 2
+      }
+    },
+    {
+      "name": "pid-reuse",
+      "shows": "PID 977 now belongs to a younger process whose counter is larger. A subtraction would show a believable 70 percent.",
+      "target_os": "linux",
+      "scopes": {"default": {"host": "host:lab-linux", "boot": "boot-a", "pid_ns": "4026531836"}},
+      "cpu_units_per_second": 100,
+      "interval_ns": 1000000000,
+      "metrics": ["cpu.one_core_percent"],
+      "events": [
+        {
+          "op": "sample",
+          "at_ns": 1000100000,
+          "begin_ns": 999800000,
+          "end_ns": 1000000000,
+          "generation": 1,
+          "subject": {"pid": 977, "creation": "4200"},
+          "reads": {"cpu.user_time": {"outcome": "ok", "raw": "500"}, "cpu.kernel_time": {"outcome": "ok", "raw": "100"}}
+        },
+        {
+          "op": "sample",
+          "at_ns": 2000100000,
+          "begin_ns": 1999800000,
+          "end_ns": 2000000000,
+          "generation": 1,
+          "subject": {"pid": 977, "creation": "9100"},
+          "reads": {"cpu.user_time": {"outcome": "ok", "raw": "560"}, "cpu.kernel_time": {"outcome": "ok", "raw": "110"}}
+        },
+        {
+          "op": "sample",
+          "at_ns": 3000100000,
+          "begin_ns": 2999800000,
+          "end_ns": 3000000000,
+          "generation": 1,
+          "subject": {"pid": 977, "creation": "9100"},
+          "reads": {"cpu.user_time": {"outcome": "ok", "raw": "570"}, "cpu.kernel_time": {"outcome": "ok", "raw": "110"}}
+        }
+      ],
+      "expect": {
+        "records": [
+          {
+            "seq": 1,
+            "generation": 1,
+            "instance": "host:lab-linux/boot-a/4026531836/pid 977@4200",
+            "lifecycle": "running",
+            "interval_ns": [999800000, 1000000000],
+            "missed_before": 0,
+            "metrics": {"cpu.one_core_percent": {"value": null, "unit": "percent of one logical CPU", "source": "linux.derived.cpu", "validity": "unavailable", "reason": "first_sample"}}
+          },
+          {
+            "seq": 2,
+            "generation": 1,
+            "instance": "host:lab-linux/boot-a/4026531836/pid 977@9100",
+            "lifecycle": "running",
+            "interval_ns": [1999800000, 2000000000],
+            "missed_before": 0,
+            "metrics": {"cpu.one_core_percent": {"value": null, "unit": "percent of one logical CPU", "source": "linux.derived.cpu", "validity": "unavailable", "reason": "instance_changed"}}
+          },
+          {
+            "seq": 3,
+            "generation": 1,
+            "instance": "host:lab-linux/boot-a/4026531836/pid 977@9100",
+            "lifecycle": "running",
+            "interval_ns": [2999800000, 3000000000],
+            "missed_before": 0,
+            "metrics": {"cpu.one_core_percent": {"value": "10.000", "unit": "percent of one logical CPU", "source": "linux.derived.cpu", "validity": "complete", "reason": "none", "baseline_seq": 2}}
+          }
+        ],
+        "collections": 3
+      }
+    },
+    {
+      "name": "identity-changes-inside-one-sample",
+      "shows": "The start time read last differs from the one read first. Nothing from that sample may be joined.",
+      "target_os": "linux",
+      "scopes": {"default": {"host": "host:lab-linux", "boot": "boot-a", "pid_ns": "4026531836"}},
+      "cpu_units_per_second": 100,
+      "interval_ns": 1000000000,
+      "metrics": ["cpu.one_core_percent", "mem.resident"],
+      "events": [
+        {
+          "op": "sample",
+          "at_ns": 1000100000,
+          "begin_ns": 999800000,
+          "end_ns": 1000000000,
+          "generation": 1,
+          "subject": {"pid": 977, "creation": "4200"},
+          "reads": {"cpu.user_time": {"outcome": "ok", "raw": "500"}, "cpu.kernel_time": {"outcome": "ok", "raw": "100"}, "mem.resident": {"outcome": "ok", "raw": "4096"}}
+        },
+        {
+          "op": "sample",
+          "at_ns": 2000100000,
+          "begin_ns": 1999800000,
+          "end_ns": 2000000000,
+          "generation": 1,
+          "subject": {"pid": 977, "creation": "4200"},
+          "reads": {"cpu.user_time": {"outcome": "ok", "raw": "520"}, "cpu.kernel_time": {"outcome": "ok", "raw": "100"}, "mem.resident": {"outcome": "ok", "raw": "999424"}},
+          "identity_after": "changed"
+        },
+        {
+          "op": "sample",
+          "at_ns": 3000100000,
+          "begin_ns": 2999800000,
+          "end_ns": 3000000000,
+          "generation": 1,
+          "subject": {"pid": 977, "creation": "9100"},
+          "reads": {"cpu.user_time": {"outcome": "ok", "raw": "570"}, "cpu.kernel_time": {"outcome": "ok", "raw": "110"}, "mem.resident": {"outcome": "ok", "raw": "999424"}}
+        }
+      ],
+      "expect": {
+        "records": [
+          {
+            "seq": 1,
+            "generation": 1,
+            "instance": "host:lab-linux/boot-a/4026531836/pid 977@4200",
+            "lifecycle": "running",
+            "interval_ns": [999800000, 1000000000],
+            "missed_before": 0,
+            "metrics": {
+              "cpu.one_core_percent": {"value": null, "unit": "percent of one logical CPU", "source": "linux.derived.cpu", "validity": "unavailable", "reason": "first_sample"},
+              "mem.resident": {"value": "4096", "unit": "bytes", "source": "linux.procfs.statm", "validity": "complete", "reason": "none"}
+            }
+          },
+          {
+            "seq": 2,
+            "generation": 1,
+            "instance": "host:lab-linux/boot-a/4026531836/pid 977@4200",
+            "lifecycle": "running",
+            "interval_ns": [1999800000, 2000000000],
+            "missed_before": 0,
+            "metrics": {
+              "cpu.one_core_percent": {"value": null, "unit": "percent of one logical CPU", "source": "linux.derived.cpu", "validity": "unavailable", "reason": "instance_changed"},
+              "mem.resident": {"value": null, "unit": "bytes", "source": "linux.procfs.statm", "validity": "unavailable", "reason": "instance_changed"}
+            }
+          },
+          {
+            "seq": 3,
+            "generation": 1,
+            "instance": "host:lab-linux/boot-a/4026531836/pid 977@9100",
+            "lifecycle": "running",
+            "interval_ns": [2999800000, 3000000000],
+            "missed_before": 0,
+            "metrics": {
+              "cpu.one_core_percent": {"value": null, "unit": "percent of one logical CPU", "source": "linux.derived.cpu", "validity": "unavailable", "reason": "first_sample"},
+              "mem.resident": {"value": "999424", "unit": "bytes", "source": "linux.procfs.statm", "validity": "complete", "reason": "none"}
+            }
+          }
+        ],
+        "collections": 3
+      }
+    },
+    {
+      "name": "same-pid-and-start-tick-after-reboot",
+      "shows": "Linux start ticks count from boot. The same PID and tick on another boot is another process.",
+      "target_os": "linux",
+      "scopes": {"default": {"host": "host:lab-linux", "boot": "boot-a", "pid_ns": "4026531836"}, "later": {"host": "host:lab-linux", "boot": "boot-b", "pid_ns": "4026531836"}},
+      "cpu_units_per_second": 100,
+      "interval_ns": 1000000000,
+      "metrics": ["cpu.one_core_percent"],
+      "events": [
+        {
+          "op": "sample",
+          "at_ns": 1000100000,
+          "begin_ns": 999800000,
+          "end_ns": 1000000000,
+          "generation": 1,
+          "subject": {"pid": 977, "creation": "4200"},
+          "reads": {"cpu.user_time": {"outcome": "ok", "raw": "500"}, "cpu.kernel_time": {"outcome": "ok", "raw": "100"}}
+        },
+        {
+          "op": "sample",
+          "at_ns": 2000100000,
+          "begin_ns": 1999800000,
+          "end_ns": 2000000000,
+          "generation": 1,
+          "subject": {"pid": 977, "creation": "4200"},
+          "reads": {"cpu.user_time": {"outcome": "ok", "raw": "560"}, "cpu.kernel_time": {"outcome": "ok", "raw": "110"}},
+          "scope": "later"
+        }
+      ],
+      "expect": {
+        "records": [
+          {
+            "seq": 1,
+            "generation": 1,
+            "instance": "host:lab-linux/boot-a/4026531836/pid 977@4200",
+            "lifecycle": "running",
+            "interval_ns": [999800000, 1000000000],
+            "missed_before": 0,
+            "metrics": {"cpu.one_core_percent": {"value": null, "unit": "percent of one logical CPU", "source": "linux.derived.cpu", "validity": "unavailable", "reason": "first_sample"}}
+          },
+          {
+            "seq": 2,
+            "generation": 1,
+            "instance": "host:lab-linux/boot-b/4026531836/pid 977@4200",
+            "lifecycle": "running",
+            "interval_ns": [1999800000, 2000000000],
+            "missed_before": 0,
+            "metrics": {"cpu.one_core_percent": {"value": null, "unit": "percent of one logical CPU", "source": "linux.derived.cpu", "validity": "unavailable", "reason": "instance_changed"}}
+          }
+        ],
+        "collections": 2
+      }
+    },
+    {
+      "name": "identity-unproven",
+      "shows": "No creation time was readable. Instant values are shown and no rate is formed.",
+      "target_os": "windows",
+      "scopes": {"default": {"host": "host:lab-windows", "boot": "boot-w", "pid_ns": null}},
+      "cpu_units_per_second": 10000000,
+      "interval_ns": 1000000000,
+      "metrics": ["threads.count", "cpu.one_core_percent"],
+      "events": [
+        {
+          "op": "sample",
+          "at_ns": 1000100000,
+          "begin_ns": 999800000,
+          "end_ns": 1000000000,
+          "generation": 1,
+          "subject": {"pid": 4312, "creation": null},
+          "reads": {"cpu.user_time": {"outcome": "ok", "raw": "100"}, "cpu.kernel_time": {"outcome": "ok", "raw": "100"}, "threads.count": {"outcome": "ok", "raw": "9"}}
+        },
+        {
+          "op": "sample",
+          "at_ns": 2000100000,
+          "begin_ns": 1999800000,
+          "end_ns": 2000000000,
+          "generation": 1,
+          "subject": {"pid": 4312, "creation": null},
+          "reads": {"cpu.user_time": {"outcome": "ok", "raw": "900"}, "cpu.kernel_time": {"outcome": "ok", "raw": "100"}, "threads.count": {"outcome": "ok", "raw": "9"}}
+        }
+      ],
+      "expect": {
+        "records": [
+          {
+            "seq": 1,
+            "generation": 1,
+            "instance": null,
+            "lifecycle": "running",
+            "interval_ns": [999800000, 1000000000],
+            "missed_before": 0,
+            "metrics": {
+              "threads.count": {"value": "9", "unit": "count", "source": "win32.toolhelp", "validity": "complete", "reason": "none"},
+              "cpu.one_core_percent": {"value": null, "unit": "percent of one logical CPU", "source": "windows.derived.cpu", "validity": "unavailable", "reason": "identity_unproven"}
+            }
+          },
+          {
+            "seq": 2,
+            "generation": 1,
+            "instance": null,
+            "lifecycle": "running",
+            "interval_ns": [1999800000, 2000000000],
+            "missed_before": 0,
+            "metrics": {
+              "threads.count": {"value": "9", "unit": "count", "source": "win32.toolhelp", "validity": "complete", "reason": "none"},
+              "cpu.one_core_percent": {"value": null, "unit": "percent of one logical CPU", "source": "windows.derived.cpu", "validity": "unavailable", "reason": "identity_unproven"}
+            }
+          }
+        ],
+        "collections": 2
+      }
+    },
+    {
+      "name": "thread-id-reuse",
+      "shows": "A worker thread ended and a new thread received its ID.",
+      "target_os": "linux",
+      "scopes": {"default": {"host": "host:lab-linux", "boot": "boot-a", "pid_ns": "4026531836"}},
+      "cpu_units_per_second": 100,
+      "interval_ns": 1000000000,
+      "metrics": ["thread.one_core_percent"],
+      "events": [
+        {
+          "op": "sample",
+          "at_ns": 1000100000,
+          "begin_ns": 999800000,
+          "end_ns": 1000000000,
+          "generation": 1,
+          "subject": {"pid": 977, "creation": "4200", "tid": 981, "tid_creation": "4300"},
+          "reads": {"thread.user_time": {"outcome": "ok", "raw": "50"}, "thread.kernel_time": {"outcome": "ok", "raw": "10"}}
+        },
+        {
+          "op": "sample",
+          "at_ns": 2000100000,
+          "begin_ns": 1999800000,
+          "end_ns": 2000000000,
+          "generation": 1,
+          "subject": {"pid": 977, "creation": "4200", "tid": 981, "tid_creation": "9200"},
+          "reads": {"thread.user_time": {"outcome": "ok", "raw": "80"}, "thread.kernel_time": {"outcome": "ok", "raw": "12"}}
+        },
+        {
+          "op": "sample",
+          "at_ns": 3000100000,
+          "begin_ns": 2999800000,
+          "end_ns": 3000000000,
+          "generation": 1,
+          "subject": {"pid": 977, "creation": "4200", "tid": 981, "tid_creation": "9200"},
+          "reads": {"thread.user_time": {"outcome": "ok", "raw": "180"}, "thread.kernel_time": {"outcome": "ok", "raw": "12"}}
+        }
+      ],
+      "expect": {
+        "records": [
+          {
+            "seq": 1,
+            "generation": 1,
+            "instance": "host:lab-linux/boot-a/4026531836/pid 977@4200/tid 981@4300",
+            "lifecycle": "running",
+            "interval_ns": [999800000, 1000000000],
+            "missed_before": 0,
+            "metrics": {"thread.one_core_percent": {"value": null, "unit": "percent of one logical CPU", "source": "linux.derived.thread_cpu", "validity": "unavailable", "reason": "first_sample"}}
+          },
+          {
+            "seq": 2,
+            "generation": 1,
+            "instance": "host:lab-linux/boot-a/4026531836/pid 977@4200/tid 981@9200",
+            "lifecycle": "running",
+            "interval_ns": [1999800000, 2000000000],
+            "missed_before": 0,
+            "metrics": {"thread.one_core_percent": {"value": null, "unit": "percent of one logical CPU", "source": "linux.derived.thread_cpu", "validity": "unavailable", "reason": "instance_changed"}}
+          },
+          {
+            "seq": 3,
+            "generation": 1,
+            "instance": "host:lab-linux/boot-a/4026531836/pid 977@4200/tid 981@9200",
+            "lifecycle": "running",
+            "interval_ns": [2999800000, 3000000000],
+            "missed_before": 0,
+            "metrics": {
+              "thread.one_core_percent": {"value": "100.000", "unit": "percent of one logical CPU", "source": "linux.derived.thread_cpu", "validity": "complete", "reason": "none", "baseline_seq": 2}
+            }
+          }
+        ],
+        "collections": 3
+      }
+    },
+    {
+      "name": "windows-thread-state-unknown",
+      "shows": "The RT-04 shape. Not suspended by us does not mean running.",
+      "target_os": "windows",
+      "scopes": {"default": {"host": "host:lab-windows", "boot": "boot-w", "pid_ns": null}},
+      "cpu_units_per_second": 10000000,
+      "interval_ns": 1000000000,
+      "metrics": ["thread.state", "thread.suspended_by_us"],
+      "events": [
+        {
+          "op": "sample",
+          "at_ns": 1000100000,
+          "begin_ns": 999800000,
+          "end_ns": 1000000000,
+          "generation": 1,
+          "subject": {"pid": 4312, "creation": "133800000000000000", "tid": 5000, "tid_creation": "133800000000100000"},
+          "reads": {"thread.state": {"outcome": "unsupported"}, "thread.suspended_by_us": {"outcome": "ok", "raw": "false"}}
+        }
+      ],
+      "expect": {
+        "records": [
+          {
+            "seq": 1,
+            "generation": 1,
+            "instance": "host:lab-windows/boot-w/no-pid-ns/pid 4312@133800000000000000/tid 5000@133800000000100000",
+            "lifecycle": "running",
+            "interval_ns": [999800000, 1000000000],
+            "missed_before": 0,
+            "metrics": {
+              "thread.state": {"value": null, "unit": "state", "source": "win32.none", "validity": "unavailable", "reason": "unsupported"},
+              "thread.suspended_by_us": {"value": "false", "unit": "bool", "source": "session.control", "validity": "complete", "reason": "none"}
+            }
+          }
+        ],
+        "collections": 1
+      }
+    },
+    {
+      "name": "capped-inventory-and-redaction",
+      "shows": "The RT-06 shape. Sockets joined through a capped descriptor list are partial too. A redacted value is distinct from an unavailable one.",
+      "target_os": "linux",
+      "scopes": {"default": {"host": "host:lab-linux", "boot": "boot-a", "pid_ns": "4026531836"}},
+      "cpu_units_per_second": 100,
+      "interval_ns": 1000000000,
+      "metrics": ["objects.inventory", "net.endpoints", "process.command_line"],
+      "events": [
+        {
+          "op": "sample",
+          "at_ns": 1000100000,
+          "begin_ns": 999800000,
+          "end_ns": 1000000000,
+          "generation": 1,
+          "subject": {"pid": 977, "creation": "4200"},
+          "reads": {
+            "objects.inventory": {"outcome": "ok", "raw": "4096", "covered": 4096, "total": 4200},
+            "net.endpoints": {"outcome": "ok", "raw": "3", "covered": 4096, "total": 4200},
+            "process.command_line": {"outcome": "redacted"}
+          }
+        }
+      ],
+      "expect": {
+        "records": [
+          {
+            "seq": 1,
+            "generation": 1,
+            "instance": "host:lab-linux/boot-a/4026531836/pid 977@4200",
+            "lifecycle": "running",
+            "interval_ns": [999800000, 1000000000],
+            "missed_before": 0,
+            "metrics": {
+              "objects.inventory": {"value": "4096", "unit": "rows", "source": "linux.procfs.fdinfo", "validity": "partial", "reason": "source_capped", "coverage": "4096/4200"},
+              "net.endpoints": {"value": "3", "unit": "rows", "source": "linux.procfs.net", "validity": "partial", "reason": "source_capped", "coverage": "4096/4200"},
+              "process.command_line": {"value": null, "unit": "text", "source": "linux.procfs.cmdline", "validity": "redacted", "reason": "redacted"}
+            }
+          }
+        ],
+        "collections": 1
+      }
+    },
+    {
+      "name": "late-generation",
+      "shows": "The field selection changed while a collection was running. Its result is dropped and the next one uses the last accepted baseline.",
+      "target_os": "linux",
+      "scopes": {"default": {"host": "host:lab-linux", "boot": "boot-a", "pid_ns": "4026531836"}},
+      "cpu_units_per_second": 100,
+      "interval_ns": 1000000000,
+      "metrics": ["cpu.one_core_percent"],
+      "events": [
+        {
+          "op": "sample",
+          "at_ns": 1000100000,
+          "begin_ns": 999800000,
+          "end_ns": 1000000000,
+          "generation": 1,
+          "subject": {"pid": 977, "creation": "4200"},
+          "reads": {"cpu.user_time": {"outcome": "ok", "raw": "500"}, "cpu.kernel_time": {"outcome": "ok", "raw": "100"}}
+        },
+        {"op": "change_plan", "at_ns": 1500000000},
+        {
+          "op": "sample",
+          "at_ns": 2000100000,
+          "begin_ns": 1999800000,
+          "end_ns": 2000000000,
+          "generation": 1,
+          "subject": {"pid": 977, "creation": "4200"},
+          "reads": {"cpu.user_time": {"outcome": "ok", "raw": "550"}, "cpu.kernel_time": {"outcome": "ok", "raw": "100"}}
+        },
+        {
+          "op": "sample",
+          "at_ns": 2100100000,
+          "begin_ns": 2099800000,
+          "end_ns": 2100000000,
+          "generation": 2,
+          "subject": {"pid": 977, "creation": "4200"},
+          "reads": {"cpu.user_time": {"outcome": "ok", "raw": "560"}, "cpu.kernel_time": {"outcome": "ok", "raw": "100"}}
+        }
+      ],
+      "expect": {
+        "records": [
+          {
+            "seq": 1,
+            "generation": 1,
+            "instance": "host:lab-linux/boot-a/4026531836/pid 977@4200",
+            "lifecycle": "running",
+            "interval_ns": [999800000, 1000000000],
+            "missed_before": 0,
+            "metrics": {"cpu.one_core_percent": {"value": null, "unit": "percent of one logical CPU", "source": "linux.derived.cpu", "validity": "unavailable", "reason": "first_sample"}}
+          },
+          {
+            "seq": 3,
+            "generation": 2,
+            "instance": "host:lab-linux/boot-a/4026531836/pid 977@4200",
+            "lifecycle": "running",
+            "interval_ns": [2099800000, 2100000000],
+            "missed_before": 0,
+            "metrics": {"cpu.one_core_percent": {"value": "54.545", "unit": "percent of one logical CPU", "source": "linux.derived.cpu", "validity": "complete", "reason": "none", "baseline_seq": 1}}
+          }
+        ],
+        "collections": 3,
+        "dropped": [{"seq": 2, "why": "late_generation"}]
+      }
+    },
+    {
+      "name": "cancelled-collection",
+      "shows": "A cancelled collection publishes nothing and is counted. Two intervals are within the continuity limit.",
+      "target_os": "linux",
+      "scopes": {"default": {"host": "host:lab-linux", "boot": "boot-a", "pid_ns": "4026531836"}},
+      "cpu_units_per_second": 100,
+      "interval_ns": 1000000000,
+      "metrics": ["cpu.one_core_percent"],
+      "events": [
+        {
+          "op": "sample",
+          "at_ns": 1000100000,
+          "begin_ns": 999800000,
+          "end_ns": 1000000000,
+          "generation": 1,
+          "subject": {"pid": 977, "creation": "4200"},
+          "reads": {"cpu.user_time": {"outcome": "ok", "raw": "500"}, "cpu.kernel_time": {"outcome": "ok", "raw": "100"}}
+        },
+        {
+          "op": "sample",
+          "at_ns": 2000100000,
+          "begin_ns": 1999800000,
+          "end_ns": 2000000000,
+          "generation": 1,
+          "subject": {"pid": 977, "creation": "4200"},
+          "reads": {"cpu.user_time": {"outcome": "ok", "raw": "550"}, "cpu.kernel_time": {"outcome": "ok", "raw": "100"}},
+          "cancelled": true
+        },
+        {
+          "op": "sample",
+          "at_ns": 3000100000,
+          "begin_ns": 2999800000,
+          "end_ns": 3000000000,
+          "generation": 1,
+          "subject": {"pid": 977, "creation": "4200"},
+          "reads": {"cpu.user_time": {"outcome": "ok", "raw": "600"}, "cpu.kernel_time": {"outcome": "ok", "raw": "100"}}
+        }
+      ],
+      "expect": {
+        "records": [
+          {
+            "seq": 1,
+            "generation": 1,
+            "instance": "host:lab-linux/boot-a/4026531836/pid 977@4200",
+            "lifecycle": "running",
+            "interval_ns": [999800000, 1000000000],
+            "missed_before": 0,
+            "metrics": {"cpu.one_core_percent": {"value": null, "unit": "percent of one logical CPU", "source": "linux.derived.cpu", "validity": "unavailable", "reason": "first_sample"}}
+          },
+          {
+            "seq": 3,
+            "generation": 1,
+            "instance": "host:lab-linux/boot-a/4026531836/pid 977@4200",
+            "lifecycle": "running",
+            "interval_ns": [2999800000, 3000000000],
+            "missed_before": 1,
+            "metrics": {"cpu.one_core_percent": {"value": "50.000", "unit": "percent of one logical CPU", "source": "linux.derived.cpu", "validity": "complete", "reason": "none", "baseline_seq": 1}}
+          }
+        ],
+        "collections": 3,
+        "dropped": [{"seq": 2, "why": "cancelled"}]
+      }
+    },
+    {
+      "name": "missing-interval",
+      "shows": "Three intervals were missed. The gap is reported and no rate is drawn across it.",
+      "target_os": "linux",
+      "scopes": {"default": {"host": "host:lab-linux", "boot": "boot-a", "pid_ns": "4026531836"}},
+      "cpu_units_per_second": 100,
+      "interval_ns": 1000000000,
+      "metrics": ["cpu.one_core_percent"],
+      "events": [
+        {
+          "op": "sample",
+          "at_ns": 1000100000,
+          "begin_ns": 999800000,
+          "end_ns": 1000000000,
+          "generation": 1,
+          "subject": {"pid": 977, "creation": "4200"},
+          "reads": {"cpu.user_time": {"outcome": "ok", "raw": "500"}, "cpu.kernel_time": {"outcome": "ok", "raw": "100"}}
+        },
+        {"op": "skip", "at_ns": 4500000000, "count": 3},
+        {
+          "op": "sample",
+          "at_ns": 5000100000,
+          "begin_ns": 4999800000,
+          "end_ns": 5000000000,
+          "generation": 1,
+          "subject": {"pid": 977, "creation": "4200"},
+          "reads": {"cpu.user_time": {"outcome": "ok", "raw": "900"}, "cpu.kernel_time": {"outcome": "ok", "raw": "100"}}
+        },
+        {
+          "op": "sample",
+          "at_ns": 6000100000,
+          "begin_ns": 5999800000,
+          "end_ns": 6000000000,
+          "generation": 1,
+          "subject": {"pid": 977, "creation": "4200"},
+          "reads": {"cpu.user_time": {"outcome": "ok", "raw": "925"}, "cpu.kernel_time": {"outcome": "ok", "raw": "100"}}
+        }
+      ],
+      "expect": {
+        "records": [
+          {
+            "seq": 1,
+            "generation": 1,
+            "instance": "host:lab-linux/boot-a/4026531836/pid 977@4200",
+            "lifecycle": "running",
+            "interval_ns": [999800000, 1000000000],
+            "missed_before": 0,
+            "metrics": {"cpu.one_core_percent": {"value": null, "unit": "percent of one logical CPU", "source": "linux.derived.cpu", "validity": "unavailable", "reason": "first_sample"}}
+          },
+          {
+            "seq": 5,
+            "generation": 1,
+            "instance": "host:lab-linux/boot-a/4026531836/pid 977@4200",
+            "lifecycle": "running",
+            "interval_ns": [4999800000, 5000000000],
+            "missed_before": 3,
+            "metrics": {"cpu.one_core_percent": {"value": null, "unit": "percent of one logical CPU", "source": "linux.derived.cpu", "validity": "unavailable", "reason": "missing_interval"}}
+          },
+          {
+            "seq": 6,
+            "generation": 1,
+            "instance": "host:lab-linux/boot-a/4026531836/pid 977@4200",
+            "lifecycle": "running",
+            "interval_ns": [5999800000, 6000000000],
+            "missed_before": 0,
+            "metrics": {"cpu.one_core_percent": {"value": "25.000", "unit": "percent of one logical CPU", "source": "linux.derived.cpu", "validity": "complete", "reason": "none", "baseline_seq": 5}}
+          }
+        ],
+        "collections": 3
+      }
+    },
+    {
+      "name": "capacity-changed",
+      "shows": "CPUs went offline between the samples. One-core percent stands and the host share does not.",
+      "target_os": "linux",
+      "scopes": {"default": {"host": "host:lab-linux", "boot": "boot-a", "pid_ns": "4026531836"}},
+      "cpu_units_per_second": 100,
+      "interval_ns": 1000000000,
+      "metrics": ["cpu.one_core_percent", "cpu.host_percent"],
+      "events": [
+        {
+          "op": "sample",
+          "at_ns": 1000100000,
+          "begin_ns": 999800000,
+          "end_ns": 1000000000,
+          "generation": 1,
+          "subject": {"pid": 977, "creation": "4200"},
+          "reads": {"cpu.user_time": {"outcome": "ok", "raw": "500"}, "cpu.kernel_time": {"outcome": "ok", "raw": "100"}},
+          "logical_cpus": 8
+        },
+        {
+          "op": "sample",
+          "at_ns": 2000100000,
+          "begin_ns": 1999800000,
+          "end_ns": 2000000000,
+          "generation": 1,
+          "subject": {"pid": 977, "creation": "4200"},
+          "reads": {"cpu.user_time": {"outcome": "ok", "raw": "600"}, "cpu.kernel_time": {"outcome": "ok", "raw": "100"}},
+          "logical_cpus": 4
+        }
+      ],
+      "expect": {
+        "records": [
+          {
+            "seq": 1,
+            "generation": 1,
+            "instance": "host:lab-linux/boot-a/4026531836/pid 977@4200",
+            "lifecycle": "running",
+            "interval_ns": [999800000, 1000000000],
+            "missed_before": 0,
+            "metrics": {
+              "cpu.one_core_percent": {"value": null, "unit": "percent of one logical CPU", "source": "linux.derived.cpu", "validity": "unavailable", "reason": "first_sample"},
+              "cpu.host_percent": {"value": null, "unit": "percent of host capacity", "source": "linux.derived.cpu_share", "validity": "unavailable", "reason": "first_sample"}
+            }
+          },
+          {
+            "seq": 2,
+            "generation": 1,
+            "instance": "host:lab-linux/boot-a/4026531836/pid 977@4200",
+            "lifecycle": "running",
+            "interval_ns": [1999800000, 2000000000],
+            "missed_before": 0,
+            "metrics": {
+              "cpu.one_core_percent": {"value": "100.000", "unit": "percent of one logical CPU", "source": "linux.derived.cpu", "validity": "complete", "reason": "none", "baseline_seq": 1},
+              "cpu.host_percent": {"value": null, "unit": "percent of host capacity", "source": "linux.derived.cpu_share", "validity": "unavailable", "reason": "capacity_changed"}
+            }
+          }
+        ],
+        "collections": 2
+      }
+    },
+    {
+      "name": "full-width-counter",
+      "shows": "Counters near 2^64 survive unrounded. A 53-bit number would lose the difference.",
+      "target_os": "windows",
+      "scopes": {"default": {"host": "host:lab-windows", "boot": "boot-w", "pid_ns": null}},
+      "cpu_units_per_second": 10000000,
+      "interval_ns": 1000000000,
+      "metrics": ["io.read_bytes", "io.read_rate"],
+      "events": [
+        {
+          "op": "sample",
+          "at_ns": 1000100000,
+          "begin_ns": 999800000,
+          "end_ns": 1000000000,
+          "generation": 1,
+          "subject": {"pid": 4312, "creation": "133800000000000000"},
+          "reads": {"io.read_bytes": {"outcome": "ok", "raw": "18446744073709550000"}}
+        },
+        {
+          "op": "sample",
+          "at_ns": 2000100000,
+          "begin_ns": 1999800000,
+          "end_ns": 2000000000,
+          "generation": 1,
+          "subject": {"pid": 4312, "creation": "133800000000000000"},
+          "reads": {"io.read_bytes": {"outcome": "ok", "raw": "18446744073709551001"}}
+        }
+      ],
+      "expect": {
+        "records": [
+          {
+            "seq": 1,
+            "generation": 1,
+            "instance": "host:lab-windows/boot-w/no-pid-ns/pid 4312@133800000000000000",
+            "lifecycle": "running",
+            "interval_ns": [999800000, 1000000000],
+            "missed_before": 0,
+            "metrics": {
+              "io.read_bytes": {"value": "18446744073709550000", "unit": "bytes", "source": "win32.GetProcessIoCounters", "validity": "complete", "reason": "none"},
+              "io.read_rate": {"value": null, "unit": "bytes/s", "source": "windows.derived.io_read", "validity": "unavailable", "reason": "first_sample"}
+            }
+          },
+          {
+            "seq": 2,
+            "generation": 1,
+            "instance": "host:lab-windows/boot-w/no-pid-ns/pid 4312@133800000000000000",
+            "lifecycle": "running",
+            "interval_ns": [1999800000, 2000000000],
+            "missed_before": 0,
+            "metrics": {
+              "io.read_bytes": {"value": "18446744073709551001", "unit": "bytes", "source": "win32.GetProcessIoCounters", "validity": "complete", "reason": "none"},
+              "io.read_rate": {"value": "1001.000", "unit": "bytes/s", "source": "windows.derived.io_read", "validity": "complete", "reason": "none", "baseline_seq": 1}
+            }
+          }
+        ],
+        "collections": 2
+      }
+    },
+    {
+      "name": "stale-view-keeps-its-age",
+      "shows": "Collection stopped after the second sample. The value may still be shown after 10 s, marked stale and with its age.",
+      "target_os": "linux",
+      "scopes": {"default": {"host": "host:lab-linux", "boot": "boot-a", "pid_ns": "4026531836"}},
+      "cpu_units_per_second": 100,
+      "interval_ns": 1000000000,
+      "metrics": ["cpu.one_core_percent", "mem.resident"],
+      "events": [
+        {
+          "op": "sample",
+          "at_ns": 1000100000,
+          "begin_ns": 999800000,
+          "end_ns": 1000000000,
+          "generation": 1,
+          "subject": {"pid": 977, "creation": "4200"},
+          "reads": {"cpu.user_time": {"outcome": "ok", "raw": "500"}, "cpu.kernel_time": {"outcome": "ok", "raw": "100"}, "mem.resident": {"outcome": "ok", "raw": "4096"}}
+        },
+        {
+          "op": "sample",
+          "at_ns": 2000100000,
+          "begin_ns": 1999800000,
+          "end_ns": 2000000000,
+          "generation": 1,
+          "subject": {"pid": 977, "creation": "4200"},
+          "reads": {"cpu.user_time": {"outcome": "ok", "raw": "550"}, "cpu.kernel_time": {"outcome": "ok", "raw": "100"}, "mem.resident": {"outcome": "ok", "raw": "8192"}}
+        },
+        {"op": "present", "at_ns": 3000000000, "pid": 977},
+        {"op": "present", "at_ns": 12000000000, "pid": 977}
+      ],
+      "expect": {
+        "records": [
+          {
+            "seq": 1,
+            "generation": 1,
+            "instance": "host:lab-linux/boot-a/4026531836/pid 977@4200",
+            "lifecycle": "running",
+            "interval_ns": [999800000, 1000000000],
+            "missed_before": 0,
+            "metrics": {
+              "cpu.one_core_percent": {"value": null, "unit": "percent of one logical CPU", "source": "linux.derived.cpu", "validity": "unavailable", "reason": "first_sample"},
+              "mem.resident": {"value": "4096", "unit": "bytes", "source": "linux.procfs.statm", "validity": "complete", "reason": "none"}
+            }
+          },
+          {
+            "seq": 2,
+            "generation": 1,
+            "instance": "host:lab-linux/boot-a/4026531836/pid 977@4200",
+            "lifecycle": "running",
+            "interval_ns": [1999800000, 2000000000],
+            "missed_before": 0,
+            "metrics": {
+              "cpu.one_core_percent": {"value": "50.000", "unit": "percent of one logical CPU", "source": "linux.derived.cpu", "validity": "complete", "reason": "none", "baseline_seq": 1},
+              "mem.resident": {"value": "8192", "unit": "bytes", "source": "linux.procfs.statm", "validity": "complete", "reason": "none"}
+            }
+          }
+        ],
+        "collections": 2,
+        "views": [
+          {
+            "seq": 2,
+            "age_ns": 1000000000,
+            "metrics": {"cpu.one_core_percent": {"value": "50.000", "validity": "complete", "reason": "none"}, "mem.resident": {"value": "8192", "validity": "complete", "reason": "none"}}
+          },
+          {
+            "seq": 2,
+            "age_ns": 10000000000,
+            "metrics": {
+              "cpu.one_core_percent": {"value": "50.000", "validity": "stale", "reason": "previously_observed"},
+              "mem.resident": {"value": "8192", "validity": "stale", "reason": "previously_observed"}
+            }
+          }
+        ]
+      }
+    },
+    {
+      "name": "slow-subscriber",
+      "shows": "One collection serves both. The GUI fell behind, gets the newest record and is told that two were skipped. The recorder gets all four.",
+      "target_os": "linux",
+      "scopes": {"default": {"host": "host:lab-linux", "boot": "boot-a", "pid_ns": "4026531836"}},
+      "cpu_units_per_second": 100,
+      "interval_ns": 1000000000,
+      "metrics": ["cpu.one_core_percent"],
+      "events": [
+        {"op": "subscribe", "id": "gui", "capacity": 1},
+        {"op": "subscribe", "id": "recorder", "capacity": 8},
+        {
+          "op": "sample",
+          "at_ns": 1000100000,
+          "begin_ns": 999800000,
+          "end_ns": 1000000000,
+          "generation": 1,
+          "subject": {"pid": 977, "creation": "4200"},
+          "reads": {"cpu.user_time": {"outcome": "ok", "raw": "510"}, "cpu.kernel_time": {"outcome": "ok", "raw": "100"}}
+        },
+        {"op": "take", "id": "gui", "at_ns": 1000200000},
+        {
+          "op": "sample",
+          "at_ns": 2000100000,
+          "begin_ns": 1999800000,
+          "end_ns": 2000000000,
+          "generation": 1,
+          "subject": {"pid": 977, "creation": "4200"},
+          "reads": {"cpu.user_time": {"outcome": "ok", "raw": "520"}, "cpu.kernel_time": {"outcome": "ok", "raw": "100"}}
+        },
+        {
+          "op": "sample",
+          "at_ns": 3000100000,
+          "begin_ns": 2999800000,
+          "end_ns": 3000000000,
+          "generation": 1,
+          "subject": {"pid": 977, "creation": "4200"},
+          "reads": {"cpu.user_time": {"outcome": "ok", "raw": "530"}, "cpu.kernel_time": {"outcome": "ok", "raw": "100"}}
+        },
+        {
+          "op": "sample",
+          "at_ns": 4000100000,
+          "begin_ns": 3999800000,
+          "end_ns": 4000000000,
+          "generation": 1,
+          "subject": {"pid": 977, "creation": "4200"},
+          "reads": {"cpu.user_time": {"outcome": "ok", "raw": "540"}, "cpu.kernel_time": {"outcome": "ok", "raw": "100"}}
+        },
+        {"op": "take", "id": "gui", "at_ns": 4000200000},
+        {"op": "take", "id": "recorder", "at_ns": 4000300000}
+      ],
+      "expect": {
+        "records": [
+          {
+            "seq": 1,
+            "generation": 1,
+            "instance": "host:lab-linux/boot-a/4026531836/pid 977@4200",
+            "lifecycle": "running",
+            "interval_ns": [999800000, 1000000000],
+            "missed_before": 0,
+            "metrics": {"cpu.one_core_percent": {"value": null, "unit": "percent of one logical CPU", "source": "linux.derived.cpu", "validity": "unavailable", "reason": "first_sample"}}
+          },
+          {
+            "seq": 2,
+            "generation": 1,
+            "instance": "host:lab-linux/boot-a/4026531836/pid 977@4200",
+            "lifecycle": "running",
+            "interval_ns": [1999800000, 2000000000],
+            "missed_before": 0,
+            "metrics": {"cpu.one_core_percent": {"value": "10.000", "unit": "percent of one logical CPU", "source": "linux.derived.cpu", "validity": "complete", "reason": "none", "baseline_seq": 1}}
+          },
+          {
+            "seq": 3,
+            "generation": 1,
+            "instance": "host:lab-linux/boot-a/4026531836/pid 977@4200",
+            "lifecycle": "running",
+            "interval_ns": [2999800000, 3000000000],
+            "missed_before": 0,
+            "metrics": {"cpu.one_core_percent": {"value": "10.000", "unit": "percent of one logical CPU", "source": "linux.derived.cpu", "validity": "complete", "reason": "none", "baseline_seq": 2}}
+          },
+          {
+            "seq": 4,
+            "generation": 1,
+            "instance": "host:lab-linux/boot-a/4026531836/pid 977@4200",
+            "lifecycle": "running",
+            "interval_ns": [3999800000, 4000000000],
+            "missed_before": 0,
+            "metrics": {"cpu.one_core_percent": {"value": "10.000", "unit": "percent of one logical CPU", "source": "linux.derived.cpu", "validity": "complete", "reason": "none", "baseline_seq": 3}}
+          }
+        ],
+        "collections": 4,
+        "deliveries": [
+          {"subscriber": "gui", "seqs": [1], "coalesced": 0, "same_record": true},
+          {"subscriber": "gui", "seqs": [4], "coalesced": 2, "same_record": true},
+          {"subscriber": "recorder", "seqs": [1, 2, 3, 4], "coalesced": 0, "same_record": true}
+        ]
+      }
+    },
+    {
+      "name": "replay-windows-recording-on-linux",
+      "shows": "The viewer has its own live PID 4312 and a same-named library. Neither is consulted for the uncaptured counter, page or module.",
+      "target_os": "windows",
+      "scopes": {"default": {"capture": "capture:win-ledger"}},
+      "cpu_units_per_second": 10000000,
+      "interval_ns": 1000000000,
+      "metrics": ["cpu.one_core_percent", "mem.resident", "io.read_bytes"],
+      "walkthrough": "windows-on-linux",
+      "viewer": {"os": "linux", "live_pids": [4312], "decoy_artifact": "artifact:host-decoy-ledger"},
+      "events": [
+        {
+          "op": "sample",
+          "at_ns": 1000100000,
+          "begin_ns": 999800000,
+          "end_ns": 1000000000,
+          "generation": 1,
+          "subject": {"pid": 4312, "creation": "133800000000000000"},
+          "reads": {
+            "cpu.user_time": {"outcome": "ok", "raw": "10000000"},
+            "cpu.kernel_time": {"outcome": "ok", "raw": "2000000"},
+            "mem.resident": {"outcome": "ok", "raw": "8388608"},
+            "io.read_bytes": {"outcome": "not_captured"}
+          },
+          "modules": [
+            {
+              "name": "ledger.dll",
+              "base": "0x180000000",
+              "artifact": "artifact:ledger-dll-captured",
+              "recorded_identity": {"codeview_guid": "6F1C2B7A-0D3E-4B52-9A41-7C5E2D90AB13", "codeview_age": 2}
+            }
+          ],
+          "pages": [{"module": "ledger.dll", "offset": "0x3000", "captured": false}]
+        },
+        {
+          "op": "sample",
+          "at_ns": 2000100000,
+          "begin_ns": 1999800000,
+          "end_ns": 2000000000,
+          "generation": 1,
+          "subject": {"pid": 4312, "creation": "133800000000000000"},
+          "reads": {
+            "cpu.user_time": {"outcome": "ok", "raw": "12500000"},
+            "cpu.kernel_time": {"outcome": "ok", "raw": "2156250"},
+            "mem.resident": {"outcome": "ok", "raw": "8392704"},
+            "io.read_bytes": {"outcome": "not_captured"}
+          },
+          "modules": [
+            {
+              "name": "ledger.dll",
+              "base": "0x180000000",
+              "artifact": "artifact:ledger-dll-captured",
+              "recorded_identity": {"codeview_guid": "6F1C2B7A-0D3E-4B52-9A41-7C5E2D90AB13", "codeview_age": 2}
+            }
+          ],
+          "pages": [{"module": "ledger.dll", "offset": "0x3000", "captured": false}]
+        }
+      ],
+      "expect": {
+        "records": [
+          {
+            "seq": 1,
+            "generation": 1,
+            "instance": "capture:win-ledger/pid 4312@133800000000000000",
+            "lifecycle": "running",
+            "interval_ns": [999800000, 1000000000],
+            "missed_before": 0,
+            "metrics": {
+              "cpu.one_core_percent": {"value": null, "unit": "percent of one logical CPU", "source": "windows.derived.cpu", "validity": "unavailable", "reason": "first_sample"},
+              "mem.resident": {"value": "8388608", "unit": "bytes", "source": "win32.GetProcessMemoryInfo", "validity": "complete", "reason": "none"},
+              "io.read_bytes": {"value": null, "unit": "bytes", "source": "win32.GetProcessIoCounters", "validity": "unavailable", "reason": "not_captured"}
+            },
+            "modules": [{"name": "ledger.dll", "base": "0x180000000", "artifact": "artifact:ledger-dll-captured"}],
+            "pages": [{"module": "ledger.dll", "offset": "0x3000", "validity": "unavailable", "reason": "not_captured"}]
+          },
+          {
+            "seq": 2,
+            "generation": 1,
+            "instance": "capture:win-ledger/pid 4312@133800000000000000",
+            "lifecycle": "running",
+            "interval_ns": [1999800000, 2000000000],
+            "missed_before": 0,
+            "metrics": {
+              "cpu.one_core_percent": {"value": "26.562", "unit": "percent of one logical CPU", "source": "windows.derived.cpu", "validity": "complete", "reason": "none", "baseline_seq": 1},
+              "mem.resident": {"value": "8392704", "unit": "bytes", "source": "win32.GetProcessMemoryInfo", "validity": "complete", "reason": "none"},
+              "io.read_bytes": {"value": null, "unit": "bytes", "source": "win32.GetProcessIoCounters", "validity": "unavailable", "reason": "not_captured"}
+            },
+            "modules": [{"name": "ledger.dll", "base": "0x180000000", "artifact": "artifact:ledger-dll-captured"}],
+            "pages": [{"module": "ledger.dll", "offset": "0x3000", "validity": "unavailable", "reason": "not_captured"}]
+          }
+        ],
+        "collections": 2
+      }
+    },
+    {
+      "name": "replay-linux-recording-on-windows",
+      "shows": "The reverse direction. The recorded tick rate is used, not a property of the viewer.",
+      "target_os": "linux",
+      "scopes": {"default": {"capture": "capture:linux-meter"}},
+      "cpu_units_per_second": 100,
+      "interval_ns": 1000000000,
+      "metrics": ["cpu.one_core_percent", "mem.resident", "io.read_bytes"],
+      "walkthrough": "elf-on-windows",
+      "viewer": {"os": "windows", "live_pids": [977], "decoy_artifact": "artifact:host-decoy-libmeter"},
+      "events": [
+        {
+          "op": "sample",
+          "at_ns": 1000100000,
+          "begin_ns": 999800000,
+          "end_ns": 1000000000,
+          "generation": 1,
+          "subject": {"pid": 977, "creation": "4200"},
+          "reads": {
+            "cpu.user_time": {"outcome": "ok", "raw": "120"},
+            "cpu.kernel_time": {"outcome": "ok", "raw": "30"},
+            "mem.resident": {"outcome": "ok", "raw": "8388608"},
+            "io.read_bytes": {"outcome": "not_captured"}
+          },
+          "modules": [{"name": "libmeter.so.2", "base": "0x7f3a10000000", "artifact": "artifact:libmeter-captured", "recorded_identity": {"gnu_build_id": "9b1f0c5d7e2a4438b6c1d0e9f8a7362514c0ffee"}}],
+          "pages": [{"module": "libmeter.so.2", "offset": "0x5000", "captured": false}]
+        },
+        {
+          "op": "sample",
+          "at_ns": 2000100000,
+          "begin_ns": 1999800000,
+          "end_ns": 2000000000,
+          "generation": 1,
+          "subject": {"pid": 977, "creation": "4200"},
+          "reads": {
+            "cpu.user_time": {"outcome": "ok", "raw": "150"},
+            "cpu.kernel_time": {"outcome": "ok", "raw": "31"},
+            "mem.resident": {"outcome": "ok", "raw": "8392704"},
+            "io.read_bytes": {"outcome": "not_captured"}
+          },
+          "modules": [{"name": "libmeter.so.2", "base": "0x7f3a10000000", "artifact": "artifact:libmeter-captured", "recorded_identity": {"gnu_build_id": "9b1f0c5d7e2a4438b6c1d0e9f8a7362514c0ffee"}}],
+          "pages": [{"module": "libmeter.so.2", "offset": "0x5000", "captured": false}]
+        }
+      ],
+      "expect": {
+        "records": [
+          {
+            "seq": 1,
+            "generation": 1,
+            "instance": "capture:linux-meter/pid 977@4200",
+            "lifecycle": "running",
+            "interval_ns": [999800000, 1000000000],
+            "missed_before": 0,
+            "metrics": {
+              "cpu.one_core_percent": {"value": null, "unit": "percent of one logical CPU", "source": "linux.derived.cpu", "validity": "unavailable", "reason": "first_sample"},
+              "mem.resident": {"value": "8388608", "unit": "bytes", "source": "linux.procfs.statm", "validity": "complete", "reason": "none"},
+              "io.read_bytes": {"value": null, "unit": "bytes", "source": "linux.procfs.io", "validity": "unavailable", "reason": "not_captured"}
+            },
+            "modules": [{"name": "libmeter.so.2", "base": "0x7f3a10000000", "artifact": "artifact:libmeter-captured"}],
+            "pages": [{"module": "libmeter.so.2", "offset": "0x5000", "validity": "unavailable", "reason": "not_captured"}]
+          },
+          {
+            "seq": 2,
+            "generation": 1,
+            "instance": "capture:linux-meter/pid 977@4200",
+            "lifecycle": "running",
+            "interval_ns": [1999800000, 2000000000],
+            "missed_before": 0,
+            "metrics": {
+              "cpu.one_core_percent": {"value": "31.000", "unit": "percent of one logical CPU", "source": "linux.derived.cpu", "validity": "complete", "reason": "none", "baseline_seq": 1},
+              "mem.resident": {"value": "8392704", "unit": "bytes", "source": "linux.procfs.statm", "validity": "complete", "reason": "none"},
+              "io.read_bytes": {"value": null, "unit": "bytes", "source": "linux.procfs.io", "validity": "unavailable", "reason": "not_captured"}
+            },
+            "modules": [{"name": "libmeter.so.2", "base": "0x7f3a10000000", "artifact": "artifact:libmeter-captured"}],
+            "pages": [{"module": "libmeter.so.2", "offset": "0x5000", "validity": "unavailable", "reason": "not_captured"}]
+          }
+        ],
+        "collections": 2
+      }
+    }
+  ]
+}

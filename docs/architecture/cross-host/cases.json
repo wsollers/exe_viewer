@@ -1,0 +1,2024 @@
+{
+  "schema_version": 1,
+  "baseline": "3b22896fad26388b338c9b7d41610468ba1bcc16",
+  "hosts": {
+    "linux": {
+      "case_insensitive": false,
+      "providers": ["symbols.pdb.native", "symbols.dwarf"],
+      "env": {"LD_LIBRARY_PATH": "/usr/lib"},
+      "live_pids": [4312, 977]
+    },
+    "windows": {
+      "case_insensitive": true,
+      "providers": ["symbols.pdb.native", "symbols.dwarf", "symbols.pdb.dia"],
+      "env": {"SystemRoot": "C:\\Windows"},
+      "live_pids": [4312, 977]
+    }
+  },
+  "cases": [
+    {
+      "name": "windows-on-linux-observed-module",
+      "walkthrough": "windows-on-linux",
+      "tags": ["recorded-module", "pe-success"],
+      "why": "The dump names ledger.dll and records its build identity. Only the captured copy may be opened.",
+      "sources": [
+        {"path": "libs/runtime/src/dumps/crash_dump_minidump.cpp", "symbol": "kStreamModuleList"},
+        {"path": "libs/runtime/src/contracts/provenance.cpp", "symbol": "verify_backing_image_identity"}
+      ],
+      "target": {
+        "format": "PE",
+        "architecture": "x86_64",
+        "bits": 64,
+        "endianness": "little",
+        "os": {"value": "windows", "basis": "declared"},
+        "abi": "pe-windows64"
+      },
+      "view": {"flavor": "windows", "drives": {"C:": "C:"}, "system_dir": "C:\\Windows\\System32"},
+      "artifacts": [
+        {
+          "id": "artifact:ledger-dll-captured",
+          "path": "C:\\Ledger\\bin\\ledger.dll",
+          "kind": "image",
+          "format": "PE",
+          "architecture": "x86_64",
+          "bits": 64,
+          "endianness": "little",
+          "content": "ledger-dll-captured",
+          "identity": {"codeview_guid": "6F1C2B7A-0D3E-4B52-9A41-7C5E2D90AB13", "codeview_age": 2, "pe_timestamp": 1764547200, "pe_size": 24576},
+          "pdb_path": "C:\\build\\ledger.pdb",
+          "mapping": [{"rva": 4096, "size": 12288, "file_offset": 1024, "writable": false}, {"rva": 16384, "size": 8192, "file_offset": 13312, "writable": true}]
+        }
+      ],
+      "capture": {"id": "capture:win-ledger", "pid": 4312, "captured": [{"rva": 0, "size": 12288}, {"rva": 16384, "size": 8192}]},
+      "host_files": [
+        {"artifact": "artifact:host-decoy-ledger", "path": "/usr/lib/ledger.dll", "hosts": ["linux"]},
+        {"artifact": "artifact:host-decoy-ledger-installed", "path": "C:\\Ledger\\bin\\ledger.dll", "hosts": ["windows"]}
+      ],
+      "request": {
+        "kind": "observed_module",
+        "pid": 4312,
+        "base": "0x180000000",
+        "recorded_path": "C:\\Ledger\\bin\\ledger.dll",
+        "identity": {"codeview_guid": "6F1C2B7A-0D3E-4B52-9A41-7C5E2D90AB13", "codeview_age": 2, "pe_timestamp": 1764547200, "pe_size": 24576}
+      },
+      "expect": {
+        "status": "resolved",
+        "selected": "artifact:ledger-dll-captured",
+        "verdict": "verified",
+        "evidence": ["codeview=equal", "pe_header=equal"],
+        "candidates": [{"step": "recorded_path", "path": "C:\\Ledger\\bin\\ledger.dll", "artifact": "artifact:ledger-dll-captured", "outcome": "selected"}],
+        "opened": ["artifact:ledger-dll-captured"]
+      }
+    },
+    {
+      "name": "windows-on-linux-missing-page",
+      "walkthrough": "windows-on-linux",
+      "tags": ["missing-page"],
+      "why": "RVA 0x3000 was not captured. It stays unavailable and local PID 4312 is never asked.",
+      "sources": [{"path": "libs/runtime/src/dumps/crash_dump_minidump.cpp", "symbol": "read_memory"}],
+      "target": {
+        "format": "PE",
+        "architecture": "x86_64",
+        "bits": 64,
+        "endianness": "little",
+        "os": {"value": "windows", "basis": "declared"},
+        "abi": "pe-windows64"
+      },
+      "view": {"flavor": "windows", "drives": {"C:": "C:"}, "system_dir": "C:\\Windows\\System32"},
+      "artifacts": [
+        {
+          "id": "artifact:ledger-dll-captured",
+          "path": "C:\\Ledger\\bin\\ledger.dll",
+          "kind": "image",
+          "format": "PE",
+          "architecture": "x86_64",
+          "bits": 64,
+          "endianness": "little",
+          "content": "ledger-dll-captured",
+          "identity": {"codeview_guid": "6F1C2B7A-0D3E-4B52-9A41-7C5E2D90AB13", "codeview_age": 2, "pe_timestamp": 1764547200, "pe_size": 24576},
+          "pdb_path": "C:\\build\\ledger.pdb",
+          "mapping": [{"rva": 4096, "size": 12288, "file_offset": 1024, "writable": false}, {"rva": 16384, "size": 8192, "file_offset": 13312, "writable": true}]
+        }
+      ],
+      "capture": {"id": "capture:win-ledger", "pid": 4312, "captured": [{"rva": 0, "size": 12288}, {"rva": 16384, "size": 8192}]},
+      "host_files": [
+        {"artifact": "artifact:host-decoy-ledger", "path": "/usr/lib/ledger.dll", "hosts": ["linux"]},
+        {"artifact": "artifact:host-decoy-ledger-installed", "path": "C:\\Ledger\\bin\\ledger.dll", "hosts": ["windows"]}
+      ],
+      "request": {
+        "kind": "memory",
+        "rva": 8192,
+        "size": 12288,
+        "module": {
+          "kind": "observed_module",
+          "pid": 4312,
+          "base": "0x180000000",
+          "recorded_path": "C:\\Ledger\\bin\\ledger.dll",
+          "identity": {"codeview_guid": "6F1C2B7A-0D3E-4B52-9A41-7C5E2D90AB13", "codeview_age": 2, "pe_timestamp": 1764547200, "pe_size": 24576}
+        }
+      },
+      "expect": {
+        "status": "partial",
+        "selected": null,
+        "verdict": null,
+        "evidence": [],
+        "candidates": [],
+        "opened": [],
+        "observed": [
+          {"rva": 8192, "size": 4096, "origin": "captured"},
+          {"rva": 12288, "size": 4096, "origin": "unavailable"},
+          {"rva": 16384, "size": 4096, "origin": "captured"}
+        ],
+        "file_backed": []
+      }
+    },
+    {
+      "name": "windows-on-linux-file-overlay",
+      "walkthrough": "windows-on-linux",
+      "tags": ["missing-page"],
+      "why": "A verified image may add file bytes, in a separate list with its own artifact and offset. The page is still not captured.",
+      "sources": [
+        {"path": "libs/runtime/src/dumps/crash_dump_minidump.cpp", "symbol": "read_memory"},
+        {"path": "libs/runtime/include/peelf/runtime/contracts/provenance.hpp", "symbol": "struct Evidence"}
+      ],
+      "target": {
+        "format": "PE",
+        "architecture": "x86_64",
+        "bits": 64,
+        "endianness": "little",
+        "os": {"value": "windows", "basis": "declared"},
+        "abi": "pe-windows64"
+      },
+      "view": {"flavor": "windows", "drives": {"C:": "C:"}, "system_dir": "C:\\Windows\\System32"},
+      "artifacts": [
+        {
+          "id": "artifact:ledger-dll-captured",
+          "path": "C:\\Ledger\\bin\\ledger.dll",
+          "kind": "image",
+          "format": "PE",
+          "architecture": "x86_64",
+          "bits": 64,
+          "endianness": "little",
+          "content": "ledger-dll-captured",
+          "identity": {"codeview_guid": "6F1C2B7A-0D3E-4B52-9A41-7C5E2D90AB13", "codeview_age": 2, "pe_timestamp": 1764547200, "pe_size": 24576},
+          "pdb_path": "C:\\build\\ledger.pdb",
+          "mapping": [{"rva": 4096, "size": 12288, "file_offset": 1024, "writable": false}, {"rva": 16384, "size": 8192, "file_offset": 13312, "writable": true}]
+        }
+      ],
+      "capture": {"id": "capture:win-ledger", "pid": 4312, "captured": [{"rva": 0, "size": 12288}, {"rva": 16384, "size": 8192}]},
+      "host_files": [
+        {"artifact": "artifact:host-decoy-ledger", "path": "/usr/lib/ledger.dll", "hosts": ["linux"]},
+        {"artifact": "artifact:host-decoy-ledger-installed", "path": "C:\\Ledger\\bin\\ledger.dll", "hosts": ["windows"]}
+      ],
+      "request": {
+        "kind": "memory",
+        "rva": 8192,
+        "size": 12288,
+        "file_overlay": "verified_image",
+        "module": {
+          "kind": "observed_module",
+          "pid": 4312,
+          "base": "0x180000000",
+          "recorded_path": "C:\\Ledger\\bin\\ledger.dll",
+          "identity": {"codeview_guid": "6F1C2B7A-0D3E-4B52-9A41-7C5E2D90AB13", "codeview_age": 2, "pe_timestamp": 1764547200, "pe_size": 24576}
+        }
+      },
+      "expect": {
+        "status": "partial",
+        "selected": "artifact:ledger-dll-captured",
+        "verdict": "verified",
+        "evidence": ["codeview=equal", "pe_header=equal"],
+        "candidates": [{"step": "recorded_path", "path": "C:\\Ledger\\bin\\ledger.dll", "artifact": "artifact:ledger-dll-captured", "outcome": "selected"}],
+        "opened": ["artifact:ledger-dll-captured"],
+        "observed": [
+          {"rva": 8192, "size": 4096, "origin": "captured"},
+          {"rva": 12288, "size": 4096, "origin": "unavailable"},
+          {"rva": 16384, "size": 4096, "origin": "captured"}
+        ],
+        "file_backed": [{"rva": 12288, "size": 4096, "artifact": "artifact:ledger-dll-captured", "file_offset": 9216}]
+      }
+    },
+    {
+      "name": "elf-on-windows-observed-module",
+      "walkthrough": "elf-on-windows",
+      "tags": ["recorded-module", "elf-success"],
+      "why": "The core maps libmeter.so.2 and its captured header page holds the build ID.",
+      "sources": [
+        {"path": "libs/runtime/src/dumps/crash_dump_elf_core.cpp", "symbol": "try_read_from_nt_file"},
+        {"path": "libs/runtime/src/contracts/provenance.cpp", "symbol": "elf_build_id_hex"}
+      ],
+      "target": {
+        "format": "ELF",
+        "architecture": "x86_64",
+        "bits": 64,
+        "endianness": "little",
+        "os": {"value": "linux", "basis": "declared"},
+        "abi": "gnu-linux"
+      },
+      "view": {"flavor": "posix", "loader_profile": "glibc-x86_64"},
+      "artifacts": [
+        {
+          "id": "artifact:libmeter-captured",
+          "path": "/opt/meter/lib/libmeter.so.2",
+          "kind": "image",
+          "format": "ELF",
+          "architecture": "x86_64",
+          "bits": 64,
+          "endianness": "little",
+          "content": "libmeter-captured",
+          "identity": {"build_id": "9b1f0c5d7e2a4438b6c1d0e9f8a7362514c0ffee"},
+          "debuglink": {"name": "libmeter.so.2.debug", "crc32": "5d1e7a90"},
+          "mapping": [{"rva": 4096, "size": 32768, "file_offset": 4096, "writable": false}, {"rva": 40960, "size": 4096, "file_offset": 40960, "writable": true}]
+        }
+      ],
+      "capture": {"id": "capture:linux-meter", "pid": 977, "captured": [{"rva": 0, "size": 20480}, {"rva": 24576, "size": 20480}]},
+      "host_files": [
+        {"artifact": "artifact:host-decoy-libmeter", "path": "/opt/meter/lib/libmeter.so.2", "hosts": ["linux"]},
+        {"artifact": "artifact:host-decoy-libmeter-copy", "path": "F:\\opt\\meter\\lib\\libmeter.so.2", "hosts": ["windows"]}
+      ],
+      "request": {
+        "kind": "observed_module",
+        "pid": 977,
+        "base": "0x7f3a10000000",
+        "recorded_path": "/opt/meter/lib/libmeter.so.2",
+        "identity": {"build_id": "9b1f0c5d7e2a4438b6c1d0e9f8a7362514c0ffee"}
+      },
+      "expect": {
+        "status": "resolved",
+        "selected": "artifact:libmeter-captured",
+        "verdict": "verified",
+        "evidence": ["build_id=equal"],
+        "candidates": [{"step": "recorded_path", "path": "/opt/meter/lib/libmeter.so.2", "artifact": "artifact:libmeter-captured", "outcome": "selected"}],
+        "opened": ["artifact:libmeter-captured"]
+      }
+    },
+    {
+      "name": "elf-on-windows-missing-page",
+      "walkthrough": "elf-on-windows",
+      "tags": ["missing-page"],
+      "why": "Offset 0x5000 was not captured. Neither zeros nor the host file may stand in for it.",
+      "sources": [
+        {"path": "libs/runtime/src/dumps/crash_dump_elf_core.cpp", "symbol": "try_read_from_nt_file"},
+        {"path": "libs/runtime/src/dumps/crash_dump_elf_core.cpp", "symbol": "std::fill_n"}
+      ],
+      "target": {
+        "format": "ELF",
+        "architecture": "x86_64",
+        "bits": 64,
+        "endianness": "little",
+        "os": {"value": "linux", "basis": "declared"},
+        "abi": "gnu-linux"
+      },
+      "view": {"flavor": "posix", "loader_profile": "glibc-x86_64"},
+      "artifacts": [
+        {
+          "id": "artifact:libmeter-captured",
+          "path": "/opt/meter/lib/libmeter.so.2",
+          "kind": "image",
+          "format": "ELF",
+          "architecture": "x86_64",
+          "bits": 64,
+          "endianness": "little",
+          "content": "libmeter-captured",
+          "identity": {"build_id": "9b1f0c5d7e2a4438b6c1d0e9f8a7362514c0ffee"},
+          "debuglink": {"name": "libmeter.so.2.debug", "crc32": "5d1e7a90"},
+          "mapping": [{"rva": 4096, "size": 32768, "file_offset": 4096, "writable": false}, {"rva": 40960, "size": 4096, "file_offset": 40960, "writable": true}]
+        }
+      ],
+      "capture": {"id": "capture:linux-meter", "pid": 977, "captured": [{"rva": 0, "size": 20480}, {"rva": 24576, "size": 20480}]},
+      "host_files": [
+        {"artifact": "artifact:host-decoy-libmeter", "path": "/opt/meter/lib/libmeter.so.2", "hosts": ["linux"]},
+        {"artifact": "artifact:host-decoy-libmeter-copy", "path": "F:\\opt\\meter\\lib\\libmeter.so.2", "hosts": ["windows"]}
+      ],
+      "request": {
+        "kind": "memory",
+        "rva": 16384,
+        "size": 12288,
+        "module": {
+          "kind": "observed_module",
+          "pid": 977,
+          "base": "0x7f3a10000000",
+          "recorded_path": "/opt/meter/lib/libmeter.so.2",
+          "identity": {"build_id": "9b1f0c5d7e2a4438b6c1d0e9f8a7362514c0ffee"}
+        }
+      },
+      "expect": {
+        "status": "partial",
+        "selected": null,
+        "verdict": null,
+        "evidence": [],
+        "candidates": [],
+        "opened": [],
+        "observed": [
+          {"rva": 16384, "size": 4096, "origin": "captured"},
+          {"rva": 20480, "size": 4096, "origin": "unavailable"},
+          {"rva": 24576, "size": 4096, "origin": "captured"}
+        ],
+        "file_backed": []
+      }
+    },
+    {
+      "name": "elf-on-windows-file-overlay",
+      "walkthrough": "elf-on-windows",
+      "tags": ["missing-page"],
+      "why": "The build ID matches, so file bytes for 0x5000 are offered separately from captured bytes.",
+      "sources": [{"path": "libs/runtime/src/dumps/crash_dump_elf_core.cpp", "symbol": "try_read_from_nt_file"}],
+      "target": {
+        "format": "ELF",
+        "architecture": "x86_64",
+        "bits": 64,
+        "endianness": "little",
+        "os": {"value": "linux", "basis": "declared"},
+        "abi": "gnu-linux"
+      },
+      "view": {"flavor": "posix", "loader_profile": "glibc-x86_64"},
+      "artifacts": [
+        {
+          "id": "artifact:libmeter-captured",
+          "path": "/opt/meter/lib/libmeter.so.2",
+          "kind": "image",
+          "format": "ELF",
+          "architecture": "x86_64",
+          "bits": 64,
+          "endianness": "little",
+          "content": "libmeter-captured",
+          "identity": {"build_id": "9b1f0c5d7e2a4438b6c1d0e9f8a7362514c0ffee"},
+          "debuglink": {"name": "libmeter.so.2.debug", "crc32": "5d1e7a90"},
+          "mapping": [{"rva": 4096, "size": 32768, "file_offset": 4096, "writable": false}, {"rva": 40960, "size": 4096, "file_offset": 40960, "writable": true}]
+        }
+      ],
+      "capture": {"id": "capture:linux-meter", "pid": 977, "captured": [{"rva": 0, "size": 20480}, {"rva": 24576, "size": 20480}]},
+      "host_files": [
+        {"artifact": "artifact:host-decoy-libmeter", "path": "/opt/meter/lib/libmeter.so.2", "hosts": ["linux"]},
+        {"artifact": "artifact:host-decoy-libmeter-copy", "path": "F:\\opt\\meter\\lib\\libmeter.so.2", "hosts": ["windows"]}
+      ],
+      "request": {
+        "kind": "memory",
+        "rva": 16384,
+        "size": 12288,
+        "file_overlay": "verified_image",
+        "module": {
+          "kind": "observed_module",
+          "pid": 977,
+          "base": "0x7f3a10000000",
+          "recorded_path": "/opt/meter/lib/libmeter.so.2",
+          "identity": {"build_id": "9b1f0c5d7e2a4438b6c1d0e9f8a7362514c0ffee"}
+        }
+      },
+      "expect": {
+        "status": "partial",
+        "selected": "artifact:libmeter-captured",
+        "verdict": "verified",
+        "evidence": ["build_id=equal"],
+        "candidates": [{"step": "recorded_path", "path": "/opt/meter/lib/libmeter.so.2", "artifact": "artifact:libmeter-captured", "outcome": "selected"}],
+        "opened": ["artifact:libmeter-captured"],
+        "observed": [
+          {"rva": 16384, "size": 4096, "origin": "captured"},
+          {"rva": 20480, "size": 4096, "origin": "unavailable"},
+          {"rva": 24576, "size": 4096, "origin": "captured"}
+        ],
+        "file_backed": [{"rva": 20480, "size": 4096, "artifact": "artifact:libmeter-captured", "file_offset": 20480}]
+      }
+    },
+    {
+      "name": "writable-page-gets-no-overlay",
+      "why": "A writable mapping may have changed since load. File bytes are not offered for it, even from a verified image.",
+      "sources": [{"path": "libs/runtime/src/dumps/crash_dump_elf_core.cpp", "symbol": "try_read_from_nt_file"}],
+      "target": {
+        "format": "ELF",
+        "architecture": "x86_64",
+        "bits": 64,
+        "endianness": "little",
+        "os": {"value": "linux", "basis": "declared"},
+        "abi": "gnu-linux"
+      },
+      "view": {"flavor": "posix", "loader_profile": "glibc-x86_64"},
+      "artifacts": [
+        {
+          "id": "artifact:libmeter-captured",
+          "path": "/opt/meter/lib/libmeter.so.2",
+          "kind": "image",
+          "format": "ELF",
+          "architecture": "x86_64",
+          "bits": 64,
+          "endianness": "little",
+          "content": "libmeter-captured",
+          "identity": {"build_id": "9b1f0c5d7e2a4438b6c1d0e9f8a7362514c0ffee"},
+          "debuglink": {"name": "libmeter.so.2.debug", "crc32": "5d1e7a90"},
+          "mapping": [{"rva": 4096, "size": 32768, "file_offset": 4096, "writable": false}, {"rva": 40960, "size": 4096, "file_offset": 40960, "writable": true}]
+        }
+      ],
+      "capture": {"id": "capture:linux-meter-small", "pid": 977, "captured": [{"rva": 0, "size": 4096}]},
+      "host_files": [
+        {"artifact": "artifact:host-decoy-libmeter", "path": "/opt/meter/lib/libmeter.so.2", "hosts": ["linux"]},
+        {"artifact": "artifact:host-decoy-libmeter-copy", "path": "F:\\opt\\meter\\lib\\libmeter.so.2", "hosts": ["windows"]}
+      ],
+      "request": {
+        "kind": "memory",
+        "rva": 40960,
+        "size": 4096,
+        "file_overlay": "verified_image",
+        "module": {
+          "kind": "observed_module",
+          "pid": 977,
+          "base": "0x7f3a10000000",
+          "recorded_path": "/opt/meter/lib/libmeter.so.2",
+          "identity": {"build_id": "9b1f0c5d7e2a4438b6c1d0e9f8a7362514c0ffee"}
+        }
+      },
+      "expect": {
+        "status": "unavailable",
+        "selected": "artifact:libmeter-captured",
+        "verdict": "verified",
+        "evidence": ["build_id=equal"],
+        "candidates": [{"step": "recorded_path", "path": "/opt/meter/lib/libmeter.so.2", "artifact": "artifact:libmeter-captured", "outcome": "selected"}],
+        "opened": ["artifact:libmeter-captured"],
+        "observed": [{"rva": 40960, "size": 4096, "origin": "unavailable"}],
+        "file_backed": []
+      }
+    },
+    {
+      "name": "recorded-module-wrong-build",
+      "why": "The file at the recorded path is a different build. It is reported and not used.",
+      "sources": [{"path": "libs/runtime/src/contracts/provenance.cpp", "symbol": "build-id mismatch"}],
+      "target": {
+        "format": "ELF",
+        "architecture": "x86_64",
+        "bits": 64,
+        "endianness": "little",
+        "os": {"value": "linux", "basis": "declared"},
+        "abi": "gnu-linux"
+      },
+      "view": {"flavor": "posix", "loader_profile": "glibc-x86_64"},
+      "artifacts": [
+        {
+          "id": "artifact:libmeter-rebuilt",
+          "path": "/opt/meter/lib/libmeter.so.2",
+          "kind": "image",
+          "format": "ELF",
+          "architecture": "x86_64",
+          "bits": 64,
+          "endianness": "little",
+          "content": "libmeter-rebuilt",
+          "identity": {"build_id": "00aa00aa00aa00aa00aa00aa00aa00aa00aa00aa"}
+        }
+      ],
+      "capture": {"id": "capture:linux-meter", "pid": 977, "captured": [{"rva": 0, "size": 20480}, {"rva": 24576, "size": 20480}]},
+      "host_files": [
+        {"artifact": "artifact:host-decoy-libmeter", "path": "/opt/meter/lib/libmeter.so.2", "hosts": ["linux"]},
+        {"artifact": "artifact:host-decoy-libmeter-copy", "path": "F:\\opt\\meter\\lib\\libmeter.so.2", "hosts": ["windows"]}
+      ],
+      "request": {
+        "kind": "observed_module",
+        "pid": 977,
+        "base": "0x7f3a10000000",
+        "recorded_path": "/opt/meter/lib/libmeter.so.2",
+        "identity": {"build_id": "9b1f0c5d7e2a4438b6c1d0e9f8a7362514c0ffee"}
+      },
+      "expect": {
+        "status": "mismatched",
+        "selected": null,
+        "verdict": null,
+        "evidence": [],
+        "candidates": [{"step": "recorded_path", "path": "/opt/meter/lib/libmeter.so.2", "artifact": "artifact:libmeter-rebuilt", "outcome": "rejected_identity"}],
+        "opened": ["artifact:libmeter-rebuilt"]
+      }
+    },
+    {
+      "name": "recorded-module-without-identity",
+      "why": "The capture holds no identity for the module. The file cannot vouch for itself.",
+      "sources": [
+        {"path": "libs/runtime/src/contracts/provenance.cpp", "symbol": "verify_live_module_backing_identity"},
+        {"path": "libs/runtime/src/dumps/crash_dump_elf_core.cpp", "symbol": "try_read_from_nt_file"}
+      ],
+      "target": {
+        "format": "ELF",
+        "architecture": "x86_64",
+        "bits": 64,
+        "endianness": "little",
+        "os": {"value": "linux", "basis": "declared"},
+        "abi": "gnu-linux"
+      },
+      "view": {"flavor": "posix", "loader_profile": "glibc-x86_64"},
+      "artifacts": [
+        {
+          "id": "artifact:libmeter-rebuilt",
+          "path": "/opt/meter/lib/libmeter.so.2",
+          "kind": "image",
+          "format": "ELF",
+          "architecture": "x86_64",
+          "bits": 64,
+          "endianness": "little",
+          "content": "libmeter-rebuilt",
+          "identity": {"build_id": "00aa00aa00aa00aa00aa00aa00aa00aa00aa00aa"}
+        }
+      ],
+      "capture": {"id": "capture:linux-meter", "pid": 977, "captured": [{"rva": 0, "size": 20480}, {"rva": 24576, "size": 20480}]},
+      "host_files": [
+        {"artifact": "artifact:host-decoy-libmeter", "path": "/opt/meter/lib/libmeter.so.2", "hosts": ["linux"]},
+        {"artifact": "artifact:host-decoy-libmeter-copy", "path": "F:\\opt\\meter\\lib\\libmeter.so.2", "hosts": ["windows"]}
+      ],
+      "request": {"kind": "observed_module", "pid": 977, "base": "0x7f3a10000000", "recorded_path": "/opt/meter/lib/libmeter.so.2", "identity": {}},
+      "expect": {
+        "status": "unproven",
+        "selected": null,
+        "verdict": null,
+        "evidence": [],
+        "candidates": [{"step": "recorded_path", "path": "/opt/meter/lib/libmeter.so.2", "artifact": "artifact:libmeter-rebuilt", "outcome": "unproven"}],
+        "opened": ["artifact:libmeter-rebuilt"]
+      }
+    },
+    {
+      "name": "conflicting-verified-candidates",
+      "tags": ["conflicting-candidates"],
+      "why": "Two files match the recorded identity but differ in content. The caller must choose.",
+      "sources": [{"path": "libs/runtime/include/peelf/runtime/contracts/provenance.hpp", "symbol": "same_identity"}],
+      "target": {
+        "format": "PE",
+        "architecture": "x86_64",
+        "bits": 64,
+        "endianness": "little",
+        "os": {"value": "windows", "basis": "declared"},
+        "abi": "pe-windows64"
+      },
+      "view": {"flavor": "windows", "drives": {"C:": "C:"}, "system_dir": "C:\\Windows\\System32"},
+      "artifacts": [
+        {
+          "id": "artifact:ledger-copy-a",
+          "path": "C:\\Ledger\\bin\\ledger.dll",
+          "kind": "image",
+          "format": "PE",
+          "architecture": "x86_64",
+          "bits": 64,
+          "endianness": "little",
+          "content": "ledger-copy-a",
+          "identity": {"codeview_guid": "6F1C2B7A-0D3E-4B52-9A41-7C5E2D90AB13", "codeview_age": 2, "pe_timestamp": 1764547200, "pe_size": 24576}
+        },
+        {
+          "id": "artifact:ledger-copy-b",
+          "path": "C:\\Backup\\ledger.dll",
+          "kind": "image",
+          "format": "PE",
+          "architecture": "x86_64",
+          "bits": 64,
+          "endianness": "little",
+          "content": "ledger-copy-b",
+          "identity": {"codeview_guid": "6F1C2B7A-0D3E-4B52-9A41-7C5E2D90AB13", "codeview_age": 2, "pe_timestamp": 1764547200, "pe_size": 24576}
+        }
+      ],
+      "capture": {"id": "capture:win-ledger", "pid": 4312, "captured": [{"rva": 0, "size": 12288}, {"rva": 16384, "size": 8192}]},
+      "request": {
+        "kind": "observed_module",
+        "pid": 4312,
+        "base": "0x180000000",
+        "recorded_path": "C:\\Ledger\\bin\\ledger.dll",
+        "identity": {"codeview_guid": "6F1C2B7A-0D3E-4B52-9A41-7C5E2D90AB13", "codeview_age": 2, "pe_timestamp": 1764547200, "pe_size": 24576}
+      },
+      "expect": {
+        "status": "ambiguous",
+        "selected": null,
+        "verdict": null,
+        "evidence": [],
+        "candidates": [
+          {"step": "recorded_path", "path": "C:\\Ledger\\bin\\ledger.dll", "artifact": "artifact:ledger-copy-a", "outcome": "ambiguous"},
+          {"step": "same_name", "path": "C:\\Backup\\ledger.dll", "artifact": "artifact:ledger-copy-b", "outcome": "ambiguous"}
+        ],
+        "opened": ["artifact:ledger-copy-a", "artifact:ledger-copy-b"]
+      }
+    },
+    {
+      "name": "conflict-settled-by-identity",
+      "tags": ["conflicting-candidates"],
+      "why": "The recorded path holds a stale build. A same-named file elsewhere in the view matches.",
+      "sources": [{"path": "libs/runtime/src/contracts/provenance.cpp", "symbol": "PE CodeView RSDS mismatch"}],
+      "target": {
+        "format": "PE",
+        "architecture": "x86_64",
+        "bits": 64,
+        "endianness": "little",
+        "os": {"value": "windows", "basis": "declared"},
+        "abi": "pe-windows64"
+      },
+      "view": {"flavor": "windows", "drives": {"C:": "C:"}, "system_dir": "C:\\Windows\\System32"},
+      "artifacts": [
+        {
+          "id": "artifact:ledger-stale",
+          "path": "C:\\Ledger\\bin\\ledger.dll",
+          "kind": "image",
+          "format": "PE",
+          "architecture": "x86_64",
+          "bits": 64,
+          "endianness": "little",
+          "content": "ledger-stale",
+          "identity": {"codeview_guid": "6F1C2B7A-0D3E-4B52-9A41-7C5E2D90AB13", "codeview_age": 1, "pe_timestamp": 1700000000, "pe_size": 24576}
+        },
+        {
+          "id": "artifact:ledger-copy-b",
+          "path": "C:\\Backup\\ledger.dll",
+          "kind": "image",
+          "format": "PE",
+          "architecture": "x86_64",
+          "bits": 64,
+          "endianness": "little",
+          "content": "ledger-copy-b",
+          "identity": {"codeview_guid": "6F1C2B7A-0D3E-4B52-9A41-7C5E2D90AB13", "codeview_age": 2, "pe_timestamp": 1764547200, "pe_size": 24576}
+        }
+      ],
+      "capture": {"id": "capture:win-ledger", "pid": 4312, "captured": [{"rva": 0, "size": 12288}, {"rva": 16384, "size": 8192}]},
+      "request": {
+        "kind": "observed_module",
+        "pid": 4312,
+        "base": "0x180000000",
+        "recorded_path": "C:\\Ledger\\bin\\ledger.dll",
+        "identity": {"codeview_guid": "6F1C2B7A-0D3E-4B52-9A41-7C5E2D90AB13", "codeview_age": 2, "pe_timestamp": 1764547200, "pe_size": 24576}
+      },
+      "expect": {
+        "status": "resolved",
+        "selected": "artifact:ledger-copy-b",
+        "verdict": "verified",
+        "evidence": ["codeview=equal", "pe_header=equal"],
+        "candidates": [
+          {"step": "recorded_path", "path": "C:\\Ledger\\bin\\ledger.dll", "artifact": "artifact:ledger-stale", "outcome": "rejected_identity"},
+          {"step": "same_name", "path": "C:\\Backup\\ledger.dll", "artifact": "artifact:ledger-copy-b", "outcome": "selected"}
+        ],
+        "opened": ["artifact:ledger-stale", "artifact:ledger-copy-b"]
+      }
+    },
+    {
+      "name": "missing-target-dll-with-host-decoy",
+      "tags": ["missing-dll-host-decoy"],
+      "why": "settle.dll is not in the target view. Both hosts have a file with that name.",
+      "sources": [
+        {"path": "libs/images/src/dependencies/dependency_tree.cpp", "symbol": "std::getenv(\"SystemRoot\")"},
+        {"path": "libs/images/src/dependencies/dependency_tree.cpp", "symbol": "resolve_pe_dependency"}
+      ],
+      "target": {
+        "format": "PE",
+        "architecture": "x86_64",
+        "bits": 64,
+        "endianness": "little",
+        "os": {"value": "windows", "basis": "declared"},
+        "abi": "pe-windows64"
+      },
+      "view": {"flavor": "windows", "drives": {"C:": "C:"}, "system_dir": "C:\\Windows\\System32"},
+      "artifacts": [
+        {
+          "id": "artifact:app-exe",
+          "path": "C:\\App\\app.exe",
+          "kind": "image",
+          "format": "PE",
+          "architecture": "x86_64",
+          "bits": 64,
+          "endianness": "little",
+          "content": "app-exe"
+        }
+      ],
+      "host_files": [
+        {"artifact": "artifact:host-decoy-settle", "path": "C:\\Windows\\System32\\settle.dll", "hosts": ["windows"]},
+        {"artifact": "artifact:host-decoy-settle-copy", "path": "/usr/lib/settle.dll", "hosts": ["linux"]}
+      ],
+      "request": {"kind": "dependency", "name": "settle.dll", "requester": "artifact:app-exe", "application": "artifact:app-exe"},
+      "expect": {
+        "status": "not_found",
+        "selected": null,
+        "verdict": null,
+        "evidence": [],
+        "candidates": [
+          {"step": "application_dir", "path": "C:\\App\\settle.dll", "artifact": null, "outcome": "absent"},
+          {"step": "system_dir", "path": "C:\\Windows\\System32\\settle.dll", "artifact": null, "outcome": "absent"},
+          {"step": "windows_dir", "path": "C:\\Windows\\settle.dll", "artifact": null, "outcome": "absent"}
+        ],
+        "opened": [],
+        "observation": "not_compared"
+      }
+    },
+    {
+      "name": "pe-application-dir-resolved",
+      "tags": ["pe-success"],
+      "why": "Import names ignore ASCII case on Windows targets, whatever the host file system does.",
+      "sources": [{"path": "libs/images/src/dependencies/dependency_tree.cpp", "symbol": "probe_directory_for_file"}],
+      "target": {
+        "format": "PE",
+        "architecture": "x86_64",
+        "bits": 64,
+        "endianness": "little",
+        "os": {"value": "windows", "basis": "declared"},
+        "abi": "pe-windows64"
+      },
+      "view": {"flavor": "windows", "drives": {"C:": "C:"}, "system_dir": "C:\\Windows\\System32"},
+      "artifacts": [
+        {
+          "id": "artifact:app-exe",
+          "path": "C:\\App\\app.exe",
+          "kind": "image",
+          "format": "PE",
+          "architecture": "x86_64",
+          "bits": 64,
+          "endianness": "little",
+          "content": "app-exe"
+        },
+        {
+          "id": "artifact:settle-dll",
+          "path": "C:\\App\\Settle.dll",
+          "kind": "image",
+          "format": "PE",
+          "architecture": "x86_64",
+          "bits": 64,
+          "endianness": "little",
+          "content": "settle-dll",
+          "identity": {"pe_timestamp": 1, "pe_size": 4096}
+        }
+      ],
+      "capture": {
+        "id": "capture:app",
+        "pid": 4312,
+        "captured": [],
+        "modules": [{"recorded_path": "C:\\App\\settle.dll", "identity": {"pe_timestamp": 1, "pe_size": 4096}}]
+      },
+      "request": {"kind": "dependency", "name": "SETTLE.dll", "requester": "artifact:app-exe", "application": "artifact:app-exe"},
+      "expect": {
+        "status": "resolved",
+        "selected": "artifact:settle-dll",
+        "verdict": "unproven",
+        "evidence": [],
+        "candidates": [{"step": "application_dir", "path": "C:\\App\\Settle.dll", "artifact": "artifact:settle-dll", "outcome": "selected"}],
+        "opened": ["artifact:settle-dll"],
+        "observation": "agrees"
+      }
+    },
+    {
+      "name": "prediction-differs-from-capture",
+      "why": "The search predicts one build and the capture loaded another. Both facts are reported.",
+      "sources": [{"path": "libs/images/src/dependencies/dependency_tree.cpp", "symbol": "find_matching_live_module"}],
+      "target": {
+        "format": "PE",
+        "architecture": "x86_64",
+        "bits": 64,
+        "endianness": "little",
+        "os": {"value": "windows", "basis": "declared"},
+        "abi": "pe-windows64"
+      },
+      "view": {"flavor": "windows", "drives": {"C:": "C:"}, "system_dir": "C:\\Windows\\System32"},
+      "artifacts": [
+        {
+          "id": "artifact:app-exe",
+          "path": "C:\\App\\app.exe",
+          "kind": "image",
+          "format": "PE",
+          "architecture": "x86_64",
+          "bits": 64,
+          "endianness": "little",
+          "content": "app-exe"
+        },
+        {
+          "id": "artifact:settle-dll",
+          "path": "C:\\App\\Settle.dll",
+          "kind": "image",
+          "format": "PE",
+          "architecture": "x86_64",
+          "bits": 64,
+          "endianness": "little",
+          "content": "settle-dll",
+          "identity": {"pe_timestamp": 1, "pe_size": 4096}
+        }
+      ],
+      "capture": {
+        "id": "capture:app",
+        "pid": 4312,
+        "captured": [],
+        "modules": [{"recorded_path": "D:\\Hotfix\\settle.dll", "identity": {"pe_timestamp": 2, "pe_size": 4096}}]
+      },
+      "request": {"kind": "dependency", "name": "settle.dll", "requester": "artifact:app-exe", "application": "artifact:app-exe"},
+      "expect": {
+        "status": "resolved",
+        "selected": "artifact:settle-dll",
+        "verdict": "unproven",
+        "evidence": [],
+        "candidates": [{"step": "application_dir", "path": "C:\\App\\Settle.dll", "artifact": "artifact:settle-dll", "outcome": "selected"}],
+        "opened": ["artifact:settle-dll"],
+        "observation": "differs"
+      }
+    },
+    {
+      "name": "pe32-system-dir-comes-from-the-view",
+      "why": "A 32-bit target on 64-bit Windows uses SysWOW64. The view states this. A 64-bit file is skipped.",
+      "sources": [{"path": "libs/images/src/dependencies/dependency_tree.cpp", "symbol": "Windows/SysWOW64"}],
+      "target": {
+        "format": "PE",
+        "architecture": "x86",
+        "bits": 32,
+        "endianness": "little",
+        "os": {"value": "windows", "basis": "declared"},
+        "abi": "pe-windows32"
+      },
+      "view": {"flavor": "windows", "drives": {"C:": "C:"}, "system_dir": "C:\\Windows\\SysWOW64"},
+      "artifacts": [
+        {
+          "id": "artifact:app32",
+          "path": "C:\\App\\app.exe",
+          "kind": "image",
+          "format": "PE",
+          "architecture": "x86",
+          "bits": 32,
+          "endianness": "little",
+          "content": "app32"
+        },
+        {
+          "id": "artifact:codec64",
+          "path": "C:\\App\\codec.dll",
+          "kind": "image",
+          "format": "PE",
+          "architecture": "x86_64",
+          "bits": 64,
+          "endianness": "little",
+          "content": "codec64"
+        },
+        {
+          "id": "artifact:codec32",
+          "path": "C:\\Windows\\SysWOW64\\codec.dll",
+          "kind": "image",
+          "format": "PE",
+          "architecture": "x86",
+          "bits": 32,
+          "endianness": "little",
+          "content": "codec32"
+        }
+      ],
+      "request": {"kind": "dependency", "name": "codec.dll", "requester": "artifact:app32", "application": "artifact:app32"},
+      "expect": {
+        "status": "resolved",
+        "selected": "artifact:codec32",
+        "verdict": "unproven",
+        "evidence": [],
+        "candidates": [
+          {"step": "application_dir", "path": "C:\\App\\codec.dll", "artifact": "artifact:codec64", "outcome": "rejected_architecture"},
+          {"step": "system_dir", "path": "C:\\Windows\\SysWOW64\\codec.dll", "artifact": "artifact:codec32", "outcome": "selected"}
+        ],
+        "opened": ["artifact:codec64", "artifact:codec32"],
+        "observation": "not_observed"
+      }
+    },
+    {
+      "name": "pe-names-differ-only-in-case",
+      "tags": ["case-only-names"],
+      "why": "The collected folder holds two files that Windows would treat as one name. Neither is chosen.",
+      "sources": [{"path": "libs/images/src/dependencies/dependency_tree.cpp", "symbol": "directory_iterator"}],
+      "target": {
+        "format": "PE",
+        "architecture": "x86_64",
+        "bits": 64,
+        "endianness": "little",
+        "os": {"value": "windows", "basis": "declared"},
+        "abi": "pe-windows64"
+      },
+      "view": {"flavor": "windows", "drives": {"C:": "C:"}, "system_dir": "C:\\Windows\\System32"},
+      "artifacts": [
+        {
+          "id": "artifact:app-exe",
+          "path": "C:\\App\\app.exe",
+          "kind": "image",
+          "format": "PE",
+          "architecture": "x86_64",
+          "bits": 64,
+          "endianness": "little",
+          "content": "app-exe"
+        },
+        {
+          "id": "artifact:ledger-upper",
+          "path": "C:\\App\\LEDGER.dll",
+          "kind": "image",
+          "format": "PE",
+          "architecture": "x86_64",
+          "bits": 64,
+          "endianness": "little",
+          "content": "ledger-upper"
+        },
+        {
+          "id": "artifact:ledger-mixed",
+          "path": "C:\\App\\Ledger.dll",
+          "kind": "image",
+          "format": "PE",
+          "architecture": "x86_64",
+          "bits": 64,
+          "endianness": "little",
+          "content": "ledger-mixed"
+        }
+      ],
+      "request": {"kind": "dependency", "name": "ledger.dll", "requester": "artifact:app-exe", "application": "artifact:app-exe"},
+      "expect": {
+        "status": "ambiguous",
+        "selected": null,
+        "verdict": null,
+        "evidence": [],
+        "candidates": [
+          {"step": "application_dir", "path": "C:\\App\\LEDGER.dll", "artifact": "artifact:ledger-upper", "outcome": "ambiguous"},
+          {"step": "application_dir", "path": "C:\\App\\Ledger.dll", "artifact": "artifact:ledger-mixed", "outcome": "ambiguous"}
+        ],
+        "opened": ["artifact:ledger-upper", "artifact:ledger-mixed"],
+        "observation": "not_compared"
+      }
+    },
+    {
+      "name": "api-set-name-is-a-contract",
+      "why": "API set names are not files. Without a target schema the answer is the contract itself.",
+      "sources": [{"path": "libs/images/src/dependencies/dependency_tree.cpp", "symbol": "is_windows_api_set_dll"}],
+      "target": {
+        "format": "PE",
+        "architecture": "x86_64",
+        "bits": 64,
+        "endianness": "little",
+        "os": {"value": "windows", "basis": "declared"},
+        "abi": "pe-windows64"
+      },
+      "view": {"flavor": "windows", "drives": {"C:": "C:"}, "system_dir": "C:\\Windows\\System32"},
+      "artifacts": [
+        {
+          "id": "artifact:app-exe",
+          "path": "C:\\App\\app.exe",
+          "kind": "image",
+          "format": "PE",
+          "architecture": "x86_64",
+          "bits": 64,
+          "endianness": "little",
+          "content": "app-exe"
+        }
+      ],
+      "request": {"kind": "dependency", "name": "api-ms-win-core-file-l1-1-0.dll", "requester": "artifact:app-exe", "application": "artifact:app-exe"},
+      "expect": {
+        "status": "virtual_contract",
+        "selected": null,
+        "verdict": null,
+        "evidence": [],
+        "candidates": [{"step": "api_set", "path": "api-ms-win-core-file-l1-1-0.dll", "artifact": null, "outcome": "virtual_contract"}],
+        "opened": [],
+        "observation": "not_observed"
+      }
+    },
+    {
+      "name": "unmapped-drive-is-unreachable",
+      "why": "The module came from drive D and the view maps only C. The path is not tried on the host.",
+      "sources": [{"path": "libs/runtime/src/processes/common/process_common.cpp", "symbol": "try_read_disk_file"}],
+      "target": {
+        "format": "PE",
+        "architecture": "x86_64",
+        "bits": 64,
+        "endianness": "little",
+        "os": {"value": "windows", "basis": "declared"},
+        "abi": "pe-windows64"
+      },
+      "view": {"flavor": "windows", "drives": {"C:": "C:"}, "system_dir": "C:\\Windows\\System32"},
+      "artifacts": [],
+      "capture": {"id": "capture:win-ledger", "pid": 4312, "captured": [{"rva": 0, "size": 12288}, {"rva": 16384, "size": 8192}]},
+      "host_files": [{"artifact": "artifact:host-decoy-ledger-d", "path": "D:\\Tools\\ledger.dll", "hosts": ["windows"]}],
+      "request": {
+        "kind": "observed_module",
+        "pid": 4312,
+        "base": "0x180000000",
+        "recorded_path": "D:\\Tools\\ledger.dll",
+        "identity": {"codeview_guid": "6F1C2B7A-0D3E-4B52-9A41-7C5E2D90AB13", "codeview_age": 2, "pe_timestamp": 1764547200, "pe_size": 24576}
+      },
+      "expect": {
+        "status": "unreachable",
+        "selected": null,
+        "verdict": null,
+        "evidence": [],
+        "candidates": [{"step": "recorded_path", "path": "D:\\Tools\\ledger.dll", "artifact": null, "outcome": "unmapped"}],
+        "opened": []
+      }
+    },
+    {
+      "name": "mapped-drive-resolves",
+      "why": "The view states that S: was a substituted folder on C:.",
+      "sources": [{"path": "libs/runtime/src/processes/common/process_common.cpp", "symbol": "try_read_disk_file"}],
+      "target": {
+        "format": "PE",
+        "architecture": "x86_64",
+        "bits": 64,
+        "endianness": "little",
+        "os": {"value": "windows", "basis": "declared"},
+        "abi": "pe-windows64"
+      },
+      "view": {"flavor": "windows", "drives": {"C:": "C:", "S:": "C:\\Ledger"}, "system_dir": "C:\\Windows\\System32"},
+      "artifacts": [
+        {
+          "id": "artifact:ledger-dll-captured",
+          "path": "C:\\Ledger\\bin\\ledger.dll",
+          "kind": "image",
+          "format": "PE",
+          "architecture": "x86_64",
+          "bits": 64,
+          "endianness": "little",
+          "content": "ledger-dll-captured",
+          "identity": {"codeview_guid": "6F1C2B7A-0D3E-4B52-9A41-7C5E2D90AB13", "codeview_age": 2, "pe_timestamp": 1764547200, "pe_size": 24576},
+          "pdb_path": "C:\\build\\ledger.pdb",
+          "mapping": [{"rva": 4096, "size": 12288, "file_offset": 1024, "writable": false}, {"rva": 16384, "size": 8192, "file_offset": 13312, "writable": true}]
+        }
+      ],
+      "capture": {"id": "capture:win-ledger", "pid": 4312, "captured": [{"rva": 0, "size": 12288}, {"rva": 16384, "size": 8192}]},
+      "host_files": [
+        {"artifact": "artifact:host-decoy-ledger", "path": "/usr/lib/ledger.dll", "hosts": ["linux"]},
+        {"artifact": "artifact:host-decoy-ledger-installed", "path": "C:\\Ledger\\bin\\ledger.dll", "hosts": ["windows"]}
+      ],
+      "request": {
+        "kind": "observed_module",
+        "pid": 4312,
+        "base": "0x180000000",
+        "recorded_path": "\\\\?\\S:\\bin\\.\\LEDGER.DLL",
+        "identity": {"codeview_guid": "6F1C2B7A-0D3E-4B52-9A41-7C5E2D90AB13", "codeview_age": 2, "pe_timestamp": 1764547200, "pe_size": 24576}
+      },
+      "expect": {
+        "status": "resolved",
+        "selected": "artifact:ledger-dll-captured",
+        "verdict": "verified",
+        "evidence": ["codeview=equal", "pe_header=equal"],
+        "candidates": [{"step": "recorded_path", "path": "C:\\Ledger\\bin\\ledger.dll", "artifact": "artifact:ledger-dll-captured", "outcome": "selected"}],
+        "opened": ["artifact:ledger-dll-captured"]
+      }
+    },
+    {
+      "name": "elf-absolute-dependency-resolved",
+      "tags": ["absolute-elf", "elf-success"],
+      "why": "An absolute DT_NEEDED name is looked up under the target root.",
+      "sources": [{"path": "libs/images/src/dependencies/dependency_tree.cpp", "symbol": "sysroot direct path"}],
+      "target": {
+        "format": "ELF",
+        "architecture": "x86_64",
+        "bits": 64,
+        "endianness": "little",
+        "os": {"value": "linux", "basis": "declared"},
+        "abi": "gnu-linux"
+      },
+      "view": {"flavor": "posix", "loader_profile": "glibc-x86_64"},
+      "artifacts": [
+        {
+          "id": "artifact:meterd",
+          "path": "/opt/meter/bin/meterd",
+          "kind": "image",
+          "format": "ELF",
+          "architecture": "x86_64",
+          "bits": 64,
+          "endianness": "little",
+          "content": "meterd"
+        },
+        {
+          "id": "artifact:libmeter-captured",
+          "path": "/opt/meter/lib/libmeter.so.2",
+          "kind": "image",
+          "format": "ELF",
+          "architecture": "x86_64",
+          "bits": 64,
+          "endianness": "little",
+          "content": "libmeter-captured",
+          "identity": {"build_id": "9b1f0c5d7e2a4438b6c1d0e9f8a7362514c0ffee"},
+          "debuglink": {"name": "libmeter.so.2.debug", "crc32": "5d1e7a90"},
+          "mapping": [{"rva": 4096, "size": 32768, "file_offset": 4096, "writable": false}, {"rva": 40960, "size": 4096, "file_offset": 40960, "writable": true}]
+        }
+      ],
+      "host_files": [
+        {"artifact": "artifact:host-decoy-libmeter", "path": "/opt/meter/lib/libmeter.so.2", "hosts": ["linux"]},
+        {"artifact": "artifact:host-decoy-libmeter-copy", "path": "F:\\opt\\meter\\lib\\libmeter.so.2", "hosts": ["windows"]}
+      ],
+      "request": {"kind": "dependency", "name": "/opt/meter/lib/libmeter.so.2", "requester": "artifact:meterd"},
+      "expect": {
+        "status": "resolved",
+        "selected": "artifact:libmeter-captured",
+        "verdict": "unproven",
+        "evidence": [],
+        "candidates": [{"step": "literal_path", "path": "/opt/meter/lib/libmeter.so.2", "artifact": "artifact:libmeter-captured", "outcome": "selected"}],
+        "opened": ["artifact:libmeter-captured"],
+        "observation": "not_observed"
+      }
+    },
+    {
+      "name": "elf-absolute-dependency-missing",
+      "tags": ["absolute-elf"],
+      "why": "The same name with no file in the view. The host file at that path is not tried.",
+      "sources": [{"path": "libs/images/src/dependencies/dependency_tree.cpp", "symbol": "direct ELF path"}],
+      "target": {
+        "format": "ELF",
+        "architecture": "x86_64",
+        "bits": 64,
+        "endianness": "little",
+        "os": {"value": "linux", "basis": "declared"},
+        "abi": "gnu-linux"
+      },
+      "view": {"flavor": "posix", "loader_profile": "glibc-x86_64"},
+      "artifacts": [
+        {
+          "id": "artifact:meterd",
+          "path": "/opt/meter/bin/meterd",
+          "kind": "image",
+          "format": "ELF",
+          "architecture": "x86_64",
+          "bits": 64,
+          "endianness": "little",
+          "content": "meterd"
+        }
+      ],
+      "host_files": [
+        {"artifact": "artifact:host-decoy-libmeter", "path": "/opt/meter/lib/libmeter.so.2", "hosts": ["linux"]},
+        {"artifact": "artifact:host-decoy-libmeter-copy", "path": "F:\\opt\\meter\\lib\\libmeter.so.2", "hosts": ["windows"]}
+      ],
+      "request": {"kind": "dependency", "name": "/opt/meter/lib/libmeter.so.2", "requester": "artifact:meterd"},
+      "expect": {
+        "status": "not_found",
+        "selected": null,
+        "verdict": null,
+        "evidence": [],
+        "candidates": [{"step": "literal_path", "path": "/opt/meter/lib/libmeter.so.2", "artifact": null, "outcome": "absent"}],
+        "opened": [],
+        "observation": "not_compared"
+      }
+    },
+    {
+      "name": "elf-absolute-runpath-stays-in-view",
+      "why": "An absolute RUNPATH names a target folder. Today it is searched on the host even with system folders disabled.",
+      "sources": [{"path": "libs/images/src/dependencies/dependency_tree.cpp", "symbol": "probe_expanded_rpath"}],
+      "target": {
+        "format": "ELF",
+        "architecture": "x86_64",
+        "bits": 64,
+        "endianness": "little",
+        "os": {"value": "unknown", "basis": "unknown"},
+        "abi": "gnu-linux"
+      },
+      "view": {"flavor": "posix"},
+      "artifacts": [
+        {
+          "id": "artifact:meterd",
+          "path": "/opt/meter/bin/meterd",
+          "kind": "image",
+          "format": "ELF",
+          "architecture": "x86_64",
+          "bits": 64,
+          "endianness": "little",
+          "content": "meterd",
+          "runpath": ["/lib/x86_64-linux-gnu"]
+        }
+      ],
+      "host_files": [{"artifact": "artifact:host-decoy-libc", "path": "/lib/x86_64-linux-gnu/libc.so.6", "hosts": ["linux"]}],
+      "request": {"kind": "dependency", "name": "libc.so.6", "requester": "artifact:meterd"},
+      "expect": {
+        "status": "not_found",
+        "selected": null,
+        "verdict": null,
+        "evidence": [],
+        "candidates": [{"step": "runpath", "path": "/lib/x86_64-linux-gnu/libc.so.6", "artifact": null, "outcome": "absent"}],
+        "opened": [],
+        "observation": "not_compared"
+      }
+    },
+    {
+      "name": "elf-runpath-origin-resolved",
+      "tags": ["elf-success"],
+      "why": "$ORIGIN is the target folder of the requesting file. The SONAME link is followed inside the view.",
+      "sources": [{"path": "libs/images/src/dependencies/dependency_tree.cpp", "symbol": "expand_elf_dynamic_tokens"}],
+      "target": {
+        "format": "ELF",
+        "architecture": "x86_64",
+        "bits": 64,
+        "endianness": "little",
+        "os": {"value": "linux", "basis": "declared"},
+        "abi": "gnu-linux"
+      },
+      "view": {"flavor": "posix", "loader_profile": "glibc-x86_64", "links": {"/opt/meter/lib/libmeter.so.2": "libmeter.so.2.4.1"}},
+      "artifacts": [
+        {
+          "id": "artifact:meterd",
+          "path": "/opt/meter/bin/meterd",
+          "kind": "image",
+          "format": "ELF",
+          "architecture": "x86_64",
+          "bits": 64,
+          "endianness": "little",
+          "content": "meterd",
+          "runpath": ["$ORIGIN/../lib"]
+        },
+        {
+          "id": "artifact:libmeter-real",
+          "path": "/opt/meter/lib/libmeter.so.2.4.1",
+          "kind": "image",
+          "format": "ELF",
+          "architecture": "x86_64",
+          "bits": 64,
+          "endianness": "little",
+          "content": "libmeter-real"
+        }
+      ],
+      "host_files": [
+        {"artifact": "artifact:host-decoy-libmeter", "path": "/opt/meter/lib/libmeter.so.2", "hosts": ["linux"]},
+        {"artifact": "artifact:host-decoy-libmeter-copy", "path": "F:\\opt\\meter\\lib\\libmeter.so.2", "hosts": ["windows"]}
+      ],
+      "request": {"kind": "dependency", "name": "libmeter.so.2", "requester": "artifact:meterd"},
+      "expect": {
+        "status": "resolved",
+        "selected": "artifact:libmeter-real",
+        "verdict": "unproven",
+        "evidence": [],
+        "candidates": [{"step": "runpath", "path": "/opt/meter/lib/libmeter.so.2.4.1", "artifact": "artifact:libmeter-real", "outcome": "selected"}],
+        "opened": ["artifact:libmeter-real"],
+        "observation": "not_observed"
+      }
+    },
+    {
+      "name": "elf-rpath-requester-before-ancestor",
+      "why": "The requesting library's RPATH comes before the executable's. The system loader does this. The current resolver does not.",
+      "sources": [{"path": "libs/images/src/dependencies/dependency_tree.cpp", "symbol": "child_rpaths.emplace_back(rp, child_origin)"}],
+      "target": {
+        "format": "ELF",
+        "architecture": "x86_64",
+        "bits": 64,
+        "endianness": "little",
+        "os": {"value": "linux", "basis": "declared"},
+        "abi": "gnu-linux"
+      },
+      "view": {"flavor": "posix", "loader_profile": "glibc-x86_64"},
+      "artifacts": [
+        {
+          "id": "artifact:meterd",
+          "path": "/opt/meter/bin/meterd",
+          "kind": "image",
+          "format": "ELF",
+          "architecture": "x86_64",
+          "bits": 64,
+          "endianness": "little",
+          "content": "meterd",
+          "rpath": ["/opt/meter/lib"]
+        },
+        {
+          "id": "artifact:libmid",
+          "path": "/opt/meter/lib/libmid.so",
+          "kind": "image",
+          "format": "ELF",
+          "architecture": "x86_64",
+          "bits": 64,
+          "endianness": "little",
+          "content": "libmid",
+          "rpath": ["/opt/plugin"]
+        },
+        {
+          "id": "artifact:leaf-exe",
+          "path": "/opt/meter/lib/libleaf.so",
+          "kind": "image",
+          "format": "ELF",
+          "architecture": "x86_64",
+          "bits": 64,
+          "endianness": "little",
+          "content": "leaf-exe"
+        },
+        {
+          "id": "artifact:leaf-lib",
+          "path": "/opt/plugin/libleaf.so",
+          "kind": "image",
+          "format": "ELF",
+          "architecture": "x86_64",
+          "bits": 64,
+          "endianness": "little",
+          "content": "leaf-lib"
+        }
+      ],
+      "request": {"kind": "dependency", "name": "libleaf.so", "requester": "artifact:libmid", "loaded_by": ["artifact:meterd"]},
+      "expect": {
+        "status": "resolved",
+        "selected": "artifact:leaf-lib",
+        "verdict": "unproven",
+        "evidence": [],
+        "candidates": [{"step": "rpath", "path": "/opt/plugin/libleaf.so", "artifact": "artifact:leaf-lib", "outcome": "selected"}],
+        "opened": ["artifact:leaf-lib"],
+        "observation": "not_observed"
+      }
+    },
+    {
+      "name": "elf-wrong-class-is-skipped",
+      "why": "The loader skips a file for another architecture and keeps searching.",
+      "sources": [{"path": "libs/images/src/dependencies/dependency_tree.cpp", "symbol": "images_compatible"}],
+      "target": {
+        "format": "ELF",
+        "architecture": "x86_64",
+        "bits": 64,
+        "endianness": "little",
+        "os": {"value": "linux", "basis": "declared"},
+        "abi": "gnu-linux"
+      },
+      "view": {"flavor": "posix", "loader_profile": "glibc-x86_64"},
+      "artifacts": [
+        {
+          "id": "artifact:meterd",
+          "path": "/opt/meter/bin/meterd",
+          "kind": "image",
+          "format": "ELF",
+          "architecture": "x86_64",
+          "bits": 64,
+          "endianness": "little",
+          "content": "meterd",
+          "runpath": ["/opt/a", "/opt/b"]
+        },
+        {
+          "id": "artifact:leaf32",
+          "path": "/opt/a/libleaf.so",
+          "kind": "image",
+          "format": "ELF",
+          "architecture": "x86",
+          "bits": 32,
+          "endianness": "little",
+          "content": "leaf32"
+        },
+        {
+          "id": "artifact:leaf64",
+          "path": "/opt/b/libleaf.so",
+          "kind": "image",
+          "format": "ELF",
+          "architecture": "x86_64",
+          "bits": 64,
+          "endianness": "little",
+          "content": "leaf64"
+        }
+      ],
+      "request": {"kind": "dependency", "name": "libleaf.so", "requester": "artifact:meterd"},
+      "expect": {
+        "status": "resolved",
+        "selected": "artifact:leaf64",
+        "verdict": "unproven",
+        "evidence": [],
+        "candidates": [
+          {"step": "runpath", "path": "/opt/a/libleaf.so", "artifact": "artifact:leaf32", "outcome": "rejected_architecture"},
+          {"step": "runpath", "path": "/opt/b/libleaf.so", "artifact": "artifact:leaf64", "outcome": "selected"}
+        ],
+        "opened": ["artifact:leaf32", "artifact:leaf64"],
+        "observation": "not_observed"
+      }
+    },
+    {
+      "name": "elf-names-differ-only-in-case",
+      "tags": ["case-only-names"],
+      "why": "Two Linux names that differ only in case are different files, also when the viewer runs on Windows.",
+      "sources": [{"path": "libs/images/src/dependencies/dependency_tree.cpp", "symbol": "probe_directory_for_file"}],
+      "target": {
+        "format": "ELF",
+        "architecture": "x86_64",
+        "bits": 64,
+        "endianness": "little",
+        "os": {"value": "linux", "basis": "declared"},
+        "abi": "gnu-linux"
+      },
+      "view": {"flavor": "posix", "loader_profile": "glibc-x86_64"},
+      "artifacts": [
+        {
+          "id": "artifact:meterd",
+          "path": "/opt/meter/bin/meterd",
+          "kind": "image",
+          "format": "ELF",
+          "architecture": "x86_64",
+          "bits": 64,
+          "endianness": "little",
+          "content": "meterd",
+          "runpath": ["/opt/meter/lib"]
+        },
+        {
+          "id": "artifact:lower",
+          "path": "/opt/meter/lib/libmeter.so.2",
+          "kind": "image",
+          "format": "ELF",
+          "architecture": "x86_64",
+          "bits": 64,
+          "endianness": "little",
+          "content": "lower"
+        },
+        {
+          "id": "artifact:mixed",
+          "path": "/opt/meter/lib/libMeter.so.2",
+          "kind": "image",
+          "format": "ELF",
+          "architecture": "x86_64",
+          "bits": 64,
+          "endianness": "little",
+          "content": "mixed"
+        }
+      ],
+      "request": {"kind": "dependency", "name": "libMeter.so.2", "requester": "artifact:meterd"},
+      "expect": {
+        "status": "resolved",
+        "selected": "artifact:mixed",
+        "verdict": "unproven",
+        "evidence": [],
+        "candidates": [{"step": "runpath", "path": "/opt/meter/lib/libMeter.so.2", "artifact": "artifact:mixed", "outcome": "selected"}],
+        "opened": ["artifact:mixed"],
+        "observation": "not_observed"
+      }
+    },
+    {
+      "name": "elf-symlink-escape",
+      "tags": ["symlink-escape"],
+      "why": "A link climbs above the target root. It is refused, not clamped and not followed on the host.",
+      "sources": [{"path": "libs/images/src/dependencies/dependency_tree.cpp", "symbol": "weakly_canonical"}],
+      "target": {
+        "format": "ELF",
+        "architecture": "x86_64",
+        "bits": 64,
+        "endianness": "little",
+        "os": {"value": "linux", "basis": "declared"},
+        "abi": "gnu-linux"
+      },
+      "view": {"flavor": "posix", "links": {"/opt/meter/lib/libesc.so": "../../../../outside/libesc.so"}},
+      "artifacts": [
+        {
+          "id": "artifact:meterd",
+          "path": "/opt/meter/bin/meterd",
+          "kind": "image",
+          "format": "ELF",
+          "architecture": "x86_64",
+          "bits": 64,
+          "endianness": "little",
+          "content": "meterd",
+          "runpath": ["/opt/meter/lib"]
+        }
+      ],
+      "host_files": [{"artifact": "artifact:host-decoy-outside", "path": "/outside/libesc.so", "hosts": ["linux", "windows"]}],
+      "request": {"kind": "dependency", "name": "libesc.so", "requester": "artifact:meterd"},
+      "expect": {
+        "status": "unreachable",
+        "selected": null,
+        "verdict": null,
+        "evidence": [],
+        "candidates": [{"step": "runpath", "path": "/opt/meter/lib/libesc.so", "artifact": null, "outcome": "outside_root"}],
+        "opened": [],
+        "observation": "not_compared"
+      }
+    },
+    {
+      "name": "elf-relative-name-needs-target-cwd",
+      "why": "A relative name with a slash depends on the target's working folder. The viewer's folder is not a substitute.",
+      "sources": [{"path": "libs/images/src/dependencies/dependency_tree.cpp", "symbol": "direct ELF path"}],
+      "target": {
+        "format": "ELF",
+        "architecture": "x86_64",
+        "bits": 64,
+        "endianness": "little",
+        "os": {"value": "linux", "basis": "declared"},
+        "abi": "gnu-linux"
+      },
+      "view": {"flavor": "posix", "loader_profile": "glibc-x86_64"},
+      "artifacts": [
+        {
+          "id": "artifact:meterd",
+          "path": "/opt/meter/bin/meterd",
+          "kind": "image",
+          "format": "ELF",
+          "architecture": "x86_64",
+          "bits": 64,
+          "endianness": "little",
+          "content": "meterd"
+        }
+      ],
+      "host_files": [{"artifact": "artifact:host-decoy-rel", "path": "sub/librel.so", "hosts": ["linux", "windows"]}],
+      "request": {"kind": "dependency", "name": "sub/librel.so", "requester": "artifact:meterd"},
+      "expect": {
+        "status": "unreachable",
+        "selected": null,
+        "verdict": null,
+        "evidence": [],
+        "candidates": [{"step": "literal_path", "path": "sub/librel.so", "artifact": null, "outcome": "needs_base"}],
+        "opened": [],
+        "observation": "not_compared"
+      }
+    },
+    {
+      "name": "wrong-pdb-explicit",
+      "tags": ["wrong-pdb"],
+      "why": "The caller named a PDB with another GUID. The command stops.",
+      "sources": [{"path": "libs/symbols/src/discovery/debug_symbols.cpp", "symbol": "validate_pdb_matches_image_codeview"}],
+      "target": {
+        "format": "PE",
+        "architecture": "x86_64",
+        "bits": 64,
+        "endianness": "little",
+        "os": {"value": "windows", "basis": "declared"},
+        "abi": "pe-windows64"
+      },
+      "view": {"flavor": "windows", "drives": {"C:": "C:"}, "system_dir": "C:\\Windows\\System32"},
+      "artifacts": [
+        {
+          "id": "artifact:ledger-dll-captured",
+          "path": "C:\\Ledger\\bin\\ledger.dll",
+          "kind": "image",
+          "format": "PE",
+          "architecture": "x86_64",
+          "bits": 64,
+          "endianness": "little",
+          "content": "ledger-dll-captured",
+          "identity": {"codeview_guid": "6F1C2B7A-0D3E-4B52-9A41-7C5E2D90AB13", "codeview_age": 2, "pe_timestamp": 1764547200, "pe_size": 24576},
+          "pdb_path": "C:\\build\\ledger.pdb",
+          "mapping": [{"rva": 4096, "size": 12288, "file_offset": 1024, "writable": false}, {"rva": 16384, "size": 8192, "file_offset": 13312, "writable": true}]
+        },
+        {
+          "id": "artifact:pdb-wrong",
+          "path": "C:\\sym\\ledger.pdb",
+          "kind": "debug",
+          "format": "PE",
+          "architecture": "x86_64",
+          "bits": 64,
+          "endianness": "little",
+          "content": "pdb-wrong",
+          "pdb": {"guid": "FFFFFFFF-0D3E-4B52-9A41-7C5E2D90AB13", "info_age": 2, "dbi_age": 2}
+        }
+      ],
+      "request": {"kind": "symbols", "image": "artifact:ledger-dll-captured", "explicit": "artifact:pdb-wrong"},
+      "expect": {
+        "status": "mismatched",
+        "selected": null,
+        "verdict": null,
+        "evidence": ["codeview_guid=differs", "codeview_age=equal"],
+        "candidates": [{"step": "explicit", "path": "C:\\sym\\ledger.pdb", "artifact": "artifact:pdb-wrong", "outcome": "rejected_identity"}],
+        "opened": ["artifact:ledger-dll-captured", "artifact:pdb-wrong"],
+        "provider": null
+      }
+    },
+    {
+      "name": "pdb-discovery-skips-wrong-identity",
+      "tags": ["wrong-pdb", "pe-success"],
+      "why": "The recorded build path is unmapped, the sibling PDB is stale, and the listed folder has the match. Its info age moved on and its DBI age still matches.",
+      "sources": [
+        {"path": "libs/symbols/src/discovery/debug_symbols.cpp", "symbol": "find_local_codeview_pdb"},
+        {"path": "libs/symbols/src/discovery/debug_symbols.cpp", "symbol": "pdb_matches_codeview_entry"}
+      ],
+      "target": {
+        "format": "PE",
+        "architecture": "x86_64",
+        "bits": 64,
+        "endianness": "little",
+        "os": {"value": "windows", "basis": "declared"},
+        "abi": "pe-windows64"
+      },
+      "view": {"flavor": "windows", "drives": {"C:": "C:"}, "system_dir": "C:\\Windows\\System32"},
+      "artifacts": [
+        {
+          "id": "artifact:ledger-dll-captured",
+          "path": "C:\\Ledger\\bin\\ledger.dll",
+          "kind": "image",
+          "format": "PE",
+          "architecture": "x86_64",
+          "bits": 64,
+          "endianness": "little",
+          "content": "ledger-dll-captured",
+          "identity": {"codeview_guid": "6F1C2B7A-0D3E-4B52-9A41-7C5E2D90AB13", "codeview_age": 2, "pe_timestamp": 1764547200, "pe_size": 24576},
+          "pdb_path": "E:\\build\\ledger.pdb",
+          "mapping": [{"rva": 4096, "size": 12288, "file_offset": 1024, "writable": false}, {"rva": 16384, "size": 8192, "file_offset": 13312, "writable": true}]
+        },
+        {
+          "id": "artifact:pdb-stale",
+          "path": "C:\\Ledger\\bin\\ledger.pdb",
+          "kind": "debug",
+          "format": "PE",
+          "architecture": "x86_64",
+          "bits": 64,
+          "endianness": "little",
+          "content": "pdb-stale",
+          "pdb": {"guid": "6F1C2B7A-0D3E-4B52-9A41-7C5E2D90AB13", "info_age": 1, "dbi_age": 1}
+        },
+        {
+          "id": "artifact:pdb-good",
+          "path": "C:\\sym\\ledger.pdb",
+          "kind": "debug",
+          "format": "PE",
+          "architecture": "x86_64",
+          "bits": 64,
+          "endianness": "little",
+          "content": "pdb-good",
+          "pdb": {"guid": "6F1C2B7A-0D3E-4B52-9A41-7C5E2D90AB13", "info_age": 3, "dbi_age": 2}
+        }
+      ],
+      "host_files": [{"artifact": "artifact:host-decoy-pdb", "path": "E:\\build\\ledger.pdb", "hosts": ["windows"]}],
+      "provider_state": {"linux": "usable", "windows": "usable"},
+      "request": {"kind": "symbols", "image": "artifact:ledger-dll-captured", "search_dirs": ["C:\\sym"]},
+      "expect": {
+        "status": "resolved",
+        "selected": "artifact:pdb-good",
+        "verdict": "verified",
+        "evidence": ["codeview_guid=equal", "codeview_age=equal"],
+        "candidates": [
+          {"step": "recorded_path", "path": "E:\\build\\ledger.pdb", "artifact": null, "outcome": "unmapped"},
+          {"step": "beside_image", "path": "C:\\Ledger\\bin\\ledger.pdb", "artifact": "artifact:pdb-stale", "outcome": "rejected_identity"},
+          {"step": "search_dir", "path": "C:\\sym\\ledger.pdb", "artifact": "artifact:pdb-good", "outcome": "selected"}
+        ],
+        "opened": ["artifact:ledger-dll-captured", "artifact:pdb-stale", "artifact:pdb-good"],
+        "provider": "symbols.pdb.native"
+      }
+    },
+    {
+      "name": "explicit-dia-provider",
+      "why": "The choice of file is the same on both hosts. Only the state of the requested optional reader differs.",
+      "sources": [
+        {"path": "libs/symbols/src/discovery/debug_symbols.cpp", "symbol": "PEELF_HAS_DIA"},
+        {"path": "libs/runtime/src/contracts/capability_matrix.cpp", "symbol": "dia_sdk_available"}
+      ],
+      "target": {
+        "format": "PE",
+        "architecture": "x86_64",
+        "bits": 64,
+        "endianness": "little",
+        "os": {"value": "windows", "basis": "declared"},
+        "abi": "pe-windows64"
+      },
+      "view": {"flavor": "windows", "drives": {"C:": "C:"}, "system_dir": "C:\\Windows\\System32"},
+      "artifacts": [
+        {
+          "id": "artifact:ledger-dll-captured",
+          "path": "C:\\Ledger\\bin\\ledger.dll",
+          "kind": "image",
+          "format": "PE",
+          "architecture": "x86_64",
+          "bits": 64,
+          "endianness": "little",
+          "content": "ledger-dll-captured",
+          "identity": {"codeview_guid": "6F1C2B7A-0D3E-4B52-9A41-7C5E2D90AB13", "codeview_age": 2, "pe_timestamp": 1764547200, "pe_size": 24576},
+          "pdb_path": "C:\\build\\ledger.pdb",
+          "mapping": [{"rva": 4096, "size": 12288, "file_offset": 1024, "writable": false}, {"rva": 16384, "size": 8192, "file_offset": 13312, "writable": true}]
+        },
+        {
+          "id": "artifact:pdb-good",
+          "path": "C:\\sym\\ledger.pdb",
+          "kind": "debug",
+          "format": "PE",
+          "architecture": "x86_64",
+          "bits": 64,
+          "endianness": "little",
+          "content": "pdb-good",
+          "pdb": {"guid": "6F1C2B7A-0D3E-4B52-9A41-7C5E2D90AB13", "info_age": 2, "dbi_age": 2}
+        }
+      ],
+      "provider_state": {"linux": "unavailable", "windows": "usable"},
+      "request": {"kind": "symbols", "image": "artifact:ledger-dll-captured", "explicit": "artifact:pdb-good", "provider": "symbols.pdb.dia"},
+      "expect": {
+        "status": "resolved",
+        "selected": "artifact:pdb-good",
+        "verdict": "verified",
+        "evidence": ["codeview_guid=equal", "codeview_age=equal"],
+        "candidates": [{"step": "explicit", "path": "C:\\sym\\ledger.pdb", "artifact": "artifact:pdb-good", "outcome": "selected"}],
+        "opened": ["artifact:ledger-dll-captured", "artifact:pdb-good"],
+        "provider": "symbols.pdb.dia"
+      }
+    },
+    {
+      "name": "mismatched-elf-debug-explicit",
+      "tags": ["mismatched-elf-debug"],
+      "why": "A 32-bit x86 debug file for a 64-bit image. The baseline loads it and reports wrong addresses.",
+      "sources": [{"path": "libs/symbols/src/discovery/debug_symbols.cpp", "symbol": "load_dwarf_debug_symbols_from_image"}],
+      "target": {
+        "format": "ELF",
+        "architecture": "x86_64",
+        "bits": 64,
+        "endianness": "little",
+        "os": {"value": "linux", "basis": "declared"},
+        "abi": "gnu-linux"
+      },
+      "view": {"flavor": "posix", "loader_profile": "glibc-x86_64"},
+      "artifacts": [
+        {
+          "id": "artifact:libmeter-captured",
+          "path": "/opt/meter/lib/libmeter.so.2",
+          "kind": "image",
+          "format": "ELF",
+          "architecture": "x86_64",
+          "bits": 64,
+          "endianness": "little",
+          "content": "libmeter-captured",
+          "identity": {"build_id": "9b1f0c5d7e2a4438b6c1d0e9f8a7362514c0ffee"},
+          "debuglink": {"name": "libmeter.so.2.debug", "crc32": "5d1e7a90"},
+          "mapping": [{"rva": 4096, "size": 32768, "file_offset": 4096, "writable": false}, {"rva": 40960, "size": 4096, "file_offset": 40960, "writable": true}]
+        },
+        {
+          "id": "artifact:debug32",
+          "path": "/sym/libmeter.debug",
+          "kind": "debug",
+          "format": "ELF",
+          "architecture": "x86",
+          "bits": 32,
+          "endianness": "little",
+          "content": "debug32",
+          "crc32": "5d1e7a90"
+        }
+      ],
+      "request": {"kind": "symbols", "image": "artifact:libmeter-captured", "explicit": "artifact:debug32"},
+      "expect": {
+        "status": "mismatched",
+        "selected": null,
+        "verdict": null,
+        "evidence": ["architecture=differs"],
+        "candidates": [{"step": "explicit", "path": "/sym/libmeter.debug", "artifact": "artifact:debug32", "outcome": "rejected_identity"}],
+        "opened": ["artifact:libmeter-captured", "artifact:debug32"],
+        "provider": null
+      }
+    },
+    {
+      "name": "elf-debug-discovery-continues",
+      "tags": ["mismatched-elf-debug", "elf-success"],
+      "why": "The sibling has a matching CRC and the wrong build ID, so it is skipped. The build ID folder has the match.",
+      "sources": [{"path": "libs/symbols/src/dwarf/dwarf.cpp", "symbol": "find_separate_debug_file"}],
+      "target": {
+        "format": "ELF",
+        "architecture": "x86_64",
+        "bits": 64,
+        "endianness": "little",
+        "os": {"value": "linux", "basis": "declared"},
+        "abi": "gnu-linux"
+      },
+      "view": {"flavor": "posix", "loader_profile": "glibc-x86_64"},
+      "artifacts": [
+        {
+          "id": "artifact:libmeter-captured",
+          "path": "/opt/meter/lib/libmeter.so.2",
+          "kind": "image",
+          "format": "ELF",
+          "architecture": "x86_64",
+          "bits": 64,
+          "endianness": "little",
+          "content": "libmeter-captured",
+          "identity": {"build_id": "9b1f0c5d7e2a4438b6c1d0e9f8a7362514c0ffee"},
+          "debuglink": {"name": "libmeter.so.2.debug", "crc32": "5d1e7a90"},
+          "mapping": [{"rva": 4096, "size": 32768, "file_offset": 4096, "writable": false}, {"rva": 40960, "size": 4096, "file_offset": 40960, "writable": true}]
+        },
+        {
+          "id": "artifact:debug-stale",
+          "path": "/opt/meter/lib/libmeter.so.2.debug",
+          "kind": "debug",
+          "format": "ELF",
+          "architecture": "x86_64",
+          "bits": 64,
+          "endianness": "little",
+          "content": "debug-stale",
+          "identity": {"build_id": "1111111111111111111111111111111111111111"},
+          "crc32": "5d1e7a90"
+        },
+        {
+          "id": "artifact:debug-good",
+          "path": "/sym/.build-id/9b/1f0c5d7e2a4438b6c1d0e9f8a7362514c0ffee.debug",
+          "kind": "debug",
+          "format": "ELF",
+          "architecture": "x86_64",
+          "bits": 64,
+          "endianness": "little",
+          "content": "debug-good",
+          "identity": {"build_id": "9b1f0c5d7e2a4438b6c1d0e9f8a7362514c0ffee"}
+        }
+      ],
+      "host_files": [
+        {
+          "artifact": "artifact:host-decoy-debug",
+          "path": "/usr/lib/debug/.build-id/9b/1f0c5d7e2a4438b6c1d0e9f8a7362514c0ffee.debug",
+          "hosts": ["linux"]
+        }
+      ],
+      "provider_state": {"linux": "usable", "windows": "usable"},
+      "request": {"kind": "symbols", "image": "artifact:libmeter-captured", "search_dirs": ["/sym"]},
+      "expect": {
+        "status": "resolved",
+        "selected": "artifact:debug-good",
+        "verdict": "verified",
+        "evidence": ["build_id=equal"],
+        "candidates": [
+          {"step": "beside_image", "path": "/opt/meter/lib/libmeter.so.2.debug", "artifact": "artifact:debug-stale", "outcome": "rejected_identity"},
+          {"step": "debug_subdir", "path": "/opt/meter/lib/.debug/libmeter.so.2.debug", "artifact": null, "outcome": "absent"},
+          {"step": "search_dir", "path": "/sym/libmeter.so.2.debug", "artifact": null, "outcome": "absent"},
+          {
+            "step": "build_id_dir",
+            "path": "/sym/.build-id/9b/1f0c5d7e2a4438b6c1d0e9f8a7362514c0ffee.debug",
+            "artifact": "artifact:debug-good",
+            "outcome": "selected"
+          }
+        ],
+        "opened": ["artifact:libmeter-captured", "artifact:debug-stale", "artifact:debug-good"],
+        "provider": "symbols.dwarf"
+      }
+    },
+    {
+      "name": "elf-debuglink-crc-match",
+      "why": "No build ID exists. The CRC of the file that was opened decides.",
+      "sources": [{"path": "libs/symbols/src/dwarf/dwarf.cpp", "symbol": "debuglink_crc32"}],
+      "target": {
+        "format": "ELF",
+        "architecture": "x86_64",
+        "bits": 64,
+        "endianness": "little",
+        "os": {"value": "linux", "basis": "declared"},
+        "abi": "gnu-linux"
+      },
+      "view": {"flavor": "posix", "loader_profile": "glibc-x86_64"},
+      "artifacts": [
+        {
+          "id": "artifact:tool-stripped",
+          "path": "/opt/tool",
+          "kind": "image",
+          "format": "ELF",
+          "architecture": "x86_64",
+          "bits": 64,
+          "endianness": "little",
+          "content": "tool-stripped",
+          "debuglink": {"name": "tool.debug", "crc32": "aaaa0001"}
+        },
+        {
+          "id": "artifact:tool-debug",
+          "path": "/opt/tool.debug",
+          "kind": "debug",
+          "format": "ELF",
+          "architecture": "x86_64",
+          "bits": 64,
+          "endianness": "little",
+          "content": "tool-debug",
+          "crc32": "aaaa0001"
+        }
+      ],
+      "request": {"kind": "symbols", "image": "artifact:tool-stripped"},
+      "expect": {
+        "status": "resolved",
+        "selected": "artifact:tool-debug",
+        "verdict": "verified",
+        "evidence": ["debuglink_crc=equal"],
+        "candidates": [{"step": "beside_image", "path": "/opt/tool.debug", "artifact": "artifact:tool-debug", "outcome": "selected"}],
+        "opened": ["artifact:tool-stripped", "artifact:tool-debug"],
+        "provider": "symbols.dwarf"
+      }
+    },
+    {
+      "name": "stripped-without-debug-data",
+      "why": "A stripped image with no debug file stays usable. The answer is not found, not an error about the image.",
+      "sources": [{"path": "libs/symbols/src/dwarf/dwarf.cpp", "symbol": "has_embedded_dwarf"}],
+      "target": {
+        "format": "ELF",
+        "architecture": "x86_64",
+        "bits": 64,
+        "endianness": "little",
+        "os": {"value": "linux", "basis": "declared"},
+        "abi": "gnu-linux"
+      },
+      "view": {"flavor": "posix", "loader_profile": "glibc-x86_64"},
+      "artifacts": [
+        {
+          "id": "artifact:tool-stripped",
+          "path": "/opt/tool",
+          "kind": "image",
+          "format": "ELF",
+          "architecture": "x86_64",
+          "bits": 64,
+          "endianness": "little",
+          "content": "tool-stripped",
+          "debuglink": {"name": "tool.debug", "crc32": "aaaa0001"}
+        }
+      ],
+      "host_files": [{"artifact": "artifact:host-decoy-tool-debug", "path": "/usr/lib/debug/opt/tool.debug", "hosts": ["linux"]}],
+      "request": {"kind": "symbols", "image": "artifact:tool-stripped"},
+      "expect": {
+        "status": "not_found",
+        "selected": null,
+        "verdict": null,
+        "evidence": [],
+        "candidates": [
+          {"step": "beside_image", "path": "/opt/tool.debug", "artifact": null, "outcome": "absent"},
+          {"step": "debug_subdir", "path": "/opt/.debug/tool.debug", "artifact": null, "outcome": "absent"}
+        ],
+        "opened": ["artifact:tool-stripped"],
+        "provider": null
+      }
+    },
+    {
+      "name": "unproven-explicit-debug-file",
+      "why": "The image records no CodeView identity. An explicit file loads and is marked unproven.",
+      "sources": [{"path": "libs/symbols/src/discovery/debug_symbols.cpp", "symbol": "has_codeview_rsds"}],
+      "target": {
+        "format": "PE",
+        "architecture": "x86_64",
+        "bits": 64,
+        "endianness": "little",
+        "os": {"value": "windows", "basis": "declared"},
+        "abi": "pe-windows64"
+      },
+      "view": {"flavor": "windows", "drives": {"C:": "C:"}, "system_dir": "C:\\Windows\\System32"},
+      "artifacts": [
+        {
+          "id": "artifact:plain-exe",
+          "path": "C:\\App\\plain.exe",
+          "kind": "image",
+          "format": "PE",
+          "architecture": "x86_64",
+          "bits": 64,
+          "endianness": "little",
+          "content": "plain-exe",
+          "pdb_path": "C:\\App\\plain.pdb"
+        },
+        {
+          "id": "artifact:plain-pdb",
+          "path": "C:\\App\\plain.pdb",
+          "kind": "debug",
+          "format": "PE",
+          "architecture": "x86_64",
+          "bits": 64,
+          "endianness": "little",
+          "content": "plain-pdb",
+          "pdb": {"guid": "6F1C2B7A-0D3E-4B52-9A41-7C5E2D90AB13", "info_age": 2, "dbi_age": 2}
+        }
+      ],
+      "request": {"kind": "symbols", "image": "artifact:plain-exe", "explicit": "artifact:plain-pdb"},
+      "expect": {
+        "status": "resolved",
+        "selected": "artifact:plain-pdb",
+        "verdict": "unproven",
+        "evidence": [],
+        "candidates": [{"step": "explicit", "path": "C:\\App\\plain.pdb", "artifact": "artifact:plain-pdb", "outcome": "selected"}],
+        "opened": ["artifact:plain-exe", "artifact:plain-pdb"],
+        "provider": "symbols.pdb.native"
+      }
+    },
+    {
+      "name": "unproven-discovered-debug-file",
+      "why": "The same file found by search is reported and not loaded.",
+      "sources": [{"path": "libs/symbols/src/discovery/debug_symbols.cpp", "symbol": "pdb_matches_codeview_entry"}],
+      "target": {
+        "format": "PE",
+        "architecture": "x86_64",
+        "bits": 64,
+        "endianness": "little",
+        "os": {"value": "windows", "basis": "declared"},
+        "abi": "pe-windows64"
+      },
+      "view": {"flavor": "windows", "drives": {"C:": "C:"}, "system_dir": "C:\\Windows\\System32"},
+      "artifacts": [
+        {
+          "id": "artifact:plain-exe",
+          "path": "C:\\App\\plain.exe",
+          "kind": "image",
+          "format": "PE",
+          "architecture": "x86_64",
+          "bits": 64,
+          "endianness": "little",
+          "content": "plain-exe",
+          "pdb_path": "C:\\App\\plain.pdb"
+        },
+        {
+          "id": "artifact:plain-pdb",
+          "path": "C:\\App\\plain.pdb",
+          "kind": "debug",
+          "format": "PE",
+          "architecture": "x86_64",
+          "bits": 64,
+          "endianness": "little",
+          "content": "plain-pdb",
+          "pdb": {"guid": "6F1C2B7A-0D3E-4B52-9A41-7C5E2D90AB13", "info_age": 2, "dbi_age": 2}
+        }
+      ],
+      "request": {"kind": "symbols", "image": "artifact:plain-exe"},
+      "expect": {
+        "status": "unproven",
+        "selected": null,
+        "verdict": null,
+        "evidence": [],
+        "candidates": [
+          {"step": "recorded_path", "path": "C:\\App\\plain.pdb", "artifact": "artifact:plain-pdb", "outcome": "unproven"},
+          {"step": "beside_image", "path": "C:\\App\\plain.pdb", "artifact": "artifact:plain-pdb", "outcome": "unproven"}
+        ],
+        "opened": ["artifact:plain-exe", "artifact:plain-pdb"],
+        "provider": null
+      }
+    },
+    {
+      "name": "source-remap-is-separate",
+      "why": "A source prefix rule finds a source file. The same folder also holds a library, which module lookup must not find through this rule.",
+      "sources": [{"path": "libs/symbols/include/peelf/symbols/discovery/debug_symbols.hpp", "symbol": "struct SourceLineMapping"}],
+      "target": {
+        "format": "ELF",
+        "architecture": "x86_64",
+        "bits": 64,
+        "endianness": "little",
+        "os": {"value": "linux", "basis": "declared"},
+        "abi": "gnu-linux"
+      },
+      "view": {"flavor": "posix", "loader_profile": "glibc-x86_64"},
+      "artifacts": [
+        {
+          "id": "artifact:meter-c",
+          "path": "/src/meter/meter.c",
+          "kind": "source",
+          "format": "ELF",
+          "architecture": "x86_64",
+          "bits": 64,
+          "endianness": "little",
+          "content": "meter-c",
+          "checksum": "md5:77"
+        }
+      ],
+      "host_files": [{"artifact": "artifact:host-decoy-source", "path": "/build/meter/meter.c", "hosts": ["linux"]}],
+      "request": {
+        "kind": "source",
+        "recorded_path": "/build/meter/meter.c",
+        "checksum": "md5:77",
+        "remap": [{"from": "/build", "to": "/wrong"}, {"from": "/build/meter", "to": "/src/meter"}]
+      },
+      "expect": {
+        "status": "resolved",
+        "selected": "artifact:meter-c",
+        "verdict": "verified",
+        "evidence": ["checksum=equal"],
+        "candidates": [{"step": "source_remap", "path": "/src/meter/meter.c", "artifact": "artifact:meter-c", "outcome": "selected"}],
+        "opened": ["artifact:meter-c"]
+      }
+    }
+  ]
+}
