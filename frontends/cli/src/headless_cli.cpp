@@ -4,7 +4,7 @@
 #include <peelf/lua/scripting.hpp>
 #include <peelf/foundation/text.hpp>
 #include <peelf/application/operations/batch.hpp>
-#include <peelf/storage/transactions/atomic_file_writer.hpp>
+#include <peelf/storage/output.hpp>
 #include <peelf/analysis/audit/security_audit.hpp>
 
 #include <algorithm>
@@ -263,7 +263,7 @@ std::optional<int> try_run_headless_or_help_cli(
                     stderr_stream << "Error: --symbols-file requires a file path\n";
                     return 1;
                 }
-                gopts.symbols_file = std::filesystem::path(*val);
+                gopts.symbols_file = peelf::storage::argument_path(*val);
             } else if (flag == "--debug-file") {
                 auto val = require_next(flag);
                 if (!val.has_value()) return 1;
@@ -271,7 +271,7 @@ std::optional<int> try_run_headless_or_help_cli(
                     stderr_stream << "Error: --debug-file requires a file path\n";
                     return 1;
                 }
-                gopts.debug_file_paths.emplace_back(*val);
+                gopts.debug_file_paths.emplace_back(peelf::storage::argument_path(*val));
             } else if (flag == "--graph-depth") {
                 auto val = require_next(flag);
                 if (!val.has_value()) return 1;
@@ -325,12 +325,12 @@ std::optional<int> try_run_headless_or_help_cli(
                     stderr_stream << "Error: --output requires a file path\n";
                     return 1;
                 }
-                gopts.output_path = std::filesystem::path(*val);
+                gopts.output_path = peelf::storage::argument_path(*val);
             } else if (flag.starts_with('-')) {
                 stderr_stream << "Error: unknown or incompatible --graph option '" << flag << "'\n";
                 return 1;
             } else if (!has_positional_binary) {
-                gopts.binary_path = std::filesystem::path(raw_arg);
+                gopts.binary_path = peelf::storage::argument_path(raw_arg);
                 has_positional_binary = true;
             } else {
                 stderr_stream << "Error: unexpected extra positional argument '" << raw_arg << "'\n";
@@ -446,7 +446,7 @@ std::optional<int> try_run_headless_or_help_cli(
                     stderr_stream << "Error: --symbols-file requires a file path\n";
                     return 1;
                 }
-                symbols_file = std::filesystem::path(*val);
+                symbols_file = peelf::storage::argument_path(*val);
             } else if (flag == "--debug-file") {
                 auto val = require_next(flag);
                 if (!val.has_value()) return 1;
@@ -454,7 +454,7 @@ std::optional<int> try_run_headless_or_help_cli(
                     stderr_stream << "Error: --debug-file requires a file path\n";
                     return 1;
                 }
-                debug_files.emplace_back(*val);
+                debug_files.emplace_back(peelf::storage::argument_path(*val));
             } else if (flag == "--slice") {
                 auto val = require_next(flag);
                 if (!val.has_value()) return 1;
@@ -470,7 +470,7 @@ std::optional<int> try_run_headless_or_help_cli(
                     stderr_stream << "Error: --output requires a file path\n";
                     return 1;
                 }
-                output_path = std::filesystem::path(*val);
+                output_path = peelf::storage::argument_path(*val);
             } else if (flag == "--format") {
                 auto val = require_next(flag);
                 if (!val.has_value()) return 1;
@@ -487,7 +487,7 @@ std::optional<int> try_run_headless_or_help_cli(
                 stderr_stream << "Error: unknown or incompatible headless option '" << flag << "'\n";
                 return 1;
             } else if (!has_positional_binary) {
-                binary_path = std::filesystem::path(raw_arg);
+                binary_path = peelf::storage::argument_path(raw_arg);
                 has_positional_binary = true;
             } else {
                 stderr_stream << "Error: unexpected extra positional argument '" << raw_arg << "'\n";
@@ -609,7 +609,7 @@ std::optional<int> try_run_headless_or_help_cli(
         }
 
         if (output_path.has_value()) {
-            if (auto wr = peelf::detail::write_text_atomically(*output_path, payload, true, true); !wr.has_value()) {
+            if (auto wr = peelf::storage::save_file(*output_path, payload, peelf::storage::report_output); !wr.has_value()) {
                 stderr_stream << "Error: " << wr.error().message << "\n";
                 return 1;
             }
@@ -661,7 +661,7 @@ std::optional<int> try_run_headless_or_help_cli(
                 stderr_stream << "Error: --script requires a non-empty .lua path\n";
                 return 1;
             }
-            opts.script_path = std::filesystem::path(*val);
+            opts.script_path = peelf::storage::argument_path(*val);
             saw_script_path = true;
         } else if (flag == "--slice") {
             auto val = require_next(flag);
@@ -690,7 +690,7 @@ std::optional<int> try_run_headless_or_help_cli(
                 stderr_stream << "Error: --output-binary requires a file path\n";
                 return 1;
             }
-            opts.output_binary_path = std::filesystem::path(*val);
+            opts.output_binary_path = peelf::storage::argument_path(*val);
         } else if (flag == "--project") {
             auto val = require_next(flag);
             if (!val.has_value()) return 1;
@@ -698,11 +698,11 @@ std::optional<int> try_run_headless_or_help_cli(
                 stderr_stream << "Error: --project requires a .peproj file path\n";
                 return 1;
             }
-            opts.project_path = std::filesystem::path(*val);
+            opts.project_path = peelf::storage::argument_path(*val);
         } else if (flag == "--output") {
             auto val = require_next(flag);
             if (!val.has_value()) return 1;
-            opts.output_report_path = std::filesystem::path(*val);
+            opts.output_report_path = peelf::storage::argument_path(*val);
         } else if (flag == "--format") {
             auto val = require_next(flag);
             if (!val.has_value()) return 1;
@@ -751,7 +751,7 @@ std::optional<int> try_run_headless_or_help_cli(
             stderr_stream << "Error: unknown or incompatible --script option '" << flag << "'\n";
             return 1;
         } else if (!has_positional_binary) {
-            opts.binary_path = std::filesystem::path(raw_arg);
+            opts.binary_path = peelf::storage::argument_path(raw_arg);
             has_positional_binary = true;
         } else {
             stderr_stream << "Error: unexpected extra positional argument '" << raw_arg << "'\n";
@@ -780,7 +780,7 @@ std::optional<int> try_run_headless_or_help_cli(
             : format_headless_script_report_text(*run_res);
 
     if (opts.output_report_path.has_value()) {
-        if (auto wr = peelf::detail::write_text_atomically(*opts.output_report_path, formatted, true, true);
+        if (auto wr = peelf::storage::save_file(*opts.output_report_path, formatted, peelf::storage::report_output);
             !wr.has_value()) {
             stderr_stream << "Error: " << wr.error().message << "\n";
             return 1;

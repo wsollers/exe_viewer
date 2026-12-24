@@ -1,4 +1,5 @@
 #include <peelf/platform/llvm_mc.hpp>
+#include <peelf/storage/paths.hpp>
 #include <peelf/platform/subprocess.hpp>
 
 #include <array>
@@ -34,10 +35,6 @@ namespace {
 #endif
 }
 
-[[nodiscard]] std::string display_path(const std::filesystem::path& path) {
-    const auto text = path.u8string();
-    return {reinterpret_cast<const char*>(text.data()), text.size()};
-}
 
 [[nodiscard]] std::string trim_output(std::string_view text) {
     constexpr std::string_view whitespace = " \t\r\n\f\v";
@@ -124,7 +121,7 @@ ForgivingValue<std::filesystem::path> probe_llvm_mc(const std::filesystem::path&
             ? std::string("llvm-mc executable not found on PATH (install LLVM tools or set "
                           "PEELF_LLVM_MC for ARM/AArch64/RISC-V/MIPS/PowerPC assembly)")
             : std::format("Configured llvm-mc path '{}' was not found or is not executable",
-                          display_path(explicit_path));
+                          peelf::storage::path_label(explicit_path).text);
         return {std::nullopt, SubsystemStatus::unavailable("llvm-mc", std::move(detail))};
     }
 
@@ -134,7 +131,7 @@ ForgivingValue<std::filesystem::path> probe_llvm_mc(const std::filesystem::path&
         const auto reason = probe.timed_out ? "process timed out"
             : (!probe.launch_error.empty() ? probe.launch_error : trim_output(probe.stderr_text));
         return {std::nullopt, SubsystemStatus::unavailable(
-            "llvm-mc", std::format("Failed to run '{} --version': {}", display_path(path), reason))};
+            "llvm-mc", std::format("Failed to run '{} --version': {}", peelf::storage::path_label(path).text, reason))};
     }
 
     auto first_line = trim_output(probe.stdout_text);
@@ -142,7 +139,7 @@ ForgivingValue<std::filesystem::path> probe_llvm_mc(const std::filesystem::path&
         first_line = trim_output(std::string_view(first_line).substr(0, nl));
     }
     auto status = SubsystemStatus::available(
-        display_path(path), first_line.empty() ? "External multi-arch llvm-mc assembler ready" : first_line);
+        peelf::storage::path_label(path).text, first_line.empty() ? "External multi-arch llvm-mc assembler ready" : first_line);
     return {std::move(path), std::move(status)};
 }
 

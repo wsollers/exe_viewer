@@ -2,6 +2,8 @@
 
 #include <peelf/application/sessions/binary_model.hpp>
 
+#include <peelf/images/common/binary_image.hpp>
+#include <peelf/runtime/contracts/provenance.hpp>
 #include <peelf/runtime/dumps/crash_dump.hpp>
 #include <peelf/runtime/processes/common/process_internals.hpp>
 #include <peelf/runtime/snapshots/process_snapshot.hpp>
@@ -9,15 +11,18 @@
 #include <peelf/cli/inspection_cli.hpp>
 #include <peelf/analysis/audit/security_audit.hpp>
 #include <peelf/runtime/stacks/stack_tls.hpp>
+#include <peelf/storage/bytes.hpp>
 
 #include <array>
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <sstream>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -414,7 +419,13 @@ void append_elf_note_le(std::vector<std::uint8_t>& notes,
     }
 }
 
-std::vector<std::uint8_t> build_synthetic_elf64_le_core() {
+struct ElfCoreCodeMapping {
+    std::string_view path{"/usr/bin/demo_core"};
+    std::size_t captured_size{0x300u};
+    std::uint64_t memory_size{0x1000u};
+};
+
+std::vector<std::uint8_t> build_synthetic_elf64_le_core(ElfCoreCodeMapping mapping = {}) {
     constexpr std::uint64_t kCodeVa   = 0x0000000000400000ULL;
     constexpr std::uint64_t kFaultRip = 0x0000000000400120ULL;
     constexpr std::uint64_t kRetVa    = 0x0000000000400180ULL;
@@ -465,19 +476,19 @@ std::vector<std::uint8_t> build_synthetic_elf64_le_core() {
     append_u64_le(auxv, 0ULL);  append_u64_le(auxv, 0ULL);
     append_elf_note_le(notes, "CORE", 6u /*NT_AUXV*/, auxv);
 
-    // 4. NT_FILE (2 entries: /usr/bin/demo_core & /lib/x86_64-linux-gnu/libc.so.6)
+    // 4. NT_FILE (code and libc mappings)
     std::vector<std::uint8_t> nt_file;
     append_u64_le(nt_file, 2ULL);      // count
     append_u64_le(nt_file, 4096ULL);   // page_size
     // Entry 0
     append_u64_le(nt_file, kCodeVa);
-    append_u64_le(nt_file, kCodeVa + 0x1000ULL);
+    append_u64_le(nt_file, kCodeVa + mapping.memory_size);
     append_u64_le(nt_file, 0ULL);
     // Entry 1
     append_u64_le(nt_file, 0x00007F0000100000ULL);
     append_u64_le(nt_file, 0x00007F0000280000ULL);
     append_u64_le(nt_file, 0ULL);
-    const std::string_view f0 = "/usr/bin/demo_core";
+    const std::string_view f0 = mapping.path;
     const std::string_view f1 = "/lib/x86_64-linux-gnu/libc.so.6";
     nt_file.insert(nt_file.end(), f0.begin(), f0.end()); nt_file.push_back(0u);
     nt_file.insert(nt_file.end(), f1.begin(), f1.end()); nt_file.push_back(0u);
@@ -497,6 +508,7 @@ std::vector<std::uint8_t> build_synthetic_elf64_le_core() {
     code_seg[0x121u] = 0x8Bu;
     code_seg[0x122u] = 0x00u; // mov rax, [rax]
     code_seg[0x180u] = 0xC3u; // ret
+    code_seg.resize(mapping.captured_size, 0x90u);
 
     std::vector<std::uint8_t> stack_seg(0x300u, 0u);
     write_u64_le_at(stack_seg, static_cast<std::size_t>(kRbp - kStackVa), kOuterRbp);
@@ -546,7 +558,7 @@ std::vector<std::uint8_t> build_synthetic_elf64_le_core() {
     };
 
     append_phdr64(4u /*PT_NOTE*/, 4u, note_off, 0u, notes.size(), notes.size());
-    append_phdr64(1u /*PT_LOAD*/, 5u /*PF_R|PF_X*/, code_off, kCodeVa, code_seg.size(), 0x1000u);
+    append_phdr64(1u /*PT_LOAD*/, 5u /*PF_R|PF_X*/, code_off, kCodeVa, code_seg.size(), mapping.memory_size);
     append_phdr64(1u /*PT_LOAD*/, 6u /*PF_R|PF_W*/, stack_off, kStackVa, stack_seg.size(), 0x1000u);
     append_phdr64(1u /*PT_LOAD*/, 7u /*PF_R|PF_W|PF_X*/, rwx_off, kRwxVa, rwx_seg.size(), 0x1000u);
 
@@ -839,6 +851,101 @@ TEST(CrashDumpTest, ParsesElf64CoreDumpNotesAuxvNtFileBinaryModelAndHeadlessJson
     EXPECT_NE(json.find("\"SIGSEGV\""), std::string::npos);
     EXPECT_NE(json.find("\"demo_core\""), std::string::npos);
     EXPECT_NE(json.find("\"LIVE3001\""), std::string::npos);
+}
+
+TEST(CrashDumpTest, ElfCoreStopsAtCapturedPrefixWithOrWithoutLocalFile) {
+    constexpr std::uint64_t base = 0x400000u;
+    constexpr std::size_t page = 0x1000u;
+    for (const auto* path : {PEELF_TEST_FIXTURES_DIR "/hello.elf", PEELF_TEST_FIXTURES_DIR "/absent.elf"}) {
+        SCOPED_TRACE(path);
+        auto opened = peelf::open_elf_core_bytes(build_synthetic_elf64_le_core(
+            {.path = path, .captured_size = page, .memory_size = 0x28000u}));
+        ASSERT_TRUE(opened.has_value()) << opened.error().message;
+        auto& session = **opened;
+        std::array<std::uint8_t, page + 1u> bytes{};
+        bytes.fill(0xAAu);
+        const auto prefix = session.read_memory(base, bytes);
+        ASSERT_TRUE(prefix.has_value()) << prefix.error().message;
+        EXPECT_EQ(*prefix, page);
+        EXPECT_EQ(bytes[page - 1u], 0x90u);
+        EXPECT_EQ(bytes[page], 0xAAu);
+
+        bytes.fill(0xAAu);
+        EXPECT_FALSE(session.read_memory(base + page, bytes));
+        EXPECT_EQ(bytes.front(), 0xAAu);
+        const auto regions = session.memory_regions();
+        ASSERT_TRUE(regions.has_value()) << regions.error().message;
+        const auto sample = peelf::read_memory_tolerant(session, *regions, base + page - 1u, 2u);
+        EXPECT_EQ(sample.readable_count, 1u);
+        EXPECT_EQ(sample.valid, (std::vector<std::uint8_t>{1u, 0u}));
+    }
+}
+
+TEST(CrashDumpTest, ElfCoreMissingHeaderCannotVerifyItsOwnBackingFile) {
+    constexpr auto path = PEELF_TEST_FIXTURES_DIR "/hello.elf";
+    auto decoy = peelf::storage::load_file(path, peelf::storage::image_limit);
+    ASSERT_TRUE(decoy);
+    const auto parsed = peelf::parse_image(decoy->bytes());
+    ASSERT_TRUE(parsed.has_value()) << parsed.error().message;
+    ASSERT_FALSE(peelf::extract_backing_image_identity(**parsed).elf_build_id_hex.empty());
+
+    for (const bool mapping_only : {false, true}) {
+        SCOPED_TRACE(mapping_only);
+        auto core = build_synthetic_elf64_le_core({.path = path, .captured_size = 0u});
+        if (mapping_only) {
+            // Turn the first PT_LOAD into PT_NULL, leaving only the NT_FILE mapping.
+            write_u32_le_at(core, 64u + 56u, 0u);
+        }
+        auto opened = peelf::open_elf_core_bytes(std::move(core));
+        ASSERT_TRUE(opened.has_value()) << opened.error().message;
+        auto& session = **opened;
+        const auto regions = session.memory_regions();
+        const auto modules = session.modules();
+        ASSERT_TRUE(regions.has_value()) << regions.error().message;
+        ASSERT_TRUE(modules.has_value()) << modules.error().message;
+        ASSERT_FALSE(modules->empty());
+        const auto& module = modules->front();
+        ASSERT_EQ(module.base_address, 0x400000u);
+        std::array<std::uint8_t, 4> magic{};
+        EXPECT_FALSE(session.read_memory(module.base_address, magic));
+        const auto identity = peelf::verify_live_module_backing_identity(
+            **parsed, decoy->bytes(), session, module, *regions);
+        EXPECT_FALSE(identity.comparable) << identity.summary;
+        EXPECT_TRUE(identity.live_identifier.empty());
+    }
+}
+
+TEST(CrashDumpTest, ElfCoreReadsAdjacentCapturedSegmentsIncludingStoredZeros) {
+    auto core = build_synthetic_elf64_le_core({.captured_size = 0x1000u});
+    // Place the stack PT_LOAD immediately after the captured code page.
+    write_u64_le_at(core, 64u + 2u * 56u + 16u, 0x401000u);
+    auto opened = peelf::open_elf_core_bytes(std::move(core));
+    ASSERT_TRUE(opened.has_value()) << opened.error().message;
+    std::array<std::uint8_t, 4> bytes{};
+    bytes.fill(0xAAu);
+    const auto count = (*opened)->read_memory(0x400FFEu, bytes);
+    ASSERT_TRUE(count.has_value()) << count.error().message;
+    EXPECT_EQ(*count, bytes.size());
+    EXPECT_EQ(bytes, (std::array<std::uint8_t, 4>{0x90u, 0x90u, 0u, 0u}));
+}
+
+TEST(CrashDumpTest, ElfCoreReadStopsBeforeAddressWrap) {
+    auto core = build_synthetic_elf64_le_core();
+    constexpr auto end = std::numeric_limits<std::uint64_t>::max();
+    // The last PT_LOAD has 64 file bytes. Only four fit its declared address range.
+    constexpr std::size_t last_header = 64u + 3u * 56u;
+    write_u64_le_at(core, last_header + 16u, end - 4u);
+    write_u64_le_at(core, last_header + 40u, 4u);
+    auto opened = peelf::open_elf_core_bytes(std::move(core));
+    ASSERT_TRUE(opened.has_value()) << opened.error().message;
+    auto& session = **opened;
+    std::array<std::uint8_t, 4> bytes{};
+    const auto prefix = session.read_memory(end - 2u, bytes);
+    ASSERT_TRUE(prefix.has_value()) << prefix.error().message;
+    EXPECT_EQ(*prefix, 2u);
+    EXPECT_EQ(bytes, (std::array<std::uint8_t, 4>{0xCCu, 0xCCu, 0u, 0u}));
+    EXPECT_FALSE(session.read_memory(end, bytes));
+    EXPECT_EQ(session.read_memory(end, {}).value_or(1u), 0u);
 }
 
 TEST(CrashDumpTest, ParsesBigEndianElf32PowerPcCoreDump) {

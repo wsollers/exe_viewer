@@ -6,7 +6,8 @@
 #include <cctype>
 #include <chrono>
 #include <cstdlib>
-#include <fstream>
+#include <peelf/storage/workspace.hpp>
+#include <peelf/storage/output.hpp>
 #include <format>
 #include <iomanip>
 #include <mutex>
@@ -54,18 +55,6 @@ bool is_wsl_windows_c_mount(const std::filesystem::path& path) {
     std::ranges::transform(generic, generic.begin(),
                            [](unsigned char ch) { return static_cast<char>(std::tolower(ch)); });
     return generic == "/mnt/c" || generic.starts_with("/mnt/c/");
-}
-
-std::filesystem::path safe_scratch_base_directory() {
-    return safe_decompiler_scratch_directory();
-}
-
-[[nodiscard]] unsigned long current_process_id() noexcept {
-#ifdef _WIN32
-    return static_cast<unsigned long>(::GetCurrentProcessId());
-#else
-    return static_cast<unsigned long>(::getpid());
-#endif
 }
 
 [[nodiscard]] bool ensure_private_directory(const std::filesystem::path& dir) noexcept {
@@ -262,16 +251,12 @@ std::atomic<std::uint64_t>& workspace_lru_clock() {
 }
 
 void write_stamp_file(const std::filesystem::path& path, std::string_view content) {
-    std::ofstream out(path, std::ios::binary | std::ios::trunc);
-    out.write(content.data(), static_cast<std::streamsize>(content.size()));
+    (void)peelf::storage::save_file(path, content, peelf::storage::report_output);
 }
 
 std::string read_stamp_file(const std::filesystem::path& path) {
-    std::ifstream in(path, std::ios::binary);
-    if (!in) return {};
-    std::ostringstream ss;
-    ss << in.rdbuf();
-    return ss.str();
+    auto file = peelf::storage::load_file(path, peelf::storage::ReadPolicy{65536});
+    return file ? std::string(file->text()) : std::string{};
 }
 
 void touch_workspace_lru(const std::filesystem::path& project_dir) {
@@ -431,9 +416,15 @@ peelf::Result<DecompilerSettings> read_decompiler_settings(const std::filesystem
         in >> std::ws;
         if (!in.eof()) return peelf::make_error("Unexpected trailing decompiler settings");
         settings.provider = static_cast<DecompilerProvider>(provider);
-        settings.ghidra_home = home;
-        settings.java = java;
-        settings.python = python;
+        if (!home.empty() && !peelf::storage::native_path_from_utf8(home))
+        return peelf::make_error("Invalid path in decompiler settings");
+    settings.ghidra_home = peelf::storage::selected_path(home);
+        if (!java.empty() && !peelf::storage::native_path_from_utf8(java))
+        return peelf::make_error("Invalid path in decompiler settings");
+    settings.java = peelf::storage::selected_path(java);
+        if (!python.empty() && !peelf::storage::native_path_from_utf8(python))
+        return peelf::make_error("Invalid path in decompiler settings");
+    settings.python = peelf::storage::selected_path(python);
         return settings;
     }
 
@@ -465,16 +456,28 @@ peelf::Result<DecompilerSettings> read_decompiler_settings(const std::filesystem
                 bn_home.pop_back();
             }
         }
-        settings.binary_ninja_home = bn_home;
+        if (!bn_home.empty() && !peelf::storage::native_path_from_utf8(bn_home))
+            return peelf::make_error("Invalid path in decompiler settings");
+        settings.binary_ninja_home = peelf::storage::selected_path(bn_home);
         in >> std::ws;
     }
 
     settings.provider = static_cast<DecompilerProvider>(provider);
-    settings.ghidra_home = home;
-    settings.java = java;
-    settings.python = python;
-    settings.retdec = retdec;
-    settings.cache_directory = cache_dir;
+    if (!home.empty() && !peelf::storage::native_path_from_utf8(home))
+        return peelf::make_error("Invalid path in decompiler settings");
+    settings.ghidra_home = peelf::storage::selected_path(home);
+    if (!java.empty() && !peelf::storage::native_path_from_utf8(java))
+        return peelf::make_error("Invalid path in decompiler settings");
+    settings.java = peelf::storage::selected_path(java);
+    if (!python.empty() && !peelf::storage::native_path_from_utf8(python))
+        return peelf::make_error("Invalid path in decompiler settings");
+    settings.python = peelf::storage::selected_path(python);
+    if (!retdec.empty() && !peelf::storage::native_path_from_utf8(retdec))
+        return peelf::make_error("Invalid path in decompiler settings");
+    settings.retdec = peelf::storage::selected_path(retdec);
+    if (!cache_dir.empty() && !peelf::storage::native_path_from_utf8(cache_dir))
+        return peelf::make_error("Invalid path in decompiler settings");
+    settings.cache_directory = peelf::storage::selected_path(cache_dir);
     settings.max_cached_workspaces = max_cached_workspaces;
     settings.reuse_analysis = (reuse_analysis != 0);
     return settings;
@@ -483,15 +486,15 @@ peelf::Result<void> save_decompiler_settings(const std::filesystem::path& path, 
     std::ostringstream out;
     out << "PEELF_DECOMPILER 2\n"
         << static_cast<int>(settings.provider) << '\n'
-        << std::quoted(settings.ghidra_home.string()) << '\n'
-        << std::quoted(settings.java.string()) << '\n'
-        << std::quoted(settings.python.string()) << '\n'
-        << std::quoted(settings.retdec.string()) << '\n'
+        << std::quoted(peelf::storage::native_path_to_utf8(settings.ghidra_home).value_or("")) << '\n'
+        << std::quoted(peelf::storage::native_path_to_utf8(settings.java).value_or("")) << '\n'
+        << std::quoted(peelf::storage::native_path_to_utf8(settings.python).value_or("")) << '\n'
+        << std::quoted(peelf::storage::native_path_to_utf8(settings.retdec).value_or("")) << '\n'
         << settings.timeout_seconds << '\n'
-        << std::quoted(settings.cache_directory.string()) << '\n'
+        << std::quoted(peelf::storage::native_path_to_utf8(settings.cache_directory).value_or("")) << '\n'
         << settings.max_cached_workspaces << '\n'
         << (settings.reuse_analysis ? 1 : 0) << '\n'
-        << "binary_ninja_home=" << std::quoted(settings.binary_ninja_home.string()) << '\n';
+        << "binary_ninja_home=" << std::quoted(peelf::storage::native_path_to_utf8(settings.binary_ninja_home).value_or("")) << '\n';
     return write_analysis_file(path, out.str());
 }
 std::filesystem::path GhidraDecompiler::effective_cache_directory() const {
@@ -523,35 +526,16 @@ DecompiledUnit GhidraDecompiler::decompile(const DecompileRequest& request, std:
     if (settings_.timeout_seconds < 10 || settings_.timeout_seconds > 3600)
         return failure(DecompileStatus::Failed, "Timeout must be between 10 and 3600 seconds");
 
-    static std::atomic<std::uint64_t> serial{};
-    const auto scratch_dir = safe_scratch_base_directory() / std::format(
-        "peelf-ghidra-run-{}-{}-{}",
-        current_process_id(),
-        std::chrono::steady_clock::now().time_since_epoch().count(),
-        ++serial);
+    auto workspace = peelf::storage::NativeWorkspaceFactory{}.create();
+    if (!workspace) return failure(DecompileStatus::Failed, peelf::storage::to_error(workspace.error()).message);
+    const auto& scratch_dir = workspace->folder();
     std::error_code ec;
-    if (!ensure_private_directory(scratch_dir))
-        return failure(DecompileStatus::Failed, "Cannot create Ghidra workspace");
-    struct Workspace {
-        std::filesystem::path path;
-        explicit Workspace(std::filesystem::path p) : path(std::move(p)) {}
-        Workspace(const Workspace&) = delete;
-        Workspace& operator=(const Workspace&) = delete;
-        Workspace(Workspace&&) = delete;
-        Workspace& operator=(Workspace&&) = delete;
-        ~Workspace() noexcept {
-            std::error_code ignored;
-            std::filesystem::remove_all(path, ignored);
-        }
-    } scratch_cleanup{scratch_dir};
 
     const auto output = scratch_dir / "result.txt";
     const auto metadata = scratch_dir / "symbols.txt";
-    {
-        std::ofstream file(metadata, std::ios::binary);
-        file << encode_decompiler_symbols(request);
-        file.close();
-        if (!file) return failure(DecompileStatus::Failed, "Cannot write symbol snapshot");
+    if (!peelf::storage::save_file(metadata, encode_decompiler_symbols(request), peelf::storage::report_output, stop)) {
+        if (stop.stop_requested()) return failure(DecompileStatus::Cancelled, "Decompilation cancelled");
+        return failure(DecompileStatus::Failed, "Cannot write symbol snapshot");
     }
 
     const auto run_and_parse = [&](const std::vector<std::string>& args)
@@ -572,14 +556,10 @@ DecompiledUnit GhidraDecompiler::decompile(const DecompileRequest& request, std:
                 std::format("Ghidra produced no result (exit {}). Check the Java executable and Ghidra/JDK compatibility. Ghidra 12.2 requires JDK 25.",
                             result.exit_code))};
         }
-        const auto size = std::filesystem::file_size(output, stat_ec);
-        if (stat_ec || size > 4 * 1024 * 1024)
-            return {result, failure(DecompileStatus::Failed, "Ghidra output exceeds 4 MiB")};
-        std::ifstream file(output, std::ios::binary);
-        std::string text(static_cast<std::size_t>(size), '\0');
-        if (!file.read(text.data(), static_cast<std::streamsize>(size)))
-            return {result, failure(DecompileStatus::Failed, "Cannot read Ghidra output")};
-        auto unit = parse_decompiler_output(text);
+        auto file = workspace->read("result.txt", peelf::storage::ReadPolicy{4u << 20}, stop);
+        if (stop.stop_requested()) return {result, failure(DecompileStatus::Cancelled, "Decompilation cancelled")};
+        if (!file) return {result, failure(DecompileStatus::Failed, "Cannot read Ghidra output within 4 MiB")};
+        auto unit = parse_decompiler_output(file->text());
         unit.provider = "Ghidra";
         if (result.exit_code != 0 && unit.status == DecompileStatus::Ready)
             return {result, failure(DecompileStatus::Failed, "Ghidra exited unsuccessfully; output discarded")};
@@ -596,27 +576,24 @@ DecompiledUnit GhidraDecompiler::decompile(const DecompileRequest& request, std:
             "-Xmx2G", "-Xshare:off", "-Djava.awt.headless=true",
             "-Djava.system.class.loader=ghidra.GhidraClassLoader", "-Dfile.encoding=UTF8",
             "-Duser.language=en", "-Duser.country=US", "--enable-native-access=ALL-UNNAMED",
-            "-cp", (settings_.ghidra_home / "Ghidra/Framework/Utility/lib/Utility.jar").string(),
+            "-cp", peelf::storage::native_path_to_utf8(settings_.ghidra_home / "Ghidra/Framework/Utility/lib/Utility.jar").value_or(""),
             "ghidra.Ghidra", "ghidra.app.util.headless.AnalyzeHeadless",
-            project_dir.string(), "analysis"};
+            peelf::storage::native_path_to_utf8(project_dir).value_or(""), "analysis"};
     };
 
     if (!settings_.reuse_analysis) {
         const auto input = scratch_dir / "input.bin";
-        {
-            std::ofstream file(input, std::ios::binary);
-            file.write(reinterpret_cast<const char*>(request.image_bytes.data()),
-                       static_cast<std::streamsize>(request.image_bytes.size()));
-            file.close();
-            if (!file) return failure(DecompileStatus::Failed, "Cannot write binary snapshot");
+        if (!peelf::storage::save_file(input, request.image_bytes, peelf::storage::report_output, stop)) {
+            if (stop.stop_requested()) return failure(DecompileStatus::Cancelled, "Decompilation cancelled");
+            return failure(DecompileStatus::Failed, "Cannot write binary snapshot");
         }
         auto args = build_common_jvm_prefix(scratch_dir);
         const std::vector<std::string> tail{
-            "-import", input.string(), "-scriptPath", scripts_.string(),
-            "-preScript", "PeelfDecompile.java", "prepare", output.string(),
-            std::to_string(request.address), request.thumb ? "true" : "false", metadata.string(),
-            "-postScript", "PeelfDecompile.java", "export", output.string(),
-            std::to_string(request.address), request.thumb ? "true" : "false", metadata.string(),
+            "-import", peelf::storage::native_path_to_utf8(input).value_or(""), "-scriptPath", peelf::storage::native_path_to_utf8(scripts_).value_or(""),
+            "-preScript", "PeelfDecompile.java", "prepare", peelf::storage::native_path_to_utf8(output).value_or(""),
+            std::to_string(request.address), request.thumb ? "true" : "false", peelf::storage::native_path_to_utf8(metadata).value_or(""),
+            "-postScript", "PeelfDecompile.java", "export", peelf::storage::native_path_to_utf8(output).value_or(""),
+            std::to_string(request.address), request.thumb ? "true" : "false", peelf::storage::native_path_to_utf8(metadata).value_or(""),
             "-analysisTimeoutPerFile", std::to_string(settings_.timeout_seconds),
             "-max-cpu", "2", "-deleteProject"};
         args.insert(args.end(), tail.begin(), tail.end());
@@ -636,7 +613,7 @@ DecompiledUnit GhidraDecompiler::decompile(const DecompileRequest& request, std:
         request.patch_revision,
         static_cast<int>(request.architecture),
         static_cast<int>(request.endianness),
-        settings_.ghidra_home.string());
+        peelf::storage::native_path_to_utf8(settings_.ghidra_home).value_or(""));
     const std::string ws_id = peelf::sha256_hex(ws_material).substr(0, 24);
 
     const std::filesystem::path cache_root = effective_cache_directory();
@@ -692,15 +669,15 @@ DecompiledUnit GhidraDecompiler::decompile(const DecompileRequest& request, std:
         auto warm_args = build_common_jvm_prefix(project_dir);
         const std::vector<std::string> warm_tail{
             "-process", "input.bin", "-noanalysis",
-            "-scriptPath", scripts_.string(),
+            "-scriptPath", peelf::storage::native_path_to_utf8(scripts_).value_or(""),
             "-postScript", "PeelfDecompile.java", warm_phase,
-            output.string(), std::to_string(request.address),
-            request.thumb ? "true" : "false", metadata.string(),
+            peelf::storage::native_path_to_utf8(output).value_or(""), std::to_string(request.address),
+            request.thumb ? "true" : "false", peelf::storage::native_path_to_utf8(metadata).value_or(""),
             "-max-cpu", "2"};
         warm_args.insert(warm_args.end(), warm_tail.begin(), warm_tail.end());
 
         auto [warm_proc, warm_unit] = run_and_parse(warm_args);
-        if (warm_proc.cancelled || warm_proc.timed_out) {
+        if (warm_unit.status == DecompileStatus::Cancelled || warm_proc.cancelled || warm_proc.timed_out) {
             return warm_unit;
         }
         if (warm_proc.exit_code == 0 &&
@@ -723,24 +700,19 @@ DecompiledUnit GhidraDecompiler::decompile(const DecompileRequest& request, std:
     if (!ensure_private_directory(project_dir)) {
         return failure(DecompileStatus::Failed, "Cannot create Ghidra project workspace");
     }
-    {
-        std::ofstream file(input, std::ios::binary);
-        file.write(reinterpret_cast<const char*>(request.image_bytes.data()),
-                   static_cast<std::streamsize>(request.image_bytes.size()));
-        file.close();
-        if (!file) {
-            std::filesystem::remove_all(project_dir, ec);
-            return failure(DecompileStatus::Failed, "Cannot write binary snapshot");
-        }
+    if (!peelf::storage::save_file(input, request.image_bytes, peelf::storage::report_output, stop)) {
+        std::filesystem::remove_all(project_dir, ec);
+        if (stop.stop_requested()) return failure(DecompileStatus::Cancelled, "Decompilation cancelled");
+        return failure(DecompileStatus::Failed, "Cannot write binary snapshot");
     }
 
     auto cold_args = build_common_jvm_prefix(project_dir);
     const std::vector<std::string> cold_tail{
-        "-import", input.string(), "-scriptPath", scripts_.string(),
-        "-preScript", "PeelfDecompile.java", "prepare", output.string(),
-        std::to_string(request.address), request.thumb ? "true" : "false", metadata.string(),
-        "-postScript", "PeelfDecompile.java", "export", output.string(),
-        std::to_string(request.address), request.thumb ? "true" : "false", metadata.string(),
+        "-import", peelf::storage::native_path_to_utf8(input).value_or(""), "-scriptPath", peelf::storage::native_path_to_utf8(scripts_).value_or(""),
+        "-preScript", "PeelfDecompile.java", "prepare", peelf::storage::native_path_to_utf8(output).value_or(""),
+        std::to_string(request.address), request.thumb ? "true" : "false", peelf::storage::native_path_to_utf8(metadata).value_or(""),
+        "-postScript", "PeelfDecompile.java", "export", peelf::storage::native_path_to_utf8(output).value_or(""),
+        std::to_string(request.address), request.thumb ? "true" : "false", peelf::storage::native_path_to_utf8(metadata).value_or(""),
         "-analysisTimeoutPerFile", std::to_string(settings_.timeout_seconds),
         "-max-cpu", "2"};
     cold_args.insert(cold_args.end(), cold_tail.begin(), cold_tail.end());

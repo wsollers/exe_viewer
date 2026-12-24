@@ -1,3 +1,4 @@
+#include <peelf/storage/paths.hpp>
 #include <peelf/reports/batch.hpp>
 #include <peelf/foundation/format_hex.hpp>
 #include <peelf/foundation/text.hpp>
@@ -28,7 +29,7 @@ std::string format_headless_script_report_text(const HeadlessScriptRunReport& re
             : (res.committed ? "committed" : "dry-run");
     out += std::format(
         "[script] target={} slice={} ({}) status={} mode={} insns={} peak_mem_bytes={} elapsed_ms={}\n",
-        report.binary_path.generic_string(),
+        peelf::storage::path_label(report.binary_path).text,
         report.selected_slice_index,
         report.selected_slice_arch,
         res.ok ? "OK" : std::string(peelf::to_string(res.error_kind)),
@@ -68,8 +69,8 @@ std::string format_headless_script_report_json(const HeadlessScriptRunReport& re
     };
 
     out += "{\n";
-    out += "  "; key("binary_path"); append_json_escaped(out, report.binary_path.generic_string()); out += ",\n";
-    out += "  "; key("script_path"); append_json_escaped(out, report.script_path.generic_string()); out += ",\n";
+    out += "  "; key("binary_path"); append_json_escaped(out, peelf::storage::path_label(report.binary_path).text); out += ",\n";
+    out += "  "; key("script_path"); append_json_escaped(out, peelf::storage::path_label(report.script_path).text); out += ",\n";
     out += std::format("  \"selected_slice_index\": {},\n", report.selected_slice_index);
     out += "  "; key("selected_slice_arch"); append_json_escaped(out, report.selected_slice_arch); out += ",\n";
     out += std::format("  \"ok\": {},\n", res.ok ? "true" : "false");

@@ -8,7 +8,7 @@
 #include <cctype>
 #include <charconv>
 #include <cstdlib>
-#include <fstream>
+#include <peelf/storage/bytes.hpp>
 #include <limits>
 #include <unordered_map>
 #include <utility>
@@ -170,27 +170,10 @@ void annotate_special_pathname_usage(MemoryRegion& region) {
     return MemoryRegionKind::MappedFile;
 }
 
-[[nodiscard]] std::optional<std::vector<std::uint8_t>> try_read_disk_file(
-    const std::filesystem::path& path,
-    std::size_t max_bytes = 256ull * 1024ull * 1024ull) {
-    std::error_code ec;
-    if (path.empty() || !std::filesystem::is_regular_file(path, ec) || ec) {
-        return std::nullopt;
-    }
-    const auto file_sz = std::filesystem::file_size(path, ec);
-    if (ec || file_sz == 0 || file_sz > max_bytes) {
-        return std::nullopt;
-    }
-    std::ifstream in(path, std::ios::binary);
-    if (!in) {
-        return std::nullopt;
-    }
-    std::vector<std::uint8_t> bytes(static_cast<std::size_t>(file_sz));
-    in.read(reinterpret_cast<char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
-    if (in.gcount() != static_cast<std::streamsize>(bytes.size())) {
-        return std::nullopt;
-    }
-    return bytes;
+[[nodiscard]] std::optional<storage::ByteLease> try_read_disk_file(const std::filesystem::path& path) {
+    auto file = storage::load_file(path, storage::ReadPolicy{256u << 20});
+    if (!file || file->empty()) return std::nullopt;
+    return std::move(*file);
 }
 
 void probe_module_format_and_entry(ModuleInfo& mod, IProcessSession* probe_session) {
@@ -261,10 +244,14 @@ void probe_module_format_and_entry(ModuleInfo& mod, IProcessSession* probe_sessi
     if (mod.format == Format::Unknown && !mod.path.empty()) {
         std::error_code ec;
         if (std::filesystem::is_regular_file(mod.path, ec) && !ec) {
-            std::ifstream in(mod.path, std::ios::binary);
-            std::array<std::uint8_t, 4> magic{};
-            if (in.read(reinterpret_cast<char*>(magic.data()), 4)) {
-                mod.format = detect_format(magic);
+            auto ref = storage::NativeSource::local(mod.path);
+            if (!ref) return;
+            auto source = storage::NativeByteReader{}.open(*ref, storage::image_limit);
+            if (!source) return;
+            auto range = (*source)->read({0, 4}, {});
+            if (range) {
+                auto magic = range->complete();
+                if (magic) mod.format = detect_format(magic->bytes());
             }
         }
     }
@@ -1567,7 +1554,7 @@ Result<std::unique_ptr<IBinaryImage>> load_live_module_image(
     // Prefer on-disk backing PE/ELF when readable so unmapped sections (such as ELF
     // .symtab/.strtab) and original import lookup tables are preserved and rebased to
     // the module's live runtime base.
-    std::optional<std::vector<std::uint8_t>> disk_bytes = try_read_disk_file(module.path);
+    auto disk_bytes = try_read_disk_file(module.path);
     if (!disk_bytes && module.is_main_module) {
         const ProcessInfo& proc_info = session.info();
         if (!proc_info.executable_path.empty() && proc_info.executable_path != module.path) {

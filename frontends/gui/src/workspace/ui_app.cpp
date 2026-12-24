@@ -913,7 +913,7 @@ void UiApp::render() {
         ImGui::EndDisabled();
         ImGui::SameLine(0, 24);
         ImGui::TextDisabled("%s", model_.has_file()
-            ? peelf::path_to_utf8(peelf::path_from_utf8(model_.file_info().path).filename()).c_str()
+            ? peelf::storage::path_label(peelf::storage::selected_path(model_.file_info().path).filename()).text.c_str()
             : "Ready to inspect");
     }
     ImGui::End();
@@ -1437,7 +1437,7 @@ void UiApp::process_deferred_gpu_work() {
             return;
         }
         reset_target_dependent_state();
-        const auto bin_path = peelf::path_from_utf8(model_.file_info().path);
+        const auto bin_path = peelf::storage::selected_path(model_.file_info().path);
         if (!bin_path.empty()) {
             if (auto rec = check_newer_recovery_journal(bin_path, 0)) {
                 pending_recovery_project_ = std::move(*rec);
@@ -1554,7 +1554,7 @@ void UiApp::process_deferred_gpu_work() {
                    result.symbols.size(),
                    result.types.size(),
                    result.lines.size(),
-                   peelf::path_to_utf8(path),
+                   peelf::storage::path_label(path).text,
                    model_.symbol_index().size());
 
         call_graph_status_ = "Debug symbols loaded. Use Reload to rebuild the call graph.";

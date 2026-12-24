@@ -7,8 +7,9 @@
 #include <peelf/foundation/error.hpp>
 
 #include <algorithm>
+#include <chrono>
 #include <format>
-#include <fstream>
+#include <peelf/storage/bytes.hpp>
 #include <limits>
 #include <utility>
 
@@ -42,6 +43,16 @@ public:
 
     [[nodiscard]] const peelf::ProcessInfo& info() const noexcept override {
         return dbg_->session().info();
+    }
+    [[nodiscard]] std::optional<peelf::ProcessInstanceKey> process_key() const override {
+        return dbg_->session().process_key();
+    }
+    [[nodiscard]] peelf::CaptureScope capture_scope() const override {
+        return dbg_->session().capture_scope();
+    }
+    [[nodiscard]] bool is_remote() const noexcept override {
+        return dbg_->session().is_remote() ||
+               dynamic_cast<const peelf::IGdbRemoteDebugSession*>(dbg_.get()) != nullptr;
     }
     [[nodiscard]] bool is_alive() const noexcept override {
         return dbg_->session().is_alive();
@@ -115,7 +126,7 @@ private:
 } // namespace
 
     void BinaryModel::load_live_module_backing_bytes(const peelf::ModuleInfo& module) {
-        live_backing_file_bytes_.clear();
+        live_backing_file_bytes_ = {};
         live_module_snapshot_bytes_.clear();
         backing_identity_status_ = {};
 
@@ -126,29 +137,17 @@ private:
             candidate = *resolved_exe_path_;
         }
 
-        constexpr std::uintmax_t kMaxBackingBytes = 128ull * 1024ull * 1024ull;
-        if (!candidate.empty() && std::filesystem::is_regular_file(candidate, ec)) {
-            const auto fsize = std::filesystem::file_size(candidate, ec);
-            if (!ec && fsize >= 64u && fsize <= kMaxBackingBytes) {
-                std::ifstream in(candidate, std::ios::binary);
-                if (in) {
-                    std::vector<std::uint8_t> disk_bytes(static_cast<std::size_t>(fsize));
-                    if (in.read(reinterpret_cast<char*>(disk_bytes.data()),
-                                static_cast<std::streamsize>(disk_bytes.size()))) {
-                        if (session_ != nullptr) {
-                            if (auto parsed_disk = peelf::parse_image(disk_bytes)) {
-                                backing_identity_status_ = peelf::verify_live_module_backing_identity(
-                                    **parsed_disk,
-                                    disk_bytes,
-                                    *session_,
-                                    module,
-                                    regions_);
-                            }
-                        }
-                        if (!backing_identity_status_.has_mismatch()) {
-                            live_backing_file_bytes_ = std::move(disk_bytes);
-                        }
+        if (!candidate.empty()) {
+            auto disk = peelf::storage::load_file(candidate, peelf::storage::ReadPolicy{128u << 20});
+            if (disk && disk->size() >= 64u) {
+                if (session_) {
+                    if (auto parsed = peelf::parse_image(disk->bytes())) {
+                        backing_identity_status_ = peelf::verify_live_module_backing_identity(
+                            **parsed, disk->bytes(), *session_, module, regions_);
                     }
+                }
+                if (!backing_identity_status_.has_mismatch()) {
+                    live_backing_file_bytes_ = std::move(*disk);
                 }
             }
         }
@@ -223,32 +222,7 @@ private:
             provider_facts_.remote_gdb_stub_available = true;
         }
 
-        target_instance_id_ = peelf::TargetInstanceId{
-            .backend = session_->is_crash_dump()
-                           ? (crash_dump_summary() != nullptr
-                                  ? (crash_dump_summary()->kind == peelf::CrashDumpKind::WindowsMinidump
-                                         ? peelf::BackendKind::CrashDumpMinidump
-                                         : (crash_dump_summary()->kind == peelf::CrashDumpKind::MachOCore
-                                                ? peelf::BackendKind::CrashDumpMachOCore
-                                                : peelf::BackendKind::CrashDumpElfCore))
-                                  : peelf::BackendKind::CrashDumpElfCore)
-                           : (is_remote_gdb
-                                  ? peelf::BackendKind::RemoteGdbRsp
-                                  : (session_->is_read_only()
-                                         ? peelf::BackendKind::LiveNativeReadOnly
-                                         : peelf::BackendKind::ActiveDebugger)),
-            .pid = session_->pid(),
-            .creation_identity = (session_->is_crash_dump() || is_remote_gdb)
-                                     ? std::nullopt
-                                     : peelf::query_process_creation_identity(session_->pid()),
-            .image_sha256 = {},
-            .build_id_or_pdb_guid = {},
-        };
-        if (!target_instance_id_.creation_identity.has_value()) {
-            const auto ptr_val = reinterpret_cast<std::uintptr_t>(session_.get());
-            target_instance_id_.session_nonce =
-                ptr_val != 0u ? static_cast<std::uint64_t>(ptr_val) : 1u;
-        }
+        target_instance_id_ = peelf::session_target_id(*session_);
         static_image_stamp_ = peelf::CaptureStamp::unavailable_for(target_instance_id_);
         process_internals_stamp_ = peelf::CaptureStamp::unavailable_for(target_instance_id_);
         execution_timeline_.set_target_instance(target_instance_id_);
@@ -399,21 +373,9 @@ private:
                 session_->info().working_directory);
         }
 
-        target_instance_id_ = peelf::TargetInstanceId{
-            .backend = is_remote_gdb
-                           ? peelf::BackendKind::RemoteGdbRsp
-                           : peelf::BackendKind::ActiveDebugger,
-            .pid = session_->pid(),
-            .creation_identity = is_remote_gdb
-                                     ? std::nullopt
-                                     : peelf::query_process_creation_identity(session_->pid()),
-            .image_sha256 = {},
-            .build_id_or_pdb_guid = {},
-        };
-        if (!target_instance_id_.creation_identity.has_value()) {
-            const auto ptr_val = reinterpret_cast<std::uintptr_t>(session_.get());
-            target_instance_id_.session_nonce =
-                ptr_val != 0u ? static_cast<std::uint64_t>(ptr_val) : 1u;
+        target_instance_id_ = peelf::session_target_id(*session_);
+        if (!is_remote_gdb) {
+            target_instance_id_.backend = peelf::BackendKind::ActiveDebugger;
         }
         static_image_stamp_ = peelf::CaptureStamp::unavailable_for(target_instance_id_);
         process_internals_stamp_ = peelf::CaptureStamp::unavailable_for(target_instance_id_);
@@ -667,7 +629,7 @@ private:
                         mod.path = *resolved_exe_path_;
                     }
                     if (mod.name.empty()) {
-                        mod.name = peelf::path_to_utf8(mod.path.filename());
+                        mod.name = peelf::storage::path_label(mod.path.filename()).text;
                     }
                     hydrated = true;
                 }
@@ -676,7 +638,7 @@ private:
                 for (const peelf::MemoryRegion& reg : regions_) {
                     if (reg.protection.executable || reg.kind == peelf::MemoryRegionKind::Image) {
                         modules_.push_back(peelf::ModuleInfo{
-                            .name = peelf::path_to_utf8(resolved_exe_path_->filename()),
+                            .name = peelf::storage::path_label(resolved_exe_path_->filename()).text,
                             .path = *resolved_exe_path_,
                             .base_address = reg.start_address,
                             .size = reg.size(),
@@ -773,7 +735,7 @@ private:
             live_window_base_ = mod.base_address;
             live_window_size_ = compute_image_mapped_span(*image_, mod.base_address, mod.size);
 
-            const std::string display_path = !mod.path.empty() ? peelf::path_to_utf8(mod.path) : mod.name;
+            const std::string display_path = !mod.path.empty() ? peelf::storage::path_label(mod.path).text : mod.name;
             file_info_.path = display_path;
             file_info_.format_str = std::string(peelf::to_string(image_->format())) +
                                     (is_crash_dump() ? " (Crash Dump)" : " (Live Read-Only)");
@@ -850,7 +812,7 @@ private:
         refresh_runtime_and_handlers();
         recompute_capabilities();
 
-        file_info_.path = !mod.path.empty() ? peelf::path_to_utf8(mod.path) : mod.name;
+        file_info_.path = !mod.path.empty() ? peelf::storage::path_label(mod.path).text : mod.name;
         file_info_.format_str = "Raw Module (Live RAM)";
         file_info_.arch_str = std::string(peelf::to_string(architecture_));
         file_info_.size_bytes = live_window_size_;
@@ -899,7 +861,7 @@ private:
         live_window_size_ = reg.size();
 
         image_.reset();
-        live_backing_file_bytes_.clear();
+        live_backing_file_bytes_ = {};
         live_module_snapshot_bytes_.clear();
         backing_identity_status_ = {};
         sections_.clear();
@@ -1095,6 +1057,7 @@ private:
 
     peelf::ForgivingValue<std::vector<peelf::ThreadInfo>> BinaryModel::refresh_threads() {
         if (!is_live_process()) {
+            thread_cpu_baselines_.reset();
             threads_.clear();
             threads_status_ = peelf::SubsystemStatus::unavailable("process", "Not attached to a live process");
             threads_stamp_ = peelf::CaptureStamp::unavailable_for(target_instance_id_);
@@ -1112,6 +1075,7 @@ private:
 
         auto listed = session_->threads();
         if (!listed) {
+            thread_cpu_baselines_.reset();
             threads_.clear();
             threads_status_ = peelf::SubsystemStatus::unavailable("process", listed.error().message);
             threads_stamp_ = advance_live_capture_stamp(peelf::CaptureAvailability::Unavailable);
@@ -1127,29 +1091,24 @@ private:
             };
         }
 
+        // Selection may survive a refresh only with matching creation evidence.
+        // A reused numeric TID must not trigger inspection of the new thread.
+        if (selected_tid_) {
+            const auto previous = std::ranges::find(threads_, *selected_tid_, &peelf::ThreadInfo::tid);
+            const auto current = std::ranges::find(*listed, *selected_tid_, &peelf::ThreadInfo::tid);
+            if (previous == threads_.end() || current == listed->end() ||
+                !previous->creation || previous->creation != current->creation) {
+                selected_tid_.reset();
+            }
+        } else if (threads_.empty() && !listed->empty()) {
+            selected_tid_ = listed->front().tid;
+        }
         threads_ = std::move(*listed);
-        thread_cpu_tracker_.update(threads_);
+        thread_cpu_baselines_.update(threads_, session_->process_key(), std::chrono::seconds{1});
         threads_status_ = peelf::SubsystemStatus::available(
             "process",
             std::to_string(threads_.size()) + " thread(s) discovered");
         threads_stamp_ = advance_live_capture_stamp(peelf::CaptureAvailability::Complete);
-
-        bool keep_selected = false;
-        if (selected_tid_) {
-            for (const peelf::ThreadInfo& th : threads_) {
-                if (th.tid == *selected_tid_) {
-                    keep_selected = true;
-                    break;
-                }
-            }
-        }
-        if (!keep_selected) {
-            if (!threads_.empty()) {
-                selected_tid_ = threads_.front().tid;
-            } else {
-                selected_tid_.reset();
-            }
-        }
 
         if (selected_tid_) {
             const bool was_coordinated = in_coordinated_attach_;
@@ -1271,7 +1230,7 @@ private:
 
         const std::string label = file_info_.path.empty()
             ? std::string("File")
-            : peelf::path_to_utf8(peelf::path_from_utf8(file_info_.path).filename());
+            : peelf::storage::path_label(peelf::storage::selected_path(file_info_.path).filename()).text;
         auto res = peelf::search_buffer(
             *effective,
             0u,

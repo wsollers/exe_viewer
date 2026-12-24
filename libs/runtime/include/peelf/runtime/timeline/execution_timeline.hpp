@@ -450,7 +450,7 @@ public:
     explicit DebugSessionTimelineSource(
         std::shared_ptr<debugger::IDebugSession> session,
         TargetInstanceId target_id = {},
-        ThreadCreationIdentityQuery creation_query = query_thread_creation_identity);
+        ThreadCreationIdentityQuery creation_query = {});
 
     [[nodiscard]] TimelineSourceDescriptor descriptor() const override;
     [[nodiscard]] SupportState support_state() const noexcept override;

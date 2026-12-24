@@ -109,7 +109,7 @@ void DependenciesPanel::rescan() {
             opts.root_path = *model_.resolved_executable_path();
         }
     } else if (!model_.file_info().path.empty()) {
-        opts.root_path = peelf::path_from_utf8(model_.file_info().path);
+        opts.root_path = peelf::storage::selected_path(model_.file_info().path);
     }
 
     graph_ = peelf::build_dependency_graph(*model_.image(), opts, model_.process_session());
@@ -148,7 +148,7 @@ bool DependenciesPanel::subtree_matches_filter(const peelf::DependencyTreeItem& 
     bool self_text_ok = query.empty() ||
                         icontains_dep(item.requested_name, query) ||
                         icontains_dep(node.display_name, query) ||
-                        icontains_dep(peelf::generic_path_to_utf8(node.resolved_path), query) ||
+                        icontains_dep(peelf::storage::path_label(node.resolved_path).text, query) ||
                         icontains_dep(node.soname, query) ||
                         icontains_dep(node.macho_install_name, query);
     if (!self_text_ok && item.edge_index.has_value() && *item.edge_index < graph_->edges.size()) {
@@ -256,7 +256,7 @@ void DependenciesPanel::draw_tree_item(const peelf::DependencyTreeItem& item,
         ImGui::BeginTooltip();
         ImGui::Text("Requested: %s", item.requested_name.c_str());
         if (!node.resolved_path.empty()) {
-            ImGui::Text("Resolved:  %s", peelf::path_to_utf8(node.resolved_path).c_str());
+            ImGui::Text("Resolved:  %s", peelf::storage::path_label(node.resolved_path).text.c_str());
         }
         const std::string& reason =
             (item.edge_index.has_value() && *item.edge_index < graph_->edges.size())
@@ -348,7 +348,7 @@ void DependenciesPanel::draw_selected_details() {
                        std::string(peelf::to_string(edge ? edge->resolution_status : node.status)).c_str());
 
     if (!node.resolved_path.empty()) {
-        ImGui::TextWrapped("Path: %s", peelf::path_to_utf8(node.resolved_path).c_str());
+        ImGui::TextWrapped("Path: %s", peelf::storage::path_label(node.resolved_path).text.c_str());
     }
     if (node.format != peelf::Format::Unknown) {
         ImGui::Text("Target: %s | %s-bit %s (%s) | Exports: %zu",
@@ -399,7 +399,7 @@ void DependenciesPanel::draw_selected_details() {
                                              "Searched Candidate Paths (%zu)",
                                              searched.size())) {
         for (std::size_t i = 0; i < searched.size(); ++i) {
-            ImGui::Text("%zu. %s", i + 1, peelf::path_to_utf8(searched[i]).c_str());
+            ImGui::Text("%zu. %s", i + 1, peelf::storage::path_label(searched[i]).text.c_str());
         }
         ImGui::TreePop();
     }

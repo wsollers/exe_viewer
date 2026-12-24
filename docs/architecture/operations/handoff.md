@@ -184,6 +184,10 @@ None of these reviews has happened. The decisions above are settled and do not n
 - Is one selector grammar practical for names, VAs, RVAs and file offsets?
 - Which existing scripts do D1, D3 and D5 affect, and what should the release notes tell their owners?
 
-## Next task
+## T2 implementation and next tasks
 
-T1 is complete, so **T2** is next. D2 is settled.
+[Common value types](../../../libs/analysis/include/peelf/analysis/operations/contract.hpp) and [offline operation types](../../../libs/analysis/include/peelf/analysis/operations/offline.hpp) cover the 20 non-presentation entries. The two presentation commands stay with the interfaces. The operation types own their inputs and results. Image opening now takes the `SourceRef` supplied by storage. A snapshot reference is opaque until T3.
+
+[Construction tests](../../../tests/unit/operation_contract_test.cpp) exercise the values, status invariants and stable error codes. The [test adapter](../../../tests/contracts/operation_examples.cpp) and [JSON fixture check](../../../tests/contracts/operation_examples.py) round-trip the projected request and result fields in the eight examples. T9 owns complete production serialization. Run the OperationContract and Architecture.OperationExamples tests with Python available at configure time.
+
+Follow the [combined integration order](../wu-51a-integration/README.md#order-of-work). T7 can start after T2. T3 and T9 also need the storage work listed there.

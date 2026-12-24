@@ -1207,10 +1207,7 @@ Observed<ByteVizSnapshot> compute_live_region_byte_viz(
     std::stop_token stop_token) {
     const bool is_dump = session.is_crash_dump();
     const ProvenanceTag primary_tag = is_dump ? ProvenanceTag::CrashDump : ProvenanceTag::LiveMemory;
-    const TargetInstanceId target_id{
-        .backend = is_dump ? BackendKind::CrashDumpMinidump : BackendKind::LiveNativeReadOnly,
-        .pid = session.pid(),
-    };
+    const auto target_id = session_target_id(session);
     const CaptureStamp started =
         CaptureStamp::capture_now(target_id, 1u, session.is_suspended());
 

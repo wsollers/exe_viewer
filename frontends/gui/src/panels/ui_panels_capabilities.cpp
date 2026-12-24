@@ -194,10 +194,10 @@ void CapabilityMatrixPanel::draw_contents() {
             row("Operating System", peelf::to_string(prof.os));
             row("Backend Session", peelf::to_string(prof.backend));
 
-            if (tid.pid != 0u) {
-                const std::string pid_str = tid.creation_identity.has_value()
-                    ? std::format("{} (creation_id={})", tid.pid, *tid.creation_identity)
-                    : std::format("{} (creation_id=unavailable)", tid.pid);
+            if (tid.process) {
+                const auto& instance = tid.process->instance;
+                const std::string pid_str = std::format(
+                    "{} (creation_id={})", instance.pid, instance.creation.value);
                 row("Process Instance", pid_str);
             }
             if (!tid.image_sha256.empty()) {

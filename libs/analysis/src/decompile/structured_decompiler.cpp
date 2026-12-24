@@ -11,7 +11,8 @@
 #include <cstdlib>
 #include <filesystem>
 #include <format>
-#include <fstream>
+#include <peelf/storage/workspace.hpp>
+#include <peelf/storage/output.hpp>
 #include <limits>
 #include <map>
 #include <optional>
@@ -2982,45 +2983,16 @@ DecompiledUnit RetDecDecompiler::decompile(
 
     const int effective_timeout = std::clamp(timeout_seconds_, 5, 3600);
 
-    static std::atomic<std::uint64_t> serial{0u};
-    const std::filesystem::path workspace_dir =
-        safe_decompiler_scratch_directory() /
-        std::format(
-            "peelf-retdec-{}-{}",
-            std::chrono::steady_clock::now().time_since_epoch().count(),
-            ++serial);
-
+    auto workspace = peelf::storage::NativeWorkspaceFactory{}.create();
+    if (!workspace) return failure(DecompileStatus::Failed, peelf::storage::to_error(workspace.error()).message);
+    const auto& workspace_dir = workspace->folder();
     std::error_code ec;
-    if (!std::filesystem::create_directory(workspace_dir, ec)) {
-        return failure(DecompileStatus::Failed, "Cannot create RetDec workspace");
-    }
-    std::filesystem::permissions(
-        workspace_dir,
-        std::filesystem::perms::owner_all,
-        std::filesystem::perm_options::replace,
-        ec);
-    struct ScopedWorkspace {
-        std::filesystem::path path;
-        explicit ScopedWorkspace(std::filesystem::path p) : path(std::move(p)) {}
-        ScopedWorkspace(const ScopedWorkspace&) = delete;
-        ScopedWorkspace& operator=(const ScopedWorkspace&) = delete;
-        ~ScopedWorkspace() {
-            std::error_code ignored;
-            std::filesystem::remove_all(path, ignored);
-        }
-    } cleanup{workspace_dir};
 
     const std::filesystem::path input = workspace_dir / "input.bin";
     const std::filesystem::path output_c = workspace_dir / "output.c";
-    {
-        std::ofstream out_bin(input, std::ios::binary);
-        out_bin.write(
-            reinterpret_cast<const char*>(request.image_bytes.data()),
-            static_cast<std::streamsize>(request.image_bytes.size()));
-        out_bin.close();
-        if (!out_bin) {
-            return failure(DecompileStatus::Failed, "Cannot write binary snapshot for RetDec");
-        }
+    if (!peelf::storage::save_file(input, request.image_bytes, peelf::storage::report_output, stop)) {
+        if (stop.stop_requested()) return failure(DecompileStatus::Cancelled, "Decompilation cancelled");
+        return failure(DecompileStatus::Failed, "Cannot write binary snapshot");
     }
 
     const std::uint64_t range_span = std::max<std::uint64_t>(16u, request.function_size);
@@ -3030,9 +3002,9 @@ DecompiledUnit RetDecDecompiler::decompile(
             : request.address + range_span;
 
     const std::vector<std::string> args{
-        input.string(),
+        peelf::storage::native_path_to_utf8(input).value_or(""),
         "-o",
-        output_c.string(),
+        peelf::storage::native_path_to_utf8(output_c).value_or(""),
         "--select-ranges",
         std::format("0x{:x}-0x{:x}", request.address, range_end),
     };
@@ -3053,16 +3025,10 @@ DecompiledUnit RetDecDecompiler::decompile(
             std::format("RetDec failed (exit {}).", proc.exit_code));
     }
 
-    const std::uintmax_t file_sz = std::filesystem::file_size(output_c, ec);
-    if (ec || file_sz == 0u || file_sz > 4u * 1024u * 1024u) {
-        return failure(DecompileStatus::Failed, "Invalid RetDec C output size");
-    }
-
-    std::ifstream in_c(output_c, std::ios::binary);
-    std::string content(static_cast<std::size_t>(file_sz), '\0');
-    if (!in_c.read(content.data(), static_cast<std::streamsize>(file_sz))) {
-        return failure(DecompileStatus::Failed, "Cannot read RetDec C output");
-    }
+    auto file = workspace->read("output.c", peelf::storage::ReadPolicy{4u << 20}, stop);
+    if (stop.stop_requested()) return failure(DecompileStatus::Cancelled, "Decompilation cancelled");
+    if (!file || file->empty()) return failure(DecompileStatus::Failed, "Invalid RetDec C output");
+    std::string content(file->text());
 
     DecompiledUnit unit{
         .status = DecompileStatus::Ready,

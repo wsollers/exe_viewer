@@ -10,10 +10,10 @@
    "evidence": [
     {
      "path": "libs/storage/include/peelf/storage/paths.hpp",
-     "symbol": "path_from_utf8"
+     "symbol": "native_path_from_utf8"
     },
     {
-     "test": "FileMapping.UnicodePathRoundTrips"
+     "test": "StoragePaths.UnicodePathRoundTrips"
     }
    ],
    "world": {
@@ -76,7 +76,7 @@
    "evidence": [
     {
      "path": "libs/storage/include/peelf/storage/paths.hpp",
-     "symbol": "path_from_utf8"
+     "symbol": "native_path_from_utf8"
     },
     {
      "path": "libs/projects/src/project.cpp",
@@ -108,7 +108,7 @@
    "evidence": [
     {
      "path": "libs/storage/include/peelf/storage/paths.hpp",
-     "symbol": "path_from_utf8"
+     "symbol": "native_path_from_utf8"
     },
     {
      "test": "StoragePaths.DecodesOnlyTheProvidedUtf8SliceAndUsesGenericSeparators"
@@ -143,7 +143,7 @@
    "evidence": [
     {
      "path": "libs/storage/include/peelf/storage/paths.hpp",
-     "symbol": "path_from_utf8"
+     "symbol": "native_path_from_utf8"
     }
    ],
    "steps": [
@@ -185,7 +185,7 @@
    "evidence": [
     {
      "path": "libs/storage/include/peelf/storage/paths.hpp",
-     "symbol": "path_to_utf8"
+     "symbol": "native_path_to_utf8"
     },
     {
      "path": "libs/reports/src/inspection.cpp",
@@ -234,7 +234,7 @@
    "evidence": [
     {
      "path": "libs/storage/include/peelf/storage/paths.hpp",
-     "symbol": "path_to_utf8"
+     "symbol": "native_path_to_utf8"
     }
    ],
    "steps": [
@@ -278,11 +278,11 @@
    "host": "posix",
    "evidence": [
     {
-     "path": "libs/storage/include/peelf/storage/mapping/file_mapping.hpp",
-     "symbol": "MapErrc"
+     "path": "libs/storage/include/peelf/storage/bytes.hpp",
+     "symbol": "ByteLease"
     },
     {
-     "test": "FileMapping.AlignmentAndZeroSizeFailuresUnmapWithoutLeakingView"
+     "test": "StorageReader.EmptyMissingBoundedAndCancelled"
     }
    ],
    "world": {
@@ -776,8 +776,8 @@
      "symbol": "BinaryDissectionSession::open"
     },
     {
-     "path": "libs/storage/src/mapping/file_mapping_posix.cpp",
-     "symbol": "PosixFileMappingBackend::open_and_map"
+     "path": "libs/storage/src/bytes.cpp",
+     "symbol": "ByteLease::slice"
     }
    ],
    "world": {
@@ -897,8 +897,8 @@
    "host": "posix",
    "evidence": [
     {
-     "path": "libs/storage/include/peelf/storage/mapping/file_mapping.hpp",
-     "symbol": "FileMapping"
+     "path": "libs/storage/include/peelf/storage/bytes.hpp",
+     "symbol": "ByteLease"
     }
    ],
    "world": {
@@ -984,8 +984,8 @@
    "host": "posix",
    "evidence": [
     {
-     "path": "libs/storage/src/transactions/atomic_file_writer.cpp",
-     "symbol": "write_bytes_atomically"
+     "path": "libs/storage/src/output.cpp",
+     "symbol": "save_file"
     }
    ],
    "world": {
@@ -1052,8 +1052,8 @@
    "host": "posix",
    "evidence": [
     {
-     "path": "libs/storage/src/transactions/atomic_file_writer.cpp",
-     "symbol": "AtomicFileWriter::commit"
+     "path": "libs/storage/src/output.cpp",
+     "symbol": "PreparedOutput::commit"
     },
     {
      "path": "libs/projects/include/peelf/projects/recent_binaries.hpp",
@@ -1123,8 +1123,8 @@
    "host": "posix",
    "evidence": [
     {
-     "path": "libs/storage/src/transactions/atomic_file_writer.cpp",
-     "symbol": "AtomicFileWriter::commit"
+     "path": "libs/storage/src/output.cpp",
+     "symbol": "PreparedOutput::commit"
     }
    ],
    "world": {
@@ -1186,7 +1186,7 @@
    "host": "posix",
    "evidence": [
     {
-     "path": "libs/storage/src/transactions/atomic_file_writer.cpp",
+     "path": "libs/storage/src/output.cpp",
      "symbol": "rename"
     },
     {
@@ -1250,8 +1250,8 @@
    "host": "posix",
    "evidence": [
     {
-     "path": "libs/storage/src/transactions/atomic_file_writer.cpp",
-     "symbol": "AtomicFileWriter::commit"
+     "path": "libs/storage/src/output.cpp",
+     "symbol": "PreparedOutput::commit"
     },
     {
      "test": "PagedBinaryImage.RefusesToOverwriteExistingOutputByDefault"
@@ -1370,8 +1370,8 @@
    "host": "posix",
    "evidence": [
     {
-     "path": "libs/storage/src/transactions/atomic_file_writer.cpp",
-     "symbol": "AtomicFileWriter::commit"
+     "path": "libs/storage/src/output.cpp",
+     "symbol": "PreparedOutput::commit"
     }
    ],
    "world": {
@@ -1443,8 +1443,8 @@
    "host": "posix",
    "evidence": [
     {
-     "path": "libs/storage/src/transactions/atomic_file_writer.cpp",
-     "symbol": "AtomicFileWriter::commit"
+     "path": "libs/storage/src/output.cpp",
+     "symbol": "PreparedOutput::commit"
     },
     {
      "test": "AnalysisProject.AtomicFileSaveAndReadRoundTrip"
@@ -1510,8 +1510,8 @@
    "host": "posix",
    "evidence": [
     {
-     "path": "libs/storage/src/transactions/atomic_file_writer.cpp",
-     "symbol": "AtomicFileWriter::commit"
+     "path": "libs/storage/src/output.cpp",
+     "symbol": "PreparedOutput::commit"
     }
    ],
    "steps": [
@@ -1563,7 +1563,7 @@
    "host": "posix",
    "evidence": [
     {
-     "path": "libs/storage/src/transactions/atomic_file_writer.cpp",
+     "path": "libs/storage/src/output.cpp",
      "symbol": "rename"
     }
    ],
@@ -1626,7 +1626,7 @@
    "host": "posix",
    "evidence": [
     {
-     "path": "libs/storage/src/transactions/atomic_file_writer.cpp",
+     "path": "libs/storage/src/output.cpp",
      "symbol": "unlink"
     }
    ],
@@ -1690,7 +1690,7 @@
    "host": "posix",
    "evidence": [
     {
-     "path": "libs/storage/src/transactions/atomic_file_writer.cpp",
+     "path": "libs/storage/src/output.cpp",
      "symbol": "unlink"
     }
    ],
@@ -1741,7 +1741,7 @@
    "host": "posix",
    "evidence": [
     {
-     "path": "libs/storage/src/transactions/atomic_file_writer.cpp",
+     "path": "libs/storage/src/output.cpp",
      "symbol": "rename"
     }
    ],
@@ -1896,7 +1896,7 @@
    "evidence": [
     {
      "path": "libs/application/src/operations/batch.cpp",
-     "symbol": "sidecar_dot"
+     "symbol": "render_graph_with_graphviz"
     },
     {
      "test": "HeadlessGraphCli.RendersWithRunnerCleansSidecarAndFailsClearlyWhenDotMissing"
@@ -2034,11 +2034,11 @@
    "evidence": [
     {
      "path": "frontends/gui/src/workspace/ui_app_graph.cpp",
-     "symbol": "read_binary_file"
+     "symbol": "render_graph_with_graphviz"
     },
     {
      "path": "frontends/gui/src/workspace/ui_app_graph.cpp",
-     "symbol": "ScopedGraphvizTempDir"
+     "symbol": "render_graph_with_graphviz"
     }
    ],
    "faults": [
@@ -2269,11 +2269,11 @@
    "evidence": [
     {
      "path": "libs/runtime/src/dumps/crash_dump_elf_core.cpp",
-     "symbol": "try_read_from_nt_file"
+     "symbol": "find_captured_segment"
     },
     {
      "path": "libs/runtime/src/dumps/crash_dump_elf_core.cpp",
-     "symbol": "fill_n"
+     "symbol": "cand.filesz"
     }
    ],
    "world": {

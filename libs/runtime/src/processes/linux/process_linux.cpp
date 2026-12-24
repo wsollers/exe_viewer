@@ -9,6 +9,7 @@
 #include <peelf/foundation/endian_reader.hpp>
 #include <peelf/images/common/binary_image.hpp>
 #include <peelf/runtime/contracts/process.hpp>
+#include <peelf/runtime/contracts/provenance.hpp>
 #include <peelf/runtime/processes/common/process_internals.hpp>
 
 #include <algorithm>
@@ -343,6 +344,17 @@ struct ProcReadResult {
     return false;
 }
 
+template <typename Row>
+void apply_linux_counters(Row& row, const LinuxTaskStatSample& stat, long ticks_per_second) {
+    if (stat.start_ticks) {
+        row.creation = CreationStamp{*stat.start_ticks, CreationUnit::LinuxTicksSinceBoot};
+    }
+    if (stat.utime_ticks && stat.stime_ticks && ticks_per_second > 0) {
+        row.cpu_observation = CpuObservation::now(
+            *stat.utime_ticks, *stat.stime_ticks, static_cast<std::uint64_t>(ticks_per_second));
+    }
+}
+
 [[nodiscard]] ProcessInfo inspect_linux_process(
     ProcessId pid,
     std::unordered_map<std::uint32_t, std::string>& user_cache) {
@@ -498,75 +510,16 @@ struct ProcReadResult {
     }
 
     {
-        const std::string proc_stat = read_text_file(proc_dir / "stat", 8192u);
-        const std::size_t rparen = proc_stat.rfind(')');
-        if (rparen != std::string::npos && (rparen + 2u) < proc_stat.size()) {
-            std::string_view rest(proc_stat.data() + rparen + 2u, proc_stat.size() - rparen - 2u);
-            std::array<std::string_view, 20> fields{};
-            std::size_t field_count = 0u;
-            while (!rest.empty() && field_count < fields.size()) {
-                while (!rest.empty() &&
-                       (rest.front() == ' ' || rest.front() == '\t' ||
-                        rest.front() == '\n' || rest.front() == '\r')) {
-                    rest.remove_prefix(1u);
-                }
-                if (rest.empty()) {
-                    break;
-                }
-                std::size_t tok_len = 0u;
-                while (tok_len < rest.size() && rest[tok_len] != ' ' && rest[tok_len] != '\t' &&
-                       rest[tok_len] != '\n' && rest[tok_len] != '\r') {
-                    ++tok_len;
-                }
-                fields[field_count++] = rest.substr(0u, tok_len);
-                rest.remove_prefix(tok_len);
-            }
-            if (info.parent_pid == 0u && field_count > 1u) {
-                std::uint32_t ppid = 0u;
-                const auto [p, ec] = std::from_chars(
-                    fields[1].data(), fields[1].data() + fields[1].size(), ppid);
-                (void)p;
-                if (ec == std::errc{}) {
-                    info.parent_pid = ppid;
-                }
-            }
-            if (field_count > 12u) {
-                std::uint64_t utime = 0u;
-                std::uint64_t stime = 0u;
-                const auto [pu, ecu] = std::from_chars(
-                    fields[11].data(), fields[11].data() + fields[11].size(), utime);
-                const auto [ps, ecs] = std::from_chars(
-                    fields[12].data(), fields[12].data() + fields[12].size(), stime);
-                (void)pu;
-                (void)ps;
-                const long clk_tck = ::sysconf(_SC_CLK_TCK);
-                if (ecu == std::errc{} && ecs == std::errc{} && clk_tck > 0) {
-                    const auto rate = static_cast<std::uint64_t>(clk_tck);
-                    const std::uint64_t total_ticks =
-                        utime <= (std::numeric_limits<std::uint64_t>::max() - stime)
-                            ? (utime + stime)
-                            : std::numeric_limits<std::uint64_t>::max();
-                    const std::uint64_t secs = total_ticks / rate;
-                    const std::uint64_t rem = total_ticks % rate;
-                    if (secs <= (std::numeric_limits<std::uint64_t>::max() / 1'000'000'000ULL)) {
-                        const std::uint64_t sub_ns = (rem * 1'000'000'000ULL) / rate;
-                        const std::uint64_t sec_ns = secs * 1'000'000'000ULL;
-                        info.cpu_time_ns =
-                            sec_ns <= (std::numeric_limits<std::uint64_t>::max() - sub_ns)
-                                ? (sec_ns + sub_ns)
-                                : std::numeric_limits<std::uint64_t>::max();
-                    }
-                }
-            }
-            if (!info.thread_count.has_value() && field_count > 17u) {
-                std::uint32_t nt = 0u;
-                const auto [p, ec] = std::from_chars(
-                    fields[17].data(), fields[17].data() + fields[17].size(), nt);
-                (void)p;
-                if (ec == std::errc{} && nt > 0u) {
-                    info.thread_count = nt;
-                }
-            }
+        const auto sample = parse_linux_task_stat_sample(read_text_file(proc_dir / "stat", 8192u));
+        apply_linux_counters(info, sample, ::sysconf(_SC_CLK_TCK));
+        if (info.cpu_observation) {
+            info.cpu_time_ns = info.cpu_observation->total_ns();
+        }
+        if (info.parent_pid == 0u && sample.parent_pid) {
+            info.parent_pid = *sample.parent_pid;
+        }
+        if (!info.thread_count && sample.thread_count && *sample.thread_count > 0u) {
+            info.thread_count = sample.thread_count;
         }
     }
 
@@ -1296,6 +1249,9 @@ public:
     LinuxProcessSession& operator=(const LinuxProcessSession&) = delete;
 
     [[nodiscard]] const ProcessInfo& info() const noexcept override { return info_; }
+    [[nodiscard]] std::optional<ProcessInstanceKey> process_key() const override {
+        return local_process_key(info());
+    }
     [[nodiscard]] bool is_read_only() const noexcept override { return true; }
 
     [[nodiscard]] SubsystemStatus memory_regions_status() const override {
@@ -1311,10 +1267,12 @@ public:
     }
 
     [[nodiscard]] bool is_alive() const noexcept override {
-        if (::kill(static_cast<pid_t>(info_.pid), 0) == 0) {
-            return true;
+        if (::kill(static_cast<pid_t>(info_.pid), 0) != 0 && errno != EPERM) {
+            return false;
         }
-        return errno == EPERM;
+        // A numeric PID may have been recycled after this session opened.
+        return !info_.creation ||
+               query_process_creation_identity(info_.pid) == info_.creation->value;
     }
 
     [[nodiscard]] Result<std::vector<MemoryRegion>> memory_regions() override {
@@ -1734,8 +1692,7 @@ public:
             std::filesystem::path("/proc") / std::to_string(info_.pid) / "task";
         const bool is_self_proc = (info_.pid == current_process_id());
         const ThreadId self_tid = is_self_proc ? current_thread_id() : 0u;
-        const long clk_tck_raw = ::sysconf(_SC_CLK_TCK);
-        const std::uint64_t clk_tck = clk_tck_raw > 0 ? static_cast<std::uint64_t>(clk_tck_raw) : 100u;
+        const long clk_tck = ::sysconf(_SC_CLK_TCK);
 
         std::optional<std::uint64_t> auxv_entry{};
         {
@@ -1782,8 +1739,11 @@ public:
                                    has_suspended_tid(tid) || suspended_);
                 ti.stack_pointer = stat_sample.kstkesp;
                 ti.instruction_pointer = stat_sample.kstkeip;
-                ti.user_time_ns = (stat_sample.utime_ticks * 1'000'000'000ULL) / clk_tck;
-                ti.kernel_time_ns = (stat_sample.stime_ticks * 1'000'000'000ULL) / clk_tck;
+                apply_linux_counters(ti, stat_sample, clk_tck);
+                if (ti.cpu_observation) {
+                    ti.user_time_ns = ti.cpu_observation->to_ns(ti.cpu_observation->user);
+                    ti.kernel_time_ns = ti.cpu_observation->to_ns(ti.cpu_observation->kernel);
+                }
             }
             if (static_cast<ProcessId>(tid) == info_.pid && auxv_entry.has_value()) {
                 ti.start_address = auxv_entry;
@@ -1859,6 +1819,9 @@ public:
             out.push_back(std::move(ti));
         }
 
+        if (!is_alive()) {
+            return make_error("process identity changed during thread enumeration");
+        }
         return out;
     }
 

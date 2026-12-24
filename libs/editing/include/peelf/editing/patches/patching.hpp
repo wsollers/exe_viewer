@@ -6,7 +6,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
-#include <fstream>
+#include <peelf/storage/workspace.hpp>
 #include <map>
 #include <memory>
 #include <optional>
@@ -16,10 +16,6 @@
 #include <vector>
 
 namespace peelf {
-
-namespace detail {
-class PatchSpillWorkspace;
-} // namespace detail
 
 struct PatchInterval {
     std::uint64_t offset{};
@@ -97,6 +93,11 @@ public:
 
     PagedBinaryImage() = default;
 
+    [[nodiscard]] static Result<PagedBinaryImage> open(std::filesystem::path path, storage::ByteLease bytes,
+        std::uint64_t page_size = default_page_size,
+        std::shared_ptr<const storage::IWorkspaceFactory> workspaces = {});
+    [[nodiscard]] const storage::ByteLease& baseline() const& noexcept { return input_; }
+
     [[nodiscard]] static Result<PagedBinaryImage> open(std::filesystem::path path,
                                                        std::uint64_t page_size = default_page_size);
 
@@ -147,7 +148,7 @@ private:
 
     struct StoredPatchPayload {
         std::vector<std::uint8_t> inline_bytes{};
-        std::shared_ptr<detail::PatchSpillWorkspace> spill_ws{};
+        std::shared_ptr<storage::ScratchFile> spill_ws{};
         std::uint64_t spill_offset{0};
         std::size_t byte_size{0};
 
@@ -186,7 +187,6 @@ private:
     [[nodiscard]] Result<void> validate_range(std::uint64_t offset, std::uint64_t size) const;
     [[nodiscard]] Result<std::vector<std::uint8_t>> read_file_range(std::uint64_t offset,
                                                                     std::uint64_t size) const;
-    [[nodiscard]] Result<std::vector<std::uint8_t>> load_page(std::uint64_t page_index) const;
 
     [[nodiscard]] Result<void> apply_replacement_no_history(std::uint64_t offset,
                                                             std::span<const std::uint8_t> bytes,
@@ -200,10 +200,10 @@ private:
     std::uint64_t size_{};
     std::uint64_t page_size_{default_page_size};
     std::size_t spillover_threshold_bytes_{default_spillover_threshold_bytes};
-    mutable std::shared_ptr<detail::PatchSpillWorkspace> spill_workspace_;
-    mutable std::unordered_map<std::uint64_t, std::vector<std::uint8_t>> page_cache_;
+    mutable std::shared_ptr<storage::ScratchFile> spill_workspace_;
+    std::shared_ptr<const storage::IWorkspaceFactory> workspaces_;
     mutable std::map<std::uint64_t, StoredPatchInterval> patches_;
-    mutable std::ifstream input_;
+    mutable storage::ByteLease input_;
     std::vector<std::vector<StoredPatchEdit>> undo_stack_;
     std::vector<std::vector<StoredPatchEdit>> redo_stack_;
 };

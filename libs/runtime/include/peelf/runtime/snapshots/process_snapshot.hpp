@@ -17,13 +17,6 @@
 
 namespace peelf {
 
-/// Query OS-specific thread creation timestamp/ticks for `(pid, tid)` when accessible
-/// (Linux `/proc/<pid>/task/<tid>/stat` field 22 `starttime`; Win32 `GetThreadTimes`
-/// `CreationTime`) so TID reuse never silently equates unrelated threads.
-[[nodiscard]] std::optional<std::uint64_t> query_thread_creation_identity(
-    ProcessId pid,
-    ThreadId tid) noexcept;
-
 /// Point-in-time per-thread capture combining OS `ThreadInfo`, optional `ThreadContext`,
 /// bounded stack bytes with per-byte validity (`MemorySample::valid`), and unwound top frames.
 struct ThreadSnapshot {

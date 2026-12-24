@@ -229,23 +229,17 @@ struct UnpackedRgba {
 // LiveThreadMonitor
 // ============================================================================
 
-LiveThreadMonitor::LiveThreadMonitor(
-    LiveThreadMonitorConfig config,
-    ThreadCreationIdentityResolver identity_resolver)
-    : config_(config),
-      identity_resolver_(std::move(identity_resolver)) {
+LiveThreadMonitor::LiveThreadMonitor(LiveThreadMonitorConfig config)
+    : config_(config) {
     config_.max_spans_per_lane = clamp_ring_capacity(config_.max_spans_per_lane);
     config_.max_metrics_per_lane = clamp_ring_capacity(config_.max_metrics_per_lane);
-    if (!identity_resolver_) {
-        identity_resolver_ = [](std::uint32_t pid, std::uint32_t tid) {
-            return query_thread_creation_identity(pid, tid).value_or(0ULL);
-        };
-    }
 }
 
 void LiveThreadMonitor::reset() noexcept {
     std::scoped_lock lock(mutex_);
     tracked_pid_ = 0u;
+    target_ = {};
+    cpu_baselines_.reset();
     sample_sequence_ = 0u;
     first_sample_ns_ = 0u;
     last_sample_ns_ = 0u;
@@ -313,28 +307,15 @@ void LiveThreadMonitor::refresh_cached_regions_locked(
     region_cache_partial_ = false;
 }
 
-std::size_t LiveThreadMonitor::resolve_or_create_lane_locked(
-    std::uint32_t pid,
-    const ThreadInfo& thread_info) {
-    const std::uint64_t queried_identity =
-        identity_resolver_ ? identity_resolver_(pid, thread_info.tid) : 0ULL;
+std::size_t LiveThreadMonitor::resolve_or_create_lane_locked(const ThreadInfo& thread_info) {
+    const auto queried_identity = thread_info.creation.transform(
+        [](CreationStamp stamp) { return stamp.value; });
 
     for (auto& tracker : tid_trackers_) {
         if (tracker.tid != thread_info.tid) {
             continue;
         }
-        bool recycled = false;
-        if (queried_identity != 0ULL && tracker.creation_identity != 0ULL) {
-            recycled = (queried_identity != tracker.creation_identity);
-        } else if (!tracker.currently_alive) {
-            recycled = true;
-        }
-
-        if (!recycled) {
-            if (queried_identity != 0ULL && tracker.creation_identity == 0ULL) {
-                tracker.creation_identity = queried_identity;
-                lanes_[tracker.lane_index].identity.creation_identity = queried_identity;
-            }
+        if (tracker.currently_alive && tracker.creation_identity == queried_identity) {
             return tracker.lane_index;
         }
 
@@ -349,9 +330,7 @@ std::size_t LiveThreadMonitor::resolve_or_create_lane_locked(
         InternalLane lane{};
         lane.identity = ThreadIdentity{
             .tid = thread_info.tid,
-            .creation_identity = (queried_identity != 0ULL)
-                                     ? std::optional<std::uint64_t>{queried_identity}
-                                     : std::nullopt,
+            .creation_identity = queried_identity,
             .epoch = tracker.epoch,
         };
         lane.name = thread_info.name;
@@ -373,9 +352,7 @@ std::size_t LiveThreadMonitor::resolve_or_create_lane_locked(
     InternalLane lane{};
     lane.identity = ThreadIdentity{
         .tid = thread_info.tid,
-        .creation_identity = (queried_identity != 0ULL)
-                                 ? std::optional<std::uint64_t>{queried_identity}
-                                 : std::nullopt,
+        .creation_identity = queried_identity,
         .epoch = 1ULL,
     };
     lane.name = thread_info.name;
@@ -400,17 +377,21 @@ Result<std::size_t> LiveThreadMonitor::sample(
 
     auto threads_res = session.threads();
     if (!threads_res.has_value()) {
+        std::scoped_lock lock(mutex_);
+        cpu_baselines_.reset();
         return std::unexpected(threads_res.error());
     }
     if (stop_token.stop_requested()) {
         return make_error("Thread monitor sample cancelled");
     }
 
-    const auto& threads = *threads_res;
+    auto& threads = *threads_res;
+    const auto target_id = session_target_id(session);
     const std::uint32_t pid = session.pid();
 
     std::scoped_lock lock(mutex_);
-    if (tracked_pid_ != 0u && tracked_pid_ != pid) {
+    if (sample_sequence_ != 0u && (tracked_pid_ != pid || target_ != target_id)) {
+        cpu_baselines_.reset();
         tracked_pid_ = 0u;
         sample_sequence_ = 0u;
         first_sample_ns_ = 0u;
@@ -422,17 +403,13 @@ Result<std::size_t> LiveThreadMonitor::sample(
         tid_trackers_.clear();
     }
     tracked_pid_ = pid;
+    target_ = target_id;
     seeded_from_crash_dump_ = session.is_crash_dump();
     provenance_ = session.is_crash_dump() ? ProvenanceTag::CrashDump : ProvenanceTag::ProcOrOsApi;
     provider_detail_ = session.is_crash_dump() ? "Offline crash-dump thread state"
                                                : "Non-intrusive live OS thread & stack sampler";
 
     const std::uint64_t next_seq = sample_sequence_ + 1ULL;
-    const TargetInstanceId target_id{
-        .backend = session.is_crash_dump() ? BackendKind::CrashDumpElfCore
-                                           : BackendKind::LiveNativeReadOnly,
-        .pid = pid,
-    };
     std::uint64_t now_ns =
         explicit_timestamp_ns.has_value()
             ? *explicit_timestamp_ns
@@ -441,6 +418,11 @@ Result<std::size_t> LiveThreadMonitor::sample(
         now_ns = last_sample_ns_;
     }
 
+    if (config_.sampling_gap_threshold_ns != 0 && now_ns - last_sample_ns_ >
+        config_.sampling_gap_threshold_ns) {
+        cpu_baselines_.reset();
+    }
+    cpu_baselines_.update(threads, target_id.process, config_.sample_interval);
     refresh_cached_regions_locked(session, threads, cached_regions_.empty());
 
     // Check whether any sampled SP missed cached stack regions; if so and we didn't just refresh,
@@ -468,7 +450,7 @@ Result<std::size_t> LiveThreadMonitor::sample(
             return make_error("Thread monitor sample cancelled");
         }
 
-        const std::size_t lane_idx = resolve_or_create_lane_locked(pid, t);
+        const std::size_t lane_idx = resolve_or_create_lane_locked(t);
         if (lane_idx >= seen_lane.size()) {
             seen_lane.resize(lanes_.size(), false);
         }
@@ -491,41 +473,15 @@ Result<std::size_t> LiveThreadMonitor::sample(
 
         const ThreadSpanState span_state = classify_thread_span_state(t);
 
-        // Compute CPU% delta and kernel share ratio.
-        float cpu_ratio = 0.0f;
-        float kernel_share = 0.0f;
+        const auto cpu_ratio = t.cpu_percent.transform([](double percent) {
+            return static_cast<float>(std::clamp(percent / 100.0, 0.0, 1.0));
+        });
+        const auto kernel_share = t.kernel_share.transform(
+            [](double share) { return static_cast<float>(share); });
         const std::uint64_t wall_delta_ns =
             (lane.last_sample_ns > 0ULL && now_ns > lane.last_sample_ns)
                 ? (now_ns - lane.last_sample_ns)
                 : 0ULL;
-
-        if (wall_delta_ns > 0ULL &&
-            t.user_time_ns.has_value() &&
-            lane.prev_user_time_ns.has_value()) {
-            const std::uint64_t delta_user = sub_sat_u64(*t.user_time_ns, *lane.prev_user_time_ns);
-            const std::uint64_t delta_kernel =
-                (t.kernel_time_ns.has_value() && lane.prev_kernel_time_ns.has_value())
-                    ? sub_sat_u64(*t.kernel_time_ns, *lane.prev_kernel_time_ns)
-                    : 0ULL;
-            const std::uint64_t delta_total = add_sat_u64(delta_user, delta_kernel);
-            const double raw_cpu =
-                static_cast<double>(delta_total) / static_cast<double>(wall_delta_ns);
-            if (std::isfinite(raw_cpu)) {
-                cpu_ratio = static_cast<float>(std::clamp(raw_cpu, 0.0, 1.0));
-            }
-            if (delta_total > 0ULL) {
-                const double raw_kern =
-                    static_cast<double>(delta_kernel) / static_cast<double>(delta_total);
-                if (std::isfinite(raw_kern)) {
-                    kernel_share = static_cast<float>(std::clamp(raw_kern, 0.0, 1.0));
-                }
-            }
-        } else if (t.cpu_percent.has_value() && std::isfinite(*t.cpu_percent)) {
-            cpu_ratio = static_cast<float>(std::clamp(*t.cpu_percent / 100.0, 0.0, 1.0));
-        }
-
-        lane.prev_user_time_ns = t.user_time_ns;
-        lane.prev_kernel_time_ns = t.kernel_time_ns;
 
         // Compute stack depth against mapped stack / RW region.
         ResolvedStackSample stack_sample{};
@@ -655,6 +611,8 @@ Result<std::size_t> LiveThreadMonitor::seed_from_crash_dump(
 
     std::scoped_lock lock(mutex_);
     tracked_pid_ = dump_session.pid();
+    target_ = session_target_id(dump_session);
+    cpu_baselines_.reset();
     sample_sequence_ = 1ULL;
     const std::uint64_t start_ns = explicit_timestamp_ns.value_or(1'000'000ULL);
     const std::uint64_t duration_ns = std::max<std::uint64_t>(1'000ULL, config_.crash_dump_span_duration_ns);
@@ -677,7 +635,7 @@ Result<std::size_t> LiveThreadMonitor::seed_from_crash_dump(
     }
 
     for (const auto& t : threads) {
-        const std::size_t lane_idx = resolve_or_create_lane_locked(tracked_pid_, t);
+        const std::size_t lane_idx = resolve_or_create_lane_locked(t);
         for (auto& tracker : tid_trackers_) {
             if (tracker.lane_index == lane_idx) {
                 tracker.currently_alive = true;
@@ -704,7 +662,7 @@ Result<std::size_t> LiveThreadMonitor::seed_from_crash_dump(
             }
         }
 
-        float cpu_ratio = 0.0f;
+        std::optional<float> cpu_ratio;
         if (t.cpu_percent.has_value() && std::isfinite(*t.cpu_percent)) {
             cpu_ratio = static_cast<float>(std::clamp(*t.cpu_percent / 100.0, 0.0, 1.0));
         }
@@ -733,7 +691,7 @@ Result<std::size_t> LiveThreadMonitor::seed_from_crash_dump(
         lane.metrics.push_back(ThreadMetricPoint{
             .timestamp_ns = start_ns,
             .cpu_ratio = cpu_ratio,
-            .kernel_share_ratio = 0.0f,
+            .kernel_share_ratio = std::nullopt,
             .stack_depth_bytes = stack_sample.valid ? stack_sample.depth_bytes : 0ULL,
             .stack_depth_valid = stack_sample.valid,
         });
@@ -782,11 +740,7 @@ Observed<LiveThreadMonitorSnapshot> LiveThreadMonitor::snapshot() const {
     }
 
     CaptureStamp stamp{};
-    stamp.target_id = TargetInstanceId{
-        .backend = seeded_from_crash_dump_ ? BackendKind::CrashDumpElfCore
-                                           : BackendKind::LiveNativeReadOnly,
-        .pid = tracked_pid_,
-    };
+    stamp.target_id = target_;
     stamp.snapshot_revision = sample_sequence_;
     stamp.monotonic_ns = last_sample_ns_;
 
@@ -1431,7 +1385,7 @@ void TimelineViewportIndex::build(
             .event_kind = ev.kind,
             .event_sequence = ev.sequence,
             .thread_span = {},
-            .cpu_ratio = 0.0f,
+            .cpu_ratio = std::nullopt,
             .stack_depth_bytes = 0ULL,
             .virtual_address = ev.virtual_address,
             .stack_pointer = std::nullopt,
@@ -1893,7 +1847,7 @@ TimelineViewportFrame TimelineViewportIndex::query(
             std::uint64_t max_e_ns = first.node.max_end_ns;
             std::uint32_t merged_count = first.node.item_count;
             TimelineVisualKind dom_kind = first.node.dominant_kind;
-            float max_cpu = first.node.max_cpu_ratio;
+            auto max_cpu = first.node.max_cpu_ratio;
             std::uint64_t max_stack = first.node.max_stack_depth_bytes;
             bool any_uncertain = first.node.has_uncertainty;
             const BaseItem* rep_item =
@@ -2057,8 +2011,8 @@ TimelineViewportFrame TimelineViewportIndex::query(
                 const float col_x0 = static_cast<float>(col_idx) * kColWidthPx;
                 const float col_x1 = std::min(vp_w, col_x0 + kColWidthPx - 0.5f);
 
-                float peak_cpu = it->cpu_ratio;
-                float peak_kern = it->kernel_share_ratio;
+                auto peak_cpu = it->cpu_ratio;
+                auto peak_kern = it->kernel_share_ratio;
                 std::uint64_t peak_stack = it->stack_depth_bytes;
                 bool has_stack = it->stack_depth_valid;
                 ++it;
@@ -2079,8 +2033,8 @@ TimelineViewportFrame TimelineViewportIndex::query(
                 }
 
                 if (peak_cpu > 0.005f) {
-                    const float bar_h = std::clamp(peak_cpu, 0.08f, 1.0f) * sp_h;
-                    const std::uint32_t c_col = sparkline_cpu_color_rgba8(peak_cpu, peak_kern);
+                    const float bar_h = std::clamp(*peak_cpu, 0.08f, 1.0f) * sp_h;
+                    const std::uint32_t c_col = sparkline_cpu_color_rgba8(*peak_cpu, peak_kern.value_or(0.0f));
                     (void)push_instance(TimelineGpuInstance{
                         .x0_px = col_x0,
                         .y0_px = sp_y1 - bar_h,

@@ -206,13 +206,21 @@ TEST(PagedBinaryImage, SparseAndOverlappingTransactionUndoRedo) {
 TEST(PagedBinaryImage, FailedCommitRestoresPatchesAndHistory) {
     peelf_test::ScopedTempDir tmp("peelf_patching");
     const auto path = tmp.write_bytes("commit_fail.bin", std::vector<std::uint8_t>(16384));
-    auto image = peelf::PagedBinaryImage::open(path);
+    struct UnavailableWorkspace final : peelf::storage::IWorkspaceFactory {
+        peelf::storage::StorageResult<peelf::storage::TempWorkspace> create() const override {
+            return std::unexpected(peelf::storage::StorageError{peelf::storage::StorageErrc::write_failed});
+        }
+    };
+    auto baseline = peelf::storage::load_file(path, peelf::storage::image_limit);
+    ASSERT_TRUE(baseline);
+    auto image = peelf::PagedBinaryImage::open(path, *baseline, 4096, std::make_shared<UnavailableWorkspace>());
     ASSERT_TRUE(image);
     ASSERT_TRUE(image->apply_patch(0, std::vector<std::uint8_t>{7}, "prior"));
+    // The first write stays inline. The second must spill and fail after the first edit.
+    image->set_spillover_threshold_bytes(3);
     auto tx = image->begin_transaction("will fail");
     ASSERT_TRUE(tx.write(1, std::vector<std::uint8_t>{8}));
-    ASSERT_TRUE(tx.write(12288, std::vector<std::uint8_t>{9}));
-    std::filesystem::resize_file(path, 4096);
+    ASSERT_TRUE(tx.write(12288, std::vector<std::uint8_t>{9, 10, 11}));
     EXPECT_FALSE(tx.commit());
     EXPECT_FALSE(tx.committed());
     EXPECT_EQ(*image->read_effective(0, 2), (std::vector<std::uint8_t>{7, 0}));

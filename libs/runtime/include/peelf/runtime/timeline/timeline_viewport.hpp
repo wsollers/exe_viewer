@@ -40,6 +40,7 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <deque>
@@ -173,7 +174,7 @@ struct ThreadStateSpan {
     std::optional<std::uint64_t> stack_pointer{};
     std::optional<std::int64_t> syscall_number{};
     std::string wait_channel{};
-    float peak_cpu_ratio{0.0f};
+    std::optional<float> peak_cpu_ratio{};
     std::uint64_t peak_stack_depth_bytes{0};
 
     [[nodiscard]] constexpr std::uint64_t duration_ns() const noexcept {
@@ -184,8 +185,8 @@ struct ThreadStateSpan {
 // Instantaneous per-sample CPU% delta, kernel share, and stack depth.
 struct ThreadMetricPoint {
     std::uint64_t timestamp_ns{0};
-    float cpu_ratio{0.0f};          // Clamped to [0.0f, 1.0f].
-    float kernel_share_ratio{0.0f}; // Clamped to [0.0f, 1.0f].
+    std::optional<float> cpu_ratio{};          // Clamped to [0.0f, 1.0f].
+    std::optional<float> kernel_share_ratio{}; // Clamped to [0.0f, 1.0f].
     std::uint64_t stack_depth_bytes{0};
     bool stack_depth_valid{false};
 };
@@ -198,8 +199,8 @@ struct ThreadMonitorLane {
     bool tid_recycled{false};
     bool is_faulting_thread{false};
     ThreadSpanState latest_state{ThreadSpanState::Running};
-    float latest_cpu_ratio{0.0f};
-    float latest_kernel_share_ratio{0.0f};
+    std::optional<float> latest_cpu_ratio{};
+    std::optional<float> latest_kernel_share_ratio{};
     std::uint64_t latest_stack_depth_bytes{0};
     std::uint64_t high_water_stack_depth_bytes{0};
     std::uint64_t stack_low_address{0};
@@ -224,6 +225,7 @@ struct LiveThreadMonitorSnapshot {
 };
 
 struct LiveThreadMonitorConfig {
+    std::chrono::nanoseconds sample_interval{std::chrono::milliseconds{250}};
     std::size_t max_spans_per_lane{kDefaultThreadMonitorSpanCapacity};
     std::size_t max_metrics_per_lane{kDefaultThreadMonitorMetricCapacity};
     std::uint32_t region_refresh_stride_samples{16u};
@@ -234,16 +236,11 @@ struct LiveThreadMonitorConfig {
     std::uint64_t crash_dump_span_duration_ns{1'000'000ULL};
 };
 
-using ThreadCreationIdentityResolver =
-    std::function<std::uint64_t(std::uint32_t pid, std::uint32_t tid)>;
-
 // Thread-safe non-intrusive sampler over `IProcessSession` / `ICrashDumpSession`.
 // Never calls `suspend()`, `resume()`, `suspend_thread()`, or any mutating API.
 class LiveThreadMonitor {
 public:
-    explicit LiveThreadMonitor(
-        LiveThreadMonitorConfig config = {},
-        ThreadCreationIdentityResolver identity_resolver = {});
+    explicit LiveThreadMonitor(LiveThreadMonitorConfig config = {});
 
     void reset() noexcept;
     void set_config(LiveThreadMonitorConfig config);
@@ -276,8 +273,8 @@ private:
         bool tid_recycled{false};
         bool is_faulting_thread{false};
         ThreadSpanState latest_state{ThreadSpanState::Running};
-        float latest_cpu_ratio{0.0f};
-        float latest_kernel_share_ratio{0.0f};
+        std::optional<float> latest_cpu_ratio{};
+        std::optional<float> latest_kernel_share_ratio{};
         std::uint64_t latest_stack_depth_bytes{0};
         std::uint64_t high_water_stack_depth_bytes{0};
         std::uint64_t stack_low_address{0};
@@ -286,8 +283,6 @@ private:
         std::optional<std::uint64_t> latest_stack_pointer{};
         std::optional<std::int64_t> latest_syscall_number{};
         std::string latest_wait_channel{};
-        std::optional<std::uint64_t> prev_user_time_ns{};
-        std::optional<std::uint64_t> prev_kernel_time_ns{};
         std::uint64_t last_sample_ns{0};
         std::uint64_t dropped_span_count{0};
         std::uint64_t dropped_metric_count{0};
@@ -297,7 +292,7 @@ private:
 
     struct TidTracker {
         std::uint32_t tid{0};
-        std::uint64_t creation_identity{0};
+        std::optional<std::uint64_t> creation_identity{};
         std::uint64_t epoch{1};
         std::size_t lane_index{0};
         bool currently_alive{false};
@@ -308,13 +303,12 @@ private:
         std::span<const ThreadInfo> threads,
         bool force_refresh);
 
-    [[nodiscard]] std::size_t resolve_or_create_lane_locked(
-        std::uint32_t pid,
-        const ThreadInfo& thread_info);
+    [[nodiscard]] std::size_t resolve_or_create_lane_locked(const ThreadInfo& thread_info);
 
     mutable std::mutex mutex_{};
     LiveThreadMonitorConfig config_{};
-    ThreadCreationIdentityResolver identity_resolver_{};
+    TargetInstanceId target_{};
+    CpuBaselines cpu_baselines_{};
     std::uint32_t tracked_pid_{0};
     std::uint64_t sample_sequence_{0};
     std::uint64_t first_sample_ns_{0};
@@ -447,7 +441,7 @@ struct CoalescedClusterInfo {
     std::uint64_t max_end_ns{0};
     std::uint32_t merged_count{0};
     TimelineVisualKind dominant_kind{TimelineVisualKind::Running};
-    float max_cpu_ratio{0.0f};
+    std::optional<float> max_cpu_ratio{};
     std::uint64_t max_stack_depth_bytes{0};
     std::optional<std::uint64_t> representative_sequence{};
     std::optional<std::uint64_t> representative_va{};
@@ -486,7 +480,7 @@ struct TimelineLaneLayout {
     bool tid_recycled{false};
     bool is_faulting_thread{false};
     std::optional<ThreadSpanState> latest_state{};
-    float latest_cpu_ratio{0.0f};
+    std::optional<float> latest_cpu_ratio{};
     std::uint64_t latest_stack_depth_bytes{0};
     std::uint64_t high_water_stack_depth_bytes{0};
     std::size_t total_item_count{0};
@@ -597,7 +591,7 @@ private:
         std::optional<TimelineEventKind> event_kind{};
         std::optional<std::uint64_t> event_sequence{};
         ThreadStateSpan thread_span{};
-        float cpu_ratio{0.0f};
+        std::optional<float> cpu_ratio{};
         std::uint64_t stack_depth_bytes{0};
         std::optional<std::uint64_t> virtual_address{};
         std::optional<std::uint64_t> stack_pointer{};
@@ -612,7 +606,7 @@ private:
         std::uint32_t item_count{0};
         std::uint32_t representative_base_index{0};
         TimelineVisualKind dominant_kind{TimelineVisualKind::Running};
-        float max_cpu_ratio{0.0f};
+        std::optional<float> max_cpu_ratio{};
         std::uint64_t max_stack_depth_bytes{0};
         bool has_uncertainty{false};
     };
@@ -628,8 +622,8 @@ private:
     struct MetricMipNode {
         std::uint64_t min_ts_ns{0};
         std::uint64_t max_ts_ns{0};
-        float max_cpu_ratio{0.0f};
-        float max_kernel_share_ratio{0.0f};
+        std::optional<float> max_cpu_ratio{};
+        std::optional<float> max_kernel_share_ratio{};
         std::uint64_t max_stack_depth_bytes{0};
         bool any_stack_valid{false};
     };
@@ -649,7 +643,7 @@ private:
         bool tid_recycled{false};
         bool is_faulting_thread{false};
         std::optional<ThreadSpanState> latest_state{};
-        float latest_cpu_ratio{0.0f};
+        std::optional<float> latest_cpu_ratio{};
         std::uint64_t latest_stack_depth_bytes{0};
         std::uint64_t high_water_stack_depth_bytes{0};
         MipPyramid state_pyramid{};

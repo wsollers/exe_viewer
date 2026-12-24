@@ -11,7 +11,7 @@
 #include <bit>
 #include <exception>
 #include <format>
-#include <fstream>
+#include <peelf/storage/bytes.hpp>
 #include <functional>
 #include <limits>
 #include <mutex>
@@ -34,7 +34,8 @@ namespace {
             std::size_t slice_index{0};
             std::filesystem::path backing_path{};
             std::vector<peelf::PatchInterval> prior_patches{};
-            std::vector<std::uint8_t> image_bytes{};
+            peelf::storage::ByteLease baseline{};
+            peelf::storage::ByteLease image_bytes{};
             std::shared_ptr<peelf::IProcessSession> live_session{};
             peelf::TargetCapabilityMatrix capabilities{};
             peelf::ProjectWorkspace workspace{};
@@ -108,7 +109,7 @@ namespace {
                         std::optional<peelf::PagedBinaryImage> worker_paged_image{};
                         if (!job.live_target && job.allow_mutations_effective &&
                             !job.backing_path.empty()) {
-                            auto opened = peelf::PagedBinaryImage::open(job.backing_path);
+                            auto opened = peelf::PagedBinaryImage::open(job.backing_path, job.baseline);
                             if (!opened.has_value()) {
                                 out.status = AsyncScriptStatus::Failed;
                                 out.script_result.error_kind =
@@ -414,8 +415,8 @@ namespace {
         file_info_ = {};
         container_info_ = {};
         active_slice_index_ = 0;
-        bytes_.clear();
-        live_backing_file_bytes_.clear();
+        bytes_ = {};
+        live_backing_file_bytes_ = {};
         live_module_snapshot_bytes_.clear();
         sections_.clear();
         image_.reset();
@@ -479,7 +480,7 @@ namespace {
         reset_timeline_sources();
         process_internals_ = {};
         process_internals_loaded_ = false;
-        thread_cpu_tracker_.reset();
+        thread_cpu_baselines_.reset();
         target_profile_ = {};
         capability_matrix_ = peelf::capabilities_for(target_profile_, provider_facts_);
         target_instance_id_ = {};
@@ -599,34 +600,27 @@ namespace {
     }
 
     bool BinaryModel::load_file(const std::string& path) {
-        std::ifstream f(peelf::path_from_utf8(path), std::ios::binary | std::ios::ate);
-        if (!f) {
-            last_diagnostic_ = "Failed to open file: " + path;
+        const auto native = peelf::storage::native_path_from_utf8(path);
+        if (!native) {
+            last_diagnostic_ = peelf::storage::to_error(native.error()).message;
             return false;
         }
-
-        const auto length = f.tellg();
-        if (length < 0) return false;
-        std::vector<std::uint8_t> loaded_bytes(static_cast<std::size_t>(length));
-        f.seekg(0);
-        if (!f.read(reinterpret_cast<char*>(loaded_bytes.data()), static_cast<std::streamsize>(loaded_bytes.size()))) return false;
-
-        reset_all();
-        bytes_ = std::move(loaded_bytes);
-
-        if (bytes_.size() < 2) {
-            bytes_.clear();
+        auto input_file = peelf::storage::load_file(*native, peelf::storage::image_limit);
+        if (!input_file) {
+            last_diagnostic_ = input_file.error().message;
+            return false;
+        }
+        if (input_file->size() < 2) {
             last_diagnostic_ = "File is too small to be a PE or ELF image";
             return false;
         }
 
         // Offline crash dumps (`WU-14`: Windows `"MDMP"` .dmp and Linux ELF `ET_CORE`)
         // must be detected BEFORE `peelf::parse_image`, since `ET_CORE` begins with `\x7FELF`.
-        if (peelf::is_crash_dump_bytes(bytes_)) {
-            auto opened_dump = peelf::open_crash_dump_bytes(std::move(bytes_), peelf::path_from_utf8(path));
+        if (peelf::is_crash_dump_bytes(input_file->bytes())) {
+            auto opened_dump = peelf::open_crash_dump_bytes({input_file->begin(), input_file->end()}, *native);
             if (!opened_dump.has_value()) {
                 const std::string err = opened_dump.error().message;
-                reset_all();
                 last_diagnostic_ = err;
                 return false;
             }
@@ -643,11 +637,18 @@ namespace {
             return true;
         }
 
+        auto parsed = peelf::open_binary_image(input_file->bytes());
+        if (!parsed) {
+            last_diagnostic_ = parsed.error().message;
+            return false;
+        }
+        reset_all();
+        bytes_ = std::move(*input_file);
         if (auto inspected = peelf::inspect_binary_container(bytes_); inspected.has_value()) {
             container_info_ = std::move(*inspected);
         }
 
-        if (auto parsed = peelf::open_binary_image(bytes_)) {
+        {
             image_ = std::move(*parsed);
             active_slice_index_ = image_->container_slice_index();
             architecture_ = image_->architecture();
@@ -660,15 +661,13 @@ namespace {
             if (loaded) {
                 ++content_generation_;
                 source_kind_ = BinarySourceKind::StaticFile;
-                if (auto editable = peelf::PagedBinaryImage::open(peelf::path_from_utf8(path))) {
+                if (auto editable = peelf::PagedBinaryImage::open(*native, bytes_)) {
                     editable_image_ = std::move(*editable);
                 }
                 const peelf::BackingImageIdentity bid = peelf::extract_backing_image_identity(
                     *image_, bytes_);
                 target_instance_id_ = peelf::TargetInstanceId{
                     .backend = peelf::BackendKind::StaticFile,
-                    .pid = 0u,
-                    .creation_identity = std::nullopt,
                     .image_sha256 = content_sha256(),
                     .build_id_or_pdb_guid = bid.primary_identifier(),
                 };
@@ -681,7 +680,7 @@ namespace {
                 threads_stamp_ = peelf::CaptureStamp::unavailable_for(target_instance_id_);
                 selected_thread_stamp_ = peelf::CaptureStamp::unavailable_for(target_instance_id_);
                 process_internals_stamp_ = peelf::CaptureStamp::unavailable_for(target_instance_id_);
-                (void)auto_load_debug_info_for_current_image(peelf::path_from_utf8(path));
+                (void)auto_load_debug_info_for_current_image(*native);
                 rebuild_symbol_index();
                 runtime_stamp_ = peelf::CaptureStamp::capture_now(
                     target_instance_id_,
@@ -702,15 +701,13 @@ namespace {
             if (loaded) {
                 ++content_generation_;
                 source_kind_ = BinarySourceKind::StaticFile;
-                if (auto editable = peelf::PagedBinaryImage::open(peelf::path_from_utf8(path))) {
+                if (auto editable = peelf::PagedBinaryImage::open(*native, bytes_)) {
                     editable_image_ = std::move(*editable);
                 }
                 const peelf::BackingImageIdentity bid = peelf::extract_backing_image_identity(
                     *image_, bytes_);
                 target_instance_id_ = peelf::TargetInstanceId{
                     .backend = peelf::BackendKind::StaticFile,
-                    .pid = 0u,
-                    .creation_identity = std::nullopt,
                     .image_sha256 = content_sha256(),
                     .build_id_or_pdb_guid = bid.primary_identifier(),
                 };
@@ -723,7 +720,7 @@ namespace {
                 threads_stamp_ = peelf::CaptureStamp::unavailable_for(target_instance_id_);
                 selected_thread_stamp_ = peelf::CaptureStamp::unavailable_for(target_instance_id_);
                 process_internals_stamp_ = peelf::CaptureStamp::unavailable_for(target_instance_id_);
-                (void)auto_load_debug_info_for_current_image(peelf::path_from_utf8(path));
+                (void)auto_load_debug_info_for_current_image(*native);
                 rebuild_symbol_index();
                 runtime_stamp_ = peelf::CaptureStamp::capture_now(
                     target_instance_id_,
@@ -1015,8 +1012,6 @@ namespace {
         const peelf::BackingImageIdentity bid = peelf::extract_backing_image_identity(*image_, parse_span);
         target_instance_id_ = peelf::TargetInstanceId{
             .backend = peelf::BackendKind::StaticFile,
-            .pid = 0u,
-            .creation_identity = std::nullopt,
             .image_sha256 = content_sha256(),
             .build_id_or_pdb_guid = bid.primary_identifier(),
         };
@@ -1025,7 +1020,7 @@ namespace {
             ++next_capture_revision_,
             true,
             peelf::CaptureAvailability::Complete);
-        (void)auto_load_debug_info_for_current_image(peelf::path_from_utf8(current_path));
+        (void)auto_load_debug_info_for_current_image(peelf::storage::selected_path(current_path));
         rebuild_symbol_index();
         runtime_stamp_ = peelf::CaptureStamp::capture_now(
             target_instance_id_,
@@ -1292,10 +1287,11 @@ namespace {
             job.live_session = session_;
             if (image_ != nullptr) {
                 const std::span<const std::uint8_t> analysis_span = analysis_image_bytes();
-                job.image_bytes.assign(analysis_span.begin(), analysis_span.end());
+                job.image_bytes = peelf::storage::ByteLease::adopt({analysis_span.begin(), analysis_span.end()});
             }
         } else {
-            job.backing_path = peelf::path_from_utf8(file_info_.path);
+            job.backing_path = peelf::storage::selected_path(file_info_.path);
+            job.baseline = bytes_;
             job.prior_patches = changed_intervals();
             if (job.prior_patches.empty()) {
                 job.image_bytes = bytes_;
@@ -1304,7 +1300,7 @@ namespace {
                 if (!eff.has_value()) {
                     return std::unexpected(eff.error());
                 }
-                job.image_bytes = std::move(*eff);
+                job.image_bytes = peelf::storage::ByteLease::adopt(std::move(*eff));
             }
         }
 

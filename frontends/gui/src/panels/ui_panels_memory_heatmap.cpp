@@ -415,8 +415,8 @@ void MemoryHeatmapPanel::sample_static_target_now(bool reset_history) {
     if (reset_history) {
         static_tracker_.reset();
     }
-    latest_observed_ =
-        static_tracker_.sample_static_image(*img, model_.editable_image(), build_active_config());
+    latest_observed_ = static_tracker_.sample_static_image(
+        *img, model_.target_instance_id(), model_.editable_image(), build_active_config());
     has_snapshot_ = (latest_observed_.availability != peelf::CaptureAvailability::Unavailable) &&
                     latest_observed_.value.has_value() && !latest_observed_.value->cells.empty();
     last_static_edit_revision_ = model_.edit_revision();

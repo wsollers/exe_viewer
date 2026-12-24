@@ -3,7 +3,7 @@
 #include <peelf/analysis/audit/security_audit.hpp>
 #include <peelf/images/common/file_summary.hpp>
 #include <peelf/reports/inspection.hpp>
-#include <peelf/storage/transactions/atomic_file_writer.hpp>
+#include <peelf/storage/output.hpp>
 
 #include <algorithm>
 #include <cctype>
@@ -106,7 +106,7 @@ std::optional<int> try_run_headless_or_help_cli(
         if (a == "--compare") {
             auto val = require_next(a);
             if (!val) return 1;
-            opts.compare_path = std::filesystem::path(*val);
+            opts.compare_path = peelf::storage::argument_path(*val);
         } else if (a == "--slice") {
             auto val = require_next(a);
             if (!val) return 1;
@@ -134,11 +134,11 @@ std::optional<int> try_run_headless_or_help_cli(
         } else if (a == "--output") {
             auto val = require_next(a);
             if (!val) return 1;
-            opts.output_path = std::filesystem::path(*val);
+            opts.output_path = peelf::storage::argument_path(*val);
         } else if (a == "--search-root") {
             auto val = require_next(a);
             if (!val) return 1;
-            opts.search_roots.emplace_back(*val);
+            opts.search_roots.emplace_back(peelf::storage::argument_path(*val));
         } else if (a == "--debug-file") {
             auto val = require_next(a);
             if (!val) return 1;
@@ -146,7 +146,7 @@ std::optional<int> try_run_headless_or_help_cli(
                 stderr_stream << "Error: --debug-file requires a non-empty path\n";
                 return 1;
             }
-            opts.debug_file_paths.emplace_back(*val);
+            opts.debug_file_paths.emplace_back(peelf::storage::argument_path(*val));
         } else if (a == "--rules") {
             auto val = require_next(a);
             if (!val) return 1;
@@ -154,7 +154,7 @@ std::optional<int> try_run_headless_or_help_cli(
                 stderr_stream << "Error: --rules requires a non-empty rule file path\n";
                 return 1;
             }
-            opts.rule_paths.emplace_back(*val);
+            opts.rule_paths.emplace_back(peelf::storage::argument_path(*val));
         } else if (a == "--no-builtin-rules") {
             opts.include_builtin_rules = false;
         } else if (a == "--include-strings") {
@@ -204,7 +204,7 @@ std::optional<int> try_run_headless_or_help_cli(
             stderr_stream << "Error: unknown headless option '" << a << "'\n";
             return 1;
         } else if (!has_positional_binary) {
-            opts.binary_path = std::filesystem::path(a);
+            opts.binary_path = peelf::storage::argument_path(a);
             has_positional_binary = true;
         } else {
             stderr_stream << "Error: unexpected extra positional argument '" << a << "'\n";
@@ -240,8 +240,7 @@ std::optional<int> try_run_headless_or_help_cli(
     }
 
     if (opts.output_path.has_value()) {
-        if (auto wr = detail::write_text_atomically(
-                *opts.output_path, serialized, /*overwrite=*/true, /*create_parent_dirs=*/true);
+        if (auto wr = peelf::storage::save_file(*opts.output_path, serialized, peelf::storage::report_output);
             !wr.has_value()) {
             stderr_stream << "Error: " << wr.error().message << "\n";
             return 1;

@@ -1,6 +1,6 @@
 #include <peelf/editing/patches/patch_bundle.hpp>
 
-#include <peelf/storage/transactions/atomic_file_writer.hpp>
+#include <peelf/storage/output.hpp>
 
 #include <peelf/foundation/sha256.hpp>
 
@@ -9,7 +9,6 @@
 #include <charconv>
 #include <cstdlib>
 #include <format>
-#include <fstream>
 #include <limits>
 #include <map>
 #include <sstream>
@@ -720,20 +719,13 @@ Result<void> save_patch_bundle_file(const PatchBundle& bundle,
         return make_error("Patch bundle output path is empty");
     }
     const std::string encoded = encode_patch_bundle_json(bundle);
-    return detail::write_text_atomically(path, encoded, true, true);
+    return peelf::storage::save_file(path, encoded, peelf::storage::project_output);
 }
 
 Result<PatchBundle> load_patch_bundle_file(const std::filesystem::path& path) {
-    std::ifstream in(path, std::ios::binary);
-    if (!in) {
-        return make_error(std::format("Failed to open patch bundle '{}'", path.string()));
-    }
-    std::ostringstream ss;
-    ss << in.rdbuf();
-    if (!in.good() && !in.eof()) {
-        return make_error(std::format("Failed reading patch bundle '{}'", path.string()));
-    }
-    return decode_patch_bundle_json(ss.str());
+    auto file = storage::load_file(path, storage::text_limit);
+    if (!file) return std::unexpected(file.error());
+    return decode_patch_bundle_json(file->text());
 }
 
 Result<PatchBundlePreview> preview_patch_bundle(
@@ -1242,27 +1234,13 @@ Result<void> save_ips_patch_file(std::span<const PatchInterval> intervals,
     if (!encoded.has_value()) {
         return std::unexpected(encoded.error());
     }
-    return detail::write_bytes_atomically(path, *encoded, true, true);
+    return peelf::storage::save_file(path, *encoded, peelf::storage::project_output);
 }
 
 Result<std::vector<PatchInterval>> load_ips_patch_file(const std::filesystem::path& path) {
-    std::ifstream in(path, std::ios::binary | std::ios::ate);
-    if (!in) {
-        return make_error(std::format("Failed to open IPS patch '{}'", path.string()));
-    }
-    const auto end_pos = in.tellg();
-    if (end_pos < 0) {
-        return make_error(std::format("Failed to query IPS patch size '{}'", path.string()));
-    }
-    std::vector<std::uint8_t> buf(static_cast<std::size_t>(end_pos));
-    in.seekg(0, std::ios::beg);
-    if (!buf.empty()) {
-        in.read(reinterpret_cast<char*>(buf.data()), static_cast<std::streamsize>(buf.size()));
-        if (in.gcount() != static_cast<std::streamsize>(buf.size())) {
-            return make_error(std::format("Failed reading IPS patch '{}'", path.string()));
-        }
-    }
-    return decode_ips_patch(buf);
+    auto file = storage::load_file(path, storage::text_limit);
+    if (!file) return std::unexpected(file.error());
+    return decode_ips_patch(file->bytes());
 }
 
 } // namespace peelf

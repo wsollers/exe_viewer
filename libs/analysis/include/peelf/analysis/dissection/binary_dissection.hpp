@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause
 #pragma once
+#include <peelf/storage/bytes.hpp>
 
 #include <peelf/analysis/functions/function_index.hpp>
 #include <peelf/analysis/references/reference_index.hpp>
@@ -309,7 +310,7 @@ private:
     [[nodiscard]] const CallGraph& cached_function_cfg(const SymbolRecord& sym);
 
     std::filesystem::path binary_path_{};
-    std::vector<std::uint8_t> raw_bytes_{};
+    peelf::storage::ByteLease raw_bytes_{};
     std::unique_ptr<peelf::IBinaryImage> image_{};
     SymbolIndex symbol_index_{};
     FunctionIndex function_index_{};

@@ -78,16 +78,6 @@ enum class ProvenanceTag : std::uint8_t {
     return "DiskFile";
 }
 
-/// Collection/value capture state. Named `CaptureAvailability` to coexist cleanly
-/// with `peelf::Availability` in `<peelf/forgiving.hpp>`.
-enum class CaptureAvailability : std::uint8_t {
-    Complete = 0,
-    Partial,
-    Stale,
-    Unavailable,
-    Redacted,
-};
-
 [[nodiscard]] constexpr std::string_view to_string(CaptureAvailability avail) noexcept {
     switch (avail) {
         case CaptureAvailability::Complete:    return "Complete";
@@ -121,57 +111,48 @@ enum class CaptureAvailability : std::uint8_t {
     return Availability::Unavailable;
 }
 
-/// Stable identity of an inspected target instance. Incorporates OS process creation
-/// identity (Linux `/proc/<pid>/stat` field 22 `starttime` ticks or Win32
-/// `GetProcessTimes` `CreationTime`) so PID reuse never silently equates two targets.
+/// Process identity requires a scope and native creation stamp. A connection
+/// without those observations can identify its capture, never a rate baseline.
 struct TargetInstanceId {
     BackendKind backend{BackendKind::StaticFile};
-    ProcessId pid{0};
-    std::optional<std::uint64_t> creation_identity{};
+    std::optional<ProcessInstanceKey> process{};
+    std::optional<CaptureScope> capture{};
     std::string image_sha256{};
     std::string build_id_or_pdb_guid{};
-    std::uint64_t session_nonce{0};
     std::uint64_t dump_nonce{0};
 
     [[nodiscard]] bool same_instance(const TargetInstanceId& other) const noexcept {
         if (backend != other.backend) {
             return false;
         }
-        const std::uint64_t lhs_nonce = dump_nonce != 0u ? dump_nonce : session_nonce;
-        const std::uint64_t rhs_nonce =
-            other.dump_nonce != 0u ? other.dump_nonce : other.session_nonce;
-
         if (backend == BackendKind::StaticFile || is_crash_dump_backend(backend)) {
             if (!image_sha256.empty() || !other.image_sha256.empty()) {
                 return !image_sha256.empty() && image_sha256 == other.image_sha256;
             }
-            if (!build_id_or_pdb_guid.empty() || !other.build_id_or_pdb_guid.empty()) {
-                if (build_id_or_pdb_guid.empty() ||
-                    build_id_or_pdb_guid != other.build_id_or_pdb_guid) {
-                    return false;
-                }
-                if (backend == BackendKind::StaticFile && lhs_nonce == 0u && rhs_nonce == 0u) {
-                    return pid == other.pid;
-                }
+            if (build_id_or_pdb_guid != other.build_id_or_pdb_guid) {
+                return false;
             }
-            return (pid == other.pid) && (lhs_nonce != 0u) && (lhs_nonce == rhs_nonce);
-        }
-
-        // Live / debugger / remote process backends: PID must match and creation
-        // identity must agree whenever either capture recorded one.
-        if (pid == 0u || pid != other.pid) {
+            if (backend == BackendKind::StaticFile) {
+                return !build_id_or_pdb_guid.empty();
+            }
+            if (dump_nonce != 0u || other.dump_nonce != 0u) {
+                return dump_nonce != 0u && dump_nonce == other.dump_nonce;
+            }
+        } else if (process || other.process) {
+            return process && process->instance.pid != 0u &&
+                   has_identity_scope(process->scope) && process == other.process;
+        } else if (backend != BackendKind::RemoteGdbRsp) {
             return false;
         }
-        if (creation_identity.has_value() || other.creation_identity.has_value()) {
-            return creation_identity.has_value() &&
-                   other.creation_identity.has_value() &&
-                   *creation_identity == *other.creation_identity;
-        }
-        return lhs_nonce != 0u && lhs_nonce == rhs_nonce;
+        return capture && !capture->capture_id.empty() && capture == other.capture;
     }
 
     auto operator<=>(const TargetInstanceId&) const = default;
 };
+
+/// Native collectors only. The creation stamp belongs to the counter read.
+[[nodiscard]] std::optional<ProcessInstanceKey> local_process_key(const ProcessInfo& info);
+[[nodiscard]] TargetInstanceId session_target_id(const IProcessSession& session);
 
 /// Per-collection capture metadata. Separate subsystems (`MemoryMap`, `Threads`,
 /// `RuntimeStructures`, `ProcessInternals`) maintain independent `CaptureStamp`s

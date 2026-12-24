@@ -146,43 +146,6 @@ std::atomic<std::uint64_t> g_next_snapshot_revision{1u};
     return verify_backing_image_identity(*before_id, *after_id).has_mismatch();
 }
 
-[[nodiscard]] TargetInstanceId derive_session_target_id(const IProcessSession& session) {
-    TargetInstanceId tid{};
-    const bool is_gdb_remote = (dynamic_cast<const IGdbRemoteSession*>(&session) != nullptr);
-    if (const auto* dump_session = dynamic_cast<const ICrashDumpSession*>(&session);
-        dump_session != nullptr) {
-        const CrashDumpSummary& cs = dump_session->crash_summary();
-        if (cs.kind == CrashDumpKind::WindowsMinidump) {
-            tid.backend = BackendKind::CrashDumpMinidump;
-        } else if (cs.kind == CrashDumpKind::MachOCore) {
-            tid.backend = BackendKind::CrashDumpMachOCore;
-        } else {
-            tid.backend = BackendKind::CrashDumpElfCore;
-        }
-        if (!cs.sha256.empty() && tid.image_sha256.empty()) {
-            tid.image_sha256 = cs.sha256;
-        }
-    } else if (session.is_crash_dump()) {
-        tid.backend = BackendKind::CrashDumpElfCore;
-    } else if (is_gdb_remote) {
-        tid.backend = BackendKind::GdbRemote;
-    } else if (!session.is_read_only()) {
-        tid.backend = BackendKind::ActiveDebugger;
-    } else {
-        tid.backend = BackendKind::LiveNativeReadOnly;
-    }
-
-    tid.pid = session.pid();
-    if (!session.is_crash_dump() && !is_gdb_remote && tid.pid != 0u) {
-        tid.creation_identity = query_process_creation_identity(tid.pid);
-    }
-    if (!tid.creation_identity.has_value()) {
-        const auto raw_ptr = reinterpret_cast<std::uintptr_t>(&session);
-        tid.session_nonce = raw_ptr != 0u ? static_cast<std::uint64_t>(raw_ptr) : 1u;
-    }
-    return tid;
-}
-
 [[nodiscard]] CaptureAvailability map_subsystem_availability(Availability avail) noexcept {
     switch (avail) {
         case Availability::Available:   return CaptureAvailability::Complete;
@@ -1292,60 +1255,42 @@ void diff_sockets(
 
 }  // namespace
 
-std::optional<std::uint64_t> query_thread_creation_identity(
-    [[maybe_unused]] ProcessId pid,
-    [[maybe_unused]] ThreadId tid) noexcept {
-    if (pid == 0u || tid == 0u) {
-        return std::nullopt;
-    }
-#ifdef __linux__
-    try {
-        const std::string stat_path =
-            "/proc/" + std::to_string(pid) + "/task/" + std::to_string(tid) + "/stat";
-        std::ifstream ifs(stat_path, std::ios::in | std::ios::binary);
-        if (!ifs) {
-            return std::nullopt;
-        }
-        std::string contents;
-        std::getline(ifs, contents, '\0');
-        return parse_linux_proc_stat_starttime(contents);
-    } catch (...) {
-        return std::nullopt;
-    }
-#elif defined(_WIN32)
-    HANDLE th = ::OpenThread(THREAD_QUERY_LIMITED_INFORMATION, FALSE, static_cast<DWORD>(tid));
-    if (th == nullptr) {
-        return std::nullopt;
-    }
-    FILETIME creation{};
-    FILETIME exit_t{};
-    FILETIME kernel_t{};
-    FILETIME user_t{};
-    const BOOL ok = ::GetThreadTimes(th, &creation, &exit_t, &kernel_t, &user_t);
-    ::CloseHandle(th);
-    if (ok == FALSE) {
-        return std::nullopt;
-    }
-    ULARGE_INTEGER uli{};
-    uli.LowPart = creation.dwLowDateTime;
-    uli.HighPart = creation.dwHighDateTime;
-    return static_cast<std::uint64_t>(uli.QuadPart);
-#else
-    return std::nullopt;
-#endif
-}
-
 ProcessStateSnapshot capture_process_snapshot(
     IProcessSession& session,
     const CaptureOptions& options) {
     ProcessStateSnapshot snapshot{};
-    snapshot.target_id = options.target_id.has_value()
-                             ? *options.target_id
-                             : derive_session_target_id(session);
+    const auto session_id = session_target_id(session);
+    snapshot.target_id = options.target_id.value_or(session_id);
     snapshot.snapshot_revision = options.snapshot_revision != 0u
                                      ? options.snapshot_revision
                                      : next_snapshot_revision();
     snapshot.process_info = session.info();
+
+    // A caller may enrich the target with image evidence, never override a
+    // provider's instance. Check before any optional pause or detail access.
+    const auto identity_lost = [&]() {
+        ProcessStateSnapshot rejected{};
+        rejected.snapshot_revision = snapshot.snapshot_revision;
+        rejected.snapshot_stamp = CaptureStamp::capture_now(
+            {}, snapshot.snapshot_revision, false, CaptureAvailability::Unavailable);
+        const auto& stamp = rejected.snapshot_stamp;
+        const auto unavailable = [&stamp]<typename T>(Observed<T>& value) {
+            value = Observed<T>::unavailable(
+                ProvenanceTag::ProcOrOsApi, "Target process instance changed or unverified.", stamp);
+        };
+        unavailable(rejected.regions);
+        unavailable(rejected.modules);
+        unavailable(rejected.threads);
+        unavailable(rejected.handles);
+        unavailable(rejected.sockets);
+        unavailable(rejected.security);
+        unavailable(rejected.launch_environment);
+        return rejected;
+    };
+    if (snapshot.target_id.process != session_id.process ||
+        snapshot.target_id.capture != session_id.capture) {
+        return identity_lost();
+    }
 
     std::optional<ScopedProcessPause> pause_guard{};
     if (options.pause_target_during_capture && !session.is_suspended() &&
@@ -1524,9 +1469,8 @@ ProcessStateSnapshot capture_process_snapshot(
                 }
                 ThreadSnapshot ts{};
                 ts.info = th;
-                if (!session.is_crash_dump() &&
-                    dynamic_cast<const IGdbRemoteSession*>(&session) == nullptr) {
-                    ts.creation_identity = query_thread_creation_identity(session.pid(), th.tid);
+                if (th.creation) {
+                    ts.creation_identity = th.creation->value;
                 }
 
                 if (options.capture_thread_contexts) {
@@ -1682,7 +1626,7 @@ ProcessStateSnapshot capture_process_snapshot(
     }
 
     // 5. Launch / current environment settings (redacted by default)
-    if (dynamic_cast<const IGdbRemoteSession*>(&session) != nullptr) {
+    if (session.is_remote()) {
         const CaptureStamp env_stamp = CaptureStamp::capture_now(
             snapshot.target_id, snapshot.snapshot_revision, paused, CaptureAvailability::Unavailable);
         snapshot.launch_environment = Observed<LaunchEnvironmentSettings>::unavailable(
@@ -1722,6 +1666,10 @@ ProcessStateSnapshot capture_process_snapshot(
     snapshot.snapshot_stamp =
         CaptureStamp::capture_interval(snapshot_start_stamp, final_snap_avail);
 
+    // Discard joined observations if the original instance cannot be confirmed.
+    if (session_id.process && (!session.is_alive() || session.process_key() != session_id.process)) {
+        return identity_lost();
+    }
     (void)mem_prov;
     return snapshot;
 }
@@ -1831,13 +1779,13 @@ SnapshotDiff diff_process_snapshots(
         unc.after_availability = after.snapshot_stamp.availability;
         unc.message = std::format(
             "Target identity mismatch between snapshots (before PID={} creation={}, after PID={} creation={}); refusing to conflate distinct process instances (possible PID reuse).",
-            before.target_id.pid,
-            before.target_id.creation_identity.has_value()
-                ? std::to_string(*before.target_id.creation_identity)
+            before.target_id.process ? before.target_id.process->instance.pid : 0u,
+            before.target_id.process.has_value()
+                ? std::to_string(before.target_id.process->instance.creation.value)
                 : "n/a",
-            after.target_id.pid,
-            after.target_id.creation_identity.has_value()
-                ? std::to_string(*after.target_id.creation_identity)
+            after.target_id.process ? after.target_id.process->instance.pid : 0u,
+            after.target_id.process.has_value()
+                ? std::to_string(after.target_id.process->instance.creation.value)
                 : "n/a");
         diff.uncertainties.push_back(std::move(unc));
         diff.summary = "Snapshot diff aborted: target identity mismatch (PID reuse or distinct target).";

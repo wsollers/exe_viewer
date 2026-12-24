@@ -1884,7 +1884,7 @@
       "owner": "Projects and reports",
       "provider": [
         "report formatters",
-        "peelf::detail::write_text_atomically"
+        "peelf::storage::save_file"
       ],
       "side_effects": [
         "creates or replaces one file",
@@ -1895,9 +1895,9 @@
       ],
       "sources": [
         {
-          "path": "libs/storage/src/transactions/atomic_file_writer.cpp",
+          "path": "libs/storage/src/output.cpp",
           "symbols": [
-            "write_text_atomically"
+            "save_file"
           ]
         },
         {
@@ -1921,7 +1921,7 @@
           "evidence": [
             {
               "path": "frontends/cli/src/headless_cli.cpp",
-              "symbol": "write_text_atomically(*output_path",
+              "symbol": "save_file(*output_path",
               "basis": "source"
             },
             {

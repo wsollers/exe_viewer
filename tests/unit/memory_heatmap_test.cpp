@@ -1,4 +1,5 @@
 #include <peelf/images/common/binary_image.hpp>
+#include <peelf/foundation/sha256.hpp>
 #include <peelf/runtime/dumps/crash_dump.hpp>
 #include <peelf/runtime/memory/memory_heatmap.hpp>
 #include <peelf/editing/patches/patching.hpp>
@@ -408,7 +409,12 @@ TEST(MemoryHeatmapStaticTest, AttributesPatchDirtyAndRwxViolationsOnStaticImage)
     peelf::MemoryHeatmapConfig cfg{};
     cfg.base_page_bytes = 4096u;
 
-    const auto obs = tracker.sample_static_image(**img_res, &(*paged_res), cfg);
+    const peelf::TargetInstanceId id{.image_sha256 = peelf::sha256_hex(raw_elf)};
+    const auto obs = tracker.sample_static_image(**img_res, id, &(*paged_res), cfg);
+    EXPECT_TRUE(obs.stamp.target_id.same_instance(id));
+    EXPECT_EQ(tracker.sample_static_image(**img_res, id, &(*paged_res), cfg).stamp.snapshot_revision, 2u);
+    // Without evidence, the same object address cannot establish continuity.
+    EXPECT_EQ(tracker.sample_static_image(**img_res, {}, &(*paged_res), cfg).stamp.snapshot_revision, 1u);
     EXPECT_EQ(obs.provenance, peelf::ProvenanceTag::DiskFile);
     EXPECT_EQ(obs.availability, peelf::CaptureAvailability::Complete);
     ASSERT_TRUE(obs.value.has_value());

@@ -4,6 +4,7 @@
 #include <peelf/foundation/error.hpp>
 #include <peelf/foundation/forgiving.hpp>
 #include <peelf/foundation/target_layout.hpp>
+#include <peelf/runtime/contracts/process_sample.hpp>
 
 #include <cstddef>
 #include <cstdint>
@@ -21,8 +22,6 @@
 namespace peelf {
 
 class IBinaryImage;
-
-using ProcessId = std::uint32_t;
 
 enum class ProcessAccessStatus : std::uint8_t {
     Accessible,
@@ -62,11 +61,11 @@ struct ProcessInfo {
     std::optional<std::uint64_t> cpu_time_ns{};
     std::optional<double> cpu_percent{};
     std::string integrity_level{};
+    std::optional<CreationStamp> creation{};
+    std::optional<CpuObservation> cpu_observation{};
 
     auto operator<=>(const ProcessInfo&) const = default;
 };
-
-using ThreadId = std::uint32_t;
 
 enum class ThreadRunState : std::uint8_t {
     Running,
@@ -105,6 +104,9 @@ struct ThreadInfo {
     std::optional<std::uint64_t> kernel_time_ns{};
     std::optional<double> cpu_percent{};
     SubsystemStatus status{};
+    std::optional<CreationStamp> creation{};
+    std::optional<CpuObservation> cpu_observation{};
+    std::optional<double> kernel_share{};
 };
 
 enum class RegisterCategory : std::uint8_t {
@@ -373,10 +375,24 @@ struct MemorySample {
 };
 
 class IProcessSession {
+    std::uint64_t capture_sequence_;
+
 public:
+    IProcessSession() noexcept;
+    IProcessSession(const IProcessSession&) = delete;
+    IProcessSession& operator=(const IProcessSession&) = delete;
+    IProcessSession(IProcessSession&&) = delete;
+    IProcessSession& operator=(IProcessSession&&) = delete;
+    [[nodiscard]] virtual CaptureScope capture_scope() const;
+    [[nodiscard]] virtual bool is_remote() const noexcept { return false; }
     virtual ~IProcessSession() = default;
 
     [[nodiscard]] virtual const ProcessInfo& info() const noexcept = 0;
+    /// A native provider may prove a local instance from its opening observation.
+    /// Never consult the viewer's process table for an arbitrary session.
+    [[nodiscard]] virtual std::optional<ProcessInstanceKey> process_key() const {
+        return std::nullopt;
+    }
     [[nodiscard]] ProcessId pid() const noexcept { return info().pid; }
     [[nodiscard]] virtual bool is_alive() const noexcept = 0;
     [[nodiscard]] virtual bool is_read_only() const noexcept { return true; }

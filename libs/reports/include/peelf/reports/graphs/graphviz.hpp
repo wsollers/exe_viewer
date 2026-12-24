@@ -1,4 +1,5 @@
 #pragma once
+#include <peelf/storage/bytes.hpp>
 
 #include <peelf/analysis/graphs/call_graph.hpp>
 
@@ -70,8 +71,8 @@ private:
                                                               const std::filesystem::path& output_path,
                                                               GraphRenderFormat format,
                                                               std::string dot_executable = {});
-[[nodiscard]] GraphRenderResult render_graph_with_graphviz(const CallGraph& graph,
-                                                           const std::filesystem::path& output_path,
+[[nodiscard]] peelf::Result<peelf::storage::ByteLease> render_graph_with_graphviz(
+                                                           const CallGraph& graph,
                                                            GraphRenderFormat format,
                                                            const IProcessRunner& runner);
 

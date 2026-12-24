@@ -328,8 +328,7 @@ namespace viewer {
         bool process_tree_hierarchy_ = false;
         std::optional<peelf::ProcessId> selected_attach_pid_;
         std::string attach_error_message_;
-        std::unordered_map<peelf::ProcessId, std::uint64_t> prev_process_cpu_time_ns_{};
-        std::optional<std::chrono::steady_clock::time_point> last_process_refresh_time_{};
+        peelf::CpuBaselines process_cpu_baselines_{};
 
         bool open_gdb_remote_modal_next_frame_ = false;
         bool gdb_remote_modal_debug_mode_ = false;

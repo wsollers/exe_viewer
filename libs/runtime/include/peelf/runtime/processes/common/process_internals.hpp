@@ -3,13 +3,11 @@
 #include <peelf/foundation/forgiving.hpp>
 #include <peelf/runtime/contracts/process.hpp>
 
-#include <chrono>
 #include <cstdint>
 #include <optional>
 #include <span>
 #include <string>
 #include <string_view>
-#include <unordered_map>
 #include <vector>
 
 namespace peelf {
@@ -153,28 +151,14 @@ struct LinuxFdInfo {
 
 struct LinuxTaskStatSample {
     char state_char{'?'};
-    std::uint64_t utime_ticks{0};
-    std::uint64_t stime_ticks{0};
+    std::optional<ProcessId> parent_pid{};
+    std::optional<std::uint32_t> thread_count{};
+    std::optional<std::uint64_t> utime_ticks{};
+    std::optional<std::uint64_t> stime_ticks{};
+    std::optional<std::uint64_t> start_ticks{};
     std::optional<std::uint64_t> kstkesp{};
     std::optional<std::uint64_t> kstkeip{};
     bool valid{false};
-};
-
-/// Stateful per-thread CPU % delta calculator across consecutive thread snapshots.
-class ThreadCpuTracker {
-public:
-    void reset() noexcept { previous_.clear(); }
-
-    /// Update `threads` in place with `cpu_percent` using `wall_time_ns` (defaults to steady_clock).
-    void update(std::span<ThreadInfo> threads,
-                std::optional<std::uint64_t> wall_time_ns = std::nullopt);
-
-private:
-    struct Sample {
-        std::uint64_t wall_ns{0};
-        std::uint64_t total_cpu_ns{0};
-    };
-    std::unordered_map<ThreadId, Sample> previous_{};
 };
 
 // Cross-platform testable parsers & decoders for Linux procfs telemetry.

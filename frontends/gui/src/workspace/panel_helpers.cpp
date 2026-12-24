@@ -1191,7 +1191,7 @@ std::vector<DetailPropertyRow> build_selection_detail_properties(
                     : (model.is_debug_session() ? "Opt-In Active Debugger" : "Read-Only Live Session");
                 add_prop(rows, "Backend", backend_str);
                 if (!p.executable_path.empty()) {
-                    add_prop(rows, "Executable Path", peelf::path_to_utf8(p.executable_path));
+                    add_prop(rows, "Executable Path", peelf::storage::path_label(p.executable_path).text);
                 }
                 if (!p.command_line.empty()) {
                     add_prop(rows, "Command Line", p.command_line);
@@ -1214,7 +1214,7 @@ std::vector<DetailPropertyRow> build_selection_detail_properties(
             add_prop(rows, "End Address", std::format("0x{:X}", mod.base_address + mod.size));
             add_prop(rows, "Active Module",
                      (model.active_module_index().has_value() && *model.active_module_index() == idx) ? "Yes" : "No");
-            add_prop(rows, "Path", mod.path.empty() ? std::string{"-"} : peelf::path_to_utf8(mod.path));
+            add_prop(rows, "Path", mod.path.empty() ? std::string{"-"} : peelf::storage::path_label(mod.path).text);
             break;
         }
         case SelectionKind::MemoryRegion: {
@@ -1431,7 +1431,7 @@ InspectableEntity build_inspectable_entity_from_selection(
         } else if (const peelf::ModuleInfo* active_mod = model->active_module(); active_mod != nullptr) {
             entity.module_name = active_mod->name;
         } else if (!model->file_info().path.empty()) {
-            entity.module_name = peelf::path_to_utf8(peelf::path_from_utf8(model->file_info().path).filename());
+            entity.module_name = peelf::storage::path_label(peelf::storage::selected_path(model->file_info().path).filename()).text;
         }
     }
     return entity;
@@ -1618,7 +1618,7 @@ template <typename T>
         return true;
     }
     if (!proc.executable_path.empty()) {
-        const std::string exe_str = peelf::path_to_utf8(proc.executable_path);
+        const std::string exe_str = peelf::storage::path_label(proc.executable_path).text;
         if (icontains(exe_str, filter)) {
             return true;
         }
@@ -1680,9 +1680,9 @@ template <typename T>
         }
         case ProcessSortColumn::Path: {
             const std::string path_a =
-                !a.executable_path.empty() ? peelf::path_to_utf8(a.executable_path) : a.command_line;
+                !a.executable_path.empty() ? peelf::storage::path_label(a.executable_path).text : a.command_line;
             const std::string path_b =
-                !b.executable_path.empty() ? peelf::path_to_utf8(b.executable_path) : b.command_line;
+                !b.executable_path.empty() ? peelf::storage::path_label(b.executable_path).text : b.command_line;
             return compare_nonempty_string_icase(path_a, path_b, ascending);
         }
     }

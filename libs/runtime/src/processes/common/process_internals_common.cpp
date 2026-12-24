@@ -3,7 +3,6 @@
 #include <algorithm>
 #include <array>
 #include <charconv>
-#include <chrono>
 #include <cinttypes>
 #include <format>
 #include <string>
@@ -696,15 +695,21 @@ LinuxTaskStatSample parse_linux_task_stat_sample(std::string_view stat_text) noe
     out.valid = true;
 
     // After "(comm)", index 0 is field 3 (state):
-    //   index 11 -> field 14 (utime)
-    //   index 12 -> field 15 (stime)
-    //   index 26 -> field 29 (kstkesp)
-    //   index 27 -> field 30 (kstkeip)
+    // Parse each optional field independently. An unavailable counter is never zero.
+    if (count > 1) {
+        out.parent_pid = parse_int<ProcessId>(fields[1]);
+    }
     if (count > 11) {
-        out.utime_ticks = parse_int<std::uint64_t>(fields[11], 10).value_or(0);
+        out.utime_ticks = parse_int<std::uint64_t>(fields[11]);
     }
     if (count > 12) {
-        out.stime_ticks = parse_int<std::uint64_t>(fields[12], 10).value_or(0);
+        out.stime_ticks = parse_int<std::uint64_t>(fields[12]);
+    }
+    if (count > 17) {
+        out.thread_count = parse_int<std::uint32_t>(fields[17]);
+    }
+    if (count > 19) {
+        out.start_ticks = parse_int<std::uint64_t>(fields[19]);
     }
     if (count > 26) {
         if (const auto esp = parse_int<std::uint64_t>(fields[26], 10);
@@ -719,43 +724,6 @@ LinuxTaskStatSample parse_linux_task_stat_sample(std::string_view stat_text) noe
         }
     }
     return out;
-}
-
-void ThreadCpuTracker::update(std::span<ThreadInfo> threads,
-                              std::optional<std::uint64_t> wall_time_ns) {
-    const std::uint64_t now_ns = wall_time_ns.value_or(static_cast<std::uint64_t>(
-        std::chrono::duration_cast<std::chrono::nanoseconds>(
-            std::chrono::steady_clock::now().time_since_epoch())
-            .count()));
-
-    std::unordered_map<ThreadId, Sample> next;
-    next.reserve(threads.size());
-
-    for (auto& th : threads) {
-        if (!th.user_time_ns.has_value() && !th.kernel_time_ns.has_value()) {
-            th.cpu_percent.reset();
-            continue;
-        }
-        const std::uint64_t total_cpu =
-            th.user_time_ns.value_or(0) + th.kernel_time_ns.value_or(0);
-
-        if (const auto it = previous_.find(th.tid); it != previous_.end()) {
-            const Sample& prev = it->second;
-            if (now_ns > prev.wall_ns && total_cpu >= prev.total_cpu_ns) {
-                const double dt_wall = static_cast<double>(now_ns - prev.wall_ns);
-                const double dt_cpu = static_cast<double>(total_cpu - prev.total_cpu_ns);
-                th.cpu_percent = std::clamp((dt_cpu * 100.0) / dt_wall, 0.0, 10000.0);
-            } else {
-                th.cpu_percent = 0.0;
-            }
-        } else {
-            th.cpu_percent = 0.0;
-        }
-
-        next.emplace(th.tid, Sample{.wall_ns = now_ns, .total_cpu_ns = total_cpu});
-    }
-
-    previous_ = std::move(next);
 }
 
 }  // namespace peelf

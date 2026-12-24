@@ -3,6 +3,7 @@
 #include <peelf/foundation/sha256.hpp>
 
 #include <algorithm>
+#include <peelf/storage/paths.hpp>
 #include <utility>
 
 namespace viewer {
@@ -19,11 +20,11 @@ AnalysisProject build_analysis_project(const BinaryModel& model,
     AnalysisProject p;
     p.schema_version = AnalysisProject::kCurrentSchemaVersion;
     std::error_code ec;
-    const std::filesystem::path raw_src(model.file_info().path);
+    const auto raw_src = peelf::storage::native_path_from_utf8(model.file_info().path).value_or(std::filesystem::path{});
     const std::filesystem::path abs_src = raw_src.empty()
                                               ? std::filesystem::path{}
                                               : std::filesystem::absolute(raw_src, ec);
-    p.source = (!ec && !abs_src.empty()) ? abs_src.string() : model.file_info().path;
+    p.source = (!ec && !abs_src.empty()) ? peelf::storage::native_path_to_utf8(abs_src).value_or(model.file_info().path) : model.file_info().path;
 
     if (!peproj_path.empty() && !abs_src.empty()) {
         const std::filesystem::path base_dir =
@@ -31,7 +32,7 @@ AnalysisProject build_analysis_project(const BinaryModel& model,
         if (!ec && !base_dir.empty()) {
             const auto rel = std::filesystem::proximate(abs_src, base_dir, ec);
             if (!ec && !rel.empty()) {
-                p.relative_source = rel.generic_string();
+                p.relative_source = peelf::storage::project_path_text(rel).value_or("");
             }
         }
     }

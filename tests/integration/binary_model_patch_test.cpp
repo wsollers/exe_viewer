@@ -58,7 +58,7 @@ TEST_P(InstructionPatchRoundTrip, DecodeUndoRedoExportReopenPreservesOriginal) {
     const std::filesystem::path output_path = temp_dir / test.fixture;
     viewer::BinaryModel model;
     ASSERT_TRUE(model.load_file(source.string()));
-    const auto original_file = model.bytes();
+    const std::vector<std::uint8_t> original_file(model.bytes().begin(), model.bytes().end());
     ASSERT_NE(model.image(), nullptr);
     const auto address = model.image()->entry_point();
     const auto offset = model.image()->virtual_address_to_file_offset(address);
@@ -112,11 +112,11 @@ TEST_P(InstructionPatchRoundTrip, DecodeUndoRedoExportReopenPreservesOriginal) {
     std::copy(test.replacement.begin(),
               test.replacement.end(),
               expected_file.begin() + static_cast<std::ptrdiff_t>(*offset));
-    EXPECT_EQ(reopened.bytes(), expected_file);
-    EXPECT_EQ(model.bytes(), original_file);
+    EXPECT_TRUE(std::ranges::equal(reopened.bytes(), expected_file));
+    EXPECT_TRUE(std::ranges::equal(model.bytes(), original_file));
     viewer::BinaryModel source_reopened;
     ASSERT_TRUE(source_reopened.load_file(source.string()));
-    EXPECT_EQ(source_reopened.bytes(), original_file);
+    EXPECT_TRUE(std::ranges::equal(source_reopened.bytes(), original_file));
 }
 
 using enum viewer::Architecture;

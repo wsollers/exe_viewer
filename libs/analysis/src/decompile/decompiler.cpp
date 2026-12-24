@@ -7,7 +7,8 @@
 #include <charconv>
 #include <cstdlib>
 #include <format>
-#include <fstream>
+#include <peelf/storage/workspace.hpp>
+#include <peelf/storage/output.hpp>
 #include <iomanip>
 #include <limits>
 #include <sstream>
@@ -128,7 +129,12 @@ BackendProcessResult BackendRunner::run(const std::filesystem::path& executable,
         output.append(slashes*2,L'\\'); output+=L'"'; return output;
     };
     auto command=quote(executable.wstring());
-    for(const auto& arg:arguments) { command+=L' '; command+=quote(std::filesystem::path(arg).wstring()); }
+    for (const auto& arg : arguments) {
+        auto value = peelf::storage::native_path_from_utf8(arg);
+        if (!value && !arg.empty()) return {};
+        command += L' ';
+        command += quote(value ? value->native() : std::wstring{});
+    }
     STARTUPINFOW startup{}; startup.cb=sizeof(startup); PROCESS_INFORMATION process{};
     struct ScopedWinHandle {
         HANDLE h{nullptr};
@@ -164,7 +170,7 @@ BackendProcessResult BackendRunner::run(const std::filesystem::path& executable,
     }
     DWORD exit=1; GetExitCodeProcess(proc_handle.h,&exit); result.exit_code=static_cast<int>(exit); return result;
 #else
-    std::vector<std::string> owned{executable.string()}; owned.insert(owned.end(),arguments.begin(),arguments.end());
+    std::vector<std::string> owned{peelf::storage::native_path_to_utf8(executable).value_or("")}; owned.insert(owned.end(),arguments.begin(),arguments.end());
     std::vector<char*> argv; for(auto& s:owned) argv.push_back(s.data()); argv.push_back(nullptr);
     const auto pid=fork(); if(pid<0) return {};
     if(pid==0) { setpgid(0,0); execvp(argv[0],argv.data()); _exit(127); }
@@ -201,13 +207,6 @@ namespace {
 #endif
 }
 
-[[nodiscard]] bool is_wsl_c_mount_path(const std::filesystem::path& path) {
-    std::string generic = path.generic_string();
-    std::ranges::transform(generic, generic.begin(),
-                           [](unsigned char ch) { return static_cast<char>(std::tolower(ch)); });
-    return generic == "/mnt/c" || generic.starts_with("/mnt/c/");
-}
-
 [[nodiscard]] std::string to_lower_ascii(std::string_view sv) {
     std::string out(sv);
     std::ranges::transform(out, out.begin(),
@@ -227,20 +226,8 @@ namespace {
 
 [[nodiscard]] std::string read_bounded_text(const std::filesystem::path& path,
                                             std::uintmax_t max_bytes) {
-    std::error_code ec;
-    if (!std::filesystem::is_regular_file(path, ec)) {
-        return {};
-    }
-    const auto fsize = std::filesystem::file_size(path, ec);
-    if (ec || fsize == 0u || fsize > max_bytes) {
-        return {};
-    }
-    std::ifstream file(path, std::ios::binary);
-    std::string text(static_cast<std::size_t>(fsize), '\0');
-    if (!file.read(text.data(), static_cast<std::streamsize>(fsize))) {
-        return {};
-    }
-    return text;
+    auto file = peelf::storage::load_file(path, peelf::storage::ReadPolicy{max_bytes});
+    return file ? std::string(file->text()) : std::string{};
 }
 
 [[nodiscard]] std::optional<std::string> extract_json_string_field(std::string_view json,
@@ -459,7 +446,7 @@ struct InspectedBnInstall {
     const std::string ver_suffix = caps.version.empty() ? std::string{} : std::format(" {}", caps.version);
     const std::string loc_suffix =
         caps.install_directory.empty() ? std::string{}
-                                       : std::format(" at {}", caps.install_directory.string());
+                                       : std::format(" at {}", peelf::storage::native_path_to_utf8(caps.install_directory).value_or(""));
     if (caps.edition == BinaryNinjaEdition::Free) {
         return std::format(
             "Binary Ninja Free{}{} — interactive x86/x64 edition only; headless Python batch API and ARM64/ARM32/MIPS/PowerPC/RISC-V require Personal, Commercial, or Ultimate.",
@@ -494,18 +481,6 @@ struct InspectedBnInstall {
 
 }  // namespace
 
-std::filesystem::path safe_decompiler_scratch_directory() {
-#ifndef _WIN32
-    std::error_code ec;
-    auto tmp = std::filesystem::temp_directory_path(ec);
-    if (!ec && !tmp.empty() && !is_wsl_c_mount_path(tmp)) {
-        return tmp;
-    }
-    return "/tmp";
-#else
-    return std::filesystem::temp_directory_path();
-#endif
-}
 
 BinaryNinjaCapabilityStatus discover_binary_ninja(
     const DecompilerSettings& settings,
@@ -792,43 +767,24 @@ BinaryNinjaCapabilityStatus probe_binary_ninja_capabilities(
         return caps;
     }
 
-    static std::atomic<std::uint64_t> probe_serial{0u};
-    const std::filesystem::path scratch =
-        safe_decompiler_scratch_directory() /
-        std::format("peelf-bn-probe-{}-{}",
-                    std::chrono::steady_clock::now().time_since_epoch().count(),
-                    ++probe_serial);
-    if (!std::filesystem::create_directory(scratch, ec)) {
-        caps.status_summary = "Cannot create scratch workspace for Binary Ninja probe.";
+    auto workspace = peelf::storage::NativeWorkspaceFactory{}.create();
+    if (!workspace) {
+        caps.status_summary = peelf::storage::to_error(workspace.error()).message;
         return caps;
     }
-    std::filesystem::permissions(
-        scratch,
-        std::filesystem::perms::owner_all,
-        std::filesystem::perm_options::replace,
-        ec);
-    struct ScopedDir {
-        std::filesystem::path path;
-        explicit ScopedDir(std::filesystem::path p) noexcept : path(std::move(p)) {}
-        ScopedDir(const ScopedDir&) = delete;
-        ScopedDir& operator=(const ScopedDir&) = delete;
-        ~ScopedDir() noexcept {
-            std::error_code ignored;
-            std::filesystem::remove_all(path, ignored);
-        }
-    } guard{scratch};
+    const auto& scratch = workspace->folder();
 
     const std::filesystem::path probe_out = scratch / "probe.txt";
     std::vector<std::string> args{
-        bridge_script.string(),
+        peelf::storage::native_path_to_utf8(bridge_script).value_or(""),
         "--probe",
-        probe_out.string(),
+        peelf::storage::native_path_to_utf8(probe_out).value_or(""),
     };
     const std::filesystem::path effective_home =
         !settings.binary_ninja_home.empty() ? settings.binary_ninja_home : caps.install_directory;
     if (!effective_home.empty()) {
         args.emplace_back("--bn-home");
-        args.push_back(effective_home.string());
+        args.push_back(peelf::storage::native_path_to_utf8(effective_home).value_or(""));
     }
 
     const int timeout_sec = std::clamp(settings.timeout_seconds, 5, 60);
@@ -843,13 +799,14 @@ BinaryNinjaCapabilityStatus probe_binary_ninja_capabilities(
         return caps;
     }
 
-    const std::string probe_text = read_bounded_text(probe_out, 256u * 1024u);
+    auto probe = workspace->read("probe.txt", peelf::storage::ReadPolicy{256u << 10}, stop);
+    const std::string probe_text = probe ? std::string(probe->text()) : std::string{};
     if (probe_text.empty()) {
         caps.python_api_available = false;
         caps.headless_supported = false;
         caps.status_summary = std::format(
             "Could not run Python interpreter '{}' for Binary Ninja probe.",
-            settings.python.string());
+            peelf::storage::native_path_to_utf8(settings.python).value_or(""));
         return caps;
     }
 
@@ -994,56 +951,49 @@ DecompiledUnit BinaryNinjaDecompiler::decompile(const DecompileRequest& request,
         if (!static_caps.install_found) {
             return failure(
                 DecompileStatus::Unavailable,
-                std::format("Binary Ninja installation not found at '{}'.", binary_ninja_home_.string()));
+                std::format("Binary Ninja installation not found at '{}'.", peelf::storage::native_path_to_utf8(binary_ninja_home_).value_or("")));
         }
         if (const auto ok = check_binary_ninja_headless_support(static_caps, request.architecture); !ok) {
             return failure(DecompileStatus::Unsupported, ok.error().message);
         }
     }
 
-    static std::atomic<std::uint64_t> serial{};
-    auto directory=safe_decompiler_scratch_directory()/std::format("peelf-decompile-{}-{}",std::chrono::steady_clock::now().time_since_epoch().count(),++serial);
-    std::error_code ec; if(!std::filesystem::create_directory(directory,ec)) return failure(DecompileStatus::Failed,"Cannot create backend workspace");
-    std::filesystem::permissions(
-        directory,
-        std::filesystem::perms::owner_all,
-        std::filesystem::perm_options::replace,
-        ec);
-    struct Cleanup {
-        std::filesystem::path path;
-        explicit Cleanup(std::filesystem::path p) noexcept : path(std::move(p)) {}
-        Cleanup(const Cleanup&) = delete;
-        Cleanup& operator=(const Cleanup&) = delete;
-        ~Cleanup() noexcept { std::error_code ignored; std::filesystem::remove_all(path, ignored); }
-    } cleanup{directory};
+    auto workspace = peelf::storage::NativeWorkspaceFactory{}.create();
+    if (!workspace) return failure(DecompileStatus::Failed, peelf::storage::to_error(workspace.error()).message);
+    const auto& directory = workspace->folder();
     const auto input=directory/"input.bin", output=directory/"output.txt", symbols=directory/"symbols.txt";
-    { std::ofstream file(input,std::ios::binary); file.write(reinterpret_cast<const char*>(request.image_bytes.data()),static_cast<std::streamsize>(request.image_bytes.size())); if(!file) return failure(DecompileStatus::Failed,"Cannot write analysis snapshot"); }
-    { std::ofstream sym_file(symbols,std::ios::binary); sym_file<<encode_decompiler_symbols(request); if(!sym_file) return failure(DecompileStatus::Failed,"Cannot write symbol metadata"); }
+    if (!peelf::storage::save_file(input, request.image_bytes, peelf::storage::report_output, stop)) {
+        if (stop.stop_requested()) return failure(DecompileStatus::Cancelled, "Decompilation cancelled");
+        return failure(DecompileStatus::Failed, "Cannot write binary snapshot");
+    }
+    if (!peelf::storage::save_file(symbols, encode_decompiler_symbols(request), peelf::storage::report_output, stop)) {
+        if (stop.stop_requested()) return failure(DecompileStatus::Cancelled, "Decompilation cancelled");
+        return failure(DecompileStatus::Failed, "Cannot write symbol metadata");
+    }
 
     std::vector<std::string> args{
-        bridge_.string(),
-        input.string(),
-        output.string(),
+        peelf::storage::native_path_to_utf8(bridge_).value_or(""),
+        peelf::storage::native_path_to_utf8(input).value_or(""),
+        peelf::storage::native_path_to_utf8(output).value_or(""),
         std::to_string(request.address),
         "--arch",
         std::string(architecture_cli_name(request.architecture)),
         "--symbols",
-        symbols.string(),
+        peelf::storage::native_path_to_utf8(symbols).value_or(""),
     };
     if (!binary_ninja_home_.empty()) {
         args.emplace_back("--bn-home");
-        args.push_back(binary_ninja_home_.string());
+        args.push_back(peelf::storage::native_path_to_utf8(binary_ninja_home_).value_or(""));
     }
 
     const auto process=runner_.run(python_,args,std::chrono::seconds(timeout_seconds_),stop);
     if(process.cancelled) return failure(DecompileStatus::Cancelled,"Decompilation cancelled");
     if(process.timed_out) return failure(DecompileStatus::Timeout,std::format("Backend exceeded {}-second deadline", timeout_seconds_));
     if(!std::filesystem::exists(output)) return failure(DecompileStatus::Unavailable,"Could not run Python bridge. Configure Python with the Binary Ninja API installed.");
-    const auto size=std::filesystem::file_size(output,ec);
-    if(ec || size>4*1024*1024) return failure(DecompileStatus::Failed,"Invalid backend output size");
-    std::ifstream file(output,std::ios::binary); std::string text(static_cast<std::size_t>(size),'\0');
-    if(!file.read(text.data(),static_cast<std::streamsize>(size))) return failure(DecompileStatus::Failed,"Cannot read backend output");
-    auto unit = parse_decompiler_output(text);
+    auto file = workspace->read("output.txt", peelf::storage::ReadPolicy{4u << 20}, stop);
+    if (stop.stop_requested()) return failure(DecompileStatus::Cancelled, "Decompilation cancelled");
+    if (!file) return failure(DecompileStatus::Failed, "Cannot read backend output");
+    auto unit = parse_decompiler_output(file->text());
     if (process.exit_code != 0 && unit.status == DecompileStatus::Ready) {
         return failure(DecompileStatus::Failed, "Binary Ninja bridge exited abnormally after writing output");
     }
@@ -1608,15 +1558,15 @@ std::string compute_decompiler_settings_fingerprint(const DecompilerSettings& se
     feed(std::to_string(static_cast<int>(settings.provider)));
     switch (settings.provider) {
         case DecompilerProvider::Ghidra:
-            feed(settings.ghidra_home.string());
-            feed(settings.java.string());
+            feed(peelf::storage::native_path_to_utf8(settings.ghidra_home).value_or(""));
+            feed(peelf::storage::native_path_to_utf8(settings.java).value_or(""));
             break;
         case DecompilerProvider::BinaryNinja:
-            feed(settings.python.string());
-            feed(settings.binary_ninja_home.string());
+            feed(peelf::storage::native_path_to_utf8(settings.python).value_or(""));
+            feed(peelf::storage::native_path_to_utf8(settings.binary_ninja_home).value_or(""));
             break;
         case DecompilerProvider::RetDec:
-            feed(settings.retdec.string());
+            feed(peelf::storage::native_path_to_utf8(settings.retdec).value_or(""));
             break;
         case DecompilerProvider::AnnotatedCode:
         case DecompilerProvider::StructuredPseudoC:

@@ -23,6 +23,11 @@
 namespace viewer {
 namespace {
 
+[[nodiscard]] std::string cpu_label(std::optional<float> ratio) {
+    return ratio ? std::format("{:.1f}%", *ratio * 100.0f) : "n/a";
+}
+
+
 constexpr std::array<const char*, 6> kCapacityLabels = {
     "1,024 events",
     "4,096 events",
@@ -331,8 +336,14 @@ void ExecutionTimelinePanel::monitor_worker_loop(std::stop_token stop_token) {
             rate = monitor_rate_;
         }
 
+        const auto sleep_dur = interval_for_rate(static_cast<int>(rate));
         if (session_copy != nullptr && rate != LiveMonitorRate::Off &&
             !session_copy->is_crash_dump()) {
+            auto config = live_monitor_.config();
+            if (config.sample_interval != sleep_dur) {
+                config.sample_interval = sleep_dur;
+                live_monitor_.set_config(config);
+            }
             const auto sample_res = live_monitor_.sample(*session_copy, stop_token);
             if (sample_res.has_value()) {
                 latest_monitor_seq_.store(
@@ -340,7 +351,6 @@ void ExecutionTimelinePanel::monitor_worker_loop(std::stop_token stop_token) {
             }
         }
 
-        const auto sleep_dur = interval_for_rate(static_cast<int>(rate));
         std::unique_lock lock(worker_mutex_);
         (void)worker_cv_.wait_for(lock, stop_token, sleep_dur, [this, rate]() noexcept {
             return monitor_rate_ != rate || worker_session_ == nullptr;
@@ -1217,8 +1227,8 @@ void ExecutionTimelinePanel::draw_swimlanes_tab(
                 } else {
                     sub_line = std::format("{} items", lane.total_item_count);
                 }
-                if (lane.latest_cpu_ratio > 0.0f || lane.latest_state.has_value()) {
-                    sub_line += std::format(" | CPU {:3.0f}%", lane.latest_cpu_ratio * 100.0f);
+                if (lane.latest_cpu_ratio || lane.latest_state.has_value()) {
+                    sub_line += " | CPU " + cpu_label(lane.latest_cpu_ratio);
                 }
                 if (lane.latest_stack_depth_bytes > 0u) {
                     sub_line += std::format(
@@ -1240,10 +1250,10 @@ void ExecutionTimelinePanel::draw_swimlanes_tab(
                                 lane.total_item_count);
                     if (lane.latest_state.has_value()) {
                         const std::string_view st_sv = peelf::to_string(*lane.latest_state);
-                        ImGui::Text("State: %.*s | CPU: %.1f%%",
+                        ImGui::Text("State: %.*s | CPU: %s",
                                     static_cast<int>(st_sv.size()),
                                     st_sv.data(),
-                                    static_cast<double>(lane.latest_cpu_ratio * 100.0f));
+                                    cpu_label(lane.latest_cpu_ratio).c_str());
                     }
                     if (lane.high_water_stack_depth_bytes > 0u) {
                         ImGui::Text(
@@ -1594,8 +1604,8 @@ void ExecutionTimelinePanel::draw_swimlanes_tab(
                 peelf::format_timeline_offset_ns(rel0).c_str(),
                 peelf::format_timeline_duration_ns(dur_ns).c_str(),
                 peelf::format_timeline_duration_ns(dur_ns).c_str());
-            if (hit.cluster.max_cpu_ratio > 0.0f) {
-                ImGui::Text("Peak CPU: %.1f%%", static_cast<double>(hit.cluster.max_cpu_ratio * 100.0f));
+            if (hit.cluster.max_cpu_ratio) {
+                ImGui::Text("Peak CPU: %s", cpu_label(hit.cluster.max_cpu_ratio).c_str());
             }
             if (hit.cluster.max_stack_depth_bytes > 0u) {
                 ImGui::Text(
@@ -1627,8 +1637,8 @@ void ExecutionTimelinePanel::draw_swimlanes_tab(
                 "Start: %s | Duration: %s",
                 peelf::format_timeline_offset_ns(rel0).c_str(),
                 peelf::format_timeline_duration_ns(dur_ns).c_str());
-            ImGui::Text("Peak CPU: %.1f%% | Peak Stack: %s",
-                        static_cast<double>(sp.peak_cpu_ratio * 100.0f),
+            ImGui::Text("Peak CPU: %s | Peak Stack: %s",
+                        cpu_label(sp.peak_cpu_ratio).c_str(),
                         format_compact_bytes(sp.peak_stack_depth_bytes).c_str());
             if (sp.instruction_pointer.has_value()) {
                 const std::string sym =
@@ -1887,11 +1897,11 @@ void ExecutionTimelinePanel::draw_event_inspector(
             static_cast<std::int64_t>(sp.start_ns) -
             static_cast<std::int64_t>(viewport_index_.origin_ns());
         ImGui::Text(
-            "Interval: %s -> +%s  |  Samples: %u  |  Peak CPU: %.1f%%  |  Peak Stack: %s",
+            "Interval: %s -> +%s  |  Samples: %u  |  Peak CPU: %s  |  Peak Stack: %s",
             peelf::format_timeline_offset_ns(rel0).c_str(),
             peelf::format_timeline_duration_ns(sp.duration_ns()).c_str(),
             sp.sample_count,
-            static_cast<double>(sp.peak_cpu_ratio * 100.0f),
+            cpu_label(sp.peak_cpu_ratio).c_str(),
             format_compact_bytes(sp.peak_stack_depth_bytes).c_str());
 
         if (has_ip) {

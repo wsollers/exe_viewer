@@ -2,7 +2,44 @@
 
 [Contract](contract.md) · [Inventory](inventory.tsv) · [Scenarios](cases.json) · [Validator](validate.py)
 
-This package proposes one safe way to read bytes and save files on either host. It changes no production code. The reviewer is the projects and editing owner, who has not seen it yet. The WU-51A checkpoint stays open.
+## Implementation status
+
+M1 through M4 are implemented. The original observations and work packages follow this section. The inventory links to current code and tests. Its findings describe the design baseline.
+
+| Area | Implementation |
+|---|---|
+| M1 | [Owned reads](../../../libs/storage/src/bytes.cpp), [source authority](../../../libs/storage/include/peelf/storage/source.hpp), [regressions](../../../tests/unit/storage_test.cpp). Projects, patches, analysis, dependencies, symbols, dumps and sessions use bounded reads. The editor and jobs share immutable input. |
+| M2 | [Staged publication](../../../libs/storage/src/output.cpp). Tests inject partial writes, failed flushes, failed publication and failed cleanup. A script prepares its project before publishing the binary. Self-overwrite records the new hash and clears applied patches. |
+| M3 | [Workspace ownership](../../../libs/storage/src/workspace.cpp). Graphviz, decompiler tools, signature verification and patch spills use private directories. The graph renderer returns an owned result. Its caller publishes or streams it. |
+| M4 | [Paths and labels](../../../libs/storage/src/paths.cpp). Windows takes wide arguments. Projects store portable relative paths. A non-exact primary path in inspection JSON gets a separate record with host flavor and hex bytes. |
+
+**Defaults and limits.** Replacement preserves existing destination links and updates their targets. A dangling link fails. Exclusive creation never follows a taken leaf. Images default to 2 GiB and text to 64 MiB. Consumers can specify tighter limits. Projects, recovery and patched binaries request durable publication. Reports request visibility. Linux flushes the parent for durable requests. Windows requests write-through and reports visible durability with an unsupported folder sync. The `Result<void>` overload reports publication success. Use the receipt overload for durability and cleanup details.
+
+**Integration boundaries.** Fake readers exercise catalog IDs without path fallback. Captured memory registration, target search policy and directory listings belong to cross-host work. Linux restricted reads fail closed if the kernel cannot enforce containment. Restricted sources cannot be write destinations. The local convenience entry point resolves a relative path at call time. Use an explicit base for deferred work. Two independent renames cannot make a two-file export atomic. Project version checks, worker transport and recording formats remain separate work.
+
+~~~sh
+ctest --test-dir <build> --output-on-failure -R "Storage|AnalysisProject|PagedBinaryImage|PatchBundle|HeadlessGraph|CallGraph|Decompiler|Scripting|Operation"
+python -B docs/architecture/file-services/validate.py --at-baseline --self-test
+python -B docs/architecture/wu-51a-integration/validate.py --self-test
+python -B tests/contracts/module_boundaries.py
+~~~
+
+## Migration validation
+
+These checks used the working tree based on `e453e406`. Both Debug builds treated compiler warnings as errors.
+
+| Host | Passed | Skipped | Failed | [Workload outputs](../verification/corpus.json) matching the saved normalized hashes |
+|---|---:|---:|---:|---:|
+| Windows, MSVC 19.44, GUI enabled | 715 | 18 | 0 | 7 of 7 |
+| Ubuntu 24.04 on WSL2, Clang 18 with libc++, GUI disabled | 736 | 22 | 0 | 7 of 7 |
+
+The skips include platform-specific fixtures and optional tool integrations. All eight architecture validators and their negative checks passed, as did the module boundary check. Targeted Windows clang-tidy covered the four storage implementation files, batch operations and patch editing. This run did not include sanitizers.
+
+The Windows CLI opened a Unicode filename containing a supplementary character and saved a Unicode report. On Linux, the CLI preserved the bytes of a non-UTF-8 filename in JSON, refused a directory and a FIFO, and left the previous report intact with no staging residue under a four-byte `RLIMIT_FSIZE`.
+
+**Large-file cost.** A local Linux Debug probe compared the previous `FileMapping` from `e453e406` with `load_file` on a sparse 128 MiB ELF fixture. Each of three pairs ran the mapping first, then the owned read, in separate processes. Median open time was 0.02 ms for mapping and 95.64 ms for the owned read. Including a read of one byte per 4 KiB page, the medians were 1.21 ms and 96.33 ms. Peak RSS was about 131 MiB for each after touching every page. The owned read uses private memory up front and keeps the bytes stable after file replacement or truncation. Prefer bounded range reads for consumers that need only part of an image. This synthetic probe measures the storage calls, excluding parsing and hashing. Cache state and read order affect the timings.
+
+## Original design record
 
 **Baseline.** `3b22896fad26388b338c9b7d41610468ba1bcc16`. The work started at `b5c61ff`. The coordinator moved line references and reran the tests after the debug file identity check landed. The observations below were made at `b5c61ff`. The reference layout `3433f23` is an ancestor.
 
@@ -12,14 +49,14 @@ This package proposes one safe way to read bytes and save files on either host. 
 
 | # | Finding | Status | Fixed by |
 |---|---|---|---|
-| 1 | **A failed graph export destroys the user's previous file.** [`render_graph_with_graphviz`](../../../libs/reports/src/graphs/call_graph_dot.cpp#L295) lets Graphviz write straight to the destination. [`sidecar_dot`](../../../libs/application/src/operations/batch.cpp#L1549) also overwrites and deletes an unrelated `<output>.dot`, even when the export succeeds. | tested, OBS-01 | M3 |
+| 1 | **A failed graph export destroys the user's previous file.** [`render_graph_with_graphviz`](../../../libs/reports/src/graphs/call_graph_dot.cpp#L296) lets Graphviz write straight to the destination. `sidecar_dot` also overwrites and deletes an unrelated `<output>.dot`, even when the export succeeds. | tested, OBS-01 | M3 |
 | 2 | **A folder given as input aborts the viewer** with exit code 134, and a named pipe blocks it forever. Six library functions let `std::bad_alloc` escape. | tested, OBS-02 | M1 |
-| 3 | **A core dump read returns host bytes or zeros** for a page that was never captured. | tested, OBS-10 | Unit 2 task R1, runtime owner |
+| 3 | **A core dump read returned host bytes or zeros** for a page that was never captured. | tested at baseline, OBS-10 | R1 now limits reads to captured bytes. See [the regression tests](../../../tests/integration/crash_dump_test.cpp). |
 | 4 | **Saving a script result over its own input makes the project unusable.** The project keeps the old hash and no patches. | tested, OBS-13 | Application owner |
 | 5 | **Editing mixes two versions of a file** if another program replaces it after opening. The save reports success. | tested, OBS-12 | M1 |
 | 6 | **A failed save empties the recent files list.** | tested, OBS-04 | M2 |
 | 7 | **Saving through a link** leaves the linked file unchanged and replaces the link. | tested, OBS-03 | M2 |
-| 8 | **Windows paths pass through the active code page** at several points, including [`project.source`](../../../libs/application/src/operations/batch.cpp#L203) and [`argv`](../../../apps/viewer/src/launcher.cpp#L16). | unverified, needs Windows | M4 |
+| 8 | **Windows paths pass through the active code page** at several points, including [`project.source`](../../../libs/application/src/operations/batch.cpp#L169) and [`argv`](../../../apps/viewer/src/launcher.cpp#L18). | unverified, needs Windows | M4 |
 
 ## First three migrations
 
@@ -27,7 +64,7 @@ Each task changes every caller and deletes what it replaces in the same change. 
 
 ### M1 · Owned, bounded reads
 
-**This is the first implementation task and is ready for review.**
+Implemented. The original acceptance criteria follow.
 
 | | |
 |---|---|
@@ -93,7 +130,7 @@ Unit 2 also asks for a view built from a folder, an archive or a manifest. Stora
 
 **Unit 3** gets the same `ArtifactId` for its `artifact:` references, bounded reads for recordings, and staged output for writing them. A recording that is still growing needs an append format, which is not part of this package.
 
-## Decisions needed
+## Original decisions
 
 | # | Decision | Recommendation |
 |---|---|---|
@@ -106,11 +143,11 @@ Unit 2 also asks for a view built from a folder, an archive or a manifest. Stora
 | F7 | When a script writes the binary over its own input, what should the project record? | The hash of the new file. The application owner decides. |
 | F8 | May a job stop after `commit` was called but before the rename? | **Settled in integration:** `commit` checks once on entry. The operations contract says that cancellation has no effect after commit starts, which this satisfies. |
 
-## Unresolved platform questions
+## Platform questions at the design baseline
 
 All are unverified. Each needs a native Windows run unless noted.
 
-- Which share mode to use while reading. Today [`Win32FileMappingBackend::open_and_map`](../../../libs/storage/src/mapping/file_mapping_win32.cpp#L13) stops other programs from writing the file. An owned copy makes that short.
+- Which share mode to use while reading. Today `Win32FileMappingBackend::open_and_map` stops other programs from writing the file. An owned copy makes that short.
 - Whether replacing a file that another program has open fails cleanly and keeps the old file
 - Whether the existing write-through rename is enough for `durable`
 - Following links and junctions under an approved root, UNC paths, and names longer than 260 characters
@@ -138,7 +175,7 @@ Host: Ubuntu 24.04 container, Linux 6.18, x86-64, Clang 18.1.3, libc++. A small 
 | OBS-12 | `PagedBinaryImage` opened, source replaced, then saved | Success. Page 0 is old plus the patch. The page at 8192 is new. |
 | OBS-13 | `run_headless_script` with the output binary equal to the input, and a project | The project has 0 patches and the old SHA-256. Opening it again fails. |
 
-## Validation
+## Validation at the design baseline
 
 The three WU-51A units shared one build. It was configured fresh at `b5c61ff` and brought to the baseline for the final test run. It is in `/tmp/build-wu51a`, configured with `cmake --preset clang18-debug -B /tmp/build-wu51a -DPEELF_BUILD_GUI=OFF -DFETCHCONTENT_SOURCE_DIR_LUA54_SRC=<Lua 5.4.7 sources>`. The Lua sources were supplied locally because the Lua site is blocked there.
 
@@ -154,7 +191,7 @@ The three WU-51A units shared one build. It was configured fresh at `b5c61ff` an
 
 `--at-baseline` is meant for commit `3b22896` only. Later commits move lines, so normal mode checks that paths, symbols and tests exist, not line numbers.
 
-## Not verified
+## Not verified at the design baseline
 
 - Nothing ran on Windows. No Windows statement here is more than a source reading.
 - The GUI was not built. Its rows are source-derived.

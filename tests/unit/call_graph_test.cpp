@@ -45,6 +45,10 @@ public:
                                                 std::span<const std::string> arguments) const override {
         executable_ = std::string(executable);
         arguments_.assign(arguments.begin(), arguments.end());
+        if (arguments.size() == 4) {
+            std::ofstream output(arguments[2], std::ios::binary);
+            output << (result_.success ? "rendered SVG" : "partial");
+        }
         return result_;
     }
 
@@ -592,26 +596,16 @@ TEST(CallGraph, ParsesGraphvizPlainNodeLayout) {
 }
 
 TEST(CallGraph, RenderWritesDotAndInvokesInjectedRunner) {
-    const std::filesystem::path output_path = std::filesystem::temp_directory_path() / "peelf_call_graph_test.svg";
-    const std::filesystem::path dot_path = output_path.string() + ".dot";
-    std::filesystem::remove(output_path);
-    std::filesystem::remove(dot_path);
-
     const FakeProcessRunner runner;
-    const viewer::GraphRenderResult result =
-        viewer::render_graph_with_graphviz(sample_graph(), output_path, viewer::GraphRenderFormat::Svg, runner);
-
-    EXPECT_TRUE(result.success);
+    auto result = viewer::render_graph_with_graphviz(sample_graph(), viewer::GraphRenderFormat::Svg, runner);
+    ASSERT_TRUE(result) << result.error().message;
+    EXPECT_EQ(result->text(), "rendered SVG");
     EXPECT_FALSE(runner.executable_.empty());
-    ASSERT_EQ(runner.arguments_.size(), 4);
+    ASSERT_EQ(runner.arguments_.size(), 4u);
     EXPECT_EQ(runner.arguments_[0], "-Tsvg");
     EXPECT_EQ(runner.arguments_[1], "-o");
-    EXPECT_EQ(runner.arguments_[2], output_path.string());
-    EXPECT_EQ(runner.arguments_[3], dot_path.string());
-    EXPECT_TRUE(std::filesystem::exists(dot_path));
-
-    std::filesystem::remove(output_path);
-    std::filesystem::remove(dot_path);
+    EXPECT_FALSE(std::filesystem::exists(runner.arguments_[2]));
+    EXPECT_FALSE(std::filesystem::exists(runner.arguments_[3]));
 }
 
 TEST(CallGraph, BuildsFunctionCfgWithConditionalBranchFallthroughAndReturn) {
@@ -1434,22 +1428,10 @@ TEST(CallGraph, DebugElfViewerGuiEntryFanoutResolvesRealTargetNames) {
 
 TEST(CallGraph, DefaultRunnerRendersSvgWhenGraphvizIsAvailable) {
 #if defined(PEELF_GRAPHVIZ_DOT_AVAILABLE) && PEELF_GRAPHVIZ_DOT_AVAILABLE
-    const std::filesystem::path output_path =
-        std::filesystem::temp_directory_path() / "peelf_call_graph_graphviz_test.svg";
-    const std::filesystem::path dot_path = output_path.string() + ".dot";
-    std::filesystem::remove(output_path);
-    std::filesystem::remove(dot_path);
-
-    const viewer::DefaultProcessRunner runner;
-    const viewer::GraphRenderResult result =
-        viewer::render_graph_with_graphviz(sample_graph(), output_path, viewer::GraphRenderFormat::Svg, runner);
-
-    EXPECT_TRUE(result.success) << result.diagnostic << " exit=" << result.exit_code;
-    EXPECT_TRUE(std::filesystem::exists(output_path));
-    EXPECT_GT(std::filesystem::file_size(output_path), 0U);
-
-    std::filesystem::remove(output_path);
-    std::filesystem::remove(dot_path);
+    auto result = viewer::render_graph_with_graphviz(
+        sample_graph(), viewer::GraphRenderFormat::Svg, viewer::DefaultProcessRunner{});
+    ASSERT_TRUE(result) << result.error().message;
+    EXPECT_FALSE(result->empty());
 #else
     GTEST_SKIP() << "Graphviz dot was not detected by CMake";
 #endif
@@ -1666,20 +1648,9 @@ TEST(CallGraph, EscapesRecordDelimitersForCppTemplatesOperatorsAndBraces) {
     EXPECT_NE(dot.find("std::less\\<int\\>::operator\\|(x, y) ; \\{closure\\<T\\>\\}"), std::string::npos) << dot;
 
 #if defined(PEELF_GRAPHVIZ_DOT_AVAILABLE) && PEELF_GRAPHVIZ_DOT_AVAILABLE
-    const std::filesystem::path output_path =
-        std::filesystem::temp_directory_path() / "peelf_call_graph_record_escape_test.svg";
-    const std::filesystem::path dot_path = output_path.string() + ".dot";
-    std::filesystem::remove(output_path);
-    std::filesystem::remove(dot_path);
-
-    const viewer::DefaultProcessRunner runner;
-    const viewer::GraphRenderResult rendered =
-        viewer::render_graph_with_graphviz(graph, output_path, viewer::GraphRenderFormat::Svg, runner);
-    EXPECT_TRUE(rendered.success) << rendered.diagnostic << "\n" << dot;
-    EXPECT_EQ(rendered.exit_code, 0);
-
-    std::filesystem::remove(output_path);
-    std::filesystem::remove(dot_path);
+    auto rendered = viewer::render_graph_with_graphviz(
+        graph, viewer::GraphRenderFormat::Svg, viewer::DefaultProcessRunner{});
+    ASSERT_TRUE(rendered) << rendered.error().message << "\n" << dot;
 #endif
 }
 
@@ -2425,7 +2396,8 @@ TEST(HeadlessGraphCli, RendersWithRunnerCleansSidecarAndFailsClearlyWhenDotMissi
     std::filesystem::remove(out_svg, ec);
     std::filesystem::remove(sidecar_dot, ec);
 
-    // Injected FakeProcessRunner exercises SVG render + sidecar DOT cleanup deterministically
+    std::ofstream(sidecar_dot) << "unrelated";
+    // Neither a failed tool nor a successful one owns the user's sidecar.
     {
         FakeProcessRunner fake{};
         viewer::HeadlessOptions opts{};
@@ -2436,7 +2408,12 @@ TEST(HeadlessGraphCli, RendersWithRunnerCleansSidecarAndFailsClearlyWhenDotMissi
         const auto res = viewer::export_headless_graph(opts, out_ss, &fake);
         ASSERT_TRUE(res.has_value()) << res.error().message;
         EXPECT_FALSE(fake.arguments_.empty());
-        EXPECT_FALSE(std::filesystem::exists(sidecar_dot));
+        EXPECT_EQ(std::filesystem::file_size(sidecar_dot), 9u);
+        fake.result_.success = false;
+        EXPECT_FALSE(viewer::export_headless_graph(opts, out_ss, &fake));
+        EXPECT_EQ(std::filesystem::file_size(sidecar_dot), 9u);
+        EXPECT_EQ(std::filesystem::file_size(out_svg), 12u);
+        std::filesystem::remove(sidecar_dot, ec);
     }
 
     // Missing Graphviz `dot` returns non-zero with clear diagnostic

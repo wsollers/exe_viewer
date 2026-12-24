@@ -11,6 +11,7 @@
 
 #include <peelf/foundation/endian_reader.hpp>
 #include <peelf/runtime/contracts/process.hpp>
+#include <peelf/runtime/contracts/provenance.hpp>
 
 #include <windows.h>
 #include <psapi.h>
@@ -223,6 +224,10 @@ void detect_win32_process_arch(HANDLE process, Architecture& out_arch, bool& out
     return "System";
 }
 
+[[nodiscard]] constexpr std::uint64_t filetime_units(FILETIME time) noexcept {
+    return (static_cast<std::uint64_t>(time.dwHighDateTime) << 32u) | time.dwLowDateTime;
+}
+
 void populate_win32_process_metrics(HANDLE process, ProcessInfo& info) {
     if (process == nullptr || process == INVALID_HANDLE_VALUE) {
         return;
@@ -244,20 +249,10 @@ void populate_win32_process_metrics(HANDLE process, ProcessInfo& info) {
     FILETIME kernel_ft{};
     FILETIME user_ft{};
     if (::GetProcessTimes(process, &create_ft, &exit_ft, &kernel_ft, &user_ft) != 0) {
-        const std::uint64_t k100 =
-            (static_cast<std::uint64_t>(kernel_ft.dwHighDateTime) << 32u) |
-            static_cast<std::uint64_t>(kernel_ft.dwLowDateTime);
-        const std::uint64_t u100 =
-            (static_cast<std::uint64_t>(user_ft.dwHighDateTime) << 32u) |
-            static_cast<std::uint64_t>(user_ft.dwLowDateTime);
-        const std::uint64_t total_100ns =
-            k100 <= (std::numeric_limits<std::uint64_t>::max() - u100)
-                ? (k100 + u100)
-                : std::numeric_limits<std::uint64_t>::max();
-        info.cpu_time_ns =
-            total_100ns <= (std::numeric_limits<std::uint64_t>::max() / 100ULL)
-                ? (total_100ns * 100ULL)
-                : std::numeric_limits<std::uint64_t>::max();
+        info.creation = CreationStamp{filetime_units(create_ft), CreationUnit::Windows100nsSince1601};
+        info.cpu_observation = CpuObservation::now(
+            filetime_units(user_ft), filetime_units(kernel_ft), 10'000'000u);
+        info.cpu_time_ns = info.cpu_observation->total_ns();
     }
 
     HANDLE raw_token = nullptr;
@@ -535,6 +530,9 @@ public:
     Win32ProcessSession& operator=(const Win32ProcessSession&) = delete;
 
     [[nodiscard]] const ProcessInfo& info() const noexcept override { return info_; }
+    [[nodiscard]] std::optional<ProcessInstanceKey> process_key() const override {
+        return local_process_key(info());
+    }
     [[nodiscard]] bool is_read_only() const noexcept override { return true; }
 
     [[nodiscard]] bool is_alive() const noexcept override {
@@ -841,7 +839,7 @@ public:
                                              "working set & VirtualQueryEx telemetry")
                 : SubsystemStatus::partial("VirtualQueryEx",
                                            "working set counters unavailable; showing virtual map");
-        return {std::move(sum), st};
+        return {sum, st};
     }
 
     [[nodiscard]] Result<std::size_t> read_memory(std::uint64_t address,
@@ -1046,7 +1044,7 @@ public:
             ThreadInfo ti;
             ti.tid = tid;
             ti.is_suspended = std::ranges::find(suspended_tids_, tid) != suspended_tids_.end();
-            ti.state = ti.is_suspended ? ThreadRunState::Stopped : ThreadRunState::Running;
+            ti.state = ti.is_suspended ? ThreadRunState::Stopped : ThreadRunState::Unknown;
 
             ScopedWinHandle th(::OpenThread(
                 THREAD_QUERY_INFORMATION | THREAD_GET_CONTEXT, FALSE, static_cast<DWORD>(tid)));
@@ -1056,6 +1054,9 @@ public:
             }
 
             if (th.valid()) {
+                if (!thread_handle_belongs_to_pid(th.get(), info_.pid)) {
+                    continue;  // ID reused between the Tool Help snapshot and OpenThread.
+                }
                 if (desc_fn != nullptr) {
                     PWSTR raw_desc = nullptr;
                     if (SUCCEEDED(desc_fn(th.get(), &raw_desc)) && raw_desc != nullptr) {
@@ -1095,14 +1096,12 @@ public:
                 FILETIME ft_kernel{};
                 FILETIME ft_user{};
                 if (::GetThreadTimes(th.get(), &ft_create, &ft_exit, &ft_kernel, &ft_user) != FALSE) {
-                    const std::uint64_t k100 =
-                        (static_cast<std::uint64_t>(ft_kernel.dwHighDateTime) << 32u) |
-                        static_cast<std::uint64_t>(ft_kernel.dwLowDateTime);
-                    const std::uint64_t u100 =
-                        (static_cast<std::uint64_t>(ft_user.dwHighDateTime) << 32u) |
-                        static_cast<std::uint64_t>(ft_user.dwLowDateTime);
-                    ti.kernel_time_ns = k100 * 100ULL;
-                    ti.user_time_ns = u100 * 100ULL;
+                    ti.creation = CreationStamp{
+                        filetime_units(ft_create), CreationUnit::Windows100nsSince1601};
+                    ti.cpu_observation = CpuObservation::now(
+                        filetime_units(ft_user), filetime_units(ft_kernel), 10'000'000u);
+                    ti.user_time_ns = ti.cpu_observation->to_ns(ti.cpu_observation->user);
+                    ti.kernel_time_ns = ti.cpu_observation->to_ns(ti.cpu_observation->kernel);
                 }
                 ti.status = SubsystemStatus::available("Win32 Thread", "thread handle accessible");
             } else {
@@ -1181,7 +1180,10 @@ public:
         struct ScopedThreadResume {
             HANDLE h;
             bool active;
-            ~ScopedThreadResume() {
+            ScopedThreadResume(HANDLE thread, bool owned) noexcept : h(thread), active(owned) {}
+            ScopedThreadResume(const ScopedThreadResume&) = delete;
+            ScopedThreadResume& operator=(const ScopedThreadResume&) = delete;
+            ~ScopedThreadResume() noexcept {
                 if (active && h != nullptr) {
                     (void)::ResumeThread(h);
                 }

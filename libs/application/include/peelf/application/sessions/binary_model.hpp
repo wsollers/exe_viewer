@@ -226,7 +226,7 @@ namespace viewer {
                    container_info_.slices.size() > 1u;
         }
         [[nodiscard]] bool select_container_slice(std::size_t slice_index);
-        [[nodiscard]] const std::vector<std::uint8_t>& bytes() const { return bytes_; }
+        [[nodiscard]] std::span<const std::uint8_t> bytes() const noexcept { return bytes_.bytes(); }
         [[nodiscard]] std::span<const std::uint8_t> analysis_image_bytes() const noexcept;
         [[nodiscard]] std::uint64_t analysis_image_size() const noexcept;
         [[nodiscard]] const std::vector<SectionInfo>& sections() const { return sections_; }
@@ -605,8 +605,8 @@ namespace viewer {
         FileInfo file_info_;
         peelf::BinaryContainerInfo container_info_{};
         std::size_t active_slice_index_{0};
-        std::vector<std::uint8_t> bytes_;
-        std::vector<std::uint8_t> live_backing_file_bytes_;
+        peelf::storage::ByteLease bytes_;
+        peelf::storage::ByteLease live_backing_file_bytes_;
         std::vector<std::uint8_t> live_module_snapshot_bytes_;
         std::vector<SectionInfo> sections_;
         std::unique_ptr<peelf::IBinaryImage> image_;
@@ -683,7 +683,7 @@ namespace viewer {
         std::vector<std::uint64_t> timeline_proven_dynamic_bases_{};
         peelf::ProcessInternalsSnapshot process_internals_{};
         bool process_internals_loaded_{false};
-        peelf::ThreadCpuTracker thread_cpu_tracker_{};
+        peelf::CpuBaselines thread_cpu_baselines_{};
 
         peelf::ProviderFacts provider_facts_{peelf::ProviderFacts::detect_host_providers()};
         peelf::TargetProfile target_profile_{};

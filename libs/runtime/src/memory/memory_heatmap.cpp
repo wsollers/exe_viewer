@@ -361,6 +361,9 @@ private:
     (void)cell_page_bytes;
     struct ScopedWinHandle {
         HANDLE h{nullptr};
+        explicit ScopedWinHandle(HANDLE handle) noexcept : h(handle) {}
+        ScopedWinHandle(const ScopedWinHandle&) = delete;
+        ScopedWinHandle& operator=(const ScopedWinHandle&) = delete;
         ~ScopedWinHandle() noexcept {
             if (h != nullptr && h != INVALID_HANDLE_VALUE) {
                 (void)::CloseHandle(h);
@@ -818,7 +821,8 @@ std::uint8_t compute_page_entropy_u8(std::span<const std::uint8_t> bytes) noexce
 void MemoryHeatmapTracker::reset() noexcept {
     active_source_ = TrackedSourceTag::None;
     active_pid_ = 0u;
-    active_object_token_ = 0u;
+    active_capture_id_.clear();
+    active_image_ = {};
     tick_sequence_ = 0u;
     round_robin_cursor_ = 0u;
     prev_regions_.clear();
@@ -835,14 +839,14 @@ Observed<MemoryHeatmapSnapshot> MemoryHeatmapTracker::sample_process(
         }
     }
 
-    const auto session_token = reinterpret_cast<std::uintptr_t>(&session);
+    const auto& session_token = session.capture_scope().capture_id;
     if (active_source_ != TrackedSourceTag::LiveProcess ||
         active_pid_ != session.pid() ||
-        active_object_token_ != session_token) {
+        active_capture_id_ != session_token) {
         reset();
         active_source_ = TrackedSourceTag::LiveProcess;
         active_pid_ = session.pid();
-        active_object_token_ = session_token;
+        active_capture_id_ = session_token;
     }
 
     ++tick_sequence_;
@@ -853,10 +857,7 @@ Observed<MemoryHeatmapSnapshot> MemoryHeatmapTracker::sample_process(
         }
     }
 
-    TargetInstanceId target_id{};
-    target_id.backend = BackendKind::LiveNativeReadOnly;
-    target_id.pid = session.pid();
-    target_id.session_nonce = static_cast<std::uint64_t>(session_token);
+    const auto target_id = session_target_id(session);
     const CaptureStamp start_stamp =
         CaptureStamp::capture_now(target_id, tick_sequence_, session.is_suspended());
 
@@ -1007,7 +1008,8 @@ Observed<MemoryHeatmapSnapshot> MemoryHeatmapTracker::sample_process(
     sample_candidates.reserve(plan.total_cells);
 
     std::vector<std::uint64_t> pagemap_query_vas{};
-    if (config.query_os_pagemap) {
+    const bool query_local_pages = config.query_os_pagemap && !session.is_remote();
+    if (query_local_pages) {
         pagemap_query_vas.reserve(std::min<std::size_t>(plan.total_cells, 32768u));
     }
 
@@ -1121,7 +1123,7 @@ Observed<MemoryHeatmapSnapshot> MemoryHeatmapTracker::sample_process(
                 newly_alloc,
                 focus_hit));
 
-            if (config.query_os_pagemap && pagemap_query_vas.size() < 32768u &&
+            if (query_local_pages && pagemap_query_vas.size() < 32768u &&
                 cat != MemoryCellCategory::Unmapped) {
                 pagemap_query_vas.push_back(va);
             }
@@ -1140,7 +1142,7 @@ Observed<MemoryHeatmapSnapshot> MemoryHeatmapTracker::sample_process(
 
     // Optional OS page residency & soft-dirty enrichment.
     CaptureAvailability final_availability = CaptureAvailability::Complete;
-    if (config.query_os_pagemap && !pagemap_query_vas.empty()) {
+    if (query_local_pages && !pagemap_query_vas.empty()) {
         OsPagemapProbeResult pm =
             probe_os_page_residency(session.pid(), pagemap_query_vas, plan.cell_bytes);
         snap.stats.pagemap_available = pm.available;
@@ -1344,27 +1346,17 @@ Observed<MemoryHeatmapSnapshot> MemoryHeatmapTracker::sample_process(
 Observed<MemoryHeatmapSnapshot> MemoryHeatmapTracker::sample_crash_dump(
     ICrashDumpSession& dump,
     const MemoryHeatmapConfig& config) {
-    const auto dump_token = reinterpret_cast<std::uintptr_t>(&dump);
-    if (active_source_ != TrackedSourceTag::CrashDump || active_object_token_ != dump_token) {
+    const auto& dump_token = dump.capture_scope().capture_id;
+    if (active_source_ != TrackedSourceTag::CrashDump || active_capture_id_ != dump_token) {
         reset();
         active_source_ = TrackedSourceTag::CrashDump;
         active_pid_ = dump.pid();
-        active_object_token_ = dump_token;
+        active_capture_id_ = dump_token;
     }
     ++tick_sequence_;
 
     const CrashDumpSummary& summary = dump.crash_summary();
-    TargetInstanceId target_id{};
-    if (summary.kind == CrashDumpKind::WindowsMinidump) {
-        target_id.backend = BackendKind::CrashDumpMinidump;
-    } else if (summary.kind == CrashDumpKind::MachOCore) {
-        target_id.backend = BackendKind::CrashDumpMachOCore;
-    } else {
-        target_id.backend = BackendKind::CrashDumpElfCore;
-    }
-    target_id.pid = summary.pid;
-    target_id.image_sha256 = summary.sha256;
-    target_id.dump_nonce = static_cast<std::uint64_t>(dump_token);
+    const auto target_id = session_target_id(dump);
     const CaptureStamp start_stamp =
         CaptureStamp::capture_now(target_id, tick_sequence_, true);
 
@@ -1585,21 +1577,19 @@ Observed<MemoryHeatmapSnapshot> MemoryHeatmapTracker::sample_crash_dump(
 
 Observed<MemoryHeatmapSnapshot> MemoryHeatmapTracker::sample_static_image(
     const IBinaryImage& image,
+    const TargetInstanceId& image_identity,
     const PagedBinaryImage* patched_image,
     const MemoryHeatmapConfig& config) {
-    const auto img_token = reinterpret_cast<std::uintptr_t>(&image);
-    if (active_source_ != TrackedSourceTag::StaticImage || active_object_token_ != img_token) {
+    if (active_source_ != TrackedSourceTag::StaticImage ||
+        !active_image_.same_instance(image_identity)) {
         reset();
         active_source_ = TrackedSourceTag::StaticImage;
-        active_object_token_ = img_token;
+        active_image_ = image_identity;
     }
     ++tick_sequence_;
 
-    TargetInstanceId target_id{};
-    target_id.backend = BackendKind::StaticFile;
-    target_id.session_nonce = static_cast<std::uint64_t>(img_token);
     const CaptureStamp start_stamp =
-        CaptureStamp::capture_now(target_id, tick_sequence_, true);
+        CaptureStamp::capture_now(image_identity, tick_sequence_, true);
 
     Observed<MemoryHeatmapSnapshot> out{};
     out.provenance = ProvenanceTag::DiskFile;

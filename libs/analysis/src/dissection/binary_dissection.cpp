@@ -13,7 +13,6 @@
 #include <charconv>
 #include <deque>
 #include <format>
-#include <fstream>
 #include <limits>
 #include <map>
 #include <optional>
@@ -276,16 +275,9 @@ struct DemangledFuncParts {
 peelf::Result<std::vector<std::string>> parse_symbols_list_file(
     const std::filesystem::path& path) {
     if (path.empty()) return peelf::make_error("--symbols-file path must not be empty");
-    std::error_code ec{};
-    if (!std::filesystem::is_regular_file(path, ec) || ec) {
-        return peelf::make_error(std::format("Failed to open --symbols-file '{}'", path.string()));
-    }
-    const auto fsize = std::filesystem::file_size(path, ec);
-    if (ec || fsize > 16ull * 1024ull * 1024ull) {
-        return peelf::make_error(std::format("Invalid or oversized --symbols-file '{}'", path.string()));
-    }
-    std::ifstream ifs(path, std::ios::binary);
-    if (!ifs) return peelf::make_error(std::format("Failed to read --symbols-file '{}'", path.string()));
+    auto file = peelf::storage::load_file(path, peelf::storage::ReadPolicy{16u << 20});
+    if (!file) return peelf::make_error("--symbols-file: " + file.error().message);
+    std::istringstream ifs{std::string(file->text())};
     std::vector<std::string> symbols{};
     std::string line{};
     constexpr std::size_t kMaxSymbolsFromFile = 4096u;
@@ -305,7 +297,7 @@ peelf::Result<std::vector<std::string>> parse_symbols_list_file(
         if (trimmed.empty() || trimmed.front() == '#') continue;
         if (symbols.size() >= kMaxSymbolsFromFile) {
             return peelf::make_error(std::format(
-                "--symbols-file '{}' exceeds {} symbol entries limit", path.string(), kMaxSymbolsFromFile));
+                "--symbols-file '{}' exceeds {} symbol entries limit", peelf::storage::path_label(path).text, kMaxSymbolsFromFile));
         }
         symbols.emplace_back(trimmed);
     }
@@ -318,33 +310,17 @@ peelf::Result<BinaryDissectionSession> BinaryDissectionSession::open(
     std::span<const std::filesystem::path> explicit_debug_files) {
     if (binary_path.empty()) return peelf::make_error("No input binary path specified");
 
-    std::ifstream ifs(binary_path, std::ios::binary | std::ios::ate);
-    if (!ifs) return peelf::make_error(std::format("Failed to open file '{}'", binary_path.string()));
-    const auto end_pos = ifs.tellg();
-    if (end_pos < 0) {
-        return peelf::make_error(std::format("Failed to determine file size of '{}'", binary_path.string()));
-    }
-    const auto uend = static_cast<std::uintmax_t>(end_pos);
-    if (uend > static_cast<std::uintmax_t>(std::numeric_limits<std::size_t>::max())) {
-        return peelf::make_error(std::format("File '{}' is too large to fit in memory", binary_path.string()));
-    }
-
+    auto file = peelf::storage::load_file(binary_path, peelf::storage::image_limit);
+    if (!file) return std::unexpected(file.error());
     BinaryDissectionSession session{};
     session.binary_path_ = binary_path;
-    session.raw_bytes_.resize(static_cast<std::size_t>(uend));
-    ifs.seekg(0, std::ios::beg);
-    if (!session.raw_bytes_.empty() &&
-        !ifs.read(reinterpret_cast<char*>(session.raw_bytes_.data()),
-                  static_cast<std::streamsize>(session.raw_bytes_.size()))) {
-        return peelf::make_error(std::format("Failed while reading '{}'", binary_path.string()));
-    }
-
+    session.raw_bytes_ = std::move(*file);
     auto open_opts = parse_slice_opts(slice_selector);
     if (!open_opts.has_value()) return std::unexpected(open_opts.error());
     auto parsed_img = peelf::open_binary_image(session.raw_bytes_, *open_opts);
     if (!parsed_img.has_value()) {
         return peelf::make_error(std::format(
-            "Failed to parse '{}': {}", binary_path.string(), parsed_img.error().message));
+            "Failed to parse '{}': {}", peelf::storage::path_label(binary_path).text, parsed_img.error().message));
     }
     session.image_ = std::move(*parsed_img);
     session.symbol_index_ = SymbolIndex::build(*session.image_);
@@ -371,7 +347,7 @@ peelf::Result<BinaryDissectionSession> BinaryDissectionSession::open(
     bool loaded_embedded = false;
     if (peelf::has_embedded_dwarf(*session.image_)) {
         DebugSymbolLoadResult embedded = load_dwarf_debug_symbols_from_image(
-            *session.image_, session.raw_bytes_, *session.image_, binary_path.string());
+            *session.image_, session.raw_bytes_, *session.image_, peelf::storage::path_label(binary_path).text);
         if (embedded.status == DebugSymbolLoadStatus::Loaded) {
             loaded_embedded = true;
             absorb_debug_result(std::move(embedded), std::nullopt);
@@ -384,7 +360,7 @@ peelf::Result<BinaryDissectionSession> BinaryDissectionSession::open(
             if (explicit_res.status != DebugSymbolLoadStatus::Loaded) {
                 return peelf::make_error(std::format(
                     "Failed to load --debug-file '{}': {} ({})",
-                    dbg_path.string(),
+                    peelf::storage::path_label(dbg_path).text,
                     to_string(explicit_res.status),
                     explicit_res.diagnostic));
             }
@@ -530,7 +506,7 @@ peelf::Result<SymbolRecord> BinaryDissectionSession::resolve_symbol(
         }
         return peelf::make_error(std::format(
             "Address 0x{:X} does not map to a symbol or executable region in '{}'",
-            va, binary_path_.string()));
+            va, peelf::storage::path_label(binary_path_).text));
     }
 
     const auto filter_pref = [&](const std::vector<const SymbolRecord*>& raw) {
@@ -584,7 +560,7 @@ peelf::Result<SymbolRecord> BinaryDissectionSession::resolve_symbol(
         if (!exact.empty() && require_code) {
             return peelf::make_error(std::format(
                 "Symbol '{}' in '{}' is an external/non-code symbol without a function body",
-                query, binary_path_.string()));
+                query, peelf::storage::path_label(binary_path_).text));
         }
     }
 
@@ -625,7 +601,7 @@ peelf::Result<SymbolRecord> BinaryDissectionSession::resolve_symbol(
     }
 
     return peelf::make_error(
-        std::format("Symbol '{}' not found in '{}'", query, binary_path_.string()));
+        std::format("Symbol '{}' not found in '{}'", query, peelf::storage::path_label(binary_path_).text));
 }
 
 ResolvedSourceSpan BinaryDissectionSession::resolve_function_source_span(
@@ -957,7 +933,7 @@ peelf::Result<DecompiledFunctionItem> BinaryDissectionSession::decompile_functio
         return peelf::make_error(std::format(
             "Unable to discover executable bytes for '{}' in '{}'",
             sym.display_name(true),
-            binary_path_.string()));
+            peelf::storage::path_label(binary_path_).text));
     }
 
     const std::size_t slice_len = std::min<std::size_t>(
@@ -1427,7 +1403,7 @@ peelf::Result<XrefsTargetResult> BinaryDissectionSession::harvest_xrefs(
         if (str_matches.empty()) {
             return peelf::make_error(std::format(
                 "No symbol, import, hex address, or string literal matching '{}' in '{}'",
-                query, binary_path_.string()));
+                query, peelf::storage::path_label(binary_path_).text));
         }
         const ExtractedString& primary = *str_matches.front();
         res.target_kind = "string";
@@ -2235,7 +2211,7 @@ peelf::Result<FunctionDissectionRecord> BinaryDissectionSession::dissect_functio
         return peelf::make_error(std::format(
             "Unable to discover executable bytes for '{}' in '{}'",
             sym.display_name(true),
-            binary_path_.string()));
+            peelf::storage::path_label(binary_path_).text));
     }
 
     FunctionDissectionRecord rec{};

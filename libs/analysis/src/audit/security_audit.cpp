@@ -1,5 +1,6 @@
 #include <peelf/analysis/audit/security_audit.hpp>
-#include <peelf/storage/transactions/atomic_file_writer.hpp>
+#include <peelf/storage/output.hpp>
+#include <peelf/storage/workspace.hpp>
 
 #include <peelf/symbols/demangle/demangle.hpp>
 #include <peelf/symbols/dwarf/dwarf.hpp>
@@ -15,7 +16,6 @@
 #include <charconv>
 #include <filesystem>
 #include <format>
-#include <fstream>
 #include <iterator>
 #include <string>
 #include <string_view>
@@ -173,13 +173,17 @@ struct WinVerifyOutcome {
         return out;
     }
 
-    auto staged = detail::ExclusiveTempFile::create("peelf_wvt_", ".bin", raw_bytes);
-    if (!staged) {
+    auto workspace = storage::NativeWorkspaceFactory{}.create();
+    if (!workspace) {
         out.status = ERROR_WRITE_FAULT;
         return out;
     }
-
-    const std::wstring wide_path = staged->path().wstring();
+    const auto path = workspace->folder() / "signature.bin";
+    if (!storage::save_file(path, raw_bytes, storage::report_output)) {
+        out.status = ERROR_WRITE_FAULT;
+        return out;
+    }
+    const std::wstring wide_path = path.wstring();
     WINTRUST_FILE_INFO file_info{};
     file_info.cbStruct = sizeof(file_info);
     file_info.pcwszFilePath = wide_path.c_str();
@@ -2340,20 +2344,26 @@ std::vector<HeadlessExtractedString> extract_headless_strings(
     for (const std::filesystem::path& dbg_path : debug_files) {
         std::error_code ec;
         if (!std::filesystem::exists(dbg_path, ec) || ec) {
-            return make_error(std::format("Debug file '{}' does not exist", dbg_path.string()));
+            return make_error(std::format("Debug file '{}' does not exist", peelf::storage::path_label(dbg_path).text));
         }
 
-        std::string ext = dbg_path.extension().string();
+        std::string ext = peelf::storage::path_label(dbg_path.extension()).text;
         std::ranges::transform(ext, ext.begin(), [](unsigned char c) {
             return static_cast<char>(std::tolower(c));
         });
 
         bool is_pdb = (ext == ".pdb");
         if (!is_pdb && std::filesystem::is_regular_file(dbg_path, ec)) {
-            std::ifstream probe(dbg_path, std::ios::binary);
-            std::array<std::uint8_t, 32> magic{};
-            if (probe.read(reinterpret_cast<char*>(magic.data()), static_cast<std::streamsize>(magic.size()))) {
-                is_pdb = has_msf7_signature(magic);
+            auto ref = storage::NativeSource::local(dbg_path);
+            if (ref) {
+                auto source = storage::NativeByteReader{}.open(*ref, storage::image_limit);
+                if (source && (*source)->revision().size >= 32u) {
+                    auto range = (*source)->read({0, 32}, {});
+                    if (range) {
+                        auto magic = range->complete();
+                        if (magic) is_pdb = has_msf7_signature(magic->bytes());
+                    }
+                }
             }
         }
 
@@ -2368,7 +2378,7 @@ std::vector<HeadlessExtractedString> extract_headless_strings(
                 }
                 if (!std::ranges::equal(pdb_id->guid, cv.codeview_guid)) {
                     return make_error(std::format(
-                        "PDB GUID mismatch for '--debug-file {}'", dbg_path.string()));
+                        "PDB GUID mismatch for '--debug-file {}'", peelf::storage::path_label(dbg_path).text));
                 }
                 break;
             }
@@ -2376,7 +2386,7 @@ std::vector<HeadlessExtractedString> extract_headless_strings(
             if (!parsed.has_value()) {
                 return make_error(std::format(
                     "Failed to parse PDB debug file '{}': {}",
-                    dbg_path.string(),
+                    peelf::storage::path_label(dbg_path).text,
                     parsed.error().message));
             }
             for (const PdbSymbol& ps : parsed->symbols) {
@@ -2416,22 +2426,15 @@ std::vector<HeadlessExtractedString> extract_headless_strings(
             }
             if (!found) {
                 return make_error(std::format(
-                    "No DWARF companion file found inside bundle '{}'", dbg_path.string()));
+                    "No DWARF companion file found inside bundle '{}'", peelf::storage::path_label(dbg_path).text));
             }
         }
 
-        const auto fsz = std::filesystem::file_size(eff_path, ec);
-        if (ec || fsz < 16u || fsz > 512ull * 1024ull * 1024ull) {
-            return make_error(std::format("Unable to read DWARF debug file '{}'", eff_path.string()));
+        auto debug_file = storage::load_file(eff_path, storage::ReadPolicy{512u << 20});
+        if (!debug_file || debug_file->size() < 16) {
+            return make_error(std::format("Unable to read DWARF debug file '{}'", storage::path_label(eff_path).text));
         }
-        std::vector<std::uint8_t> dbg_bytes(static_cast<std::size_t>(fsz));
-        {
-            std::ifstream ifs(eff_path, std::ios::binary);
-            if (!ifs.read(reinterpret_cast<char*>(dbg_bytes.data()),
-                          static_cast<std::streamsize>(dbg_bytes.size()))) {
-                return make_error(std::format("Failed reading DWARF debug file '{}'", eff_path.string()));
-            }
-        }
+        const auto dbg_bytes = debug_file->bytes();
         BinaryOpenOptions open_opts{};
         if (img.architecture() != Architecture::Unknown) {
             open_opts.preferred_architecture = img.architecture();
@@ -2442,23 +2445,23 @@ std::vector<HeadlessExtractedString> extract_headless_strings(
         }
         if (!dbg_img.has_value()) {
             return make_error(std::format(
-                "Failed to parse debug file '{}': {}", eff_path.string(), dbg_img.error().message));
+                "Failed to parse debug file '{}': {}", peelf::storage::path_label(eff_path).text, dbg_img.error().message));
         }
         if (const auto exp_uuid = img.macho_uuid(), act_uuid = (*dbg_img)->macho_uuid();
             exp_uuid.has_value() && act_uuid.has_value() && *exp_uuid != *act_uuid) {
             return make_error(std::format(
-                "Mach-O LC_UUID mismatch for '--debug-file {}'", eff_path.string()));
+                "Mach-O LC_UUID mismatch for '--debug-file {}'", peelf::storage::path_label(eff_path).text));
         }
         if (const auto mismatch = find_debug_file_mismatch(**dbg_img, dbg_bytes, img);
             mismatch.has_value()) {
             return make_error(std::format(
-                "Debug file '{}' does not belong to this image: {}", eff_path.string(), *mismatch));
+                "Debug file '{}' does not belong to this image: {}", peelf::storage::path_label(eff_path).text, *mismatch));
         }
         auto dwarf = parse_dwarf_image(**dbg_img, dbg_bytes);
         if (!dwarf.has_value()) {
             return make_error(std::format(
                 "Failed to parse DWARF sections in '{}': {}",
-                eff_path.string(),
+                peelf::storage::path_label(eff_path).text,
                 dwarf.error().message));
         }
         const std::uint64_t src_base = (*dbg_img)->image_base();
@@ -2516,22 +2519,9 @@ Result<HeadlessAnalysisReport> analyze_binary_headless(const HeadlessCliOptions&
                                   std::make_move_iterator(loaded->ruleset.rules.end()));
     }
 
-    std::ifstream ifs(options.binary_path, std::ios::binary | std::ios::ate);
-    if (!ifs) {
-        return make_error(std::format("Failed to open binary '{}'", options.binary_path.string()));
-    }
-    const auto end_pos = ifs.tellg();
-    if (end_pos < 0) {
-        return make_error(std::format("Failed to determine file size of '{}'", options.binary_path.string()));
-    }
-
-    std::vector<std::uint8_t> raw_bytes(static_cast<std::size_t>(end_pos));
-    ifs.seekg(0, std::ios::beg);
-    if (!raw_bytes.empty() &&
-        !ifs.read(reinterpret_cast<char*>(raw_bytes.data()),
-                  static_cast<std::streamsize>(raw_bytes.size()))) {
-        return make_error(std::format("Failed while reading '{}'", options.binary_path.string()));
-    }
+    auto file = storage::load_file(options.binary_path, storage::image_limit);
+    if (!file) return std::unexpected(file.error());
+    const auto raw_bytes = file->bytes();
 
     HeadlessAnalysisReport report;
     report.binary_path = options.binary_path;
@@ -2541,7 +2531,7 @@ Result<HeadlessAnalysisReport> analyze_binary_headless(const HeadlessCliOptions&
     // Crash dump support (`WU-14`): Windows `"MDMP"` .dmp and Linux ELF `ET_CORE`
     // must be checked before `parse_image`, since `ET_CORE` starts with `\x7FELF`.
     if (is_crash_dump_bytes(raw_bytes)) {
-        auto opened = open_crash_dump_bytes(std::move(raw_bytes), options.binary_path);
+        auto opened = open_crash_dump_bytes({raw_bytes.begin(), raw_bytes.end()}, options.binary_path);
         if (!opened.has_value()) {
             return std::unexpected(opened.error());
         }
@@ -2604,9 +2594,7 @@ Result<HeadlessAnalysisReport> analyze_binary_headless(const HeadlessCliOptions&
             report.target_profile,
             ProviderFacts::detect_host_providers());
         {
-            TargetInstanceId tid;
-            tid.backend = report.target_profile.backend;
-            tid.pid = report.crash_dump->pid();
+            auto tid = session_target_id(*report.crash_dump);
             tid.image_sha256 = report.sha256;
             if (report.image != nullptr) {
                 const BackingImageIdentity bid = extract_backing_image_identity(
@@ -2685,7 +2673,7 @@ Result<HeadlessAnalysisReport> analyze_binary_headless(const HeadlessCliOptions&
     auto parsed = open_binary_image(raw_bytes, *open_opts);
     if (!parsed.has_value()) {
         return make_error(std::format("Failed to parse '{}': {}",
-                                      options.binary_path.string(),
+                                      peelf::storage::path_label(options.binary_path).text,
                                       parsed.error().message));
     }
 
@@ -2797,8 +2785,8 @@ Result<HeadlessAnalysisReport> analyze_binary_headless(const HeadlessCliOptions&
 
     if (options.compare_path.has_value()) {
         BinaryDiffOptions diff_opts;
-        diff_opts.lhs_label = options.binary_path.filename().string();
-        diff_opts.rhs_label = options.compare_path->filename().string();
+        diff_opts.lhs_label = peelf::storage::path_label(options.binary_path.filename()).text;
+        diff_opts.rhs_label = peelf::storage::path_label(options.compare_path->filename()).text;
         if (open_opts->selected_slice_index.has_value()) {
             diff_opts.lhs_slice_index = *open_opts->selected_slice_index;
         } else if (!open_opts->preferred_arch_name.empty()) {

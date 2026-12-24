@@ -2,11 +2,30 @@
 
 [File services](../file-services/contract.md) · [Cross-host resolution](../cross-host/resolution.md) · [Process sampling](../process-sampling/sampling.md) · [Offline operations](../operations/contracts.md) · [Combined check](validate.py)
 
-Three agents wrote the first three packages in parallel. This page records what the combined review changed, which task goes first, and what is still open. Everything in the packages is a proposal. No production code changed, the named role reviews have not happened, and the WU-51A checkpoint stays open.
+Three agents wrote the first three packages in parallel. This page records what the combined review changed, which task goes first, and what is still open. The original review covered proposals. The implementation status below is separate from that historical evidence. The WU-51A checkpoint stays open for the remaining contracts and named role reviews.
 
 **Baseline.** `3b22896fad26388b338c9b7d41610468ba1bcc16` for all three. The agents started at `b5c61ff`. The only production change between the two is the ELF debug file check, task T1 of the operations package.
 
-## Most serious findings
+## Wave 1 implementation
+
+| Task | Implemented behavior | Remaining boundary |
+|---|---|---|
+| [R1](../cross-host/handoff.md) | ELF core memory reads stop at the first missing byte. A short read returns its captured prefix. Missing headers cannot verify a local file against itself. | Module discovery and explicit file-backed analysis have separate resolution work. |
+| [S1](../process-sampling/sampling.md) | Scoped creation evidence identifies process and thread observations. The picker, thread list and timeline share the same counter arithmetic. Snapshots reject inconsistent keys. Remote connections carry separate capture identities. | Without a verified boot ID, comparisons stay inside one observer run. Pinning all Linux sources and collecting fresh snapshot totals remain separate tasks. |
+| [T2](../operations/handoff.md) | Analysis owns the request, result, limits, error and diagnostic types. Tests construct the offline operations and round-trip the example projections. | Storage supplies the final `SourceRef` type. Execution, production serialization and dispatch follow in later waves. |
+
+Rebuild both the launcher and tests after changing any public identity type. The focused check is included in the full CTest suite.
+
+```sh
+cmake --build <build> --target peelf_tests --parallel 8
+ctest --test-dir <build> --output-on-failure -R "CrashDumpTest|ProcessSampleTest|ProcessInternalsTest|ProcessSnapshotTest|ExecutionTimelineTest|LiveThreadMonitorTest|MemoryHeatmapStaticTest|MatchingLocalIds|OperationContract|Architecture"
+```
+
+## File services implementation
+
+[M1 to M4](../file-services/handoff.md#implementation-status) supply `ArtifactId`, `RecordedPath`, checked native paths, owned input, staged publication and private workspaces. The file-services owner implemented the recommended link policy. `image.open` takes `SourceRef`. Directory listing and catalog registration remain with cross-host integration.
+
+## Most serious findings at the design baseline
 
 | Finding | Evidence | Fixed by |
 |---|---|---|
@@ -72,7 +91,7 @@ One editor at a time for these files, in this order:
 | `headless_cli.cpp` | M2, T11 |
 | CMake files, `module_boundaries.py`, CI, `ToDo.md` | Integration owner only |
 
-**First task: R1.** It fixes the most serious finding in one source file. It can make a core dump show gaps in code where it showed bytes before. The [cross-host handoff](../cross-host/handoff.md#implementation-tasks) explains that effect.
+**Wave 1 starts with R1.** Its change can make a core dump show gaps in code where it showed bytes before. The [cross-host handoff](../cross-host/handoff.md#implementation-tasks) explains that effect.
 
 ## Decisions for William
 

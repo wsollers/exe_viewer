@@ -32,6 +32,9 @@ public:
     }
 
     [[nodiscard]] const peelf::ProcessInfo& info() const noexcept override { return info_; }
+    [[nodiscard]] std::optional<peelf::ProcessInstanceKey> process_key() const override {
+        return peelf::ProcessInstanceKey{capture_scope(), {pid(), {1u}}};
+    }
     [[nodiscard]] bool is_alive() const noexcept override { return alive_; }
 
     [[nodiscard]] peelf::Result<std::vector<peelf::MemoryRegion>> memory_regions() override {
@@ -166,6 +169,7 @@ TEST(LiveThreadMonitorTest, NonIntrusiveSamplingSpanCoalescingCpuClampingAndStac
     // Sample 1 @ t = 10 ms: Running, SP uses 16 KiB of stack.
     peelf::ThreadInfo t1{};
     t1.tid = 5501u;
+    t1.creation = peelf::CreationStamp{55u};
     t1.name = "render_worker";
     t1.state = peelf::ThreadRunState::Running;
     t1.start_address = 0x401000ULL;
@@ -173,6 +177,8 @@ TEST(LiveThreadMonitorTest, NonIntrusiveSamplingSpanCoalescingCpuClampingAndStac
     t1.stack_pointer = 0x7FFF'0010'0000ULL - 16'384ULL;
     t1.user_time_ns = 1'000'000ULL;
     t1.kernel_time_ns = 500'000ULL;
+    t1.cpu_observation = peelf::CpuObservation{
+        *t1.user_time_ns, *t1.kernel_time_ns, 1'000'000'000ULL, 10'000'000ULL};
     session.threads_ = {t1};
 
     auto r1 = monitor.sample(session, {}, 10'000'000ULL);
@@ -185,6 +191,8 @@ TEST(LiveThreadMonitorTest, NonIntrusiveSamplingSpanCoalescingCpuClampingAndStac
     t1.stack_pointer = 0x7FFF'0010'0000ULL - 32'768ULL;
     t1.user_time_ns = 5'000'000ULL;
     t1.kernel_time_ns = 1'500'000ULL;
+    t1.cpu_observation = peelf::CpuObservation{
+        *t1.user_time_ns, *t1.kernel_time_ns, 1'000'000'000ULL, 20'000'000ULL};
     session.threads_ = {t1};
     ASSERT_TRUE(monitor.sample(session, {}, 20'000'000ULL).has_value());
 
@@ -194,6 +202,8 @@ TEST(LiveThreadMonitorTest, NonIntrusiveSamplingSpanCoalescingCpuClampingAndStac
     t1.stack_pointer = 0x7FFF'0010'0000ULL - 24'576ULL;
     t1.user_time_ns = 5'200'000ULL;
     t1.kernel_time_ns = 1'800'000ULL;
+    t1.cpu_observation = peelf::CpuObservation{
+        *t1.user_time_ns, *t1.kernel_time_ns, 1'000'000'000ULL, 30'000'000ULL};
     session.threads_ = {t1};
     ASSERT_TRUE(monitor.sample(session, {}, 30'000'000ULL).has_value());
 
@@ -203,12 +213,16 @@ TEST(LiveThreadMonitorTest, NonIntrusiveSamplingSpanCoalescingCpuClampingAndStac
     t1.wait_channel.clear();
     t1.user_time_ns = 17'200'000ULL;
     t1.kernel_time_ns = 4'800'000ULL;
+    t1.cpu_observation = peelf::CpuObservation{
+        *t1.user_time_ns, *t1.kernel_time_ns, 1'000'000'000ULL, 40'000'000ULL};
     session.threads_ = {t1};
     ASSERT_TRUE(monitor.sample(session, {}, 40'000'000ULL).has_value());
 
     // Sample 5 @ t = 300 ms (+260 ms > 100 ms threshold): inserts explicit SamplingGap span!
     t1.user_time_ns = 20'000'000ULL;
     t1.kernel_time_ns = 5'000'000ULL;
+    t1.cpu_observation = peelf::CpuObservation{
+        *t1.user_time_ns, *t1.kernel_time_ns, 1'000'000'000ULL, 300'000'000ULL};
     session.threads_ = {t1};
     ASSERT_TRUE(monitor.sample(session, {}, 300'000'000ULL).has_value());
 
@@ -239,30 +253,31 @@ TEST(LiveThreadMonitorTest, NonIntrusiveSamplingSpanCoalescingCpuClampingAndStac
     EXPECT_EQ(lane.spans[1].state, peelf::ThreadSpanState::Waiting);
     EXPECT_EQ(lane.spans[1].wait_channel, "futex_wait_queue_me");
     EXPECT_EQ(lane.spans[2].state, peelf::ThreadSpanState::Running);
-    EXPECT_FLOAT_EQ(lane.spans[2].peak_cpu_ratio, 1.0f);
+    ASSERT_TRUE(lane.spans[2].peak_cpu_ratio.has_value());
+    EXPECT_FLOAT_EQ(*lane.spans[2].peak_cpu_ratio, 1.0f);
     EXPECT_EQ(lane.spans[3].state, peelf::ThreadSpanState::SamplingGap);
     EXPECT_EQ(lane.spans[4].state, peelf::ThreadSpanState::Running);
 
     ASSERT_EQ(lane.metrics.size(), 5u);
-    EXPECT_NEAR(lane.metrics[1].cpu_ratio, 0.50f, 1e-4f);
-    EXPECT_NEAR(lane.metrics[1].kernel_share_ratio, 0.20f, 1e-4f);
+    EXPECT_FALSE(lane.metrics.front().cpu_ratio);
+    EXPECT_FALSE(lane.metrics.back().cpu_ratio);
+    ASSERT_TRUE(lane.metrics[1].cpu_ratio.has_value());
+    EXPECT_NEAR(*lane.metrics[1].cpu_ratio, 0.50f, 1e-4f);
+    ASSERT_TRUE(lane.metrics[1].kernel_share_ratio.has_value());
+    EXPECT_NEAR(*lane.metrics[1].kernel_share_ratio, 0.20f, 1e-4f);
     EXPECT_TRUE(lane.metrics[1].stack_depth_valid);
     EXPECT_EQ(lane.metrics[1].stack_depth_bytes, 32'768ULL);
-    EXPECT_FLOAT_EQ(lane.metrics[3].cpu_ratio, 1.0f); // Clamped to [0.0, 1.0]
+    ASSERT_TRUE(lane.metrics[3].cpu_ratio.has_value());
+    EXPECT_FLOAT_EQ(*lane.metrics[3].cpu_ratio, 1.0f); // Clamped to [0.0, 1.0]
 }
 
 TEST(LiveThreadMonitorTest, RecycledTidSeparatesEpochsAndCrashDumpSeeding) {
     FakeLiveProcessSession session(7700u);
-    std::uint64_t mocked_creation_ticks = 100ULL;
-
-    peelf::LiveThreadMonitor monitor(
-        {},
-        [&](std::uint32_t /*pid*/, std::uint32_t tid) -> std::uint64_t {
-            return tid == 8001u ? mocked_creation_ticks : 0ULL;
-        });
+    peelf::LiveThreadMonitor monitor;
 
     peelf::ThreadInfo worker{};
     worker.tid = 8001u;
+    worker.creation = peelf::CreationStamp{100u};
     worker.name = "ephemeral_1";
     worker.state = peelf::ThreadRunState::Running;
     session.threads_ = {worker};
@@ -273,7 +288,7 @@ TEST(LiveThreadMonitorTest, RecycledTidSeparatesEpochsAndCrashDumpSeeding) {
     ASSERT_TRUE(monitor.sample(session, {}, 2'000'000ULL).has_value());
 
     // OS recycles TID 8001 for a brand-new thread with distinct creation identity!
-    mocked_creation_ticks = 250ULL;
+    worker.creation = peelf::CreationStamp{250u};
     worker.name = "ephemeral_2";
     worker.state = peelf::ThreadRunState::Sleeping;
     session.threads_ = {worker};

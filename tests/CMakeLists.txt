@@ -56,7 +56,7 @@ endif()
 add_executable(peelf_tests
   unit/theme_resource_test.cpp
   unit/smoke_test.cpp
-  unit/file_mapping_test.cpp
+  unit/storage_test.cpp
   unit/file_summary_test.cpp
   unit/sha256_test.cpp
   unit/parsers_test.cpp
@@ -75,6 +75,8 @@ add_executable(peelf_tests
   unit/structure_interpreter_test.cpp
   unit/vmmap_explorer_test.cpp
   integration/process_internals_test.cpp
+  unit/process_sample_test.cpp
+  unit/operation_contract_test.cpp
   integration/analysis_project_test.cpp
   unit/dependency_tree_test.cpp
   unit/binary_diff_test.cpp
@@ -193,6 +195,14 @@ target_compile_definitions(peelf_tests PRIVATE PEELF_BACKEND_FIXTURE="$<TARGET_F
 gtest_discover_tests(peelf_tests)
 find_package(Python3 QUIET COMPONENTS Interpreter)
 if(Python3_Interpreter_FOUND)
+  add_executable(peelf_operation_examples contracts/operation_examples.cpp)
+  target_compile_features(peelf_operation_examples PRIVATE cxx_std_23)
+  peelf_apply_project_warnings(peelf_operation_examples)
+  target_link_libraries(peelf_operation_examples PRIVATE peelf_analysis peelf_reports)
+  add_dependencies(peelf_tests peelf_operation_examples)
+  add_test(NAME Architecture.OperationExamples
+    COMMAND ${Python3_EXECUTABLE} -B ${CMAKE_CURRENT_SOURCE_DIR}/contracts/operation_examples.py
+            $<TARGET_FILE:peelf_operation_examples>)
   add_test(NAME Architecture.ModuleBoundaries
     COMMAND ${Python3_EXECUTABLE} -B ${CMAKE_CURRENT_SOURCE_DIR}/contracts/module_boundaries.py)
   file(TO_CMAKE_PATH "${Python3_EXECUTABLE}" PEELF_PYTHON3_NORMALIZED)

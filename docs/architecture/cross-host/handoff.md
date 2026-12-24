@@ -2,7 +2,7 @@
 
 [Contract](resolution.md) · [Matrix](matrix.tsv) · [Scenarios](cases.json) · [Validator](validate.py)
 
-This package proposes how a viewer finds a target's images, libraries and symbols without depending on its own machine. It changes no production code. The image and symbol owners have not reviewed it. The WU-51A checkpoint stays open.
+This package proposes how a viewer finds a target’s images, libraries and symbols independently of its own machine. R1 implements the captured-memory rule. The broader resolver remains under review and the WU-51A checkpoint stays open.
 
 **Baseline.** `3b22896fad26388b338c9b7d41610468ba1bcc16`. The work started at `b5c61ff`. While it ran, task T1 of the [operations handoff](../operations/handoff.md) landed and added the ELF debug file check. The coordinator updated finding 5, R9 and the affected matrix rows, moved line references and reran the tests. The probes below ran at `b5c61ff`. T1 does not touch the code they exercise.
 
@@ -10,8 +10,8 @@ This package proposes how a viewer finds a target's images, libraries and symbol
 
 | # | Finding | Status | Owner |
 |---|---|---|---|
-| 1 | **ELF core reads can return bytes that were never captured.** [`try_read_from_nt_file`](../../../libs/runtime/src/dumps/crash_dump_elf_core.cpp#L688) reads the host file at the recorded path, whatever its build. [`std::fill_n`](../../../libs/runtime/src/dumps/crash_dump_elf_core.cpp#L642) returns zeros for pages the kernel left out. Both reach the caller as captured memory. | tested | Runtime |
-| 2 | **A host file can verify itself.** [`verify_live_module_backing_identity`](../../../libs/runtime/src/contracts/provenance.cpp#L457) reads its evidence through finding 1. A decoy with a different build ID was reported as verified. | tested | Runtime |
+| 1 | **ELF core reads could return host file bytes or invented zeros.** [`read_memory`](../../../libs/runtime/src/dumps/crash_dump_elf_core.cpp#L573) now stops at the first unavailable byte. | fixed in R1 | Runtime |
+| 2 | **A host file could verify itself.** [`verify_live_module_backing_identity`](../../../libs/runtime/src/contracts/provenance.cpp#L505) now reports an absent ELF header as uncomparable. R2 still needs to distinguish unproven candidates in callers. | self-verification fixed in R1 | Runtime |
 | 3 | **No option keeps dependency lookup inside the target.** An absolute RUNPATH reached the host with a sysroot set and system folders off. The headless report has no sysroot option, so its dependency list and [`--fail-on`](../../../frontends/cli/src/headless_cli.cpp#L42) result can depend on the machine. | tested, exit code from source | Images |
 | 4 | **Minidump module identity is discarded.** Without the CodeView record and timestamp, no Windows module in a dump can be verified from the dump's module list. | source | Runtime |
 | 5 | **An ELF debug file with nothing to compare is accepted without saying so.** T1 now rejects a proven mismatch and continues the search. It has no `unproven` answer, and the search still includes the viewer's own `/usr/lib/debug`. | source | Symbols |
@@ -36,7 +36,7 @@ Every task updates all callers and deletes what it replaces in the same change. 
 | **R8** | PDB | Search through the view. Use the portable reader by default and DIA on request. | The host `is_absolute` probe | R2, artifact IDs | The PDB cases on both CI hosts give equal file choice and equal portable symbols |
 | **R9** | DWARF sidecar | Return the three-way verdict from the check T1 added. Search through the view. | The `/usr/lib/debug` literals, and `find_debug_file_mismatch` once `compare_image_identity` covers it | R2, R4 | The ELF debug cases as C++ tests, including the MinGW pair in `bin-matrix/` |
 
-**First task: R1.** It fixes the most serious finding, touches one source file and its tests, and needs no new type and no other unit. R1 and R2 can run in parallel. After R4, tasks R5 to R7 have separate rules and tests. They should live in separate source files so that three editors do not share one.
+**R1 implementation.** [ELF core regression tests](../../../tests/integration/crash_dump_test.cpp) cover a local decoy and a missing file, a truncated mapping, a zero-length capture, a mapping without a load segment and contiguous captured pages containing real zeros. Continue with the [integration order](../wu-51a-integration/README.md#order-of-work).
 
 **Effect of R1 to check in review.** Default Linux cores omit unmodified code pages. After R1 a direct memory read of code can report a hole where it showed host bytes before. Module images still come from the recorded path until R3 and R4, with an identity check that is no longer circular. A file that cannot be compared is still accepted there until R2. The effect on disassembly of a local core was not measured.
 
@@ -102,7 +102,7 @@ Never send a target path as something to open, a host path as identity, or a pro
 
 ## Validation
 
-Host: Ubuntu 24.04 container, x86-64. The three units shared one build, configured fresh at `b5c61ff` and brought to the baseline for the final test run: preset `clang18-debug`, Clang 18 with libc++, GUI off, Lua sources supplied locally. No Windows host was available.
+Historical baseline host: Ubuntu 24.04 container, x86-64. The three units shared one build, configured fresh at `b5c61ff` and brought to the baseline for the final test run: preset `clang18-debug`, Clang 18 with libc++, GUI off, Lua sources supplied locally. No Windows host was available.
 
 | Command | Result |
 |---|---|
@@ -119,7 +119,7 @@ Skipped: `DebugSymbols.ConfiguredDiaBackendLoadsBuildPdb` and `DebugSymbols.Read
 
 ### Probes
 
-Small programs linked against the built libraries. They reused the ELF and PE builders of the dependency tests. They are scratch files and are not in the repository, so R1 and R4 must add equivalent tests.
+These baseline probes used scratch programs linked against the built libraries. R1 adds synthetic C++ regressions for the core read cases. R4 still needs resolver tests.
 
 | Probe | Setup | Observed |
 |---|---|---|
@@ -137,7 +137,7 @@ Small programs linked against the built libraries. They reused the ELF and PE bu
 
 ## Not verified
 
-- Nothing ran on Windows. Windows path, case, UNC and DIA statements come from source.
+- The baseline review ran on Linux. Windows path, case, UNC and DIA statements come from source.
 - Both hosts in the validator are simulated. It proves the rules agree with each other, not that C++ follows them. The model has no Mach-O rules, no unreadable files and no search limits.
 - Loader rules other than RPATH order come from general knowledge of the Windows and glibc loaders. Check them against real systems in R5 and R6.
 - The minidump host-file route, the main module's `PATH` search and the slice loss were read, not run.

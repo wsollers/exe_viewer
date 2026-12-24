@@ -3465,17 +3465,7 @@ ExecutableSettingsReport extract_executable_settings_for_session(
     const bool dbg_active = !session.is_read_only() && !session.is_crash_dump();
     report.target_profile = derive_target_profile(image, &session, dbg_active, false);
 
-    TargetInstanceId tid{};
-    tid.backend = report.target_profile.backend;
-    tid.pid = session.pid();
-    if (!session.is_crash_dump() && tid.pid != 0u) {
-        tid.creation_identity = query_process_creation_identity(tid.pid);
-    }
-    if (!tid.creation_identity.has_value()) {
-        const auto raw_ptr = reinterpret_cast<std::uintptr_t>(&session);
-        tid.session_nonce = raw_ptr != 0u ? static_cast<std::uint64_t>(raw_ptr) : 1u;
-    }
-
+    const auto tid = session_target_id(session);
     populate_runtime_executable_settings(report, session, tid, 1u, options);
     return report;
 }

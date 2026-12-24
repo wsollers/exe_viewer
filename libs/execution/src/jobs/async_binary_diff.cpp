@@ -5,49 +5,12 @@
 #include <algorithm>
 #include <exception>
 #include <format>
-#include <fstream>
+#include <peelf/storage/bytes.hpp>
 #include <new>
 #include <utility>
 
 namespace viewer {
 
-namespace {
-
-[[nodiscard]] peelf::Result<std::vector<std::uint8_t>> read_all_file_bytes(
-    const std::filesystem::path& path,
-    std::stop_token stop_token) {
-    if (stop_token.stop_requested()) {
-        return peelf::make_error("Binary diff cancelled");
-    }
-    std::ifstream ifs(path, std::ios::binary | std::ios::ate);
-    if (!ifs) {
-        return peelf::make_error(std::format("Cannot open '{}' for comparison", path.string()));
-    }
-    const auto end_pos = ifs.tellg();
-    if (end_pos < 0) {
-        return peelf::make_error(std::format("Cannot read file size of '{}'", path.string()));
-    }
-    const auto total_size = static_cast<std::size_t>(end_pos);
-    std::vector<std::uint8_t> data(total_size);
-    ifs.seekg(0, std::ios::beg);
-
-    constexpr std::size_t kChunkBytes = 256u * 1024u;
-    std::size_t offset = 0u;
-    while (offset < total_size) {
-        if (stop_token.stop_requested()) {
-            return peelf::make_error("Binary diff cancelled");
-        }
-        const std::size_t to_read = std::min(kChunkBytes, total_size - offset);
-        if (!ifs.read(reinterpret_cast<char*>(data.data() + offset),
-                      static_cast<std::streamsize>(to_read))) {
-            return peelf::make_error(std::format("Failed reading '{}'", path.string()));
-        }
-        offset += to_read;
-    }
-    return data;
-}
-
-} // namespace
 
 AsyncBinaryDiffer::~AsyncBinaryDiffer() noexcept {
     cancel();
@@ -176,7 +139,7 @@ void AsyncBinaryDiffer::start_file_diff(std::uint64_t expected_revision,
                 out.lhs_label = opts.lhs_label;
                 out.rhs_label = opts.rhs_label;
 
-                auto rhs_loaded = read_all_file_bytes(rhs_path, stop_token);
+                auto rhs_loaded = peelf::storage::load_file(rhs_path, peelf::storage::image_limit, stop_token);
                 if (!rhs_loaded.has_value()) {
                     out.status = stop_token.stop_requested() ? AsyncDiffStatus::Cancelled
                                                              : AsyncDiffStatus::Failed;
@@ -224,7 +187,7 @@ void AsyncBinaryDiffer::start_file_diff(std::uint64_t expected_revision,
                 }
 
                 out.status = AsyncDiffStatus::Succeeded;
-                out.lhs_bytes = std::move(lhs_buf);
+                out.lhs_bytes = peelf::storage::ByteLease::adopt(std::move(lhs_buf));
                 out.lhs_image = std::move(opened->lhs_image);
                 out.rhs_bytes = std::move(*rhs_loaded);
                 out.rhs_image = std::move(opened->rhs_image);
@@ -288,7 +251,7 @@ void AsyncBinaryDiffer::start_live_integrity_diff(
                     return;
                 }
 
-                auto disk_loaded = read_all_file_bytes(path, stop_token);
+                auto disk_loaded = peelf::storage::load_file(path, peelf::storage::image_limit, stop_token);
                 if (!disk_loaded.has_value()) {
                     out.status = stop_token.stop_requested() ? AsyncDiffStatus::Cancelled
                                                              : AsyncDiffStatus::Failed;

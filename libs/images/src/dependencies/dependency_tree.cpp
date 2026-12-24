@@ -1,7 +1,7 @@
 #include <peelf/images/dependencies/dependency_tree.hpp>
 #include <peelf/images/macho/macho_image.hpp>
 
-#include <peelf/storage/mapping/file_mapping.hpp>
+#include <peelf/storage/bytes.hpp>
 #include <peelf/storage/paths.hpp>
 
 #include <algorithm>
@@ -514,7 +514,7 @@ probe_directory_for_file(const std::filesystem::path& dir,
     if (dir.empty()) {
         return std::nullopt;
     }
-    std::filesystem::path direct = (dir / path_from_utf8(filename)).lexically_normal();
+    std::filesystem::path direct = (dir / peelf::storage::selected_path(filename)).lexically_normal();
     push_unique_path(searched_out, direct);
     std::error_code ec;
     if (std::filesystem::is_regular_file(direct, ec)) {
@@ -532,7 +532,7 @@ probe_directory_for_file(const std::filesystem::path& dir,
         if (!it->is_regular_file(f_ec) || f_ec) {
             continue;
         }
-        const std::string cand_name = path_to_utf8(it->path().filename());
+        const std::string cand_name = peelf::storage::path_label(it->path().filename()).text;
         if (to_lower_ascii(cand_name) == target_lower) {
             return it->path().lexically_normal();
         }
@@ -571,7 +571,7 @@ public:
         root.export_count = root_image_.exports().size();
         root.resolved_path = opts_.root_path;
         root.requested_name = !opts_.root_path.empty()
-                                  ? path_to_utf8(opts_.root_path.filename())
+                                  ? peelf::storage::path_label(opts_.root_path.filename()).text
                                   : std::format("<root {} image>", to_string(root_image_.format()));
         root.display_name = root.requested_name;
         root.resolution_reason = live_session_ != nullptr
@@ -596,7 +596,7 @@ public:
         }
         graph_.nodes.push_back(std::move(root));
         if (!opts_.root_path.empty()) {
-            const std::string key = "path:" + generic_path_to_utf8(normalize_path_key(opts_.root_path));
+            const std::string key = "path:" + peelf::storage::record_path(normalize_path_key(opts_.root_path)).bytes;
             node_id_by_key_.emplace(key, 0);
         }
 
@@ -649,15 +649,13 @@ private:
                                       to_string(parent_hint->architecture()),
                                       open_opts.preferred_arch_name);
         }
-        const std::string key = generic_path_to_utf8(normalize_path_key(path)) + arch_suffix;
+        const std::string key = peelf::storage::record_path(normalize_path_key(path)).bytes + arch_suffix;
         if (auto it = parsed_cache_.find(key); it != parsed_cache_.end()) {
             return &it->second;
         }
-        FileMapping<std::uint8_t, NativeFileMappingBackend> mapped;
-        if (auto ec = mapped.open(path_to_utf8(path), MapMode::read_only); ec) {
-            return nullptr;
-        }
-        auto parsed = open_binary_image(mapped.view(), open_opts);
+        auto file = storage::load_file(path, storage::image_limit);
+        if (!file) return nullptr;
+        auto parsed = open_binary_image(file->bytes(), open_opts);
         if (!parsed.has_value() || !*parsed) {
             return nullptr;
         }
@@ -718,19 +716,19 @@ private:
 
     [[nodiscard]] const ModuleInfo* find_matching_live_module(std::string_view requested_name,
                                                               bool case_insensitive) const {
-        const auto req_p = path_from_utf8(requested_name);
-        const std::string req_fname = path_to_utf8(req_p.filename());
+        const auto req_p = peelf::storage::selected_path(requested_name);
+        const std::string req_fname = peelf::storage::path_label(req_p.filename()).text;
         const std::string req_lower = to_lower_ascii(req_fname);
 
         for (const ModuleInfo& mod : live_modules_) {
-            const std::string mod_fname = mod.path.empty() ? mod.name : path_to_utf8(mod.path.filename());
+            const std::string mod_fname = mod.path.empty() ? mod.name : peelf::storage::path_label(mod.path.filename()).text;
             if (case_insensitive) {
                 if (to_lower_ascii(mod_fname) == req_lower || to_lower_ascii(mod.name) == req_lower) {
                     return &mod;
                 }
             } else {
                 if (mod_fname == req_fname || mod.name == req_fname ||
-                    (!mod.path.empty() && generic_path_to_utf8(mod.path) == requested_name)) {
+                    (!mod.path.empty() && peelf::storage::record_path(mod.path).bytes == requested_name)) {
                     return &mod;
                 }
                 // Match versioned SONAME e.g. requested "libc.so.6" against "/lib/.../libc-2.35.so" if name matches prefix
@@ -776,7 +774,7 @@ private:
             res.reason = ent->live_base_va.has_value()
                              ? std::format("Resolved via {} (mapped in live process at {:#x})",
                                            source_label, *ent->live_base_va)
-                             : std::format("Resolved via {} ({})", source_label, generic_path_to_utf8(found_path));
+                             : std::format("Resolved via {} ({})", source_label, peelf::storage::record_path(found_path).bytes);
             return true;
         };
 
@@ -800,7 +798,7 @@ private:
         // 2. User-configured search roots
         for (const auto& sr : opts_.search_roots) {
             if (auto p = probe_directory_for_file(sr, requested_name, true, res.searched_paths)) {
-                if (consider_file(*p, std::format("configured search root '{}'", generic_path_to_utf8(sr)))) {
+                if (consider_file(*p, std::format("configured search root '{}'", peelf::storage::record_path(sr).bytes))) {
                     return res;
                 }
             }
@@ -852,7 +850,7 @@ private:
             }
             for (const auto& sd : sys_dirs) {
                 if (auto p = probe_directory_for_file(sd, requested_name, true, res.searched_paths)) {
-                    if (consider_file(*p, std::format("OS system directory '{}'", generic_path_to_utf8(sd)))) {
+                    if (consider_file(*p, std::format("OS system directory '{}'", peelf::storage::record_path(sd).bytes))) {
                         return res;
                     }
                 }
@@ -930,9 +928,9 @@ private:
             }
             const std::string expanded = expand_elf_dynamic_tokens(
                 raw_seg, eff_origin, lib_tok, plat_tok, &res.origin_assumptions);
-            const auto dir = path_from_utf8(expanded);
+            const auto dir = peelf::storage::selected_path(expanded);
             if (auto p = probe_directory_for_file(dir, requested_name, false, res.searched_paths)) {
-                if (consider_file(*p, std::format("{} '{}' -> '{}'", tag_name, raw_seg, generic_path_to_utf8(dir)))) {
+                if (consider_file(*p, std::format("{} '{}' -> '{}'", tag_name, raw_seg, peelf::storage::record_path(dir).bytes))) {
                     return true;
                 }
             }
@@ -958,27 +956,27 @@ private:
             }
 
             std::vector<std::pair<std::filesystem::path, std::string>> direct_candidates;
-            const auto exp_path = path_from_utf8(expanded);
+            const auto exp_path = peelf::storage::selected_path(expanded);
             const bool posix_relative = !requested_name.starts_with('/') && exp_path.is_relative();
             if (posix_relative && !parent_origin.empty()) {
                 direct_candidates.emplace_back((parent_origin / exp_path).lexically_normal(),
                                                "relative module path");
             }
             if (!opts_.sysroot.empty() && expanded.starts_with('/')) {
-                direct_candidates.emplace_back((opts_.sysroot / path_from_utf8(expanded.substr(1u))).lexically_normal(),
+                direct_candidates.emplace_back((opts_.sysroot / peelf::storage::selected_path(expanded.substr(1u))).lexically_normal(),
                                                "sysroot direct path");
             }
             const auto leaf_name = exp_path.filename();
             for (const auto& sr : opts_.search_roots) {
                 if (expanded.starts_with('/')) {
                     direct_candidates.emplace_back(
-                        (sr / path_from_utf8(expanded.substr(1u))).lexically_normal(),
-                        std::format("configured search root '{}'", generic_path_to_utf8(sr)));
+                        (sr / peelf::storage::selected_path(expanded.substr(1u))).lexically_normal(),
+                        std::format("configured search root '{}'", peelf::storage::record_path(sr).bytes));
                 }
                 if (!leaf_name.empty()) {
                     direct_candidates.emplace_back(
                         (sr / leaf_name).lexically_normal(),
-                        std::format("configured search root '{}'", generic_path_to_utf8(sr)));
+                        std::format("configured search root '{}'", peelf::storage::record_path(sr).bytes));
                 }
             }
             if (opts_.include_default_system_dirs || !requested_name.starts_with('/')) {
@@ -1007,21 +1005,21 @@ private:
             // 2. Configured search roots + LD_LIBRARY_PATH
             for (const auto& sr : opts_.search_roots) {
                 if (auto p = probe_directory_for_file(sr, requested_name, false, res.searched_paths)) {
-                    if (consider_file(*p, std::format("configured search root '{}'", generic_path_to_utf8(sr)))) {
+                    if (consider_file(*p, std::format("configured search root '{}'", peelf::storage::record_path(sr).bytes))) {
                         return res;
                     }
                 }
             }
             for (const auto& lp : opts_.ld_library_paths) {
                 if (auto p = probe_directory_for_file(lp, requested_name, false, res.searched_paths)) {
-                    if (consider_file(*p, std::format("LD_LIBRARY_PATH '{}'", generic_path_to_utf8(lp)))) {
+                    if (consider_file(*p, std::format("LD_LIBRARY_PATH '{}'", peelf::storage::record_path(lp).bytes))) {
                         return res;
                     }
                 }
             }
             for (const auto& lp : env_ld_paths_) {
                 if (auto p = probe_directory_for_file(lp, requested_name, false, res.searched_paths)) {
-                    if (consider_file(*p, std::format("env LD_LIBRARY_PATH '{}'", generic_path_to_utf8(lp)))) {
+                    if (consider_file(*p, std::format("env LD_LIBRARY_PATH '{}'", peelf::storage::record_path(lp).bytes))) {
                         return res;
                     }
                 }
@@ -1083,7 +1081,7 @@ private:
 
                 for (const auto& sd : sys_dirs) {
                     if (auto p = probe_directory_for_file(sd, requested_name, false, res.searched_paths)) {
-                        if (consider_file(*p, std::format("system library path '{}'", generic_path_to_utf8(sd)))) {
+                        if (consider_file(*p, std::format("system library path '{}'", peelf::storage::record_path(sd).bytes))) {
                             return res;
                         }
                     }
@@ -1165,7 +1163,7 @@ private:
             while (!rel_tail.empty() && rel_tail.front() == '/') {
                 rel_tail.remove_prefix(1u);
             }
-            const auto rel_subpath = path_from_utf8(rel_tail);
+            const auto rel_subpath = peelf::storage::selected_path(rel_tail);
 
             // Search immediate loader's LC_RPATH entries first, then inherited ancestor LC_RPATHs.
             std::vector<std::pair<std::string, std::filesystem::path>> rpath_chain;
@@ -1185,7 +1183,7 @@ private:
                 const std::string expanded_rp = expand_macho_loader_tokens(
                     raw_rp, root_origin_, rp_origin, &res.origin_assumptions);
                 push_unique_string(res.origin_assumptions, "@rpath -> " + expanded_rp);
-                auto base_dir = path_from_utf8(expanded_rp);
+                auto base_dir = peelf::storage::selected_path(expanded_rp);
                 if (base_dir.is_relative() && !rp_origin.empty()) {
                     base_dir = rp_origin / base_dir;
                 }
@@ -1201,19 +1199,19 @@ private:
             for (const auto& sr : opts_.search_roots) {
                 if (!rel_subpath.empty() &&
                     probe_candidate_file(sr / rel_subpath,
-                                         std::format("configured search root '{}'", generic_path_to_utf8(sr)))) {
+                                         std::format("configured search root '{}'", peelf::storage::record_path(sr).bytes))) {
                     return res;
                 }
                 if (!leaf_name.empty() && leaf_name != rel_subpath &&
                     probe_candidate_file(sr / leaf_name,
-                                         std::format("configured search root '{}'", generic_path_to_utf8(sr)))) {
+                                         std::format("configured search root '{}'", peelf::storage::record_path(sr).bytes))) {
                     return res;
                 }
             }
             for (const auto& lp : opts_.ld_library_paths) {
                 if (!rel_subpath.empty() &&
                     probe_candidate_file(lp / rel_subpath,
-                                         std::format("library search path '{}'", generic_path_to_utf8(lp)))) {
+                                         std::format("library search path '{}'", peelf::storage::record_path(lp).bytes))) {
                     return res;
                 }
             }
@@ -1222,36 +1220,36 @@ private:
                 requested_name, root_origin_, parent_origin, &res.origin_assumptions);
             const std::string_view tok_label =
                 starts_with_exec ? "@executable_path" : "@loader_path";
-            if (probe_candidate_file(path_from_utf8(expanded), tok_label)) {
+            if (probe_candidate_file(peelf::storage::selected_path(expanded), tok_label)) {
                 return res;
             }
-            const auto leaf_name = path_from_utf8(expanded).filename();
+            const auto leaf_name = peelf::storage::selected_path(expanded).filename();
             for (const auto& sr : opts_.search_roots) {
                 if (!leaf_name.empty() &&
                     probe_candidate_file(sr / leaf_name,
-                                         std::format("configured search root '{}'", generic_path_to_utf8(sr)))) {
+                                         std::format("configured search root '{}'", peelf::storage::record_path(sr).bytes))) {
                     return res;
                 }
             }
         } else {
             // Absolute or relative install name (e.g. /usr/lib/libSystem.B.dylib, /opt/local/lib/libz.dylib)
-            const auto req_p = path_from_utf8(requested_name);
+            const auto req_p = peelf::storage::selected_path(requested_name);
             const auto leaf_name = req_p.filename();
 
             if (!opts_.sysroot.empty() && requested_name.starts_with('/')) {
-                if (probe_candidate_file(opts_.sysroot / path_from_utf8(requested_name.substr(1u)), "sysroot install name")) {
+                if (probe_candidate_file(opts_.sysroot / peelf::storage::selected_path(requested_name.substr(1u)), "sysroot install name")) {
                     return res;
                 }
             }
             for (const auto& sr : opts_.search_roots) {
                 if (requested_name.starts_with('/') &&
-                    probe_candidate_file(sr / path_from_utf8(requested_name.substr(1u)),
-                                         std::format("configured search root '{}'", generic_path_to_utf8(sr)))) {
+                    probe_candidate_file(sr / peelf::storage::selected_path(requested_name.substr(1u)),
+                                         std::format("configured search root '{}'", peelf::storage::record_path(sr).bytes))) {
                     return res;
                 }
                 if (!leaf_name.empty() &&
                     probe_candidate_file(sr / leaf_name,
-                                         std::format("configured search root '{}'", generic_path_to_utf8(sr)))) {
+                                         std::format("configured search root '{}'", peelf::storage::record_path(sr).bytes))) {
                     return res;
                 }
             }
@@ -1483,13 +1481,13 @@ private:
         if ((cand.status == DependencyResolutionStatus::ResolvedOnDisk ||
              cand.status == DependencyResolutionStatus::ResolvedInLiveProcess) &&
             !cand.path.empty()) {
-            node_key = "path:" + generic_path_to_utf8(normalize_path_key(cand.path));
+            node_key = "path:" + peelf::storage::record_path(normalize_path_key(cand.path)).bytes;
         } else if (cand.status == DependencyResolutionStatus::ResolvedInLiveProcess &&
                    cand.live_base_va.has_value()) {
             node_key = std::format("live:{:#x}", *cand.live_base_va);
         } else if (cand.status == DependencyResolutionStatus::ArchitectureMismatch &&
                    !cand.path.empty()) {
-            node_key = "mismatch:" + generic_path_to_utf8(normalize_path_key(cand.path));
+            node_key = "mismatch:" + peelf::storage::record_path(normalize_path_key(cand.path)).bytes;
         } else if (cand.status == DependencyResolutionStatus::VirtualApiSet) {
             node_key = "apiset:" + to_lower_ascii(requested_name);
         } else if (cand.status == DependencyResolutionStatus::SystemSharedCache) {
@@ -1512,7 +1510,7 @@ private:
         DependencyNode node;
         node.id = new_id;
         node.requested_name = std::string(requested_name);
-        node.display_name = !cand.path.empty() ? path_to_utf8(cand.path.filename()) : std::string(requested_name);
+        node.display_name = !cand.path.empty() ? peelf::storage::path_label(cand.path.filename()).text : std::string(requested_name);
         node.resolved_path = cand.path;
         node.status = cand.status;
         node.resolution_reason = cand.reason;
@@ -2134,7 +2132,7 @@ std::string expand_macho_loader_tokens(
     if (raw_path == kExecTok ||
         (raw_path.starts_with(kExecTok) && raw_path[kExecTok.size()] == '/')) {
         const std::string exec_str =
-            executable_dir.empty() ? "." : generic_path_to_utf8(executable_dir);
+            executable_dir.empty() ? "." : peelf::storage::record_path(executable_dir).bytes;
         if (assumptions_out != nullptr) {
             push_unique_string(*assumptions_out, "@executable_path = " + exec_str);
         }
@@ -2146,7 +2144,7 @@ std::string expand_macho_loader_tokens(
         const std::filesystem::path& eff_dir =
             !loader_dir.empty() ? loader_dir : executable_dir;
         const std::string load_str =
-            eff_dir.empty() ? "." : generic_path_to_utf8(eff_dir);
+            eff_dir.empty() ? "." : peelf::storage::record_path(eff_dir).bytes;
         if (assumptions_out != nullptr) {
             push_unique_string(*assumptions_out, "@loader_path = " + load_str);
         }
@@ -2162,7 +2160,7 @@ std::string expand_elf_dynamic_tokens(
     std::string_view lib_token,
     std::string_view platform_token,
     std::vector<std::string>* assumptions_out) {
-    const std::string origin_str = origin_dir.empty() ? "." : generic_path_to_utf8(origin_dir);
+    const std::string origin_str = origin_dir.empty() ? "." : peelf::storage::record_path(origin_dir).bytes;
     const std::string lib_str = lib_token.empty() ? "lib" : std::string(lib_token);
     const std::string plat_str = platform_token.empty() ? "unknown" : std::string(platform_token);
 
@@ -2256,7 +2254,7 @@ std::vector<std::filesystem::path> parse_search_roots_list(std::string_view text
             seg.remove_suffix(1);
         }
         if (!seg.empty()) {
-            push_unique_path(roots, path_from_utf8(seg));
+            push_unique_path(roots, peelf::storage::selected_path(seg));
         }
         if (sep == std::string_view::npos) {
             break;
@@ -2278,13 +2276,10 @@ Result<DependencyGraph> build_dependency_graph_from_file(
     const std::filesystem::path& binary_path,
     DependencyResolveOptions options,
     IProcessSession* live_session) {
-    FileMapping<std::uint8_t, NativeFileMappingBackend> mapped;
-    const auto utf8 = path_to_utf8(binary_path);
-    if (auto ec = mapped.open(utf8, MapMode::read_only); ec) {
-        return make_error(std::format("Failed to open binary '{}': {}",
-                                      utf8, ec.message()));
-    }
-    auto parsed = parse_image(mapped.view());
+    auto file = storage::load_file(binary_path, storage::image_limit);
+    if (!file) return std::unexpected(file.error());
+    const auto utf8 = storage::path_label(binary_path).text;
+    auto parsed = parse_image(file->bytes());
     if (!parsed.has_value() || !*parsed) {
         return make_error(std::format("Failed to parse binary '{}': {}",
                                       utf8,

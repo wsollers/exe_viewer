@@ -112,8 +112,8 @@ void BinaryDiffPanel::invalidate() noexcept {
         ++diff_revision_;
     }
     captured_revision_token_.reset();
-    lhs_bytes_.clear();
-    rhs_bytes_.clear();
+    lhs_bytes_ = {};
+    rhs_bytes_ = {};
     lhs_owned_image_.reset();
     rhs_owned_image_.reset();
     sbs_lhs_va_ = 0;
@@ -133,7 +133,7 @@ peelf::Result<void> BinaryDiffPanel::compare_with_file(const std::filesystem::pa
         return peelf::make_error("Load a primary binary or attach to a process before comparing");
     }
     if (comparison_path.empty() || !std::filesystem::exists(comparison_path)) {
-        const std::string msg = std::format("Comparison path '{}' does not exist", peelf::path_to_utf8(comparison_path));
+        const std::string msg = std::format("Comparison path '{}' does not exist", peelf::storage::path_label(comparison_path).text);
         status_message_ = msg;
         return peelf::make_error(msg);
     }
@@ -154,14 +154,14 @@ peelf::Result<void> BinaryDiffPanel::compare_with_file(const std::filesystem::pa
     }
 
     peelf::BinaryDiffOptions opts;
-    opts.lhs_label = peelf::path_to_utf8(peelf::path_from_utf8(model_.file_info().path).filename());
+    opts.lhs_label = peelf::storage::path_label(peelf::storage::selected_path(model_.file_info().path).filename()).text;
     if (opts.lhs_label.empty()) opts.lhs_label = "Primary";
-    opts.rhs_label = peelf::path_to_utf8(comparison_path.filename());
+    opts.rhs_label = peelf::storage::path_label(comparison_path.filename()).text;
     if (model_.image()->is_universal_slice()) {
         opts.lhs_slice_index = model_.image()->container_slice_index();
     }
 
-    const std::string path_str = peelf::path_to_utf8(comparison_path);
+    const std::string path_str = peelf::storage::path_label(comparison_path).text;
     std::snprintf(comparison_path_buf_.data(), comparison_path_buf_.size(), "%s", path_str.c_str());
 
     status_message_ = std::format("Comparing '{}' vs '{}' in background...", opts.lhs_label, opts.rhs_label);
@@ -197,7 +197,7 @@ peelf::Result<void> BinaryDiffPanel::compare_active_live_module_vs_disk() {
     }
     if (disk_path.empty() || !std::filesystem::exists(disk_path)) {
         const std::string msg =
-            std::format("Backing on-disk module '{}' is not accessible on filesystem", peelf::path_to_utf8(fallback_mod.path));
+            std::format("Backing on-disk module '{}' is not accessible on filesystem", peelf::storage::path_label(fallback_mod.path).text);
         status_message_ = msg;
         return peelf::make_error(msg);
     }
@@ -209,7 +209,7 @@ peelf::Result<void> BinaryDiffPanel::compare_active_live_module_vs_disk() {
         "Comparing live module '{}' (0x{:X}) against '{}' in background...",
         fallback_mod.name,
         fallback_mod.base_address,
-        peelf::path_to_utf8(disk_path.filename()));
+        peelf::storage::path_label(disk_path.filename()).text);
     differ_.start_live_integrity_diff(
         model_.active_revision_token(),
         std::move(disk_path),
@@ -288,7 +288,7 @@ void BinaryDiffPanel::poll_async_completion() {
     } else if (finished->kind == AsyncDiffKind::DiskVsLiveRam && finished->live_report.has_value()) {
         lhs_bytes_ = std::move(finished->lhs_bytes);
         lhs_owned_image_ = std::move(finished->lhs_image);
-        rhs_bytes_.clear();
+        rhs_bytes_ = {};
         rhs_owned_image_.reset();
 
         static_report_.reset();
@@ -423,7 +423,7 @@ void BinaryDiffPanel::draw_contents() {
     }
     ImGui::SameLine();
     if (ImGui::Button("Compare File") && comparison_path_buf_[0] != '\0') {
-        if (auto res = compare_with_file(peelf::path_from_utf8(comparison_path_buf_.data())); !res) {
+        if (auto res = compare_with_file(peelf::storage::selected_path(comparison_path_buf_.data())); !res) {
             Log().error("Binary Diff: {}", res.error().message);
         }
     }
@@ -482,7 +482,7 @@ void BinaryDiffPanel::draw_contents() {
         ImGui::BeginDisabled(prog.running);
         if (ImGui::SmallButton("Re-run Diff")) {
             if (mode_ == ActiveDiffMode::TwoBinaries && comparison_path_buf_[0] != '\0') {
-                (void)compare_with_file(peelf::path_from_utf8(comparison_path_buf_.data()));
+                (void)compare_with_file(peelf::storage::selected_path(comparison_path_buf_.data()));
             } else if (mode_ == ActiveDiffMode::DiskVsLiveRam) {
                 (void)compare_active_live_module_vs_disk();
             }

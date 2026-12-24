@@ -1,3 +1,4 @@
+#include <peelf/storage/paths.hpp>
 #include <peelf/reports/inspection.hpp>
 
 #include <peelf/images/common/file_summary.hpp>
@@ -58,7 +59,15 @@ std::string format_headless_report_json(const HeadlessAnalysisReport& report) {
 
     // Binary / dump identity
     out += "  \"binary\": {\n";
-    out += "    "; key("path"); append_json_escaped(out, report.binary_path.generic_string()); out += ",\n";
+    const auto label = storage::path_label(report.binary_path);
+    out += "    "; key("path"); append_json_escaped(out, label.text); out += ",\n";
+    if (!label.exact) {
+        const auto record = storage::record_path(report.binary_path);
+        std::string hex;
+        for (char byte : record.bytes) hex += std::format("{:02x}", static_cast<unsigned char>(byte));
+        out += std::format("    \"recorded_path\": {{\"flavor\":\"{}\",\"hex\":\"{}\"}},\n",
+                           record.flavor == PathFlavor::Posix ? "posix" : "windows", hex);
+    }
     out += "    "; key("sha256"); append_json_escaped(out, report.sha256); out += ",\n";
     out += std::format("    \"size\": {},\n", report.file_size);
     if (dump != nullptr) {
@@ -121,12 +130,14 @@ std::string format_headless_report_json(const HeadlessAnalysisReport& report) {
     out += "    \"target_instance\": {\n";
     out += "      "; key("backend"); append_json_escaped(out, to_string(report.analysis_stamp.target_id.backend)); out += ",\n";
     out += std::format("      \"pid\": {},\n",
-                       report.analysis_stamp.target_id.pid != 0u
-                           ? std::to_string(report.analysis_stamp.target_id.pid)
-                           : "null");
+                       report.analysis_stamp.target_id.process.has_value()
+                           ? std::to_string(report.analysis_stamp.target_id.process->instance.pid)
+                           : (report.crash_dump && report.crash_dump->pid() != 0u
+                                  ? std::to_string(report.crash_dump->pid())
+                                  : "null"));
     out += std::format("      \"creation_identity\": {},\n",
-                       report.analysis_stamp.target_id.creation_identity.has_value()
-                           ? std::to_string(*report.analysis_stamp.target_id.creation_identity)
+                       report.analysis_stamp.target_id.process.has_value()
+                           ? std::to_string(report.analysis_stamp.target_id.process->instance.creation.value)
                            : "null");
     out += "      "; key("image_sha256"); append_json_escaped(out, report.analysis_stamp.target_id.image_sha256); out += ",\n";
     out += "      "; key("build_id_or_pdb_guid"); append_json_escaped(out, report.analysis_stamp.target_id.build_id_or_pdb_guid); out += "\n";
@@ -226,7 +237,7 @@ std::string format_headless_report_json(const HeadlessAnalysisReport& report) {
         out += "      { ";
         key("requested_name"); append_json_escaped(out, n.requested_name); out += ", ";
         key("status"); append_json_escaped(out, to_string(n.status)); out += ", ";
-        key("resolved_path"); append_json_escaped(out, n.resolved_path.generic_string()); out += ", ";
+        key("resolved_path"); append_json_escaped(out, storage::path_label(n.resolved_path).text); out += ", ";
         key("resolution_reason"); append_json_escaped(out, n.resolution_reason);
         out += std::format(", \"unresolved_symbol_count\": {} }}", n.unresolved_symbols.size());
     }
@@ -307,7 +318,7 @@ std::string format_headless_report_json(const HeadlessAnalysisReport& report) {
                 out += (i == 0u) ? "\n" : ",\n";
                 out += "      { ";
                 key("name"); append_json_escaped(out, m.name); out += ", ";
-                key("path"); append_json_escaped(out, m.path.generic_string());
+                key("path"); append_json_escaped(out, storage::path_label(m.path).text);
                 out += std::format(", \"base_address\": {}, \"size\": {}, \"entry_point\": {}, \"is_main_module\": {} }}",
                                    m.base_address,
                                    m.size,
@@ -1013,7 +1024,7 @@ std::string format_headless_report_sarif(const HeadlessAnalysisReport& report) {
         }
     }
 
-    const std::string artifact_uri = report.binary_path.generic_string();
+    const std::string artifact_uri = peelf::storage::path_label(report.binary_path).text;
 
     out += "{\n";
     out += "  \"$schema\": \"https://json.schemastore.org/sarif-2.1.0.json\",\n";
@@ -1302,7 +1313,7 @@ std::string format_headless_report_csv(const HeadlessAnalysisReport& report) {
         "detail",
     });
 
-    const std::string target_path = report.binary_path.generic_string();
+    const std::string target_path = peelf::storage::path_label(report.binary_path).text;
     const IBinaryImage* img = report.image.get();
     const ICrashDumpSession* dump = report.crash_dump.get();
 
@@ -1720,7 +1731,7 @@ std::string format_headless_report_text(const HeadlessAnalysisReport& report) {
     std::string out;
     out.reserve(2048u);
 
-    out += std::format("Target: {}\n", report.binary_path.generic_string());
+    out += std::format("Target: {}\n", peelf::storage::path_label(report.binary_path).text);
     out += std::format("SHA-256: {}\n", report.sha256);
     out += std::format("Size: {} bytes\n", report.file_size);
     if (img != nullptr) {

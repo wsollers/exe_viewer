@@ -1,6 +1,7 @@
 #include <peelf/cli/headless_cli.hpp>
 #include <peelf/platform/runtime_paths.hpp>
 
+#include <peelf/storage/paths.hpp>
 #include <bit>
 #include <cstdio>
 #include <filesystem>
@@ -13,12 +14,26 @@
 #include <dlfcn.h>
 #endif
 
+#ifdef _WIN32
+int wmain(int argc, wchar_t** argv) {
+    std::vector<std::string> utf8;
+    utf8.reserve(static_cast<std::size_t>(argc));
+#else
 int main(int argc, char** argv) {
+#endif
     std::vector<std::string_view> args;
     if (argc > 1) {
         args.reserve(static_cast<std::size_t>(argc - 1));
         for (int i = 1; i < argc; ++i) {
+#ifdef _WIN32
+            if (!*argv[i]) { args.emplace_back(); continue; }
+            auto text = peelf::storage::native_path_to_utf8(std::filesystem::path(argv[i]));
+            if (!text) return 2;
+            utf8.push_back(std::move(*text));
+            args.emplace_back(utf8.back());
+#else
             args.emplace_back(argv[i]);
+#endif
         }
     }
 

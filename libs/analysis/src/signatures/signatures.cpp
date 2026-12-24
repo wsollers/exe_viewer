@@ -10,7 +10,7 @@
 #include <cstdint>
 #include <cstring>
 #include <format>
-#include <fstream>
+#include <peelf/storage/bytes.hpp>
 #include <limits>
 #include <map>
 #include <memory>
@@ -3871,23 +3871,10 @@ SignatureRuleParseResult parse_signature_rules(
 }
 
 Result<SignatureRuleParseResult> load_signature_rules_file(const std::filesystem::path& path) {
-    std::ifstream ifs(path, std::ios::binary | std::ios::ate);
-    if (!ifs) {
-        return make_error(std::format("Failed to open signature rule file '{}'", path.string()));
-    }
-    const auto end_pos = ifs.tellg();
-    if (end_pos < 0) {
-        return make_error(
-            std::format("Failed to determine size of signature rule file '{}'", path.string()));
-    }
-    std::string content(static_cast<std::size_t>(end_pos), '\0');
-    ifs.seekg(0, std::ios::beg);
-    if (!content.empty() &&
-        !ifs.read(content.data(), static_cast<std::streamsize>(content.size()))) {
-        return make_error(std::format("Failed while reading signature rule file '{}'", path.string()));
-    }
-    const std::string label = path.filename().empty() ? path.string() : path.filename().string();
-    return parse_signature_rules(content, SignatureRuleSourceName{label});
+    auto file = storage::load_file(path, storage::text_limit);
+    if (!file) return std::unexpected(file.error());
+    const auto label = storage::path_label(path.filename()).text;
+    return parse_signature_rules(file->text(), SignatureRuleSourceName{label});
 }
 
 std::string_view builtin_signature_rules_source() noexcept {

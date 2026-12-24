@@ -259,7 +259,7 @@ peelf::Result<void> UiApp::open_project(const std::filesystem::path& path,
         pending_relocation_resolution_ = resolved;
         relocate_modal_error_.clear();
         const std::string initial_path = !resolved.resolved_path.empty()
-                                             ? resolved.resolved_path.string()
+                                             ? peelf::storage::native_path_to_utf8(resolved.resolved_path).value_or("")
                                              : project->source;
         const std::size_t copy_len = std::min(sizeof(relocate_binary_buf_) - 1, initial_path.size());
         std::copy_n(initial_path.data(), copy_len, relocate_binary_buf_);
@@ -269,7 +269,7 @@ peelf::Result<void> UiApp::open_project(const std::filesystem::path& path,
     }
 
     BinaryModel restored;
-    if (!restored.load_file(resolved.resolved_path.string())) {
+    if (!restored.load_file(peelf::storage::native_path_to_utf8(resolved.resolved_path).value_or(""))) {
         return peelf::make_error("Cannot open project's source binary");
     }
     if (!skip_mismatched_patches) {

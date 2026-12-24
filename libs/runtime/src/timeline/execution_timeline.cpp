@@ -461,7 +461,7 @@ void ExecutionTimeline::clear(bool reset_sources) noexcept {
 }
 
 void ExecutionTimeline::seed_threads_from_snapshot(const ProcessStateSnapshot& snapshot) {
-    if (snapshot.target_id.pid != 0u && target_id_.pid == 0u) {
+    if (!target_id_.process && !target_id_.capture) {
         target_id_ = snapshot.target_id;
     }
     if (snapshot.snapshot_stamp.has_capture() && !last_snapshot_after_stamp_.has_value()) {
@@ -712,9 +712,8 @@ std::uint64_t ExecutionTimeline::ingest_debug_event(
     std::optional<CaptureStamp> stamp,
     std::optional<std::uint64_t> thread_creation_identity,
     std::string_view thread_name) {
-    if (event.pid != 0u && target_id_.pid == 0u) {
-        target_id_.backend = BackendKind::ActiveDebugger;
-        target_id_.pid = event.pid;
+    if (stamp && !target_id_.process && !target_id_.capture) {
+        target_id_ = stamp->target_id;
     }
 
     const bool paused_stop =
@@ -778,11 +777,11 @@ std::size_t ExecutionTimeline::ingest_snapshot_diff(
         return 0u;
     }
 
-    if (target_id_.pid != 0u && diff.after_target_id.pid != 0u &&
+    if ((target_id_.process || target_id_.capture) &&
         !target_id_.same_instance(diff.after_target_id)) {
         return 0u;
     }
-    if (target_id_.pid == 0u && diff.after_target_id.pid != 0u) {
+    if (!target_id_.process && !target_id_.capture) {
         target_id_ = diff.after_target_id;
     }
 

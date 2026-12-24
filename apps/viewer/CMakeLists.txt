@@ -12,7 +12,7 @@ target_compile_definitions(peelf_viewer PRIVATE
 )
 peelf_apply_project_warnings(peelf_viewer)
 target_link_libraries(peelf_viewer PRIVATE
-  peelf_cli peelf_platform
+  peelf_cli peelf_platform peelf_storage
   ${CMAKE_DL_LIBS}
 )
 if(MSVC)

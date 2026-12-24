@@ -619,6 +619,11 @@ private:
             return owner_.fallback_info_;
         }
 
+        [[nodiscard]] std::optional<ProcessInstanceKey> process_key() const override {
+            std::lock_guard<std::mutex> lk(owner_.mutex_);
+            return owner_.inner_session_ ? owner_.inner_session_->process_key() : std::nullopt;
+        }
+
         [[nodiscard]] bool is_alive() const noexcept override {
             const DebugSessionState st = owner_.state();
             return st == DebugSessionState::Paused || st == DebugSessionState::Running;

@@ -253,7 +253,6 @@ private:
     std::span<const SymbolRecord> symbols,
     std::span<const DataTypeRecord> types);
 
-[[nodiscard]] std::filesystem::path safe_decompiler_scratch_directory();
 [[nodiscard]] std::filesystem::path default_ghidra_cache_directory();
 void clear_ghidra_workspace_cache(const std::filesystem::path& cache_root);
 

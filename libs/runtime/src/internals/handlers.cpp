@@ -9,7 +9,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
-#include <fstream>
+#include <peelf/storage/bytes.hpp>
 #include <limits>
 #include <memory>
 #include <optional>
@@ -155,30 +155,11 @@ namespace {
     return e;
 }
 
-[[nodiscard]] std::optional<std::vector<std::uint8_t>> read_disk_file_readonly(
+[[nodiscard]] std::optional<storage::ByteLease> read_disk_file_readonly(
     const std::filesystem::path& path) {
-    if (path.empty()) {
-        return std::nullopt;
-    }
-    std::error_code ec;
-    if (!std::filesystem::is_regular_file(path, ec) || ec) {
-        return std::nullopt;
-    }
-    const auto fsize = std::filesystem::file_size(path, ec);
-    constexpr std::uintmax_t kMaxDebugFile = 128ull * 1024ull * 1024ull;
-    if (ec || fsize == 0 || fsize > kMaxDebugFile) {
-        return std::nullopt;
-    }
-    std::ifstream ifs(path, std::ios::binary);
-    if (!ifs) {
-        return std::nullopt;
-    }
-    std::vector<std::uint8_t> bytes(static_cast<std::size_t>(fsize));
-    ifs.read(reinterpret_cast<char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
-    if (!ifs) {
-        return std::nullopt;
-    }
-    return bytes;
+    auto file = storage::load_file(path, storage::ReadPolicy{128u << 20});
+    if (!file || file->empty()) return std::nullopt;
+    return std::move(*file);
 }
 
 // ---------------------------------------------------------------------------

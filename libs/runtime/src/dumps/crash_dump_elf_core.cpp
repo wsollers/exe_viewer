@@ -9,7 +9,6 @@
 #include <cstddef>
 #include <cstdint>
 #include <format>
-#include <fstream>
 #include <limits>
 #include <unordered_map>
 #include <utility>
@@ -491,7 +490,6 @@ public:
                    ProcessInfo info,
                    CrashDumpSummary summary,
                    std::vector<CoreLoadSegment> load_segments,
-                   std::vector<CoreMappedFileEntry> mapped_files,
                    std::vector<MemoryRegion> regions,
                    std::vector<ModuleInfo> modules,
                    std::vector<ThreadInfo> threads,
@@ -505,7 +503,6 @@ public:
           info_(std::move(info)),
           summary_(std::move(summary)),
           load_segments_(std::move(load_segments)),
-          mapped_files_(std::move(mapped_files)),
           regions_(std::move(regions)),
           modules_(std::move(modules)),
           threads_(std::move(threads)),
@@ -583,74 +580,22 @@ public:
         std::uint64_t cursor = address;
 
         while (total_copied < buffer.size()) {
-            const CoreLoadSegment* seg = find_load_segment(cursor);
+            const CoreLoadSegment* seg = find_captured_segment(cursor);
             if (seg == nullptr) {
-                if (const auto from_disk = try_read_from_nt_file(cursor, buffer.size() - total_copied);
-                    from_disk > 0u) {
-                    std::copy_n(disk_scratch_.data(), from_disk, buffer.data() + total_copied);
-                    total_copied += from_disk;
-                    const auto next_cursor = checked_add_u64(cursor, from_disk);
-                    if (!next_cursor.has_value()) {
-                        break;
-                    }
-                    cursor = *next_cursor;
-                    continue;
-                }
                 break;
             }
-            const std::uint64_t seg_delta = cursor - seg->vaddr;
-            const std::uint64_t seg_avail = seg->memsz - seg_delta;
-            const std::size_t want = static_cast<std::size_t>(
-                std::min<std::uint64_t>(seg_avail, buffer.size() - total_copied));
-
-            if (seg_delta < seg->filesz) {
-                const std::size_t file_chunk = static_cast<std::size_t>(
-                    std::min<std::uint64_t>(seg->filesz - seg_delta, want));
-                const auto src_off = checked_add_u64(seg->file_offset, seg_delta);
-                if (!src_off.has_value() || !checked_span(bytes_.size(), *src_off, file_chunk)) {
-                    break;
-                }
-                std::copy_n(bytes_.data() + static_cast<std::size_t>(*src_off),
-                            file_chunk,
-                            buffer.data() + total_copied);
-                total_copied += file_chunk;
-                const auto next_cursor = checked_add_u64(cursor, file_chunk);
-                if (!next_cursor.has_value()) {
-                    break;
-                }
-                cursor = *next_cursor;
-                continue;
+            const std::uint64_t delta = cursor - seg->vaddr;
+            const auto count = static_cast<std::size_t>(
+                std::min<std::uint64_t>(seg->filesz - delta, buffer.size() - total_copied));
+            const auto offset = checked_add_u64(seg->file_offset, delta);
+            const auto next = checked_add_u64(cursor, count);
+            if (!offset || !next || !checked_span(bytes_.size(), *offset, count)) {
+                break;
             }
-
-            // `seg_delta >= seg->filesz`:
-            // 1. If `NT_FILE` maps `cursor` to an existing local file on disk, hydrate clean
-            //    read-only code/rodata bytes omitted by Linux `coredump_filter`!
-            if (const auto from_disk = try_read_from_nt_file(cursor, want);
-                from_disk > 0u) {
-                std::copy_n(disk_scratch_.data(), from_disk, buffer.data() + total_copied);
-                total_copied += from_disk;
-                const auto next_cursor = checked_add_u64(cursor, from_disk);
-                if (!next_cursor.has_value()) {
-                    break;
-                }
-                cursor = *next_cursor;
-                continue;
-            }
-
-            // 2. If `seg->filesz > 0` (e.g. `.bss` zero tail of a captured RW segment), zero-fill.
-            if (seg->filesz > 0u) {
-                std::fill_n(buffer.data() + total_copied, want, std::uint8_t{0});
-                total_copied += want;
-                const auto next_cursor = checked_add_u64(cursor, want);
-                if (!next_cursor.has_value()) {
-                    break;
-                }
-                cursor = *next_cursor;
-                continue;
-            }
-
-            // Uncaptured `p_filesz == 0` segment with no local backing file.
-            break;
+            std::copy_n(bytes_.data() + static_cast<std::size_t>(*offset),
+                        count, buffer.data() + total_copied);
+            total_copied += count;
+            cursor = *next;
         }
 
         if (total_copied == 0u) {
@@ -669,7 +614,7 @@ public:
     }
 
 private:
-    [[nodiscard]] const CoreLoadSegment* find_load_segment(std::uint64_t va) const noexcept {
+    [[nodiscard]] const CoreLoadSegment* find_captured_segment(std::uint64_t va) const noexcept {
         const auto it = std::upper_bound(
             load_segments_.begin(),
             load_segments_.end(),
@@ -679,51 +624,14 @@ private:
             return nullptr;
         }
         const CoreLoadSegment& cand = *std::prev(it);
-        if (va >= cand.vaddr && va < cand.vend()) {
-            return &cand;
-        }
-        return nullptr;
-    }
-
-    [[nodiscard]] std::size_t try_read_from_nt_file(std::uint64_t va, std::size_t max_len) {
-        for (const CoreMappedFileEntry& mf : mapped_files_) {
-            if (va < mf.start_va || va >= mf.end_va || mf.filename.empty()) {
-                continue;
-            }
-            const auto file_off = checked_add_u64(mf.byte_offset, va - mf.start_va);
-            if (!file_off.has_value() ||
-                *file_off > static_cast<std::uint64_t>(std::numeric_limits<std::streamoff>::max())) {
-                return 0u;
-            }
-            std::error_code ec;
-            const std::filesystem::path p(strip_deleted_proc_suffix(mf.filename));
-            if (!std::filesystem::is_regular_file(p, ec) || ec) {
-                return 0u;
-            }
-            const std::size_t chunk = static_cast<std::size_t>(
-                std::min<std::uint64_t>(mf.end_va - va, max_len));
-            std::ifstream in(p, std::ios::binary);
-            if (!in) {
-                return 0u;
-            }
-            in.seekg(static_cast<std::streamoff>(*file_off), std::ios::beg);
-            if (!in) {
-                return 0u;
-            }
-            disk_scratch_.resize(chunk);
-            in.read(reinterpret_cast<char*>(disk_scratch_.data()),
-                    static_cast<std::streamsize>(chunk));
-            const auto got = in.gcount();
-            return got > 0 ? static_cast<std::size_t>(got) : 0u;
-        }
-        return 0u;
+        // NT_FILE and p_memsz describe mappings. Only p_filesz attests to captured bytes.
+        return va - cand.vaddr < cand.filesz ? &cand : nullptr;
     }
 
     std::vector<std::uint8_t> bytes_;
     ProcessInfo info_;
     CrashDumpSummary summary_;
     std::vector<CoreLoadSegment> load_segments_;
-    std::vector<CoreMappedFileEntry> mapped_files_;
     std::vector<MemoryRegion> regions_;
     std::vector<ModuleInfo> modules_;
     std::vector<ThreadInfo> threads_;
@@ -733,7 +641,6 @@ private:
     SubsystemStatus regions_status_{SubsystemStatus::available("elf_core")};
     SubsystemStatus modules_status_{SubsystemStatus::available("elf_core")};
     SubsystemStatus threads_status_{SubsystemStatus::available("elf_core")};
-    std::vector<std::uint8_t> disk_scratch_;
 };
 
 }  // namespace
@@ -1314,7 +1221,6 @@ Result<std::unique_ptr<ICrashDumpSession>> open_elf_core_bytes(
         std::move(pinfo),
         std::move(summary),
         std::move(load_segments),
-        std::move(mapped_files),
         std::vector<MemoryRegion>{},
         std::vector<ModuleInfo>{},
         std::move(threads),

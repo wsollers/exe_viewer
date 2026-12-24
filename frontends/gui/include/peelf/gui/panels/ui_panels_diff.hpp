@@ -1,4 +1,5 @@
 #pragma once
+#include <peelf/storage/bytes.hpp>
 
 #include <peelf/execution/jobs/async_binary_diff.hpp>
 #include <peelf/analysis/decode/disassembler.hpp>
@@ -82,9 +83,9 @@ private:
     bool switch_to_side_by_side_tab_{false};
 
     // Cached comparison artifacts so side-by-side hex & disassembly work without re-reading disk
-    std::vector<std::uint8_t> lhs_bytes_{};
+    peelf::storage::ByteLease lhs_bytes_{};
     std::unique_ptr<peelf::IBinaryImage> lhs_owned_image_{};
-    std::vector<std::uint8_t> rhs_bytes_{};
+    peelf::storage::ByteLease rhs_bytes_{};
     std::unique_ptr<peelf::IBinaryImage> rhs_owned_image_{};
 
     std::optional<peelf::BinaryDiffReport> static_report_{};

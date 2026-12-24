@@ -49,7 +49,7 @@ namespace viewer {
         }
         const bool had_changes =
             editable_image_.has_value() && !editable_image_->changed_intervals().empty();
-        auto reopened = peelf::PagedBinaryImage::open(peelf::path_from_utf8(file_info_.path));
+        auto reopened = peelf::PagedBinaryImage::open(peelf::storage::selected_path(file_info_.path), bytes_);
         if (!reopened.has_value()) {
             return std::unexpected(reopened.error());
         }

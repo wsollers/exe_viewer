@@ -1,4 +1,5 @@
 #pragma once
+#include <peelf/storage/bytes.hpp>
 
 #include <peelf/analysis/comparison/binary_diff.hpp>
 #include <peelf/images/common/binary_image.hpp>
@@ -47,9 +48,9 @@ struct AsyncDiffOutcome {
     std::string rhs_label{};
     peelf::ModuleInfo live_module{};
 
-    std::vector<std::uint8_t> lhs_bytes{};
+    peelf::storage::ByteLease lhs_bytes{};
     std::unique_ptr<peelf::IBinaryImage> lhs_image{};
-    std::vector<std::uint8_t> rhs_bytes{};
+    peelf::storage::ByteLease rhs_bytes{};
     std::unique_ptr<peelf::IBinaryImage> rhs_image{};
 
     std::optional<peelf::BinaryDiffReport> static_report{};

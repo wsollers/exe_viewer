@@ -2,13 +2,13 @@
 
 [Inventory](inventory.tsv) · [Scenarios](cases.json) · [Validator](validate.py) · [Handoff](handoff.md)
 
-This document proposes one way to read bytes and save files, for every parser, project, patch and report, on Windows and Linux. A test can replace the native provider with an in-memory one and leave the consumer unchanged. Nothing here is implemented. The projects and editing owner has not reviewed it.
+The [implementation record](handoff.md#implementation-status) lists current providers, callers and limits. The interface sketches below are the design reference. Production declarations live under [storage](../../../libs/storage/include/peelf/storage/bytes.hpp).
 
-**Baseline** `3b22896fad26388b338c9b7d41610468ba1bcc16`. Probes ran at `b5c61ff`; the only production change since is the debug file identity check, which none of them exercises. Statements about today's code are marked *tested* (run on Linux) or *source-derived* (read, not run). Observations named OBS-nn are recorded in the [handoff](handoff.md#observations). Every interface and rule for the new design is *proposed*.
+**Design baseline** `3b22896fad26388b338c9b7d41610468ba1bcc16`. The original Linux probes ran at `b5c61ff`. In the design record, *tested* means a Linux probe reproduced the behavior and *source-derived* means the observation came from reading the code. See the [observations](handoff.md#observations) for the original evidence and the [implementation record](handoff.md#implementation-status) for the current behavior.
 
 ## 1. Problems this solves
 
-| Today | Status | Rule that prevents it |
+| At the design baseline | Status | Rule that prevents it |
 |---|---|---|
 | A failed Graphviz run replaces the user's existing report with partial output, and a file named `<output>.dot` is deleted even on success (OBS-01) | tested | Tools write in a private workspace. Only complete results are staged. |
 | Opening a folder as a binary aborts the viewer. A named pipe blocks it forever (OBS-02). | tested | Regular files only, checked on the open handle, with a required size limit |
@@ -16,9 +16,9 @@ This document proposes one way to read bytes and save files, for every parser, p
 | A failed save empties the recent files list (OBS-04) | tested | All saves use staged output |
 | Another program can truncate a mapped file and kill the viewer (OBS-05) | tested | Input is copied into owned memory. Only private files may be mapped. |
 | A file changed after opening gives a saved image that mixes two versions (OBS-12) | tested | The session and its editor share one lease |
-| A page missing from a core dump is filled with host bytes or zeros (OBS-10) | tested | Reads report holes. No function turns a hole into bytes. |
+| Before R1, a missing core page was filled with host bytes or zeros (OBS-10) | tested | Reads report holes. No function turns a hole into bytes. |
 
-The [inventory](inventory.tsv) lists all call sites. [SHARED_SERVICES](../../SHARED_SERVICES.md#path-and-file-rules) already states most of the target rules. It also says application, panel and session callers share the path functions. At this baseline several do not, for example [`project.source`](../../../libs/application/src/operations/batch.cpp#L203) and [`resolved_path`](../../../frontends/gui/src/workspace/ui_app_project.cpp#L272) (source-derived).
+The [inventory](inventory.tsv) lists all call sites. [SHARED_SERVICES](../../SHARED_SERVICES.md#path-and-file-rules) already states most of the target rules. It also says application, panel and session callers share the path functions. At this baseline several do not, for example [`project.source`](../../../libs/application/src/operations/batch.cpp#L169) and [`resolved_path`](../../../frontends/gui/src/workspace/ui_app_project.cpp#L272) (source-derived).
 
 ## 2. Ownership at a glance
 
@@ -70,7 +70,7 @@ using StorageResult = std::expected<T, StorageError>;
 ```
 
 - `StorageResult` follows the [`using Result`](../../../libs/foundation/include/peelf/foundation/error.hpp#L23) convention and adds a stable code. `Result` and `Error` stay as they are.
-- It replaces [`MapErrc`](../../../libs/storage/include/peelf/storage/mapping/file_mapping.hpp#L22) and its error category, which report a missing file and a denied file in the same way.
+- It replaces `MapErrc` and its error category, which report a missing file and a denied file in the same way.
 - **Exceptions.** An expected input or OS failure is a result. `std::bad_alloc` may still escape, but only within a limit the caller chose. All operations give the strong guarantee for the destination: it holds the complete old content or the complete new content. Destructors, moves, swaps and lease copies are `noexcept`. Factories, reads, writes and `slice` allocate and are not.
 - An operation adapter maps these to the codes in the open operations proposal (PR 11). Read failures become `input.unreadable`, `already_exists` becomes `export.exists`, and other save failures become `export.failed`.
 
@@ -116,7 +116,7 @@ Four forms, never mixed:
 | `PathLabel` | Messages and reports | Undecodable bytes appear as `\xE9`, unpaired surrogates as `\uD800`, and `\` is doubled in such a label. There is no function from a label back to a path. |
 | `RecordedPath` | Machine-readable output and saved state for a path without exact UTF-8. Cross-host resolution uses the same type for names found in a target. | Restored only on the same host family. Elsewhere `restore_path` gives `foreign_path`, and only the target view can give the name a meaning. |
 
-These replace [`path_from_utf8`](../../../libs/storage/include/peelf/storage/paths.hpp#L10) and [`path_to_utf8`](../../../libs/storage/include/peelf/storage/paths.hpp#L15). The first accepts a NUL that shortens the name, and the second returns bytes that are not UTF-8 (OBS-07, OBS-08, tested).
+The checked conversions reject NULs and invalid text. POSIX command-line input preserves native bytes. Project paths use UTF-8 with forward slashes for relative records.
 
 ```cpp
 // libs/foundation/include/peelf/foundation/artifact_id.hpp
@@ -172,7 +172,7 @@ using SourceRef = std::variant<NativeSource, ArtifactId>;
 }  // namespace peelf::storage
 ```
 
-- **Relative paths.** The frontend reads the working folder once at startup and passes it as `base`. No library reads it later.
+- **Relative paths.** The frontend reads the working folder once at startup and passes it as `base`. The local convenience overload resolves relative paths when called. Jobs that need a fixed base should receive an already resolved source.
 - **Links.** A file the user named may be a link to anywhere, because the user has that authority. Under an approved root the final file decides: a link or `..` that leaves the root gives `outside_authority`. The check applies to the file that was opened, not to an earlier look at the path. The Linux `openat2` flag `RESOLVE_BENEATH` and the final path of a Windows handle are candidate mechanisms (unverified).
 - **Target names stay outside.** A path recorded in a dump, a DLL name or an RPATH is never a `NativeSource`. Unit 2 turns it into an `ArtifactId` or reports why it cannot.
 - **No fallback.** A provider that does not serve a kind of source returns `unsupported_source`. An unknown ID gives `unknown_artifact`. Neither tries a host path.
@@ -277,7 +277,7 @@ public:
 
 ## 6. Mapping
 
-Native input is not mapped, because the viewer cannot stop another program from truncating it (OBS-05). [`FileMapping`](../../../libs/storage/include/peelf/storage/mapping/file_mapping.hpp#L76), both backends and the unused [`writable_span`](../../../libs/storage/include/peelf/storage/mapping/file_mapping.hpp#L183) are deleted. The one production user, [`load_or_get_disk_module`](../../../libs/images/src/dependencies/dependency_tree.cpp#L640), unmaps before it returns, and the parsed image already keeps [`raw_bytes_`](../../../libs/images/include/peelf/images/common/image_layout.hpp#L150) (source-derived). It therefore gains nothing from a mapping that outlives the call.
+Native input is not mapped, because the viewer cannot stop another program from truncating it (OBS-05). `FileMapping`, both backends and the unused `writable_span` are deleted. The one production user, [`load_or_get_disk_module`](../../../libs/images/src/dependencies/dependency_tree.cpp#L640), unmaps before it returns, and the parsed image already keeps [`raw_bytes_`](../../../libs/images/include/peelf/images/common/image_layout.hpp#L150) (source-derived). It therefore gains nothing from a mapping that outlives the call.
 
 Mapping remains useful for large data handed to a worker process. It is allowed only for a file that this product created in a private workspace and finished writing: `ScratchFile::seal()` below. The result is an ordinary `ByteLease` whose owner is the mapping, so consumers do not change. **Do not implement `seal()` until the worker transport is chosen and measured.**
 
@@ -334,10 +334,10 @@ public:
 
 - The folder is created with owner-only access and an unpredictable name. An existing folder is never reused.
 - `child` accepts one plain name. Separators, `.`, `..` and NUL give `invalid_leaf`.
-- The factory holds the one rule for choosing the base folder. It replaces the four rules at [`ExclusiveTempFile::create`](../../../libs/storage/src/transactions/atomic_file_writer.cpp#L460), [`resolve_guarded_spill_temp_dir`](../../../libs/editing/src/patches/patching.cpp#L37), [`safe_decompiler_scratch_directory`](../../../libs/analysis/src/decompile/decompiler.cpp#L497) and [`ScopedGraphvizTempDir`](../../../frontends/gui/src/workspace/ui_app_graph.cpp#L128).
+- The factory holds the one rule for choosing the base folder. It replaces the four rules at `ExclusiveTempFile::create`, `resolve_guarded_spill_temp_dir`, `safe_decompiler_scratch_directory` and `ScopedGraphvizTempDir`.
 - Stop and join the child process before the workspace is closed. On Windows an open file blocks removal (unverified).
 - Tool output is read back through `IByteReader` with a limit.
-- A persistent cache such as the one behind [`ScopedWorkspaceFileLock`](../../../libs/analysis/src/decompile/ghidra_decompiler.cpp#L95) is not a temporary workspace and stays with its owner.
+- A persistent cache such as the one behind [`ScopedWorkspaceFileLock`](../../../libs/analysis/src/decompile/ghidra_decompiler.cpp#L94) is not a temporary workspace and stays with its owner.
 
 ## 8. Staged output
 
@@ -423,14 +423,14 @@ public:
 - **Who commits.** The function that owns the user's request: the session for a project, the command for a report. A worker returns bytes or a prepared temporary result. It never publishes.
 - **Overwrite.** `create_new` uses an operation that fails if the name is taken, so a file created after staging wins and is left alone. A separate existence check is never used. If the file system has no such operation, the result is `replace_failed`.
 - **Cancellation.** `commit` checks the stop request once, on entry. After that the outcome is reported as it happened. This is one reading of "after commit starts" in PR 11.
-- **Atomic is not durable.** Atomic means a reader sees the old or the new file. `visible` promises that and flushes file content. `durable` also syncs the parent folder. Today the folder is never synced (OBS-09, tested). If that last sync fails the new file is already visible, so `commit` succeeds and the receipt says `achieved = visible` with the OS error.
-- **Links.** The destination link is followed once at staging. The linked file is replaced and the link stays. This changes today's behavior (OBS-03) and needs a decision.
+- **Atomic is not durable.** Atomic means a reader sees the old or the new file. `visible` promises that and flushes file content. `durable` also syncs the parent folder. The baseline omitted this step (OBS-09). If that last sync fails the new file is already visible, so `commit` succeeds and the receipt says `achieved = visible` with the OS error.
+- **Links.** The destination link is followed once at staging. The linked file is replaced and the link stays. This changes the baseline behavior (OBS-03).
 - **Metadata.** Permission bits of a replaced file are kept, as today. Owner, access lists and extended attributes are not, as today (source-derived).
-- **Cleanup.** A temporary file that cannot be removed is named in `residue`. A destructor reports it to `ICleanupLog`.
-- **Two files.** Prepare both, then commit both. That removes every failure except the second rename. The pair is still not atomic, and the caller reports which file was published. [`write_effective_to`](../../../libs/application/src/operations/batch.cpp#L419) needs this.
+- **Cleanup.** A temporary file that cannot be removed is named in `residue`. A workspace reports cleanup errors to its injected `ICleanupLog`. An abandoned output transaction uses best-effort removal.
+- **Two files.** Prepare both, then commit both. That removes every failure except the second rename. The pair is still not atomic, and the caller reports which file was published. [`write_effective_to`](../../../libs/application/src/operations/batch.cpp#L414) needs this.
 - **Competing saves.** With `replace_existing` the last commit wins. A check that the destination is still the version the user loaded is an open decision.
 
-It replaces [`AtomicFileWriter::open`](../../../libs/storage/src/transactions/atomic_file_writer.cpp#L172), [`write_bytes_atomically`](../../../libs/storage/src/transactions/atomic_file_writer.cpp#L402) and [`write_text_atomically`](../../../libs/storage/src/transactions/atomic_file_writer.cpp#L416).
+It replaces `AtomicFileWriter::open`, `write_bytes_atomically` and `write_text_atomically`.
 
 ## 9. One service, two consumers
 

@@ -612,6 +612,7 @@ struct GdbRemoteOpenOptions {
 class IGdbRemoteSession : public IProcessSession {
 public:
     ~IGdbRemoteSession() override = default;
+    [[nodiscard]] bool is_remote() const noexcept final { return true; }
 
     [[nodiscard]] bool is_read_only() const noexcept override { return true; }
     [[nodiscard]] bool is_crash_dump() const noexcept override { return false; }

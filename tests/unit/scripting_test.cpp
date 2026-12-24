@@ -3,6 +3,7 @@
 #include <peelf/lua/scripting.hpp>
 
 #include <peelf/projects/project.hpp>
+#include <peelf/foundation/sha256.hpp>
 #include <peelf/cli/headless_cli.hpp>
 #include <peelf/application/sessions/binary_model.hpp>
 #include <peelf/images/common/binary_image.hpp>
@@ -1999,6 +2000,37 @@ TEST(ScriptingTest, HeadlessCliScriptSupportsTextJsonSlicesAndQuotaExitCodes) {
         EXPECT_NE(quota_res.stdout_text.find("\"error_kind\": \"InstructionLimitExceeded\""),
                   std::string::npos);
     }
+}
+
+TEST(ScriptingTest, OverwritingScriptInputRebasesProjectHash) {
+    const TempDirGuard tmp{};
+    const auto original = make_synthetic_x86_64_macho();
+    const auto binary = tmp.write_bytes("self.macho", original);
+    const auto project = tmp.path() / "self.peproj";
+    viewer::HeadlessScriptCliOptions options;
+    options.binary_path = binary;
+    options.output_binary_path = binary;
+    options.project_path = project;
+    options.allow_mutations = true;
+    options.script_path = tmp.write_text("commit.lua", R"lua(
+        peelf.stage_patch(peelf.target_info().entry_point, "\x90\x90\xc3")
+        peelf.commit()
+    )lua");
+    options.output_binary_path = project;
+    EXPECT_FALSE(viewer::run_headless_script(options, peelf::execute_lua_script));
+    EXPECT_FALSE(std::filesystem::exists(project));
+    EXPECT_EQ(read_all_bytes(binary), original);
+    options.output_binary_path = binary;
+    auto result = viewer::run_headless_script(options, peelf::execute_lua_script);
+    ASSERT_TRUE(result) << result.error().message;
+    ASSERT_TRUE(result->project_written);
+    EXPECT_NE(read_all_bytes(binary), original);
+    auto text = viewer::read_project_file(project);
+    ASSERT_TRUE(text);
+    auto decoded = viewer::decode_project(*text);
+    ASSERT_TRUE(decoded);
+    EXPECT_TRUE(decoded->patches.empty());
+    EXPECT_EQ(decoded->source_sha256, peelf::sha256_hex(read_all_bytes(binary)));
 }
 
 TEST(ScriptingTest, HeadlessCliScriptTransactionalCommitVsDryRunWritesOutputAndProject) {

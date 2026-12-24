@@ -83,6 +83,9 @@ public:
             , base_va_(base_va)
             , mapped_ram_(std::move(mapped_ram)) {}
 
+        [[nodiscard]] std::unique_ptr<Session> reopen() const {
+            return std::make_unique<Session>(info_, regions_, modules_, base_va_, mapped_ram_);
+        }
         [[nodiscard]] const peelf::ProcessInfo& info() const noexcept override { return info_; }
         [[nodiscard]] bool is_alive() const noexcept override { return true; }
 
@@ -125,7 +128,7 @@ public:
         if (pid != session_->info().pid) {
             return peelf::make_error("unknown pid");
         }
-        return std::make_unique<Session>(*session_);
+        return session_->reopen();
     }
 
 private:

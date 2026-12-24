@@ -29,6 +29,7 @@ using namespace peelf;
 class MockProcessSession final : public IProcessSession {
 public:
     ProcessInfo proc_info{};
+    std::optional<ProcessInstanceKey> key{};
     bool alive{true};
     bool read_only{true};
     bool crash_dump{false};
@@ -44,6 +45,7 @@ public:
     std::map<std::uint64_t, std::vector<std::uint8_t>> readable_pages{};
 
     [[nodiscard]] const ProcessInfo& info() const noexcept override { return proc_info; }
+    [[nodiscard]] std::optional<ProcessInstanceKey> process_key() const override { return key; }
     [[nodiscard]] bool is_alive() const noexcept override { return alive; }
     [[nodiscard]] bool is_read_only() const noexcept override { return read_only; }
     [[nodiscard]] bool is_crash_dump() const noexcept override { return crash_dump; }
@@ -117,11 +119,10 @@ public:
 
 [[nodiscard]] TargetInstanceId make_target_id(
     ProcessId pid,
-    std::uint64_t creation_ticks) noexcept {
+    std::uint64_t creation_ticks) {
     TargetInstanceId tid{};
     tid.backend = BackendKind::LiveNativeReadOnly;
-    tid.pid = pid;
-    tid.creation_identity = creation_ticks;
+    tid.process = ProcessInstanceKey{CaptureScope{"capture:test"}, {pid, {creation_ticks}}};
     return tid;
 }
 
@@ -234,6 +235,20 @@ public:
 }
 
 }  // namespace
+
+TEST(ProcessSnapshotTest, RejectsWrongCreationBeforeJoiningProcessDetails) {
+    MockProcessSession session;
+    session.proc_info.pid = 42u;
+    session.key = make_target_id(42u, 11u).process;
+    CaptureOptions options{};
+    options.target_id = make_target_id(42u, 10u);
+    const auto result = capture_process_snapshot(session, options);
+    EXPECT_EQ(result.snapshot_stamp.availability, CaptureAvailability::Unavailable);
+    EXPECT_FALSE(result.target_id.process);
+    EXPECT_FALSE(result.threads.value);
+    EXPECT_FALSE(result.modules.value);
+    EXPECT_TRUE(result.threads.is_unavailable());
+}
 
 TEST(ProcessSnapshotTest, CaptureProcessSnapshotStampsCollectionsAndTolerantStackBytes) {
     MockProcessSession session{};

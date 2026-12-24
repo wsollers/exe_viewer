@@ -6,7 +6,7 @@
 #include <cmath>
 #include <cstring>
 #include <format>
-#include <fstream>
+#include <peelf/storage/bytes.hpp>
 #include <limits>
 #include <map>
 #include <numeric>
@@ -2472,34 +2472,16 @@ Result<BinaryDiffReport> compare_binary_files(
     const std::filesystem::path& lhs_path,
     const std::filesystem::path& rhs_path,
     const BinaryDiffOptions& options) {
-    auto read_all = [](const std::filesystem::path& p) -> Result<std::vector<std::uint8_t>> {
-        std::ifstream ifs(p, std::ios::binary | std::ios::ate);
-        if (!ifs) {
-            return make_error(std::format("Failed to open '{}' for binary comparison", p.string()));
-        }
-        const auto end_pos = ifs.tellg();
-        if (end_pos < 0) {
-            return make_error(std::format("Failed to determine file size of '{}'", p.string()));
-        }
-        std::vector<std::uint8_t> data(static_cast<std::size_t>(end_pos));
-        ifs.seekg(0, std::ios::beg);
-        if (!data.empty() && !ifs.read(reinterpret_cast<char*>(data.data()),
-                                       static_cast<std::streamsize>(data.size()))) {
-            return make_error(std::format("Failed while reading '{}'", p.string()));
-        }
-        return data;
-    };
-
-    auto lhs = read_all(lhs_path);
+    auto lhs = storage::load_file(lhs_path, storage::image_limit, options.stop_token);
     if (!lhs.has_value()) return std::unexpected(lhs.error());
     if (options.stop_token.stop_requested()) return make_error("Binary diff cancelled");
-    auto rhs = read_all(rhs_path);
+    auto rhs = storage::load_file(rhs_path, storage::image_limit, options.stop_token);
     if (!rhs.has_value()) return std::unexpected(rhs.error());
     if (options.stop_token.stop_requested()) return make_error("Binary diff cancelled");
 
     BinaryDiffOptions eff = options;
-    if (eff.lhs_label == "Primary") eff.lhs_label = lhs_path.filename().string();
-    if (eff.rhs_label == "Comparison") eff.rhs_label = rhs_path.filename().string();
+    if (eff.lhs_label == "Primary") eff.lhs_label = peelf::storage::path_label(lhs_path.filename()).text;
+    if (eff.rhs_label == "Comparison") eff.rhs_label = peelf::storage::path_label(rhs_path.filename()).text;
     return compare_binaries(*lhs, *rhs, eff);
 }
 
@@ -2563,13 +2545,7 @@ Result<LiveModuleIntegrityReport> compare_module_disk_to_live(
         live_module,
         all_regions);
     {
-        TargetInstanceId tid;
-        tid.backend = session.is_crash_dump()
-                          ? BackendKind::CrashDumpElfCore
-                          : BackendKind::LiveNativeReadOnly;
-        tid.pid = session.pid();
-        tid.creation_identity =
-            session.is_crash_dump() ? std::nullopt : query_process_creation_identity(session.pid());
+        auto tid = session_target_id(session);
         tid.image_sha256 = report.disk_sha256;
         tid.build_id_or_pdb_guid = report.backing_identity.live_identifier;
         report.live_capture_stamp = CaptureStamp::capture_now(

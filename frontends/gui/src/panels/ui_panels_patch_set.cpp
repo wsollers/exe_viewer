@@ -179,7 +179,7 @@ void PatchSetPanel::draw_contents() {
             const std::string def_ips = current_target_path + ".ips";
             std::snprintf(bundle_path_, sizeof(bundle_path_), "%s", def_path.c_str());
             std::snprintf(ips_path_, sizeof(ips_path_), "%s", def_ips.c_str());
-            const std::string fname = peelf::path_to_utf8(peelf::path_from_utf8(current_target_path).filename());
+            const std::string fname = peelf::storage::path_label(peelf::storage::selected_path(current_target_path).filename()).text;
             std::snprintf(bundle_name_, sizeof(bundle_name_), "%s patches", fname.c_str());
         } else {
             bundle_path_[0] = '\0';
@@ -194,7 +194,7 @@ void PatchSetPanel::draw_contents() {
             std::snprintf(ips_path_, sizeof(ips_path_), "%s", def_ips.c_str());
         }
         if (bundle_name_[0] == '\0') {
-            const std::string fname = peelf::path_to_utf8(peelf::path_from_utf8(current_target_path).filename());
+            const std::string fname = peelf::storage::path_label(peelf::storage::selected_path(current_target_path).filename()).text;
             std::snprintf(bundle_name_, sizeof(bundle_name_), "%s patches", fname.c_str());
         }
     }
@@ -492,7 +492,7 @@ void PatchSetPanel::draw_contents() {
             if (!exported.has_value()) {
                 bundle_status_ = exported.error().message;
             } else {
-                const std::filesystem::path bundle_fs_path = peelf::path_from_utf8(bundle_path_);
+                const std::filesystem::path bundle_fs_path = peelf::storage::selected_path(bundle_path_);
                 auto saved = peelf::save_patch_bundle_file(*exported, bundle_fs_path);
                 bundle_status_ = saved.has_value()
                                      ? std::format("Exported {} patch entry(ies) to '{}'.",
@@ -505,7 +505,7 @@ void PatchSetPanel::draw_contents() {
         ImGui::SameLine();
         ImGui::BeginDisabled(patches.empty() || ips_path_[0] == '\0' || !model_.has_file());
         if (ImGui::Button("Export IPS...")) {
-            const std::filesystem::path ips_fs_path = peelf::path_from_utf8(ips_path_);
+            const std::filesystem::path ips_fs_path = peelf::storage::selected_path(ips_path_);
             auto saved = peelf::save_ips_patch_file(patches, ips_fs_path);
             bundle_status_ = saved.has_value()
                                  ? std::format("Exported {} patch range(s) as IPS/IPS32 to '{}'.",
@@ -517,7 +517,7 @@ void PatchSetPanel::draw_contents() {
         ImGui::SameLine();
         ImGui::BeginDisabled(bundle_path_[0] == '\0' || !model_.has_file());
         if (ImGui::Button("Import & Preview Patch Bundle...")) {
-            const std::filesystem::path bundle_fs_path = peelf::path_from_utf8(bundle_path_);
+            const std::filesystem::path bundle_fs_path = peelf::storage::selected_path(bundle_path_);
             auto loaded = peelf::load_patch_bundle_file(bundle_fs_path);
             if (!loaded.has_value()) {
                 imported_bundle_.reset();

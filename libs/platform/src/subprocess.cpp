@@ -276,17 +276,17 @@ struct ScopedWinProcess {
 };
 
 [[nodiscard]] std::wstring utf8_to_wide(std::string_view utf8) {
-    if (utf8.empty()) {
+    if (utf8.empty() || utf8.size() > INT_MAX) {
         return {};
     }
     const int needed = ::MultiByteToWideChar(
-        CP_UTF8, 0, utf8.data(), static_cast<int>(utf8.size()), nullptr, 0);
+        CP_UTF8, MB_ERR_INVALID_CHARS, utf8.data(), static_cast<int>(utf8.size()), nullptr, 0);
     if (needed <= 0) {
         return {};
     }
     std::wstring out(static_cast<std::size_t>(needed), L'\0');
     ::MultiByteToWideChar(
-        CP_UTF8, 0, utf8.data(), static_cast<int>(utf8.size()), out.data(), needed);
+        CP_UTF8, MB_ERR_INVALID_CHARS, utf8.data(), static_cast<int>(utf8.size()), out.data(), needed);
     return out;
 }
 #else
@@ -736,7 +736,12 @@ SubprocessResult run_subprocess_bounded(
     std::wstring cmdline = quote_windows_arg_impl<wchar_t>(app_w);
     for (const std::string& a : args) {
         cmdline.push_back(L' ');
-        cmdline += quote_windows_arg_impl<wchar_t>(utf8_to_wide(a));
+        const auto wide = utf8_to_wide(a);
+        if ((!a.empty() && wide.empty()) || a.contains('\0')) {
+            res.launch_error = "Invalid UTF-8 or embedded NUL in argument";
+            return res;
+        }
+        cmdline += quote_windows_arg_impl<wchar_t>(wide);
     }
 
     STARTUPINFOEXW siex{};

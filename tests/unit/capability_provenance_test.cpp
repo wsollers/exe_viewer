@@ -546,20 +546,25 @@ TEST(CapabilityProvenanceTest, TargetInstanceCreationIdentityCatchesPidReuse) {
 
     const peelf::TargetInstanceId first_proc{
         .backend = peelf::BackendKind::LiveNativeReadOnly,
-        .pid = 4242u,
-        .creation_identity = 100001ull,
+        .process = peelf::ProcessInstanceKey{
+            peelf::HostScope{"host:a", "boot:1", 1u}, {4242u, {100001u}}},
     };
-    const peelf::TargetInstanceId reused_pid_proc{
-        .backend = peelf::BackendKind::LiveNativeReadOnly,
-        .pid = 4242u,
-        .creation_identity = 999999ull,
-    };
-    const peelf::TargetInstanceId unknown_creation_proc{
-        .backend = peelf::BackendKind::LiveNativeReadOnly,
-        .pid = 4242u,
-        .creation_identity = std::nullopt,
-    };
-
+    auto reused_pid_proc = first_proc;
+    reused_pid_proc.process->instance.creation.value = 999999u;
+    auto unknown_creation_proc = first_proc;
+    unknown_creation_proc.process.reset();
+    auto other = first_proc;
+    for (const auto& scope : {peelf::HostScope{"host:b", "boot:1", 1u},
+                              peelf::HostScope{"host:a", "boot:2", 1u},
+                              peelf::HostScope{"host:a", "boot:1", 2u}}) {
+        other.process->scope = scope;
+        EXPECT_FALSE(first_proc.same_instance(other));
+    }
+    EXPECT_FALSE(unknown_creation_proc.same_instance(unknown_creation_proc));
+    other.process->scope = peelf::HostScope{};
+    EXPECT_FALSE(other.same_instance(other));
+    other.process->scope = peelf::CaptureScope{};
+    EXPECT_FALSE(other.same_instance(other));
     EXPECT_TRUE(first_proc.same_instance(first_proc));
     EXPECT_FALSE(first_proc.same_instance(reused_pid_proc));
     EXPECT_FALSE(first_proc.same_instance(unknown_creation_proc));
@@ -780,7 +785,7 @@ TEST(CapabilityProvenanceTest, MachOUuidSliceEndiannessAndEmptyIdentityNonceHard
     // 1. Truthful noexcept on allocating factory `CaptureStamp::unavailable_for` (CppCoreGuidelines E.12)
     static_assert(!noexcept(peelf::CaptureStamp::unavailable_for(peelf::TargetInstanceId{})));
 
-    // 2. Empty hashes/build-IDs/paths MUST NOT compare identical when `dump_nonce == 0` / `session_nonce == 0`
+    // 2. Empty hashes/build-IDs/paths MUST NOT compare identical when `dump_nonce == 0`
     peelf::BackingImageIdentity empty_a{};
     empty_a.format = peelf::Format::ELF;
     empty_a.architecture = peelf::Architecture::X86_64;
@@ -797,8 +802,8 @@ TEST(CapabilityProvenanceTest, MachOUuidSliceEndiannessAndEmptyIdentityNonceHard
     dump_id_a.backend = peelf::BackendKind::CrashDumpElfCore;
     peelf::TargetInstanceId dump_id_b = dump_id_a;
     EXPECT_FALSE(dump_id_a.same_instance(dump_id_b));
-    dump_id_a.session_nonce = 101u;
-    dump_id_b.session_nonce = 101u;
+    dump_id_a.dump_nonce = 101u;
+    dump_id_b.dump_nonce = 101u;
     EXPECT_TRUE(dump_id_a.same_instance(dump_id_b));
 
     // 3. Mach-O `LC_UUID` (`macho_uuid_hex`), CPU slice (`cputype`/`cpusubtype`), and endianness

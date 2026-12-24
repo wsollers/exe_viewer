@@ -111,54 +111,24 @@ void UiApp::open_attach_process_modal() {
 }
 
 void UiApp::refresh_process_list() {
-    const auto sample_now = std::chrono::steady_clock::now();
     auto listed = model_.list_processes();
     if (!listed) {
         attach_error_message_ = "Failed to enumerate processes: " + listed.error().message;
         cached_process_list_.clear();
         selected_attach_pid_.reset();
-        prev_process_cpu_time_ns_.clear();
-        last_process_refresh_time_.reset();
+        process_cpu_baselines_.reset();
         return;
     }
-    cached_process_list_ = std::move(*listed);
-
-    std::uint64_t wall_delta_ns = 0u;
-    if (last_process_refresh_time_.has_value() && sample_now > *last_process_refresh_time_) {
-        const auto elapsed_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
-            sample_now - *last_process_refresh_time_).count();
-        if (elapsed_ns > 0) {
-            wall_delta_ns = static_cast<std::uint64_t>(elapsed_ns);
-        }
-    }
-
-    std::unordered_map<peelf::ProcessId, std::uint64_t> next_cpu_times;
-    next_cpu_times.reserve(cached_process_list_.size());
-    for (peelf::ProcessInfo& proc : cached_process_list_) {
-        if (!proc.cpu_time_ns.has_value()) {
-            continue;
-        }
-        next_cpu_times[proc.pid] = *proc.cpu_time_ns;
-        if (wall_delta_ns > 0u) {
-            const auto prev_it = prev_process_cpu_time_ns_.find(proc.pid);
-            if (prev_it != prev_process_cpu_time_ns_.end() &&
-                *proc.cpu_time_ns >= prev_it->second) {
-                const std::uint64_t cpu_delta_ns = *proc.cpu_time_ns - prev_it->second;
-                proc.cpu_percent =
-                    (static_cast<double>(cpu_delta_ns) * 100.0) /
-                    static_cast<double>(wall_delta_ns);
-            }
-        }
-    }
-    prev_process_cpu_time_ns_ = std::move(next_cpu_times);
-    last_process_refresh_time_ = sample_now;
+    // Manual refresh has no scheduler. Use the overview cadence as the continuity limit.
+    process_cpu_baselines_.update(*listed, std::chrono::seconds{1});
 
     if (selected_attach_pid_.has_value()) {
         const peelf::ProcessId wanted = *selected_attach_pid_;
-        const bool still_present = std::ranges::any_of(
-            cached_process_list_,
-            [this, wanted](const peelf::ProcessInfo& proc) {
-                if (proc.pid != wanted) {
+        const auto previous = std::ranges::find(cached_process_list_, wanted, &peelf::ProcessInfo::pid);
+        // A recycled PID must not silently inherit the user's selection on refresh.
+        const bool still_present = previous != cached_process_list_.end() && previous->creation &&
+            std::ranges::any_of(*listed, [this, wanted, previous](const peelf::ProcessInfo& proc) {
+                if (proc.pid != wanted || proc.creation != previous->creation) {
                     return false;
                 }
                 if (!process_accessible_only_) {
@@ -171,6 +141,7 @@ void UiApp::refresh_process_list() {
             selected_attach_pid_.reset();
         }
     }
+    cached_process_list_ = std::move(*listed);
 }
 
 void UiApp::open_gdb_remote_modal(bool debug_opt_in) {

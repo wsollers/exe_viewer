@@ -204,7 +204,7 @@
       "tags": ["recorded-module", "elf-success"],
       "why": "The core maps libmeter.so.2 and its captured header page holds the build ID.",
       "sources": [
-        {"path": "libs/runtime/src/dumps/crash_dump_elf_core.cpp", "symbol": "try_read_from_nt_file"},
+        {"path": "libs/runtime/src/dumps/crash_dump_elf_core.cpp", "symbol": "find_captured_segment"},
         {"path": "libs/runtime/src/contracts/provenance.cpp", "symbol": "elf_build_id_hex"}
       ],
       "target": {
@@ -258,8 +258,8 @@
       "tags": ["missing-page"],
       "why": "Offset 0x5000 was not captured. Neither zeros nor the host file may stand in for it.",
       "sources": [
-        {"path": "libs/runtime/src/dumps/crash_dump_elf_core.cpp", "symbol": "try_read_from_nt_file"},
-        {"path": "libs/runtime/src/dumps/crash_dump_elf_core.cpp", "symbol": "std::fill_n"}
+        {"path": "libs/runtime/src/dumps/crash_dump_elf_core.cpp", "symbol": "find_captured_segment"},
+        {"path": "libs/runtime/src/dumps/crash_dump_elf_core.cpp", "symbol": "read_memory"}
       ],
       "target": {
         "format": "ELF",
@@ -322,7 +322,7 @@
       "walkthrough": "elf-on-windows",
       "tags": ["missing-page"],
       "why": "The build ID matches, so file bytes for 0x5000 are offered separately from captured bytes.",
-      "sources": [{"path": "libs/runtime/src/dumps/crash_dump_elf_core.cpp", "symbol": "try_read_from_nt_file"}],
+      "sources": [{"path": "libs/runtime/src/dumps/crash_dump_elf_core.cpp", "symbol": "find_captured_segment"}],
       "target": {
         "format": "ELF",
         "architecture": "x86_64",
@@ -383,7 +383,7 @@
     {
       "name": "writable-page-gets-no-overlay",
       "why": "A writable mapping may have changed since load. File bytes are not offered for it, even from a verified image.",
-      "sources": [{"path": "libs/runtime/src/dumps/crash_dump_elf_core.cpp", "symbol": "try_read_from_nt_file"}],
+      "sources": [{"path": "libs/runtime/src/dumps/crash_dump_elf_core.cpp", "symbol": "find_captured_segment"}],
       "target": {
         "format": "ELF",
         "architecture": "x86_64",
@@ -489,7 +489,7 @@
       "why": "The capture holds no identity for the module. The file cannot vouch for itself.",
       "sources": [
         {"path": "libs/runtime/src/contracts/provenance.cpp", "symbol": "verify_live_module_backing_identity"},
-        {"path": "libs/runtime/src/dumps/crash_dump_elf_core.cpp", "symbol": "try_read_from_nt_file"}
+        {"path": "libs/runtime/src/dumps/crash_dump_elf_core.cpp", "symbol": "find_captured_segment"}
       ],
       "target": {
         "format": "ELF",

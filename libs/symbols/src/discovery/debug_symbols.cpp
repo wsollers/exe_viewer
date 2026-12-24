@@ -8,7 +8,7 @@
 #include <array>
 #include <cctype>
 #include <filesystem>
-#include <fstream>
+#include <peelf/storage/bytes.hpp>
 #include <limits>
 #include <map>
 #include <span>
@@ -33,7 +33,7 @@ namespace viewer {
 namespace {
 
 [[nodiscard]] bool has_pdb_extension(const std::filesystem::path& path) {
-    std::string ext = path.extension().string();
+    std::string ext = peelf::storage::path_label(path.extension()).text;
     std::ranges::transform(ext, ext.begin(), [](unsigned char c) {
         return static_cast<char>(std::tolower(c));
     });
@@ -41,14 +41,15 @@ namespace {
 }
 
 [[nodiscard]] bool has_native_pdb_signature(const std::filesystem::path& path) {
-    std::ifstream file(path, std::ios::binary);
-    if (!file) {
-        return false;
-    }
-
-    std::array<char, 32> signature{};
-    file.read(signature.data(), static_cast<std::streamsize>(signature.size()));
-    const std::string_view bytes(signature.data(), static_cast<std::size_t>(file.gcount()));
+    auto ref = peelf::storage::NativeSource::local(path);
+    if (!ref) return false;
+    auto file = peelf::storage::NativeByteReader{}.open(*ref, peelf::storage::image_limit);
+    if (!file) return false;
+    auto range = (*file)->read({0, std::min<std::uint64_t>(32, (*file)->revision().size)}, {});
+    if (!range) return false;
+    auto lease = range->complete();
+    if (!lease) return false;
+    const auto bytes = lease->text();
     return bytes.starts_with("Microsoft C/C++ MSF 7.00") ||
            bytes.starts_with("Microsoft C/C++ program database");
 }
@@ -125,7 +126,7 @@ namespace {
         return std::nullopt;
     }
 
-    std::string diag = "PDB GUID/Age does not match PE CodeView RSDS debug directory: " + pdb_path.string();
+    std::string diag = "PDB GUID/Age does not match PE CodeView RSDS debug directory: " + peelf::storage::path_label(pdb_path).text;
     if (first_rsds != nullptr) {
         diag += " (expected GUID=" + format_guid_hex(first_rsds->codeview_guid) +
                 ", age=" + std::to_string(first_rsds->codeview_age);
@@ -198,7 +199,7 @@ namespace {
         }
     }
 
-    std::string ext = bundle_dir.extension().string();
+    std::string ext = peelf::storage::path_label(bundle_dir.extension()).text;
     std::ranges::transform(ext, ext.begin(), [](unsigned char c) {
         return static_cast<char>(std::tolower(c));
     });
@@ -223,7 +224,7 @@ namespace {
         if (!entry.is_regular_file(fec) || fec) {
             continue;
         }
-        const std::string fname = entry.path().filename().string();
+        const std::string fname = peelf::storage::path_label(entry.path().filename()).text;
         if (fname.empty() || fname.front() == '.') {
             continue;
         }
@@ -245,19 +246,9 @@ namespace {
     }
 
     for (const auto& cand : entries) {
-        std::error_code sz_ec;
-        const auto fsz = std::filesystem::file_size(cand, sz_ec);
-        if (sz_ec || fsz < 28u || fsz > (512ull * 1024ull * 1024ull)) {
-            continue;
-        }
-        std::ifstream f(cand, std::ios::binary);
-        if (!f) {
-            continue;
-        }
-        std::vector<std::uint8_t> buf(static_cast<std::size_t>(fsz));
-        if (!f.read(reinterpret_cast<char*>(buf.data()), static_cast<std::streamsize>(buf.size()))) {
-            continue;
-        }
+        auto candidate = peelf::storage::load_file(cand, peelf::storage::ReadPolicy{512u << 20});
+        if (!candidate || candidate->size() < 28u) continue;
+        const auto buf = candidate->bytes();
         peelf::BinaryOpenOptions opts{};
         if (target_image.architecture() != peelf::Architecture::Unknown) {
             opts.preferred_architecture = target_image.architecture();
@@ -499,7 +490,7 @@ private:
             loaded_path = std::move(native_path);
             break;
         }
-        diagnostic = last_error_message("LoadLibraryExW(" + native_path.string() + ")");
+        diagnostic = last_error_message("LoadLibraryExW(" + peelf::storage::path_label(native_path).text + ")");
     }
     if (!loaded) {
         if (diagnostic.empty()) {
@@ -530,7 +521,7 @@ private:
     }
 
     module = std::move(loaded);
-    diagnostic = "loaded DIA from " + loaded_path.string();
+    diagnostic = "loaded DIA from " + peelf::storage::path_label(loaded_path).text;
     return true;
 #else
     (void)source;
@@ -764,7 +755,7 @@ void add_dia_types(IDiaSymbol& global, std::vector<DataTypeRecord>& out) {
 
     DebugSymbolLoadResult result{};
     result.status = DebugSymbolLoadStatus::Loaded;
-    result.diagnostic = pdb_path.string();
+    result.diagnostic = peelf::storage::path_label(pdb_path).text;
     for (const std::string& warning : parsed->warnings) {
         result.diagnostic += " (" + warning + ")";
     }
@@ -884,7 +875,7 @@ DebugSymbolLoadResult load_pdb_debug_symbols(const std::filesystem::path& pdb_pa
         return DebugSymbolLoadResult{
             .status = DebugSymbolLoadStatus::FileNotFound,
             .symbols = {},
-            .diagnostic = pdb_path.string(),
+            .diagnostic = peelf::storage::path_label(pdb_path).text,
         };
     }
     if (!has_native_pdb_signature(pdb_path)) {
@@ -978,7 +969,7 @@ DebugSymbolLoadResult load_pdb_debug_symbols(const std::filesystem::path& pdb_pa
     }
 
     result.status = DebugSymbolLoadStatus::Loaded;
-    result.diagnostic = pdb_path.string();
+    result.diagnostic = peelf::storage::path_label(pdb_path).text;
     return result;
 #else
     return load_pdb_via_peelf_parser(pdb_path, image);
@@ -1200,7 +1191,7 @@ DebugSymbolLoadResult load_dwarf_debug_symbols(const std::filesystem::path& debu
     if (!std::filesystem::exists(debug_path, ec)) {
         return DebugSymbolLoadResult{
             .status = DebugSymbolLoadStatus::FileNotFound,
-            .diagnostic = debug_path.string(),
+            .diagnostic = peelf::storage::path_label(debug_path).text,
         };
     }
 
@@ -1211,36 +1202,21 @@ DebugSymbolLoadResult load_dwarf_debug_symbols(const std::filesystem::path& debu
             return DebugSymbolLoadResult{
                 .status = DebugSymbolLoadStatus::FileNotFound,
                 .diagnostic = "No DWARF companion file found inside .dSYM bundle: " +
-                              debug_path.string(),
+                              peelf::storage::path_label(debug_path).text,
             };
         }
         effective_path = *resolved;
     }
 
     constexpr std::uintmax_t kMaxDwarfFileSize = 512ull * 1024ull * 1024ull;
-    const auto fsize = std::filesystem::file_size(effective_path, ec);
-    if (ec || fsize < 16u || fsize > kMaxDwarfFileSize) {
+    auto file = peelf::storage::load_file(effective_path, peelf::storage::ReadPolicy{kMaxDwarfFileSize});
+    if (!file || file->size() < 16u) {
         return DebugSymbolLoadResult{
             .status = DebugSymbolLoadStatus::BackendError,
-            .diagnostic = "Unable to read DWARF file size: " + effective_path.string(),
+            .diagnostic = "Failed reading DWARF file: " + peelf::storage::path_label(effective_path).text,
         };
     }
-
-    std::ifstream file(effective_path, std::ios::binary);
-    if (!file) {
-        return DebugSymbolLoadResult{
-            .status = DebugSymbolLoadStatus::FileNotFound,
-            .diagnostic = effective_path.string(),
-        };
-    }
-
-    std::vector<std::uint8_t> bytes(static_cast<std::size_t>(fsize));
-    if (!file.read(reinterpret_cast<char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()))) {
-        return DebugSymbolLoadResult{
-            .status = DebugSymbolLoadStatus::BackendError,
-            .diagnostic = "Failed reading DWARF file: " + effective_path.string(),
-        };
-    }
+    const auto bytes = file->bytes();
 
     peelf::BinaryOpenOptions open_opts{};
     if (target_image.architecture() != peelf::Architecture::Unknown) {
@@ -1258,7 +1234,7 @@ DebugSymbolLoadResult load_dwarf_debug_symbols(const std::filesystem::path& debu
     }
 
     return load_dwarf_debug_symbols_from_image(
-        **parsed_image, bytes, target_image, effective_path.string());
+        **parsed_image, bytes, target_image, peelf::storage::path_label(effective_path).text);
 }
 
 DebugSymbolLoadResult load_debug_symbols_file(const std::filesystem::path& debug_path,
@@ -1267,7 +1243,7 @@ DebugSymbolLoadResult load_debug_symbols_file(const std::filesystem::path& debug
     if (!std::filesystem::exists(debug_path, ec)) {
         return DebugSymbolLoadResult{
             .status = DebugSymbolLoadStatus::FileNotFound,
-            .diagnostic = debug_path.string(),
+            .diagnostic = peelf::storage::path_label(debug_path).text,
         };
     }
     if (std::filesystem::is_directory(debug_path, ec) && !ec) {

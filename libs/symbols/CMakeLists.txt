@@ -6,6 +6,7 @@ peelf_module(peelf_symbols
     src/index/symbol_index.cpp
     src/pdb/pdb.cpp
   PUBLIC peelf_images peelf_platform
+  PRIVATE peelf_storage
 )
 
 include(Dia)

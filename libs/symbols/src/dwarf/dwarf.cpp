@@ -7,7 +7,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <format>
-#include <fstream>
+#include <peelf/storage/bytes.hpp>
 #include <limits>
 #include <optional>
 #include <span>
@@ -1962,22 +1962,10 @@ void append_dsym_bundle_candidates(const std::filesystem::path& dsym_bundle_dir,
     }
 }
 
-[[nodiscard]] std::optional<std::vector<std::uint8_t>> read_debug_candidate(
-    const std::filesystem::path& path) {
-    constexpr std::uintmax_t kMaxDebugFileSize = 512ull * 1024ull * 1024ull;
-    std::error_code ec;
-    const auto fsize = std::filesystem::file_size(path, ec);
-    if (ec || fsize < 28u || fsize > kMaxDebugFileSize) {
-        return std::nullopt;
-    }
-
-    std::ifstream file(path, std::ios::binary);
-    std::vector<std::uint8_t> bytes(static_cast<std::size_t>(fsize));
-    if (!file.read(reinterpret_cast<char*>(bytes.data()),
-                   static_cast<std::streamsize>(bytes.size()))) {
-        return std::nullopt;
-    }
-    return bytes;
+[[nodiscard]] std::optional<storage::ByteLease> read_debug_candidate(const std::filesystem::path& path) {
+    auto file = storage::load_file(path, storage::ReadPolicy{512u << 20});
+    if (!file || file->size() < 28u) return std::nullopt;
+    return std::move(*file);
 }
 
 [[nodiscard]] bool debug_candidate_matches_image(const std::filesystem::path& cand_path,

@@ -9,7 +9,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <format>
-#include <fstream>
+#include <peelf/storage/bytes.hpp>
 #include <limits>
 #include <unordered_map>
 #include <utility>
@@ -1509,23 +1509,10 @@ Result<std::unique_ptr<ICrashDumpSession>> open_crash_dump_bytes(
 
 Result<std::unique_ptr<ICrashDumpSession>> open_crash_dump_file(
     const std::filesystem::path& path) {
-    std::error_code ec;
-    if (!std::filesystem::is_regular_file(path, ec) || ec) {
-        return make_error("crash dump file does not exist: " + path.string());
-    }
-    const auto fsize = std::filesystem::file_size(path, ec);
-    if (ec || fsize < 28u) {
-        return make_error("crash dump file is empty or too small: " + path.string());
-    }
-    std::ifstream in(path, std::ios::binary);
-    if (!in) {
-        return make_error("failed to open crash dump file: " + path.string());
-    }
-    std::vector<std::uint8_t> bytes(static_cast<std::size_t>(fsize));
-    if (!in.read(reinterpret_cast<char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()))) {
-        return make_error("failed to read crash dump file: " + path.string());
-    }
-    return open_crash_dump_bytes(std::move(bytes), path);
+    auto file = storage::load_file(path, storage::image_limit);
+    if (!file) return std::unexpected(file.error());
+    if (file->size() < 28u) return make_error("crash dump file is empty or too small");
+    return open_crash_dump_bytes({file->begin(), file->end()}, path);
 }
 
 }  // namespace peelf

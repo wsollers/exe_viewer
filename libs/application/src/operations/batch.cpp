@@ -1,5 +1,6 @@
 #include <peelf/application/operations/batch.hpp>
-#include <peelf/storage/transactions/atomic_file_writer.hpp>
+#include <peelf/storage/output.hpp>
+#include <peelf/storage/bytes.hpp>
 #include <peelf/projects/project.hpp>
 #include <peelf/foundation/text.hpp>
 #include <peelf/reports/json.hpp>
@@ -27,7 +28,6 @@
 #include <deque>
 #include <filesystem>
 #include <format>
-#include <fstream>
 #include <iostream>
 #include <limits>
 #include <map>
@@ -45,52 +45,6 @@ using peelf::append_json_escaped;
 using peelf::lower_ascii;
 
 namespace {
-
-[[nodiscard]] peelf::Result<std::vector<std::uint8_t>> read_binary_file(
-    const std::filesystem::path& path,
-    std::optional<std::size_t> max_bytes = std::nullopt,
-    std::string_view max_bytes_message = "File exceeds maximum allowed size") {
-    if (max_bytes.has_value()) {
-        std::error_code fs_ec{};
-        if (!std::filesystem::is_regular_file(path, fs_ec) || fs_ec) {
-            return peelf::make_error(std::format("Failed to open file '{}'", path.string()));
-        }
-        const std::uintmax_t disk_size = std::filesystem::file_size(path, fs_ec);
-        if (fs_ec) {
-            return peelf::make_error(
-                std::format("Failed to determine file size of '{}'", path.string()));
-        }
-        if (disk_size > static_cast<std::uintmax_t>(*max_bytes)) {
-            return peelf::make_error(std::string(max_bytes_message));
-        }
-    }
-
-    std::ifstream ifs(path, std::ios::binary | std::ios::ate);
-    if (!ifs) {
-        return peelf::make_error(std::format("Failed to open file '{}'", path.string()));
-    }
-    const auto end_pos = ifs.tellg();
-    if (end_pos < 0) {
-        return peelf::make_error(
-            std::format("Failed to determine file size of '{}'", path.string()));
-    }
-    const auto uend_pos = static_cast<std::uintmax_t>(end_pos);
-    if (max_bytes.has_value() && uend_pos > static_cast<std::uintmax_t>(*max_bytes)) {
-        return peelf::make_error(std::string(max_bytes_message));
-    }
-    if (uend_pos > static_cast<std::uintmax_t>(std::numeric_limits<std::size_t>::max())) {
-        return peelf::make_error(
-            std::format("File '{}' is too large to fit in memory", path.string()));
-    }
-    std::vector<std::uint8_t> data(static_cast<std::size_t>(uend_pos));
-    ifs.seekg(0, std::ios::beg);
-    if (!data.empty() &&
-        !ifs.read(reinterpret_cast<char*>(data.data()),
-                  static_cast<std::streamsize>(data.size()))) {
-        return peelf::make_error(std::format("Failed while reading '{}'", path.string()));
-    }
-    return data;
-}
 
 [[nodiscard]] peelf::Result<peelf::BinaryOpenOptions> parse_slice_selector_options(
     const std::optional<std::string>& slice_selector) {
@@ -136,7 +90,7 @@ namespace {
         if (project->source_size != expected_source_size) {
             return peelf::make_error(std::format(
                 "Project '{}' source size ({}) does not match target binary size ({})",
-                peproj_path.string(),
+                peelf::storage::path_label(peproj_path).text,
                 project->source_size,
                 expected_source_size));
         }
@@ -145,7 +99,7 @@ namespace {
             if (actual_sha256 != project->source_sha256) {
                 return peelf::make_error(std::format(
                     "Project '{}' source SHA-256 ({}) does not match target binary SHA-256 ({})",
-                    peproj_path.string(),
+                    peelf::storage::path_label(peproj_path).text,
                     project->source_sha256,
                     actual_sha256));
             }
@@ -153,7 +107,7 @@ namespace {
         if (project->fingerprint != 0u && binary_fingerprint(target_binary_bytes) != project->fingerprint) {
             return peelf::make_error(std::format(
                 "Project '{}' source fingerprint does not match target binary",
-                peproj_path.string()));
+                peelf::storage::path_label(peproj_path).text));
         }
     }
 
@@ -164,7 +118,7 @@ namespace {
             iv.patched.size() > expected_source_size - iv.offset) {
             return peelf::make_error(std::format(
                 "Project '{}' patch interval at offset 0x{:x} exceeds target binary bounds",
-                peproj_path.string(),
+                peelf::storage::path_label(peproj_path).text,
                 iv.offset));
         }
         if (!allow_modified_binary &&
@@ -174,7 +128,7 @@ namespace {
                                             iv.original.size()))) {
             return peelf::make_error(std::format(
                 "Project '{}' saved patch original bytes at offset 0x{:x} do not match target binary",
-                peproj_path.string(),
+                peelf::storage::path_label(peproj_path).text,
                 iv.offset));
         }
     }
@@ -200,13 +154,14 @@ void update_script_project(AnalysisProject& project,
                            std::span<const std::uint8_t> source) {
     std::error_code ec;
     const auto absolute = std::filesystem::absolute(binary_path, ec);
-    project.source = (!ec && !absolute.empty()) ? absolute.string() : binary_path.string();
+    project.source = (!ec && !absolute.empty()) ? peelf::storage::native_path_to_utf8(absolute).value_or("")
+        : peelf::storage::native_path_to_utf8(binary_path).value_or("");
     project.relative_source.clear();
     if (!ec && !absolute.empty()) {
         const auto base = std::filesystem::absolute(project_path, ec).parent_path();
         if (!ec && !base.empty()) {
             const auto relative = std::filesystem::proximate(absolute, base, ec);
-            if (!ec) project.relative_source = relative.generic_string();
+            if (!ec) project.relative_source = peelf::storage::project_path_text(relative).value_or("");
         }
     }
     project.source_size = source.size();
@@ -258,18 +213,17 @@ peelf::Result<HeadlessScriptRunReport> run_headless_script(
         return peelf::make_error("Lua script wall-clock timeout must be positive");
     }
 
-    auto script_bytes = read_binary_file(options.script_path);
+    auto script_bytes = peelf::storage::load_file(options.script_path, peelf::storage::text_limit);
     if (!script_bytes.has_value()) {
         return peelf::make_error(
             std::format("Failed to open Lua script '{}': {}",
-                        options.script_path.string(),
+                        peelf::storage::path_label(options.script_path).text,
                         script_bytes.error().message));
     }
-    const std::string script_source(
-        reinterpret_cast<const char*>(script_bytes->data()), script_bytes->size());
-    const std::string chunk_name = "@" + options.script_path.filename().string();
+    const auto script_source = script_bytes->text();
+    const std::string chunk_name = "@" + peelf::storage::path_label(options.script_path.filename()).text;
 
-    auto raw_bytes = read_binary_file(options.binary_path);
+    auto raw_bytes = peelf::storage::load_file(options.binary_path, peelf::storage::image_limit);
     if (!raw_bytes.has_value()) {
         return std::unexpected(raw_bytes.error());
     }
@@ -285,7 +239,7 @@ peelf::Result<HeadlessScriptRunReport> run_headless_script(
             return peelf::make_error(
                 "--output-binary and --project are only supported for static binary images");
         }
-        auto dump = peelf::open_crash_dump_bytes(std::move(*raw_bytes), options.binary_path);
+        auto dump = peelf::open_crash_dump_bytes({raw_bytes->begin(), raw_bytes->end()}, options.binary_path);
         if (!dump.has_value()) {
             return std::unexpected(dump.error());
         }
@@ -326,7 +280,7 @@ peelf::Result<HeadlessScriptRunReport> run_headless_script(
         project = std::move(*loaded_proj);
     }
 
-    std::vector<std::uint8_t> effective_initial_bytes = *raw_bytes;
+    std::vector<std::uint8_t> effective_initial_bytes(raw_bytes->begin(), raw_bytes->end());
     for (const peelf::PatchInterval& iv : project.patches) {
         if (iv.offset <= effective_initial_bytes.size() &&
             iv.patched.size() <= effective_initial_bytes.size() - iv.offset) {
@@ -346,7 +300,7 @@ peelf::Result<HeadlessScriptRunReport> run_headless_script(
     if (!parsed_image.has_value()) {
         return peelf::make_error(std::format(
             "Failed to parse '{}': {}",
-            options.binary_path.string(),
+            peelf::storage::path_label(options.binary_path).text,
             parsed_image.error().message));
     }
 
@@ -360,17 +314,12 @@ peelf::Result<HeadlessScriptRunReport> run_headless_script(
 
     std::optional<peelf::PagedBinaryImage> paged_img{};
     if (options.allow_mutations || !project.patches.empty()) {
-        auto opened_paged = peelf::PagedBinaryImage::open(options.binary_path);
+        auto opened_paged = peelf::PagedBinaryImage::open(options.binary_path, *raw_bytes);
         if (!opened_paged.has_value()) {
             return peelf::make_error(std::format(
                 "Failed to open paged image for '{}': {}",
-                options.binary_path.string(),
+                peelf::storage::path_label(options.binary_path).text,
                 opened_paged.error().message));
-        }
-        if (opened_paged->size() != raw_bytes->size()) {
-            return peelf::make_error(std::format(
-                "Target binary '{}' changed size on disk before script execution",
-                options.binary_path.string()));
         }
         if (!project.patches.empty()) {
             auto seed_tx = opened_paged->begin_transaction("Seed project patches");
@@ -412,29 +361,69 @@ peelf::Result<HeadlessScriptRunReport> run_headless_script(
         script_source, ctx, options.limits, {}, chunk_name);
 
     if (options.allow_mutations && report.execution.ok && report.execution.committed) {
-        if (options.output_binary_path.has_value()) {
-            if (!paged_img.has_value()) {
-                return peelf::make_error("Internal error: missing editable image for --output-binary");
+        // Finish every fallible project preparation step before publishing the
+        // binary. Two independent renames cannot provide a single atomic commit.
+        std::optional<peelf::storage::PreparedOutput> prepared_project;
+        if (options.project_path) {
+            namespace storage = peelf::storage;
+            std::error_code ec;
+            const auto input = std::filesystem::canonical(options.binary_path, ec);
+            if (ec) return peelf::make_error("Cannot resolve the script input");
+            const auto project_file = std::filesystem::weakly_canonical(*options.project_path, ec);
+            if (ec || project_file == input)
+                return peelf::make_error("Project must have a distinct output path");
+            bool rebase = false;
+            if (options.output_binary_path) {
+                const auto binary = std::filesystem::weakly_canonical(*options.output_binary_path, ec);
+                if (ec || binary == project_file)
+                    return peelf::make_error("Project and binary outputs must have distinct paths");
+                rebase = binary == input;
             }
-            if (auto wr = paged_img->write_effective_to(*options.output_binary_path, true);
-                !wr.has_value()) {
+
+            auto baseline = raw_bytes->bytes();
+            if (paged_img) {
+                if (rebase) {
+                    auto effective = paged_img->read_effective(0, paged_img->size());
+                    if (!effective) return std::unexpected(effective.error());
+                    effective_initial_bytes = std::move(*effective);
+                    baseline = effective_initial_bytes;
+                    project.patches.clear();
+                } else {
+                    project.patches = paged_img->changed_intervals();
+                }
+            }
+            if (!storage::native_path_to_utf8(input))
+                return peelf::make_error("Project source cannot be represented as UTF-8");
+            update_script_project(project, workspace, options.binary_path, *options.project_path, baseline);
+            auto encoded = encode_project_for_save(project);
+            if (!encoded) return std::unexpected(encoded.error());
+            auto target = storage::NativeSource::local(*options.project_path);
+            if (!target) return std::unexpected(storage::to_error(target.error()));
+            auto writer = storage::NativeOutputStore{}.stage(*target, storage::project_output);
+            if (!writer) return std::unexpected(storage::to_error(writer.error()));
+            const auto& text = encoded->text;
+            const std::span bytes{reinterpret_cast<const std::uint8_t*>(text.data()), text.size()};
+            if (auto wr = writer->write(bytes, {}); !wr)
+                return std::unexpected(storage::to_error(wr.error()));
+            auto ready = std::move(*writer).prepare({});
+            if (!ready) return std::unexpected(storage::to_error(ready.error()));
+            prepared_project.emplace(std::move(*ready));
+        }
+        if (options.output_binary_path) {
+            if (!paged_img) return peelf::make_error("Missing editable image for --output-binary");
+            if (auto wr = paged_img->write_effective_to(*options.output_binary_path, true); !wr) {
                 return peelf::make_error(std::format(
                     "Failed to write patched binary '{}': {}",
-                    options.output_binary_path->string(),
-                    wr.error().message));
+                    peelf::storage::path_label(*options.output_binary_path).text, wr.error().message));
             }
             report.output_binary_written = true;
         }
-        if (options.project_path.has_value()) {
-            if (paged_img.has_value()) {
-                project.patches = paged_img->changed_intervals();
-            }
-            update_script_project(project, workspace, options.binary_path, *options.project_path, *raw_bytes);
-            auto encoded = encode_project_for_save(project);
-            if (!encoded) return std::unexpected(encoded.error());
-            if (auto wr = write_analysis_file(*options.project_path, encoded->text);
-                !wr.has_value()) {
-                return std::unexpected(wr.error());
+        if (prepared_project) {
+            auto receipt = std::move(*prepared_project).commit({});
+            if (!receipt) {
+                const auto reason = peelf::storage::to_error(receipt.error()).message;
+                return peelf::make_error(report.output_binary_written
+                    ? "Binary published, project publication failed: " + reason : reason);
             }
             report.project_written = true;
         }
@@ -679,7 +668,7 @@ struct DemangledNameParts {
         return peelf::make_error(std::format(
             "Address 0x{:X} does not map to a symbol or executable region in '{}'",
             va,
-            binary_path.string()));
+            peelf::storage::path_label(binary_path).text));
     }
 
     const auto filter_preferred = [&](const std::vector<const SymbolRecord*>& raw) {
@@ -727,7 +716,7 @@ struct DemangledNameParts {
             return peelf::make_error(std::format(
                 "Symbol '{}' in '{}' is an external/non-code symbol without a function body",
                 query,
-                binary_path.string()));
+                peelf::storage::path_label(binary_path).text));
         }
     }
 
@@ -779,7 +768,7 @@ struct DemangledNameParts {
     }
 
     return peelf::make_error(std::format(
-        "Symbol '{}' not found in '{}'", query, binary_path.string()));
+        "Symbol '{}' not found in '{}'", query, peelf::storage::path_label(binary_path).text));
 }
 
 
@@ -1233,7 +1222,7 @@ namespace {
     if (!extent.has_value() || extent->size == 0u || extent->file_offset >= raw_bytes.size()) {
         return peelf::make_error(std::format(
             "Unable to discover mapped executable bytes for symbol '{}' in '{}'",
-            root_label, binary_path.string()));
+            root_label, peelf::storage::path_label(binary_path).text));
     }
 
     const std::size_t slice_len = std::min<std::size_t>(
@@ -1473,7 +1462,7 @@ peelf::Result<void> export_headless_graph(
         }
 
         if (options.output_path.has_value()) {
-            return peelf::detail::write_text_atomically(*options.output_path, payload, true, true);
+            return peelf::storage::save_file(*options.output_path, payload, peelf::storage::report_output);
         }
         stdout_stream << payload;
         stdout_stream.flush();
@@ -1510,7 +1499,7 @@ peelf::Result<void> export_headless_graph(
                 ? to_dot(built->graph)
                 : format_headless_graph_json(built->kind, built->root, built->graph);
         if (options.output_path.has_value()) {
-            return peelf::detail::write_text_atomically(*options.output_path, payload, true, true);
+            return peelf::storage::save_file(*options.output_path, payload, peelf::storage::report_output);
         }
         stdout_stream << payload;
         stdout_stream.flush();
@@ -1520,54 +1509,15 @@ peelf::Result<void> export_headless_graph(
     const GraphRenderFormat gv_fmt =
         (fmt == HeadlessGraphFormat::Png) ? GraphRenderFormat::Png : GraphRenderFormat::Svg;
 
-    std::error_code fs_ec{};
-    const bool stream_to_stdout = !options.output_path.has_value();
-    std::filesystem::path target_path{};
-    if (options.output_path.has_value()) {
-        target_path = *options.output_path;
-        const std::filesystem::path parent = target_path.parent_path();
-        if (!parent.empty()) {
-            std::filesystem::create_directories(parent, fs_ec);
-            if (fs_ec) {
-                return peelf::make_error(std::format(
-                    "Failed to create parent directory '{}': {}", parent.string(), fs_ec.message()));
-            }
-        }
-    } else {
-        static std::atomic<std::uint64_t> seq{0u};
-        const std::filesystem::path cwd = std::filesystem::current_path(fs_ec);
-        if (fs_ec) {
-            return peelf::make_error("Failed to determine working directory for Graphviz output");
-        }
-        target_path = cwd / std::format(
-            ".peelf_graph_{}_{}.{}",
-            std::chrono::steady_clock::now().time_since_epoch().count(),
-            seq.fetch_add(1u, std::memory_order_relaxed) + 1u,
-            to_string(fmt));
+    auto rendered = render_graph_with_graphviz(built->graph, gv_fmt, *active_runner);
+    if (!rendered) return std::unexpected(rendered.error());
+    if (options.output_path) {
+        return peelf::storage::save_file(*options.output_path, rendered->bytes(), peelf::storage::report_output);
     }
-
-    const std::filesystem::path sidecar_dot = target_path.string() + ".dot";
-    const GraphRenderResult rendered =
-        render_graph_with_graphviz(built->graph, target_path, gv_fmt, *active_runner);
-    std::filesystem::remove(sidecar_dot, fs_ec);
-
-    if (!rendered.success) {
-        if (stream_to_stdout) std::filesystem::remove(target_path, fs_ec);
-        return peelf::make_error(std::format(
-            "Graphviz '{}' rendering failed: {}",
-            to_string(fmt),
-            rendered.diagnostic.empty() ? "unknown error" : rendered.diagnostic));
-    }
-
-    if (stream_to_stdout) {
-        auto rendered_bytes = read_binary_file(target_path);
-        std::filesystem::remove(target_path, fs_ec);
-        if (!rendered_bytes.has_value()) return std::unexpected(rendered_bytes.error());
-        stdout_stream.write(
-            reinterpret_cast<const char*>(rendered_bytes->data()),
-            static_cast<std::streamsize>(rendered_bytes->size()));
-        stdout_stream.flush();
-    }
+    stdout_stream.write(reinterpret_cast<const char*>(rendered->data()),
+                        static_cast<std::streamsize>(rendered->size()));
+    stdout_stream.flush();
+    if (!stdout_stream) return peelf::make_error("Failed writing graph output");
     return {};
 }
 

@@ -944,8 +944,7 @@ TEST(ExecutableSettingsTest, PreservesStaleAndRedactedCaptureAvailabilityStamps)
 
     peelf::TargetInstanceId tid;
     tid.backend = peelf::BackendKind::LiveNativeReadOnly;
-    tid.pid = 4321u;
-    tid.session_nonce = 99u;
+    tid.process = peelf::ProcessInstanceKey{peelf::CaptureScope{"capture:test"}, {4321u, {99u}}};
 
     // 1. Static declared settings preserve explicit `Stale` and `Redacted` caller stamps
     const peelf::CaptureStamp stale_static = peelf::CaptureStamp::capture_now(

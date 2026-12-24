@@ -11,7 +11,7 @@
 #include <cstdint>
 #include <cstring>
 #include <format>
-#include <fstream>
+#include <peelf/storage/bytes.hpp>
 #include <limits>
 #include <map>
 #include <optional>
@@ -2408,23 +2408,21 @@ Result<PdbIdentity> read_pdb_identity(std::span<const std::uint8_t> bytes) {
 }
 
 Result<PdbIdentity> read_pdb_identity(const std::filesystem::path& path) {
-    std::error_code ec;
-    const auto raw_size = std::filesystem::file_size(path, ec);
-    if (ec) {
-        return make_error("Unable to stat PDB file: " + path.string());
-    }
-    const auto file_size = static_cast<std::uint64_t>(raw_size);
-
-    std::ifstream file(path, std::ios::binary);
-    if (!file) {
-        return make_error("Unable to open PDB file: " + path.string());
-    }
-
+    auto ref = storage::NativeSource::local(path);
+    if (!ref) return std::unexpected(storage::to_error(ref.error()));
+    auto file = storage::NativeByteReader{}.open(*ref, storage::ReadPolicy{kMaxPdbFileBytes});
+    if (!file) return std::unexpected(storage::to_error(file.error()));
+    const auto file_size = (*file)->revision().size;
+    auto read_at = [&](std::uint64_t offset, std::span<std::uint8_t> output) {
+        auto range = (*file)->read({offset, output.size()}, {});
+        if (!range) return false;
+        auto bytes = range->complete();
+        if (!bytes || bytes->size() != output.size()) return false;
+        std::ranges::copy(bytes->bytes(), output.begin());
+        return true;
+    };
     std::array<std::uint8_t, kMsf7SuperBlockSize> sb_bytes{};
-    if (!file.read(reinterpret_cast<char*>(sb_bytes.data()),
-                   static_cast<std::streamsize>(sb_bytes.size()))) {
-        return make_error("Failed reading MSF 7.00 SuperBlock from: " + path.string());
-    }
+    if (!read_at(0, sb_bytes)) return make_error("Failed reading MSF 7.00 SuperBlock");
 
     auto sb = parse_msf7_superblock(sb_bytes, file_size);
     if (!sb) {
@@ -2438,9 +2436,7 @@ Result<PdbIdentity> read_pdb_identity(const std::filesystem::path& path) {
         static_cast<std::uint64_t>(sb->block_map_addr) * sb->block_size;
 
     std::vector<std::uint8_t> dir_map_bytes(num_dir_blocks * 4u);
-    file.seekg(static_cast<std::streamoff>(block_map_off), std::ios::beg);
-    if (!file.read(reinterpret_cast<char*>(dir_map_bytes.data()),
-                   static_cast<std::streamsize>(dir_map_bytes.size()))) {
+    if (!read_at(block_map_off, dir_map_bytes)) {
         return make_error("Failed reading MSF 7.00 directory block map");
     }
 
@@ -2453,11 +2449,8 @@ Result<PdbIdentity> read_pdb_identity(const std::filesystem::path& path) {
         }
         const std::size_t chunk =
             std::min<std::size_t>(sb->block_size, dir_bytes.size() - copied);
-        file.seekg(
-            static_cast<std::streamoff>(static_cast<std::uint64_t>(blk) * sb->block_size),
-            std::ios::beg);
-        if (!file.read(reinterpret_cast<char*>(dir_bytes.data() + copied),
-                       static_cast<std::streamsize>(chunk))) {
+        if (!read_at(static_cast<std::uint64_t>(blk) * sb->block_size,
+                     std::span{dir_bytes}.subspan(copied, chunk))) {
             return make_error("Failed reading MSF 7.00 directory block");
         }
         copied += chunk;
@@ -2480,11 +2473,8 @@ Result<PdbIdentity> read_pdb_identity(const std::filesystem::path& path) {
         for (std::size_t i = 0; i < entry.block_count && pos < count; ++i) {
             const std::uint32_t blk = dir->block_indices[entry.first_block_index + i];
             const std::size_t chunk = std::min<std::size_t>(sb->block_size, count - pos);
-            file.seekg(
-                static_cast<std::streamoff>(static_cast<std::uint64_t>(blk) * sb->block_size),
-                std::ios::beg);
-            if (!file.read(reinterpret_cast<char*>(buf.data() + pos),
-                           static_cast<std::streamsize>(chunk))) {
+            if (!read_at(static_cast<std::uint64_t>(blk) * sb->block_size,
+                         std::span{buf}.subspan(pos, chunk))) {
                 return make_error("Failed reading PDB header stream block");
             }
             pos += chunk;
@@ -2794,28 +2784,9 @@ Result<PdbDebugData> parse_pdb_bytes(std::span<const std::uint8_t> bytes,
 Result<PdbDebugData> parse_pdb_file(const std::filesystem::path& path,
                                     std::span<const Section> fallback_pe_sections,
                                     std::uint64_t fallback_image_base) {
-    std::error_code ec;
-    if (!std::filesystem::exists(path, ec)) {
-        return make_error("PDB file does not exist: " + path.string());
-    }
-    const auto raw_size = std::filesystem::file_size(path, ec);
-    if (ec || raw_size > kMaxPdbFileBytes) {
-        return make_error("Unable to read PDB file or file exceeds safety cap: " + path.string());
-    }
-
-    std::ifstream file(path, std::ios::binary);
-    if (!file) {
-        return make_error("Failed to open PDB file: " + path.string());
-    }
-
-    std::vector<std::uint8_t> bytes(static_cast<std::size_t>(raw_size));
-    if (!bytes.empty() &&
-        !file.read(reinterpret_cast<char*>(bytes.data()),
-                   static_cast<std::streamsize>(bytes.size()))) {
-        return make_error("Failed reading PDB file bytes: " + path.string());
-    }
-
-    return parse_pdb_bytes(bytes, fallback_pe_sections, fallback_image_base);
+    auto file = storage::load_file(path, storage::ReadPolicy{kMaxPdbFileBytes});
+    if (!file) return std::unexpected(file.error());
+    return parse_pdb_bytes(file->bytes(), fallback_pe_sections, fallback_image_base);
 }
 
 } // namespace peelf

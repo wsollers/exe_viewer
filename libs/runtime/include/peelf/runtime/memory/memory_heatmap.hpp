@@ -1,5 +1,6 @@
 #pragma once
 
+#include <peelf/editing/patches/patching.hpp>
 #include <peelf/foundation/target_layout.hpp>
 #include <peelf/runtime/dumps/crash_dump.hpp>
 #include <peelf/foundation/error.hpp>
@@ -19,9 +20,6 @@
 #include <vector>
 
 namespace peelf {
-
-class PagedBinaryImage;
-struct PatchInterval;
 
 inline constexpr std::uint32_t kMinHilbertOrder = 1u;
 inline constexpr std::uint32_t kMaxHilbertOrder = 16u;
@@ -618,6 +616,7 @@ public:
     /// violations and staged `PatchDirty` pages).
     [[nodiscard]] Observed<MemoryHeatmapSnapshot> sample_static_image(
         const IBinaryImage& image,
+        const TargetInstanceId& image_identity,
         const PagedBinaryImage* patched_image = nullptr,
         const MemoryHeatmapConfig& config = {});
 
@@ -649,7 +648,8 @@ private:
 
     TrackedSourceTag active_source_{TrackedSourceTag::None};
     ProcessId active_pid_{0};
-    std::uintptr_t active_object_token_{0};
+    std::string active_capture_id_{};
+    TargetInstanceId active_image_{};
     std::uint64_t tick_sequence_{0};
     std::size_t round_robin_cursor_{0};
     std::vector<PrevRegionRecord> prev_regions_{};

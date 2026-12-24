@@ -10,7 +10,7 @@
 #include <chrono>
 #include <cstdlib>
 #include <format>
-#include <fstream>
+#include <peelf/storage/bytes.hpp>
 #include <iomanip>
 #include <limits>
 #include <set>
@@ -606,9 +606,9 @@ peelf::Result<AnalysisProject> decode_project(std::string_view text) {
         p.schema_version = AnalysisProject::kCurrentSchemaVersion;
         p.migrated_from_v1 = true;
         p.thumb = thumb != 0;
-        const std::filesystem::path src_path(p.source);
+        const auto src_path = peelf::storage::native_path_from_utf8(p.source).value_or(std::filesystem::path{});
         if (src_path.is_relative()) {
-            p.relative_source = src_path.generic_string();
+            p.relative_source = peelf::storage::project_path_text(src_path).value_or("");
         }
         if (!read_patches_annotations_symbols(in, p)) return invalid();
         if (!read_history_and_layout(in, p)) return invalid();
@@ -678,9 +678,15 @@ ProjectBinaryResolution resolve_project_binary_path(
         expected_sha.clear();
     }
 
-    std::filesystem::path target_filename = std::filesystem::path(project.source).filename();
+    auto decoded_path = [](std::string_view name) {
+#ifndef _WIN32
+        if (name.starts_with("\\\\") || (name.size() >= 2 && name[1] == ':')) return std::filesystem::path{};
+#endif
+        return peelf::storage::native_path_from_utf8(name).value_or(std::filesystem::path{});
+    };
+    std::filesystem::path target_filename = decoded_path(project.source).filename();
     if (target_filename.empty() && !project.relative_source.empty()) {
-        target_filename = std::filesystem::path(project.relative_source).filename();
+        target_filename = decoded_path(project.relative_source).filename();
     }
 
     std::error_code dir_ec;
@@ -707,13 +713,11 @@ ProjectBinaryResolution resolve_project_binary_path(
             add_unique_candidate(res.tried_paths, manual_relocated_path);
         }
     } else {
-        if (!project.relative_source.empty()) {
-            const std::filesystem::path rel(project.relative_source);
+        if (const auto rel = decoded_path(project.relative_source); !rel.empty()) {
             add_unique_candidate(res.tried_paths,
                                  (!base_dir.empty() && rel.is_relative()) ? (base_dir / rel) : rel);
         }
-        if (!project.source.empty()) {
-            const std::filesystem::path src(project.source);
+        if (const auto src = decoded_path(project.source); !src.empty()) {
             add_unique_candidate(res.tried_paths,
                                  (!base_dir.empty() && src.is_relative()) ? (base_dir / src) : src);
         }
@@ -726,38 +730,15 @@ ProjectBinaryResolution resolve_project_binary_path(
         ProjectBinaryResolution eval;
         eval.resolved_path = cand;
 
-        std::ifstream in(cand, std::ios::binary);
-        if (!in) {
+        auto file = peelf::storage::load_file(cand, peelf::storage::image_limit);
+        if (!file) {
             eval.status = ProjectBinaryMatchStatus::ReadError;
-            eval.diagnostic = std::format("Cannot open target binary: {}", cand.string());
+            eval.diagnostic = file.error().message;
             return eval;
         }
-
-        peelf::Sha256Hasher hasher;
-        std::uint64_t fp = 14695981039346656037ULL;
-        std::uint64_t total_bytes = 0;
-        std::array<std::uint8_t, 65536> buf{};
-        while (in) {
-            in.read(reinterpret_cast<char*>(buf.data()), static_cast<std::streamsize>(buf.size()));
-            const auto got = static_cast<std::size_t>(in.gcount());
-            if (got == 0) break;
-            const auto chunk = std::span<const std::uint8_t>(buf.data(), got);
-            hasher.update(chunk);
-            for (const auto b : chunk) {
-                fp ^= b;
-                fp *= 1099511628211ULL;
-            }
-            total_bytes += got;
-        }
-        if (!in.eof() && in.fail()) {
-            eval.status = ProjectBinaryMatchStatus::ReadError;
-            eval.diagnostic = std::format("Read failure while verifying binary: {}", cand.string());
-            return eval;
-        }
-
-        eval.actual_size = total_bytes;
-        eval.actual_sha256 = hasher.finalize_hex();
-        eval.actual_fingerprint = fp;
+        eval.actual_size = file->size();
+        eval.actual_sha256 = peelf::sha256_hex(file->bytes());
+        eval.actual_fingerprint = binary_fingerprint(file->bytes());
 
         const bool size_ok = (project.source_size == 0 && !expected_sha.empty())
                                  ? true
@@ -831,7 +812,7 @@ ProjectBinaryResolution resolve_project_binary_path(
     std::string list;
     for (std::size_t i = 0; i < res.tried_paths.size(); ++i) {
         if (i > 0) list += ", ";
-        list += res.tried_paths[i].string();
+        list += peelf::storage::path_label(res.tried_paths[i]).text;
     }
     res.diagnostic = list.empty()
                          ? "Project does not specify a valid target binary path"
@@ -899,11 +880,11 @@ std::filesystem::path project_recovery_journal_path(
     std::error_code ec;
     const auto abs_key = key_path.empty() ? std::filesystem::path("untitled")
                                           : std::filesystem::absolute(key_path, ec).lexically_normal();
-    const std::string key_utf8 = (!ec ? abs_key : key_path).generic_string();
+    const std::string key_utf8 = peelf::storage::record_path(!ec ? abs_key : key_path).bytes;
     const std::string digest = peelf::sha256_hex(
         std::span<const std::uint8_t>(reinterpret_cast<const std::uint8_t*>(key_utf8.data()),
                                       key_utf8.size()));
-    const std::string stem = sanitize_stem(key_path.stem().string());
+    const std::string stem = sanitize_stem(peelf::storage::path_label(key_path.stem()).text);
     const std::filesystem::path base =
         recovery_dir.empty() ? default_project_recovery_directory() : recovery_dir;
     return base / std::format("{}-{}.peproj.autosave", stem, digest.substr(0, 16));

@@ -10,6 +10,12 @@ Related documentation:
 
 ---
 
+## Opening and saving files
+
+Opening a static image reads an owned snapshot of a regular file. The default limit is 2 GiB. Reopen the file to see external changes. An edit or export uses the bytes captured at open time.
+
+When overwriting an existing symbolic link, the viewer now updates its target and preserves the link. A dangling link fails. Save to a separate path to keep the original file. Graph exports no longer create or delete a neighboring `.dot` file. Script exports that update a binary and a project publish them in order. If only the binary was published, the command reports that outcome.
+
 ## Table of Contents
 
 1. [Quick start and setup](#1-quick-start-and-setup)
@@ -377,7 +383,7 @@ flowchart LR
 
 ### 5.1 Virtualized Linear Disassembly, Branch-Arc Gutter & Patched-Hex UX
 
-In **Hex View**, `ImGuiListClipper` streams megabyte/gigabyte files directly from `FileMapping` / `PagedBinaryImage` without loading whole-file UI tables. Toggle the left address gutter between **File Offset**, **RVA**, and **VA**, click a byte and Shift-click another to select a contiguous range, or press **`Ctrl+G`** to jump to a symbolic expression. When a selection targets unmapped or zero-filled `.bss` space without readable bytes, **Hex View** displays an explicit **`(Hex Not Available)`** state rather than stale bytes.
+In **Hex View**, `ImGuiListClipper` displays visible rows from `ByteLease` and `PagedBinaryImage` without loading whole-file UI tables. Toggle the left address gutter between **File Offset**, **RVA**, and **VA**, click a byte and Shift-click another to select a contiguous range, or press **`Ctrl+G`** to jump to a symbolic expression. When a selection targets unmapped or zero-filled `.bss` space without readable bytes, **Hex View** displays an explicit **`(Hex Not Available)`** state rather than stale bytes.
 
 On a static file, enter replacement hex and choose **Apply bytes**, or double-click a byte to open the quick-patch popup and choose **Stage Patch**. Staged patch bytes are highlighted with distinct tinting and hover tooltips showing **original vs. patched** hex values; unreadable live-process bytes show `??`.
 

@@ -4,6 +4,7 @@ peelf_module(peelf_platform
     src/runtime_paths.cpp
     src/subprocess.cpp
   PUBLIC peelf_foundation
+  PRIVATE peelf_storage
 )
 
 target_compile_definitions(peelf_platform PRIVATE

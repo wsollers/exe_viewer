@@ -47,7 +47,7 @@ The duplicate legacy `viewer::PeParser` / `PeModel` path was retired in `473ee3f
 
 ```mermaid
 flowchart TD
-    bytes["FileMapping / Byte Span"]
+    bytes["ByteLease / Byte Span"]
     parse["parse_image() / parse_mapped_image()"]
     pe["PeImage : IBinaryImage<br/>PE32/PE32+ + 16 Data Dirs"]
     elf["ElfImage : IBinaryImage<br/>ELF32/64 LE/BE + PT_DYNAMIC"]

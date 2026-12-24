@@ -1,266 +1,17 @@
 #include <peelf/editing/patches/patching.hpp>
 
-#include <peelf/storage/transactions/atomic_file_writer.hpp>
+#include <peelf/storage/output.hpp>
 
 #include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstring>
 #include <format>
-#include <fstream>
 #include <limits>
 #include <mutex>
 #include <utility>
 
-#ifdef _WIN32
-#ifndef NOMINMAX
-#define NOMINMAX
-#endif
-#include <windows.h>
-#else
-#include <cerrno>
-#include <fcntl.h>
-#include <sys/stat.h>
-#include <unistd.h>
-#endif
-
 namespace peelf {
-
-namespace detail {
-namespace {
-
-[[nodiscard]] std::uint64_t next_spill_sequence() noexcept {
-    static std::atomic<std::uint64_t> counter{1};
-    return counter.fetch_add(1, std::memory_order_relaxed);
-}
-
-[[nodiscard]] std::filesystem::path resolve_guarded_spill_temp_dir() {
-#ifdef _WIN32
-    wchar_t dir_buf[MAX_PATH] = {};
-    const DWORD dir_len = ::GetTempPathW(MAX_PATH, dir_buf);
-    if (dir_len == 0u || dir_len >= MAX_PATH) {
-        return std::filesystem::current_path();
-    }
-    return std::filesystem::path(dir_buf);
-#else
-    std::error_code dir_ec;
-    std::filesystem::path temp_dir = std::filesystem::temp_directory_path(dir_ec);
-    if (dir_ec || temp_dir.empty()) {
-        return std::filesystem::path("/tmp");
-    }
-    const std::string generic = temp_dir.generic_string();
-    if (generic == "/mnt/c" || generic.starts_with("/mnt/c/")) {
-        return std::filesystem::path("/tmp");
-    }
-    return temp_dir;
-#endif
-}
-
-} // namespace
-
-class PatchSpillWorkspace {
-public:
-    PatchSpillWorkspace(const PatchSpillWorkspace&) = delete;
-    PatchSpillWorkspace& operator=(const PatchSpillWorkspace&) = delete;
-    PatchSpillWorkspace(PatchSpillWorkspace&&) = delete;
-    PatchSpillWorkspace& operator=(PatchSpillWorkspace&&) = delete;
-
-    ~PatchSpillWorkspace() noexcept {
-#ifdef _WIN32
-        if (handle_ != INVALID_HANDLE_VALUE) {
-            (void)::CloseHandle(handle_);
-            handle_ = INVALID_HANDLE_VALUE;
-        }
-#else
-        if (fd_ >= 0) {
-            (void)::close(fd_);
-            fd_ = -1;
-        }
-#endif
-    }
-
-    [[nodiscard]] static Result<std::shared_ptr<PatchSpillWorkspace>> create() {
-        const std::filesystem::path dir = resolve_guarded_spill_temp_dir();
-#ifdef _WIN32
-        const auto pid = static_cast<std::uint64_t>(::GetCurrentProcessId());
-#else
-        const auto pid = static_cast<std::uint64_t>(::getpid());
-#endif
-        for (unsigned int attempt = 0u; attempt < 64u; ++attempt) {
-            const auto ticks = static_cast<std::uint64_t>(
-                std::chrono::steady_clock::now().time_since_epoch().count());
-            const std::uint64_t seq = next_spill_sequence();
-            const std::filesystem::path candidate =
-                dir / std::format(".peelf_patch_spill_{}_{}_{}.tmp", pid, ticks, seq);
-
-#ifdef _WIN32
-            HANDLE h = ::CreateFileW(
-                candidate.c_str(),
-                GENERIC_READ | GENERIC_WRITE,
-                0u,
-                nullptr,
-                CREATE_NEW,
-                FILE_ATTRIBUTE_TEMPORARY | FILE_FLAG_DELETE_ON_CLOSE,
-                nullptr);
-            if (h == INVALID_HANDLE_VALUE) {
-                const DWORD err = ::GetLastError();
-                if (err == ERROR_FILE_EXISTS || err == ERROR_ALREADY_EXISTS) {
-                    continue;
-                }
-                return make_error(std::format(
-                    "failed to create patch spillover workspace (Win32 error {})", err));
-            }
-            return std::shared_ptr<PatchSpillWorkspace>(new PatchSpillWorkspace(dir, h));
-#else
-            int flags = O_RDWR | O_CREAT | O_EXCL;
-#ifdef O_CLOEXEC
-            flags |= O_CLOEXEC;
-#endif
-#ifdef O_NOFOLLOW
-            flags |= O_NOFOLLOW;
-#endif
-            const int fd = ::open(candidate.c_str(), flags, static_cast<mode_t>(0600));
-            if (fd < 0) {
-                if (errno == EEXIST) {
-                    continue;
-                }
-                return make_error(std::format(
-                    "failed to create patch spillover workspace: {}", std::strerror(errno)));
-            }
-            // Unlink immediately so the private 0600 inode leaves zero filesystem entries
-            // and is reclaimed automatically by the kernel when fd_ closes.
-            (void)::unlink(candidate.c_str());
-            return std::shared_ptr<PatchSpillWorkspace>(new PatchSpillWorkspace(dir, fd));
-#endif
-        }
-        return make_error("exhausted attempts creating exclusive patch spillover workspace");
-    }
-
-    [[nodiscard]] Result<std::uint64_t> append(std::span<const std::uint8_t> bytes) {
-        std::scoped_lock lock(mutex_);
-        const std::uint64_t start_offset = write_cursor_;
-        if (bytes.empty()) {
-            return start_offset;
-        }
-#ifdef _WIN32
-        LARGE_INTEGER pos{};
-        pos.QuadPart = static_cast<LONGLONG>(start_offset);
-        if (!::SetFilePointerEx(handle_, pos, nullptr, FILE_BEGIN)) {
-            return make_error("failed to seek patch spillover workspace for write");
-        }
-        std::size_t written_total = 0;
-        while (written_total < bytes.size()) {
-            const std::size_t rem = bytes.size() - written_total;
-            const auto chunk = static_cast<DWORD>(std::min<std::size_t>(rem, 16u * 1024u * 1024u));
-            DWORD written = 0;
-            if (!::WriteFile(handle_, bytes.data() + written_total, chunk, &written, nullptr) ||
-                written == 0u) {
-                return make_error("failed writing bytes to patch spillover workspace");
-            }
-            written_total += static_cast<std::size_t>(written);
-        }
-#else
-        std::size_t written_total = 0;
-        while (written_total < bytes.size()) {
-            const std::size_t rem = bytes.size() - written_total;
-            const ssize_t n = ::pwrite(
-                fd_,
-                bytes.data() + written_total,
-                rem,
-                static_cast<off_t>(start_offset + written_total));
-            if (n < 0) {
-                if (errno == EINTR) {
-                    continue;
-                }
-                return make_error(std::format(
-                    "failed writing bytes to patch spillover workspace: {}", std::strerror(errno)));
-            }
-            if (n == 0) {
-                return make_error("zero-byte write to patch spillover workspace");
-            }
-            written_total += static_cast<std::size_t>(n);
-        }
-#endif
-        write_cursor_ += static_cast<std::uint64_t>(bytes.size());
-        bytes_written_atomic_.store(write_cursor_, std::memory_order_relaxed);
-        return start_offset;
-    }
-
-    [[nodiscard]] Result<void> read_at(std::uint64_t offset, std::span<std::uint8_t> out) const {
-        if (out.empty()) {
-            return {};
-        }
-        std::scoped_lock lock(mutex_);
-        if (offset > write_cursor_ || out.size() > write_cursor_ - offset) {
-            return make_error("patch spillover read range exceeds workspace bounds");
-        }
-#ifdef _WIN32
-        LARGE_INTEGER pos{};
-        pos.QuadPart = static_cast<LONGLONG>(offset);
-        if (!::SetFilePointerEx(handle_, pos, nullptr, FILE_BEGIN)) {
-            return make_error("failed to seek patch spillover workspace for read");
-        }
-        std::size_t read_total = 0;
-        while (read_total < out.size()) {
-            const std::size_t rem = out.size() - read_total;
-            const auto chunk = static_cast<DWORD>(std::min<std::size_t>(rem, 16u * 1024u * 1024u));
-            DWORD got = 0;
-            if (!::ReadFile(handle_, out.data() + read_total, chunk, &got, nullptr) || got == 0u) {
-                return make_error("failed reading bytes from patch spillover workspace");
-            }
-            read_total += static_cast<std::size_t>(got);
-        }
-#else
-        std::size_t read_total = 0;
-        while (read_total < out.size()) {
-            const std::size_t rem = out.size() - read_total;
-            const ssize_t n = ::pread(
-                fd_,
-                out.data() + read_total,
-                rem,
-                static_cast<off_t>(offset + read_total));
-            if (n < 0) {
-                if (errno == EINTR) {
-                    continue;
-                }
-                return make_error(std::format(
-                    "failed reading bytes from patch spillover workspace: {}", std::strerror(errno)));
-            }
-            if (n == 0) {
-                return make_error("unexpected EOF reading patch spillover workspace");
-            }
-            read_total += static_cast<std::size_t>(n);
-        }
-#endif
-        return {};
-    }
-
-    [[nodiscard]] std::uint64_t bytes_written() const noexcept {
-        return bytes_written_atomic_.load(std::memory_order_relaxed);
-    }
-
-    [[nodiscard]] const std::filesystem::path& directory() const noexcept {
-        return dir_;
-    }
-
-private:
-#ifdef _WIN32
-    PatchSpillWorkspace(std::filesystem::path dir, HANDLE handle) noexcept
-        : handle_(handle), dir_(std::move(dir)) {}
-    HANDLE handle_{INVALID_HANDLE_VALUE};
-#else
-    PatchSpillWorkspace(std::filesystem::path dir, int fd) noexcept
-        : fd_(fd), dir_(std::move(dir)) {}
-    int fd_{-1};
-#endif
-    std::filesystem::path dir_{};
-    mutable std::mutex mutex_{};
-    std::uint64_t write_cursor_{0};
-    std::atomic<std::uint64_t> bytes_written_atomic_{0};
-};
-
-} // namespace detail
-
 namespace {
 
 [[nodiscard]] std::int64_t current_unix_timestamp_ms() noexcept {
@@ -416,7 +167,9 @@ Result<void> PagedBinaryImage::StoredPatchPayload::read_into(
         return make_error("stored patch payload subrange out of bounds");
     }
     if (spill_ws != nullptr) {
-        return spill_ws->read_at(spill_offset + sub_offset, out);
+        auto result = spill_ws->read_at(spill_offset + sub_offset, out);
+        if (!result) return std::unexpected(storage::to_error(result.error()));
+        return {};
     }
     std::copy_n(inline_bytes.begin() + static_cast<std::ptrdiff_t>(sub_offset),
                 static_cast<std::ptrdiff_t>(out.size()),
@@ -439,11 +192,11 @@ Result<void> PagedBinaryImage::ensure_spill_workspace() const {
     if (spill_workspace_ != nullptr) {
         return {};
     }
-    auto ws = detail::PatchSpillWorkspace::create();
-    if (!ws) {
-        return std::unexpected(ws.error());
-    }
-    spill_workspace_ = std::move(*ws);
+    auto ws = workspaces_ ? workspaces_->create() : storage::NativeWorkspaceFactory{}.create();
+    if (!ws) return std::unexpected(storage::to_error(ws.error()));
+    auto scratch = ws->scratch();
+    if (!scratch) return std::unexpected(storage::to_error(scratch.error()));
+    spill_workspace_ = std::make_shared<storage::ScratchFile>(std::move(*scratch));
     return {};
 }
 
@@ -460,7 +213,7 @@ Result<PagedBinaryImage::StoredPatchPayload> PagedBinaryImage::store_payload(
         }
         auto off = spill_workspace_->append(bytes);
         if (!off) {
-            return std::unexpected(off.error());
+            return std::unexpected(storage::to_error(off.error()));
         }
         payload.spill_ws = spill_workspace_;
         payload.spill_offset = *off;
@@ -506,30 +259,25 @@ std::filesystem::path PagedBinaryImage::spillover_directory() const {
     if (spill_workspace_ != nullptr) {
         return spill_workspace_->directory();
     }
-    return detail::resolve_guarded_spill_temp_dir();
+    return {};
 }
 
 Result<PagedBinaryImage> PagedBinaryImage::open(std::filesystem::path path, std::uint64_t page_size) {
-    if (page_size == 0) {
-        return make_error("page size must be greater than zero");
-    }
+    auto file = storage::load_file(path, storage::image_limit);
+    if (!file) return std::unexpected(file.error());
+    return open(std::move(path), std::move(*file), page_size);
+}
 
-    std::error_code ec;
-    const bool exists = std::filesystem::exists(path, ec);
-    if (ec || !exists) {
-        return make_error("binary image file does not exist");
-    }
-    const auto size = std::filesystem::file_size(path, ec);
-    if (ec) {
-        return make_error("failed to query binary image file size");
-    }
-
+Result<PagedBinaryImage> PagedBinaryImage::open(std::filesystem::path path, storage::ByteLease bytes,
+                                               std::uint64_t page_size,
+                                               std::shared_ptr<const storage::IWorkspaceFactory> workspaces) {
+    if (!page_size) return make_error("page size must be greater than zero");
     PagedBinaryImage image;
     image.path_ = std::move(path);
-    image.size_ = static_cast<std::uint64_t>(size);
+    image.size_ = bytes.size();
     image.page_size_ = page_size;
-    image.input_.open(image.path_, std::ios::binary);
-    if (!image.input_) return make_error("failed to open binary image file");
+    image.input_ = std::move(bytes);
+    image.workspaces_ = std::move(workspaces);
     return image;
 }
 
@@ -543,69 +291,11 @@ Result<void> PagedBinaryImage::validate_range(std::uint64_t offset, std::uint64_
     return {};
 }
 
-Result<std::vector<std::uint8_t>> PagedBinaryImage::load_page(std::uint64_t page_index) const {
-    const auto cached = page_cache_.find(page_index);
-    if (cached != page_cache_.end()) {
-        return cached->second;
-    }
-
-    const std::uint64_t offset = page_index * page_size_;
-    if (offset >= size_) {
-        return make_error("page index is outside the file");
-    }
-    const std::uint64_t remaining = size_ - offset;
-    const std::uint64_t bytes_to_read = std::min(page_size_, remaining);
-
-    auto& file = input_;
-    file.clear();
-    if (!file.is_open()) {
-        return make_error("failed to open binary image file");
-    }
-    file.seekg(static_cast<std::streamoff>(offset), std::ios::beg);
-    if (!file) {
-        return make_error("failed to seek binary image file");
-    }
-
-    std::vector<std::uint8_t> page(static_cast<std::size_t>(bytes_to_read));
-    file.read(reinterpret_cast<char*>(page.data()), static_cast<std::streamsize>(page.size()));
-    if (file.gcount() != static_cast<std::streamsize>(page.size())) {
-        return make_error("failed to read binary image page");
-    }
-
-    // Bound retained pages to approximately 16 MiB (at least one page).
-    const auto cache_limit = std::max<std::uint64_t>(1, (16u * 1024u * 1024u) / page_size_);
-    if (page_cache_.size() >= cache_limit) page_cache_.erase(page_cache_.begin());
-    auto [it, inserted] = page_cache_.try_emplace(page_index, std::move(page));
-    (void)inserted;
-    return it->second;
-}
-
-Result<std::vector<std::uint8_t>> PagedBinaryImage::read_file_range(std::uint64_t offset,
-                                                                    std::uint64_t size) const {
-    if (auto valid = validate_range(offset, size); !valid) {
-        return std::unexpected(valid.error());
-    }
-
-    std::vector<std::uint8_t> result(static_cast<std::size_t>(size));
-    std::uint64_t copied = 0;
-    while (copied < size) {
-        const std::uint64_t absolute = offset + copied;
-        const std::uint64_t page_index = absolute / page_size_;
-        const std::uint64_t page_offset = absolute % page_size_;
-        auto page = load_page(page_index);
-        if (!page) {
-            return std::unexpected(page.error());
-        }
-
-        const std::uint64_t available_in_page =
-            std::min<std::uint64_t>(static_cast<std::uint64_t>(page->size()) - page_offset, size - copied);
-        std::copy_n(page->begin() + static_cast<std::ptrdiff_t>(page_offset),
-                    static_cast<std::ptrdiff_t>(available_in_page),
-                    result.begin() + static_cast<std::ptrdiff_t>(copied));
-        copied += available_in_page;
-    }
-
-    return result;
+Result<std::vector<std::uint8_t>> PagedBinaryImage::read_file_range(
+    std::uint64_t offset, std::uint64_t size) const {
+    auto part = input_.slice({offset, size});
+    if (!part) return std::unexpected(storage::to_error(part.error()));
+    return std::vector<std::uint8_t>(part->begin(), part->end());
 }
 
 Result<std::vector<std::uint8_t>> PagedBinaryImage::read_original(std::uint64_t offset,
@@ -1099,11 +789,15 @@ Result<void> PagedBinaryImage::save_as(const std::filesystem::path& output_path,
         return make_error("refusing to overwrite the input file");
     }
 
-    auto writer = detail::AtomicFileWriter::open(output_path, false);
-    if (!writer) {
-        return std::unexpected(writer.error());
-    }
+    auto destination = storage::NativeSource::local(output_path);
+    if (!destination) return std::unexpected(storage::to_error(destination.error()));
+    auto writer = storage::NativeOutputStore{}.stage(*destination, {
+        overwrite ? storage::Publish::replace_existing : storage::Publish::create_new,
+        storage::Durability::durable, storage::Parents::must_exist});
+    if (!writer) return std::unexpected(storage::to_error(writer.error()));
 
+    std::vector<std::uint8_t> replacement;
+    if (same_file) replacement.reserve(input_.size());
     std::uint64_t offset = 0;
     while (offset < size_) {
         const std::uint64_t chunk_size = std::min<std::uint64_t>(page_size_, size_ - offset);
@@ -1111,46 +805,24 @@ Result<void> PagedBinaryImage::save_as(const std::filesystem::path& output_path,
         if (!bytes) {
             return std::unexpected(bytes.error());
         }
-        if (auto wr = writer->write(*bytes); !wr) {
-            return wr;
+        if (auto wr = writer->write(*bytes, {}); !wr) {
+            return std::unexpected(storage::to_error(wr.error()));
         }
+        if (same_file) replacement.insert(replacement.end(), bytes->begin(), bytes->end());
         offset += chunk_size;
     }
+    auto next = storage::ByteLease::adopt(std::move(replacement));
+    auto ready = std::move(*writer).prepare({});
+    if (!ready) return std::unexpected(storage::to_error(ready.error()));
+    auto committed = std::move(*ready).commit({});
+    if (!committed) return std::unexpected(storage::to_error(committed.error()));
 
-    if (auto flushed = writer->flush_and_close(); !flushed) {
-        return flushed;
-    }
-
-    const bool reopen_backing_stream = same_file && input_.is_open();
-    if (reopen_backing_stream) {
-        input_.close();
-    }
-
-    if (auto committed = writer->commit(overwrite); !committed) {
-        if (reopen_backing_stream) {
-            input_.clear();
-            input_.open(path_, std::ios::binary);
-        }
-        return committed;
-    }
-
-    std::error_code post_eq_ec;
-    const bool backing_replaced =
-        (normalized_input == normalized_output) ||
-        (std::filesystem::equivalent(path_, output_path, post_eq_ec) && !post_eq_ec);
-
-    if (backing_replaced) {
-        page_cache_.clear();
+    // Replacing a different hard link leaves the original name and baseline intact.
+    if (same_file && (normalized_input == normalized_output ||
+        std::filesystem::equivalent(path_, output_path, eq_ec))) {
+        input_ = std::move(next);
         patches_.clear();
     }
-    if (reopen_backing_stream || backing_replaced) {
-        input_.clear();
-        input_.open(path_, std::ios::binary);
-        if (!input_) {
-            return make_error("failed to reopen binary image file after overwrite");
-        }
-    }
-
     return {};
 }
 

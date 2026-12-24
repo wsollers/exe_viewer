@@ -4,18 +4,22 @@
 
 This is the read-only contract for observing processes on Windows and Linux. The CLI, TUI, GUI, Lua and recorded playback all receive the same records. A reader can always tell a measured zero from a value that is missing, old, or from another process that received the same PID.
 
-**Baseline** `3b22896fad26388b338c9b7d41610468ba1bcc16`. The probe ran at `b5c61ff`, and no runtime code changed in between. Labels used below: **tested** means run on Linux for this work, **source** means read in the code at the baseline, **proposed** means not implemented, **unverified** means known from native API documentation but not checked here. The documentation sites were not reachable and no Windows host was available. Nothing here was run on Windows.
+**Historical baseline** `3b22896fad26388b338c9b7d41610468ba1bcc16`. The probe ran at `b5c61ff`, and no runtime code changed in between. Baseline labels follow. **tested** means run on Linux for this work, **source** means read in the code at the baseline, **proposed** means not implemented, **unverified** means known from native API documentation but not checked here. The documentation sites were not reachable and no Windows host was available. Nothing here was run on Windows.
 
 ## 1. What the code does today
+
+[Identity, readings and counters](../../../libs/runtime/include/peelf/runtime/contracts/process_sample.hpp) and the [common rate calculation](../../../libs/runtime/src/processes/common/process_sample.cpp) implement S1. Inventory, thread rows and the live monitor use the same counter rules. The [C++ tests](../../../tests/unit/process_sample_test.cpp) exercise rates and continuity. The [native self test](../../../tests/integration/process_internals_test.cpp) checks stamps and counters on the viewer's own process. Python replay scenarios still describe future sampling and delivery behavior.
+
+The table and links below track current sources. The field catalog marks a metric current when the read or calculation exists. That status does not guarantee refresh through a long-lived session, interface parity or a tested native collector.
 
 `ProcessInfo` mixes facts that never change, such as the image path, with counters that change constantly. A session stores it once, when it opens.
 
 | Data | Linux | Windows | Freshness |
 |---|---|---|---|
-| Identity | Start ticks, by a separate [`query_process_creation_identity`](../../../libs/runtime/src/contracts/provenance.cpp#L176) | Creation time, same function | Read at attach. Not part of `ProcessInfo`. |
-| CPU, memory, thread and object counts | [`inspect_linux_process`](../../../libs/runtime/src/processes/linux/process_linux.cpp#L346) | [`populate_win32_process_metrics`](../../../libs/runtime/src/processes/win32/process_win32.cpp#L226) | Fresh in `list_processes`. Frozen at attach in a session. |
-| Thread rows, times and state | [`threads`](../../../libs/runtime/src/processes/linux/process_linux.cpp#L1724) | [`threads`](../../../libs/runtime/src/processes/win32/process_win32.cpp#L1036) | Fresh on each call. Windows state is not observed. |
-| Region and detailed memory | [`memory_summary`](../../../libs/runtime/src/processes/linux/process_linux.cpp#L1391) | [`memory_summary`](../../../libs/runtime/src/processes/win32/process_win32.cpp#L813) | Fresh and expensive |
+| Identity | Start ticks with CPU from one stat record. [`query_process_creation_identity`](../../../libs/runtime/src/contracts/provenance.cpp#L219) rechecks the opening identity. | Creation time and CPU from the same process handle | Stored in `ProcessInfo` and `ThreadInfo` with the counters. |
+| CPU, memory, thread and object counts | [`inspect_linux_process`](../../../libs/runtime/src/processes/linux/process_linux.cpp#L358) | [`populate_win32_process_metrics`](../../../libs/runtime/src/processes/win32/process_win32.cpp#L231) | Fresh in `list_processes`. Frozen at attach in a session. |
+| Thread rows, times and state | [`threads`](../../../libs/runtime/src/processes/linux/process_linux.cpp#L1682) | [`threads`](../../../libs/runtime/src/processes/win32/process_win32.cpp#L1034) | Fresh on each call. Windows reports unknown scheduler state unless suspended by this tool. |
+| Region and detailed memory | [`memory_summary`](../../../libs/runtime/src/processes/linux/process_linux.cpp#L1349) | [`memory_summary`](../../../libs/runtime/src/processes/win32/process_win32.cpp#L811) | Fresh and expensive |
 | Descriptors, handles, sockets | [`inspect_process_internals`](../../../libs/runtime/src/processes/linux/process_internals_linux.cpp#L48) | [`inspect_process_internals`](../../../libs/runtime/src/processes/win32/process_internals_win32.cpp#L233) | Fresh and expensive |
 | Elapsed time, process I/O, scheduling policy | Not collected | Not collected | See the proposed rows in [fields.tsv](fields.tsv) |
 
@@ -23,33 +27,33 @@ This is the read-only contract for observing processes on Windows and Linux. The
 
 ### Findings rechecked
 
-All six earlier findings are still present.
+All six findings were present at the historical baseline. S1 addresses RT-04 and RT-05. The other four remain open.
 
-| ID | Status at the baseline | Evidence |
+| ID | Baseline observations and S1 changes | Evidence |
 |---|---|---|
-| RT-01 Frozen summary | Present. **Tested** on Linux, **source** on Windows | [`info`](../../../libs/runtime/src/processes/linux/process_linux.cpp#L1298) and [`info`](../../../libs/runtime/src/processes/win32/process_win32.cpp#L537) return the opening record. [`process_info`](../../../libs/runtime/src/snapshots/process_snapshot.cpp#L1348) copies it before the capture interval starts. |
-| RT-02 Resident undercount | Present. **Source** | [`stride`](../../../libs/runtime/src/processes/win32/process_win32.cpp#L755) is 1 for 6,144 pages, so the last 2,048 are never visited |
-| RT-03 Memory labels | Present. **Source** | [`private_dirty_bytes`](../../../libs/runtime/src/processes/win32/process_win32.cpp#L794) receives non-shareable pages, and [`PrivateUsage`](../../../libs/runtime/src/processes/win32/process_win32.cpp#L835) as a fallback |
-| RT-04 Waiting shown as running | Present. **Source** | [`ThreadRunState::Running`](../../../libs/runtime/src/processes/win32/process_win32.cpp#L1049) is the answer for every thread this tool did not suspend |
-| RT-05 Rates across instances | Present. **Tested** for the false zeroes, **source** for reuse | [`prev_process_cpu_time_ns_`](../../../frontends/gui/src/workspace/ui_app_process.cpp#L143) is keyed by PID and [`previous_`](../../../libs/runtime/src/processes/common/process_internals_common.cpp#L742) by TID |
+| RT-01 Frozen summary | Present. **Tested** on Linux, **source** on Windows | [`info`](../../../libs/runtime/src/processes/linux/process_linux.cpp#L1251) and [`info`](../../../libs/runtime/src/processes/win32/process_win32.cpp#L532) return the opening record. [`process_info`](../../../libs/runtime/src/snapshots/process_snapshot.cpp#L1267) copies it before the capture interval starts. |
+| RT-02 Resident undercount | Present. **Source** | [`stride`](../../../libs/runtime/src/processes/win32/process_win32.cpp#L753) is 1 for 6,144 pages, so the last 2,048 are never visited |
+| RT-03 Memory labels | Present. **Source** | [`private_dirty_bytes`](../../../libs/runtime/src/processes/win32/process_win32.cpp#L792) receives non-shareable pages, and [`PrivateUsage`](../../../libs/runtime/src/processes/win32/process_win32.cpp#L833) as a fallback |
+| RT-04 Waiting shown as running | At baseline every thread this tool did not suspend appeared to be running. S1 reports [`ThreadRunState::Unknown`](../../../libs/runtime/src/processes/win32/process_win32.cpp#L1047). Native state collection is deferred. |
+| RT-05 Rates across instances | At baseline, PID and TID maps keyed only by number produced false zeroes. S1 uses scoped keys in the [`process_cpu_baselines_`](../../../frontends/gui/src/workspace/ui_app_process.cpp#L123) and [`CpuBaselines`](../../../libs/runtime/src/processes/common/process_sample.cpp#L204) calculations. |
 | RT-06 Socket list looks complete | Present. **Source**. The missing socket was **tested** | [`correlate_linux_process_sockets`](../../../libs/runtime/src/processes/linux/process_internals_linux.cpp#L205) result is graded only by which network tables could be read |
 
 The Linux link for RT-01 in `PROCESS_RUNTIME.md` points at line 1247. The function is now at line 1298.
 
-### New findings
+### Findings from the baseline review and S1 status
 
 | ID | Severity | Finding |
 |---|---|---|
-| PS-01 | High | **A Linux snapshot can describe a different process under the original identity.** The Linux session addresses its target by PID only, and [`is_alive`](../../../libs/runtime/src/processes/linux/process_linux.cpp#L1313) succeeds for whoever owns that PID now. [`target_instance_id_`](../../../libs/application/src/sessions/binary_model_live.cpp#L1523) from attach time is stamped on every snapshot and [`target_id`](../../../libs/runtime/src/snapshots/process_snapshot.cpp#L1343) is accepted without a check. The snapshot diff compares the two copied stamps, so its PID-reuse guard passes. On Windows the open handle keeps the PID from being reused. **Tested** with a wrong identity supplied for the probe itself. Real reuse was not forced. |
-| PS-02 | High | **Identity has no host or boot.** [`same_instance`](../../../libs/runtime/include/peelf/runtime/contracts/provenance.hpp#L136) compares PID and creation value. Linux start ticks count from boot, so two hosts or two boots can produce equal keys. **Tested** with constructed values. |
-| PS-03 | High | **Remote targets are looked up on the local machine.** [`query_thread_creation_identity`](../../../libs/runtime/include/peelf/runtime/timeline/execution_timeline.hpp#L453) is the default for the debugger timeline, and [`DebugSessionTimelineSource`](../../../libs/application/src/sessions/binary_model_live.cpp#L422) uses that default for GDB remote sessions too. The [`identity_resolver_`](../../../libs/runtime/src/timeline/timeline_viewport.cpp#L239) default of the live thread monitor does the same. A local thread with the same numbers then supplies the identity. **Tested** for the monitor with a fake session, **source** for the debugger timeline. |
-| PS-04 | Medium | **Three rate calculators disagree and hide missing data.** The picker leaves a first sample empty. [`cpu_percent`](../../../libs/runtime/src/processes/common/process_internals_common.cpp#L752) reports 0. [`sub_sat_u64`](../../../libs/runtime/src/timeline/timeline_viewport.cpp#L505) turns a decrease into 0. **Tested.** |
+| PS-01 | High | **Partial.** A baseline probe with a deliberately wrong identity showed a Linux snapshot could describe a different process. Real reuse was not forced. S1 checks the opening creation in [`is_alive`](../../../libs/runtime/src/processes/linux/process_linux.cpp#L1269) and rejects a mismatched [`target_id`](../../../libs/runtime/src/snapshots/process_snapshot.cpp#L1290). The [`target_instance_id_`](../../../libs/application/src/sessions/binary_model_live.cpp#L1482) remains the session identity. Pinning multi-file reads remains S2 work. |
+| PS-02 | High | **Addressed.** Equal PID and creation values compared equal across hosts and boots at baseline. [`same_instance`](../../../libs/runtime/include/peelf/runtime/contracts/provenance.hpp#L124) now checks the scoped identity. |
+| PS-03 | High | **Addressed.** The baseline monitor borrowed a local TID in a fake session. [`creation_query`](../../../libs/runtime/include/peelf/runtime/timeline/execution_timeline.hpp#L453) defaults to empty, [`DebugSessionTimelineSource`](../../../libs/application/src/sessions/binary_model_live.cpp#L384) consumes session evidence, and the monitor uses [`thread_info.creation`](../../../libs/runtime/src/timeline/timeline_viewport.cpp#L311). |
+| PS-04 | Medium | **Addressed.** The baseline picker left a first sample empty, thread list displayed zero and monitor treated decreases as zero. The [`thread_cpu_baselines_.update`](../../../libs/application/src/sessions/binary_model_live.cpp#L1107) and monitor [`cpu_baselines_.update`](../../../libs/runtime/src/timeline/timeline_viewport.cpp#L425) use the picker's shared calculation. |
 | PS-05 | Medium | **A failed Windows socket table is reported as available.** Each [`NO_ERROR`](../../../libs/runtime/src/processes/win32/process_internals_win32.cpp#L414) check skips a failed table without recording it. **Source.** |
-| PS-06 | Medium | **Windows thread rows can come from another process.** [`threads`](../../../libs/runtime/src/processes/win32/process_win32.cpp#L1036) opens each TID after the Tool Help list was taken and does not check the owner. [`thread_handle_belongs_to_pid`](../../../libs/runtime/src/processes/win32/process_win32.cpp#L1391) exists and is used elsewhere. **Source.** |
-| PS-07 | Low | **A measured zero is dropped.** [`rss_pages > 0u`](../../../libs/runtime/src/processes/linux/process_linux.cpp#L490) leaves the value empty for a process with no resident pages. **Source.** |
-| PS-08 | Medium | **The default snapshot is not passive.** Register capture is on by default. It briefly stops each thread, through [`capture_transient_regsets`](../../../libs/runtime/src/processes/linux/process_linux.cpp#L2111) or [`SuspendThread`](../../../libs/runtime/src/processes/win32/process_win32.cpp#L1170), even when the caller did not ask to pause. Environment capture is also on by default. Sampling must not reuse this path. **Source.** |
+| PS-06 | Medium | **Addressed for thread counters.** Windows [`threads`](../../../libs/runtime/src/processes/win32/process_win32.cpp#L1034) opened each TID without rechecking the owner at baseline. S1 calls [`thread_handle_belongs_to_pid`](../../../libs/runtime/src/processes/win32/process_win32.cpp#L1057) before reading the handle. |
+| PS-07 | Low | **A measured zero is dropped.** [`rss_pages > 0u`](../../../libs/runtime/src/processes/linux/process_linux.cpp#L502) leaves the value empty for a process with no resident pages. **Source.** |
+| PS-08 | Medium | **The default snapshot is not passive.** Register capture is on by default. It briefly stops each thread, through [`capture_transient_regsets`](../../../libs/runtime/src/processes/linux/process_linux.cpp#L2074) or [`SuspendThread`](../../../libs/runtime/src/processes/win32/process_win32.cpp#L1169), even when the caller did not ask to pause. Environment capture is also on by default. Sampling must not reuse this path. **Source.** |
 
-### Probe results
+### Historical probe results
 
 One small program inspected only itself, three times, linked against the Debug libraries of the shared baseline build. Ubuntu 24.04, kernel 6.18.44, Clang 18, 100 ticks per second. These are the only kernel measurements in this work. Everything in `cases.json` is synthetic.
 
@@ -66,7 +70,7 @@ One small program inspected only itself, three times, linked against the Debug l
 
 ## 2. Identity
 
-**Proposed.** A process instance is a scope, a PID and a creation value. All three must match. A thread instance adds a TID and the creation value of the thread.
+**Implemented in S1.** A process instance is a scope, a PID and a creation value. All three must match. A thread instance adds a TID and the creation value of the thread.
 
 ```cpp
 enum class CreationUnit : std::uint8_t { LinuxTicksSinceBoot, Windows100nsSince1601 };
@@ -113,7 +117,7 @@ struct ThreadInstanceKey {
 - The key does not change when a Linux process calls exec. The image does. An exec keeps CPU baselines and invalidates the module and image references. Unit 2 owns their identity.
 - A parent PID is a number, not a key. Lineage needs the parent's own key from the same frame.
 
-**What this replaces.** `TargetInstanceId` stays the identity of a session target. Its `pid`, `creation_identity` and `session_nonce` are replaced by `std::optional<ProcessInstanceKey> process`. A GDB remote session without creation data receives a unique `CaptureScope` per connection. Today the nonce is the [`raw_ptr`](../../../libs/runtime/src/snapshots/process_snapshot.cpp#L180) address of the session object, which the allocator can reuse. The image and dump fields are untouched. The cross-host contract agrees with this split.
+**What this replaces.** `TargetInstanceId` stays the identity of a session target. Its `pid`, `creation_identity` and `session_nonce` are replaced by `std::optional<ProcessInstanceKey> process`. A GDB remote session without creation data receives a unique `CaptureScope` per connection. The prior nonce came from an object address vulnerable to reuse. [`native_scope`](../../../libs/runtime/src/contracts/provenance.cpp#L58) uses `/proc/sys/kernel/random/boot_id` and the inode of `/proc/self/ns/pid` on Linux. Windows and Linux without that evidence use an observer-run `CaptureScope`. Such scopes cannot establish cross-run equality. The image and dump fields are untouched. The cross-host contract agrees with this split.
 
 ### Keeping one sample on one process
 
@@ -128,7 +132,7 @@ If the identity differs afterwards, every joined value becomes `instance_changed
 
 ## 3. Values
 
-**Proposed.** Every measured field is a `Reading`. It holds a value exactly when the value is usable, so a caller cannot turn a denied read into zero by accident.
+**S1.** Counter frames use `Reading`. Making every measured field a reading remains a proposal. It holds a value exactly when the value is usable, so a caller cannot turn a denied read into zero by accident.
 
 ```cpp
 enum class ReadingReason : std::uint8_t {
@@ -192,7 +196,7 @@ The interface shows the host's own term and never adds these across hosts. The l
 
 ## 4. Requests, frames and subscriptions
 
-**Proposed.** Records are immutable values. Collectors know nothing about consumers. The blocks in sections 2, 3, 4 and 6 belong to one header, shown here by topic.
+**Proposed.** The C++ header linked above defines the implemented types. The complete sampler and delivery interfaces below remain design examples. Records are immutable values. Collectors know nothing about consumers. The blocks in sections 2, 3, 4 and 6 belong to one header, shown here by topic.
 
 ```cpp
 enum class MetricGroup : std::uint32_t {
@@ -312,6 +316,8 @@ private:
 **Overload.** When a collection runs past its budget the next start is skipped, not queued. Optional fields are dropped first, in the order owner, object count, I/O. They become `not_requested` and the frame says what was asked for. Identity and CPU are kept.
 
 ## 5. Rates
+
+S1 keeps exact ratios for frame results. CPU samples keep native units until subtraction. Invalid unit conversions and overflowing sums are unavailable. The picker and thread list use one second as the expected interval for manual refresh. The live monitor uses its configured interval. A confirmed terminal sample can still report counters collected before exit. It cannot seed later rates.
 
 For one process and one counter:
 

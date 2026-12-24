@@ -203,7 +203,7 @@ TEST(ProcessInternalsTest, DecodesLinuxCapabilitiesSeccompAndSecurityStatus) {
     EXPECT_TRUE(bpf_it->permitted);
 }
 
-TEST(ProcessInternalsTest, ParsesTaskStatTimesAndComputesThreadCpuDeltas) {
+TEST(ProcessInternalsTest, ParsesTaskStatTimesAndCreationTogether) {
     // comm contains spaces and ')' to verify rfind(')') safety!
     constexpr std::string_view kStat =
         "4242 (pool (worker) 1) S 4200 4200 4200 0 -1 4194368 120 0 0 0 "
@@ -218,30 +218,46 @@ TEST(ProcessInternalsTest, ParsesTaskStatTimesAndComputesThreadCpuDeltas) {
     EXPECT_EQ(sample.kstkesp, 140728898420736ULL);
     EXPECT_EQ(sample.kstkeip, 94123456789012ULL);
 
-    peelf::ThreadCpuTracker tracker;
-    std::vector<peelf::ThreadInfo> snap1{
-        peelf::ThreadInfo{
-            .tid = 4242,
-            .user_time_ns = 100'000'000ULL,
-            .kernel_time_ns = 50'000'000ULL,
-        },
-    };
-    tracker.update(snap1, 1'000'000'000ULL);
-    ASSERT_TRUE(snap1[0].cpu_percent.has_value());
-    EXPECT_DOUBLE_EQ(*snap1[0].cpu_percent, 0.0);
+    EXPECT_EQ(sample.start_ticks, 98765u);
+    EXPECT_EQ(sample.parent_pid, 4200u);
+    EXPECT_EQ(sample.thread_count, 4u);
 
-    // 250 ms CPU elapsed over 500 ms wall time -> 50.0%
-    std::vector<peelf::ThreadInfo> snap2{
-        peelf::ThreadInfo{
-            .tid = 4242,
-            .user_time_ns = 300'000'000ULL,
-            .kernel_time_ns = 100'000'000ULL,
-        },
-    };
-    tracker.update(snap2, 1'500'000'000ULL);
-    ASSERT_TRUE(snap2[0].cpu_percent.has_value());
-    EXPECT_NEAR(*snap2[0].cpu_percent, 50.0, 1e-6);
+    const auto truncated = peelf::parse_linux_task_stat_sample(
+        "42 (worker) S 1 2 3 4 5 6 7 8 9 10 1x 0");
+    EXPECT_FALSE(truncated.utime_ticks);
+    EXPECT_EQ(truncated.stime_ticks, 0u);
+    EXPECT_FALSE(truncated.start_ticks);
 }
+
+#if defined(__linux__) || defined(_WIN32)
+TEST(ProcessInternalsTest, NativeSelfProcessAndThreadCountersCarryCreationStamps) {
+    const auto backend = peelf::create_native_process_backend();
+    ASSERT_TRUE(backend);
+    const auto session = backend->open_process(peelf::current_process_id());
+    ASSERT_TRUE(session);
+    const auto& process = (*session)->info();
+    ASSERT_TRUE(process.creation);
+    ASSERT_TRUE(process.cpu_observation);
+    EXPECT_EQ(process.cpu_observation->total_ns(), process.cpu_time_ns);
+    const auto key = (*session)->process_key();
+    ASSERT_TRUE(key);
+    EXPECT_EQ(key->instance.creation, *process.creation);
+    EXPECT_EQ(key->instance.pid, peelf::current_process_id());
+    const auto threads = (*session)->threads();
+    ASSERT_TRUE(threads);
+    const auto thread = std::ranges::find_if(*threads, [](const auto& row) {
+        return row.creation && row.cpu_observation;
+    });
+    ASSERT_NE(thread, threads->end());
+    EXPECT_EQ(thread->creation->unit, process.creation->unit);
+    EXPECT_EQ(thread->cpu_observation->units_per_second, process.cpu_observation->units_per_second);
+    EXPECT_EQ(thread->cpu_observation->to_ns(thread->cpu_observation->user), thread->user_time_ns);
+    EXPECT_EQ(thread->cpu_observation->to_ns(thread->cpu_observation->kernel), thread->kernel_time_ns);
+#if defined(_WIN32)
+    EXPECT_EQ(thread->state, peelf::ThreadRunState::Unknown);
+#endif
+}
+#endif
 
 #if defined(__linux__)
 TEST(ProcessInternalsTest, LiveForkChildHandlesSocketsSecurityAndThreadTelemetry) {
@@ -395,7 +411,10 @@ TEST(ProcessInternalsTest, LiveForkChildHandlesSocketsSecurityAndThreadTelemetry
     const auto& main_th = model.threads().front();
     EXPECT_TRUE(main_th.user_time_ns.has_value());
     EXPECT_TRUE(main_th.kernel_time_ns.has_value());
-    EXPECT_TRUE(main_th.cpu_percent.has_value());
+    ASSERT_TRUE(main_th.creation);
+    EXPECT_EQ(main_th.creation->unit, peelf::CreationUnit::LinuxTicksSinceBoot);
+    EXPECT_TRUE(main_th.cpu_observation);
+    EXPECT_FALSE(main_th.cpu_percent.has_value());
     EXPECT_TRUE(main_th.start_address.has_value());
 }
 #endif

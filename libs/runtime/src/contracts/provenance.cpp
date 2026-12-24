@@ -3,7 +3,15 @@
 #include <peelf/images/common/binary_image.hpp>
 #include <peelf/foundation/sha256.hpp>
 
+#include <peelf/runtime/dumps/crash_dump.hpp>
+#include <peelf/runtime/processes/common/process_internals.hpp>
+
 #include <algorithm>
+#include <atomic>
+#include <random>
+#ifdef __linux__
+#include <sys/stat.h>
+#endif
 #include <array>
 #include <charconv>
 #include <chrono>
@@ -37,7 +45,80 @@ namespace {
     return out;
 }
 
+// Scope identifiers are opaque, unique per observer run and never OS handles.
+[[nodiscard]] const std::string& observer_id() {
+    static const auto id = [] {
+        std::random_device source;
+        return std::format("capture:{:08x}{:08x}{:08x}{:08x}",
+                           source(), source(), source(), source());
+    }();
+    return id;
+}
+
+[[nodiscard]] IdentityScope native_scope() {
+#ifdef __linux__
+    std::ifstream boot("/proc/sys/kernel/random/boot_id");
+    std::string boot_id;
+    struct stat ns{};
+    if (std::getline(boot, boot_id) && !boot_id.empty() &&
+        ::stat("/proc/self/ns/pid", &ns) == 0) {
+        return HostScope{"host:local", std::move(boot_id), static_cast<std::uint64_t>(ns.st_ino)};
+    }
+#endif
+    // No verified portable boot ID. Never equate different observer lifetimes.
+    return CaptureScope{observer_id()};
+}
+
 } // namespace
+
+IProcessSession::IProcessSession() noexcept {
+    static std::atomic<std::uint64_t> sequence{0};
+    capture_sequence_ = sequence.fetch_add(1, std::memory_order_relaxed);
+}
+
+CaptureScope IProcessSession::capture_scope() const {
+    return {std::format("{}/{}", observer_id(), capture_sequence_)};
+}
+
+std::optional<ProcessInstanceKey> local_process_key(const ProcessInfo& info) {
+    if (!info.creation || info.pid == 0u) {
+        return std::nullopt;
+    }
+    static const IdentityScope scope = native_scope();
+    return ProcessInstanceKey{scope, {info.pid, *info.creation}};
+}
+
+[[nodiscard]] TargetInstanceId session_target_id(const IProcessSession& session) {
+    TargetInstanceId tid{};
+    if (const auto* dump_session = dynamic_cast<const ICrashDumpSession*>(&session);
+        dump_session != nullptr) {
+        const CrashDumpSummary& cs = dump_session->crash_summary();
+        if (cs.kind == CrashDumpKind::WindowsMinidump) {
+            tid.backend = BackendKind::CrashDumpMinidump;
+        } else if (cs.kind == CrashDumpKind::MachOCore) {
+            tid.backend = BackendKind::CrashDumpMachOCore;
+        } else {
+            tid.backend = BackendKind::CrashDumpElfCore;
+        }
+        if (!cs.sha256.empty() && tid.image_sha256.empty()) {
+            tid.image_sha256 = cs.sha256;
+        }
+    } else if (session.is_crash_dump()) {
+        tid.backend = BackendKind::CrashDumpElfCore;
+    } else if (session.is_remote()) {
+        tid.backend = BackendKind::GdbRemote;
+    } else if (!session.is_read_only()) {
+        tid.backend = BackendKind::ActiveDebugger;
+    } else {
+        tid.backend = BackendKind::LiveNativeReadOnly;
+    }
+
+    tid.process = session.process_key();
+    if (!tid.process) {
+        tid.capture = session.capture_scope();
+    }
+    return tid;
+}
 
 std::string format_utc_iso8601_ms(std::uint64_t unix_epoch_ms) {
     const auto whole_seconds = static_cast<std::time_t>(unix_epoch_ms / 1000ull);
@@ -132,45 +213,7 @@ CaptureStamp CaptureStamp::capture_interval(
 
 std::optional<std::uint64_t> parse_linux_proc_stat_starttime(
     std::string_view proc_stat_line) noexcept {
-    // Format: `<pid> (<comm>) <state> <ppid> ...` where `<comm>` can contain spaces or `)`.
-    // Locate the LAST `)` on the line; field 3 (`state`) starts immediately after `) `.
-    const std::size_t rparen = proc_stat_line.rfind(')');
-    if (rparen == std::string_view::npos || rparen + 2u >= proc_stat_line.size()) {
-        return std::nullopt;
-    }
-
-    std::string_view rest = proc_stat_line.substr(rparen + 1u);
-    // Field 1 = pid, Field 2 = (comm), so tokens in `rest` start at Field 3 (`state`).
-    // Field 22 (`starttime`) is the 20th whitespace-separated token in `rest`.
-    std::size_t field_num = 3u;
-    while (!rest.empty()) {
-        while (!rest.empty() &&
-               (rest.front() == ' ' || rest.front() == '\t' || rest.front() == '\n' || rest.front() == '\r')) {
-            rest.remove_prefix(1u);
-        }
-        if (rest.empty()) {
-            break;
-        }
-        std::size_t tok_len = 0u;
-        while (tok_len < rest.size() &&
-               rest[tok_len] != ' ' && rest[tok_len] != '\t' &&
-               rest[tok_len] != '\n' && rest[tok_len] != '\r') {
-            ++tok_len;
-        }
-        const std::string_view tok = rest.substr(0u, tok_len);
-        rest.remove_prefix(tok_len);
-
-        if (field_num == 22u) {
-            std::uint64_t ticks = 0u;
-            const auto [ptr, ec] = std::from_chars(tok.data(), tok.data() + tok.size(), ticks, 10);
-            if (ec == std::errc{} && ptr == tok.data() + tok.size()) {
-                return ticks;
-            }
-            return std::nullopt;
-        }
-        ++field_num;
-    }
-    return std::nullopt;
+    return parse_linux_task_stat_sample(proc_stat_line).start_ticks;
 }
 
 std::optional<std::uint64_t> query_process_creation_identity(ProcessId pid) noexcept {
@@ -183,9 +226,14 @@ std::optional<std::uint64_t> query_process_creation_identity(ProcessId pid) noex
         if (!ifs) {
             return std::nullopt;
         }
-        std::string line;
-        std::getline(ifs, line);
-        return parse_linux_proc_stat_starttime(line);
+        // Linux permits newlines in comm. Only parse a complete, bounded stat record.
+        std::array<char, 4096> record{};
+        ifs.read(record.data(), static_cast<std::streamsize>(record.size()));
+        if (!ifs.eof() || ifs.bad()) {
+            return std::nullopt;
+        }
+        return parse_linux_proc_stat_starttime(
+            {record.data(), static_cast<std::size_t>(ifs.gcount())});
     } catch (...) {
         return std::nullopt;
     }

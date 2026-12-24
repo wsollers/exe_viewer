@@ -23,7 +23,7 @@ namespace {
 viewer::BinaryModel load_fixture_pe_model() {
     viewer::BinaryModel result;
     const auto path = std::filesystem::path(PEELF_TEST_FIXTURES_DIR) / "known-win-x64.exe";
-    EXPECT_TRUE(result.load_file(peelf::path_to_utf8(path)));
+    EXPECT_TRUE(result.load_file(peelf::storage::path_label(path).text));
     return result;
 }
 
@@ -283,8 +283,8 @@ TEST(UiPanelHelpersTest, ClipperCountControlCharSanitizerAndUtf8PathHelpers) {
               "/tmp/evil spoofed row ?");
 
     const std::string utf8_rel = "パッチ_αβγ_тест.pepatch.json";
-    const std::filesystem::path p = peelf::path_from_utf8(utf8_rel);
-    const auto roundtrip = peelf::path_to_utf8(p.filename());
+    const std::filesystem::path p = peelf::storage::selected_path(utf8_rel);
+    const auto roundtrip = peelf::storage::path_label(p.filename()).text;
     EXPECT_EQ(roundtrip, utf8_rel);
 }
 

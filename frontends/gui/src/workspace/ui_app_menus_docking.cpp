@@ -347,7 +347,7 @@ void UiApp::render_main_menu() {
         if (ImGui::BeginMenu("Recent Binaries")) {
             std::optional<std::filesystem::path> selected;
             for (const auto& path : recent_binaries_.paths()) {
-                const auto label = peelf::generic_path_to_utf8(path);
+                const auto label = peelf::storage::path_label(path).text;
                 ImGui::PushID(label.c_str());
                 if (ImGui::MenuItem(label.c_str())) selected = path;
                 ImGui::PopID();
@@ -355,7 +355,7 @@ void UiApp::render_main_menu() {
             ImGui::EndMenu();
             if (selected) {
                 BinaryModel opened;
-                const auto utf8 = peelf::path_to_utf8(*selected);
+                const auto utf8 = peelf::storage::path_label(*selected).text;
                 if (opened.load_file(utf8)) {
                     model_ = std::move(opened);
                     on_file_loaded();

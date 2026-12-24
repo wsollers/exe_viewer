@@ -5,7 +5,9 @@
 #include <algorithm>
 #include <cwctype>
 #include <filesystem>
-#include <fstream>
+#include <peelf/storage/bytes.hpp>
+#include <peelf/storage/output.hpp>
+#include <sstream>
 #include <iomanip>
 #include <string>
 #include <vector>
@@ -36,26 +38,28 @@ public:
     }
     void load(const std::filesystem::path& storage, const std::filesystem::path& seed) {
         paths_.clear();
-        std::ifstream input(storage, std::ios::binary);
+        auto file = peelf::storage::load_file(storage, peelf::storage::ReadPolicy{1u << 20});
+        std::istringstream input(file ? std::string(file->text()) : std::string{});
         std::string magic; unsigned version = 0;
         std::vector<std::filesystem::path> loaded;
         if (input >> magic >> version; magic == "PEELF_RECENT" && version == 1) {
             std::string encoded;
             while (loaded.size() < capacity && input >> std::quoted(encoded)) {
-                if (!encoded.empty()) loaded.push_back(peelf::path_from_utf8(encoded));
+                if (auto path = peelf::storage::native_path_from_utf8(encoded)) loaded.push_back(*path);
             }
         }
         for (auto it = loaded.rbegin(); it != loaded.rend(); ++it) remember(*it);
         if (paths_.empty()) remember(seed);
     }
     [[nodiscard]] bool save(const std::filesystem::path& storage) const {
-        std::ofstream output(storage, std::ios::binary | std::ios::trunc);
+        std::ostringstream output;
         output << "PEELF_RECENT 1\n";
         for (const auto& path : paths_) {
-            output << std::quoted(peelf::generic_path_to_utf8(path)) << '\n';
+            auto encoded = peelf::storage::native_path_to_utf8(path);
+            if (!encoded) return false;
+            output << std::quoted(*encoded) << '\n';
         }
-        output.close();
-        return !output.fail();
+        return output && peelf::storage::save_file(storage, output.view(), peelf::storage::report_output).has_value();
     }
 private:
     std::vector<std::filesystem::path> paths_;

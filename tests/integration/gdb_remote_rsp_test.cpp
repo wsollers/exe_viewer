@@ -3,6 +3,7 @@
 #include <peelf/runtime/contracts/capability_matrix.hpp>
 #include <peelf/runtime/processes/common/process_internals.hpp>
 #include <peelf/runtime/snapshots/process_snapshot.hpp>
+#include <peelf/runtime/timeline/timeline_viewport.hpp>
 
 #include <gtest/gtest.h>
 
@@ -859,6 +860,45 @@ TEST(GdbRemoteRspTest, MultiprocessThreadIdsNegativeSentinelsAnd64BitCollisionFr
 // ---------------------------------------------------------------------------
 // 4. Memory-map XML, libraries-svr4 XML, auxv PT_LOAD fallback, & strict RO audit
 // ---------------------------------------------------------------------------
+
+#if defined(_WIN32) || defined(__linux__)
+TEST(GdbRemoteRspTest, MatchingLocalIdsNeverSupplyRemoteCreationOrRate) {
+#ifdef _WIN32
+    const auto pid = static_cast<ProcessId>(::GetCurrentProcessId());
+    const auto tid = static_cast<ThreadId>(::GetCurrentThreadId());
+#else
+    const auto pid = static_cast<ProcessId>(::getpid());
+    const auto tid = static_cast<ThreadId>(::gettid());
+#endif
+    const auto open = [pid, tid] {
+        auto stub = std::make_shared<StubSharedState>();
+        const auto id = std::format("p{:x}.{:x}", pid, tid);
+        stub->thread_info_pages = {"m" + id, "l"};
+        stub->halt_reply = "T05thread:" + id + ";";
+        return GdbRemoteBackend::open_read_only(std::make_unique<FakeInMemoryRspTransport>(stub));
+    };
+    auto first = open();
+    auto second = open();
+    ASSERT_TRUE(first.has_value()) << first.error().message;
+    ASSERT_TRUE(second.has_value()) << second.error().message;
+    ASSERT_EQ((*first)->pid(), pid);
+    const auto identity = session_target_id(**first);
+    ASSERT_EQ(identity.backend, BackendKind::RemoteGdbRsp);
+    EXPECT_FALSE(identity.process);
+    EXPECT_TRUE(identity.same_instance(session_target_id(**first)));
+    EXPECT_FALSE(identity.same_instance(session_target_id(**second)));
+
+    LiveThreadMonitor monitor;
+    ASSERT_TRUE(monitor.sample(**first, {}, 1u).has_value());
+    const auto result = monitor.snapshot();
+    ASSERT_TRUE(result.has_value());
+    ASSERT_EQ(result.value->lanes.size(), 1u);
+    const auto& lane = result.value->lanes.front();
+    EXPECT_EQ(lane.identity.tid, tid);
+    EXPECT_FALSE(lane.identity.creation_identity);
+    EXPECT_FALSE(lane.latest_cpu_ratio);
+}
+#endif
 
 TEST(GdbRemoteRspTest, MemoryMapLibrariesSvr4AndStrictZeroMutationPacketAudit) {
     auto stub = std::make_shared<StubSharedState>();

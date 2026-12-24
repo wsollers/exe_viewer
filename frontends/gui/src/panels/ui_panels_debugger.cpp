@@ -89,9 +89,9 @@ void DebuggerPanel::open_opt_in_modal() {
     modal_error_.clear();
     if (!model_.is_live_process() && !model_.file_info().path.empty() && launch_exe_buf_[0] == '\0') {
         std::snprintf(launch_exe_buf_.data(), launch_exe_buf_.size(), "%s", model_.file_info().path.c_str());
-        const auto parent = peelf::path_from_utf8(model_.file_info().path).parent_path();
+        const auto parent = peelf::storage::selected_path(model_.file_info().path).parent_path();
         if (!parent.empty()) {
-            std::snprintf(launch_cwd_buf_.data(), launch_cwd_buf_.size(), "%s", peelf::path_to_utf8(parent).c_str());
+            std::snprintf(launch_cwd_buf_.data(), launch_cwd_buf_.size(), "%s", peelf::storage::path_label(parent).text.c_str());
         }
     }
     refresh_modal_process_list();
@@ -181,10 +181,10 @@ void DebuggerPanel::render_opt_in_modal() {
                         modal_error_ = args_res.error().message;
                     } else {
                         const std::filesystem::path exe_p =
-                            peelf::path_from_utf8(trim_ws(launch_exe_buf_.data()));
+                            peelf::storage::selected_path(trim_ws(launch_exe_buf_.data()));
                         const std::string_view cwd_sv = trim_ws(launch_cwd_buf_.data());
                         const std::filesystem::path cwd_p =
-                            cwd_sv.empty() ? std::filesystem::path{} : peelf::path_from_utf8(cwd_sv);
+                            cwd_sv.empty() ? std::filesystem::path{} : peelf::storage::selected_path(cwd_sv);
                         if (auto res = model_.launch_debug_process(exe_p, *args_res, cwd_p);
                             res.has_value()) {
                             modal_error_.clear();
@@ -269,7 +269,7 @@ void DebuggerPanel::render_opt_in_modal() {
                                             proc.access == peelf::ProcessAccessStatus::ReadOnly;
                     if (attach_accessible_only_ && !accessible) continue;
                     const std::string pid_s = std::to_string(proc.pid);
-                    const std::string exe_s = peelf::path_to_utf8(proc.executable_path);
+                    const std::string exe_s = peelf::storage::path_label(proc.executable_path).text;
                     if (!filter.empty() &&
                         !icontains_ascii(pid_s, filter) &&
                         !icontains_ascii(proc.name, filter) &&

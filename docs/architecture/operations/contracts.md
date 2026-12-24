@@ -221,7 +221,7 @@ Validate addresses and sizes with checked arithmetic before reading. A limit rea
 | `limit.exceeded` | With a larger limit | New |
 | `job.cancelled`, `job.deadline_exceeded` | Yes | `DecompileStatus::Cancelled` and new |
 | `snapshot.stale` | With the new snapshot | `poll_completed` rejection |
-| `export.exists`, `export.failed` | Caller's choice | `AtomicFileWriter` |
+| `export.exists`, `export.failed` | Caller's choice | `IOutputStore` |
 | `internal` | No | Contained exceptions |
 
 **CLI exit codes.** `--decompile` exits 0 on mixed success and 1 when every item fails. Keep that behavior for existing flags. Scripts that need to detect a partial result read `status` in the new document. Decision D4 keeps the existing exit codes.
@@ -243,11 +243,11 @@ Validate addresses and sizes with checked arithmetic before reading. A limit rea
 | Decompile cache | GUI thread after `poll_completed` | Session owner, after checking the snapshot and generation |
 | Provider workspace | The provider, under a file lock | One provider process per workspace |
 | Batch result order | The CLI loop | The batch collector, one per job |
-| Output file | The caller through `write_text_atomically` | `result.export`, one writer per destination |
+| Output file | The caller through `storage::save_file` | `result.export`, one writer per destination |
 
 Workers return values. They never write a session, a shared cache or an output file.
 
-`result.export` stages the full content and then commits through `AtomicFileWriter`. Failure or cancellation before commit leaves the old file as it was. Cancellation after commit starts has no effect and the job reports the committed file. Today the CLI always overwrites (OBS-12) and existing flags keep doing so. The operation takes an explicit overwrite choice.
+`result.export` stages the full content and then commits through `IOutputStore`. Failure or cancellation before commit leaves the old file as it was. Cancellation after commit starts has no effect and the job reports the committed file. Today the CLI always overwrites (OBS-12) and existing flags keep doing so. The operation takes an explicit overwrite choice.
 
 ## 12. Concurrency
 

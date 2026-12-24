@@ -30,8 +30,7 @@ using namespace peelf;
 [[nodiscard]] TargetInstanceId make_test_target(ProcessId pid = 4242u) {
     return TargetInstanceId{
         .backend = BackendKind::ActiveDebugger,
-        .pid = pid,
-        .creation_identity = 777'000u,
+        .process = ProcessInstanceKey{CaptureScope{"capture:test"}, {pid, {777'000u}}},
         .image_sha256 = {},
         .build_id_or_pdb_guid = {},
     };
@@ -78,6 +77,9 @@ public:
     std::map<ThreadId, ThreadContext> contexts{};
 
     [[nodiscard]] const ProcessInfo& info() const noexcept override { return proc_info; }
+    [[nodiscard]] std::optional<ProcessInstanceKey> process_key() const override {
+        return make_test_target(proc_info.pid).process;
+    }
     [[nodiscard]] bool is_alive() const noexcept override { return alive; }
     [[nodiscard]] bool is_read_only() const noexcept override { return read_only; }
     [[nodiscard]] bool is_crash_dump() const noexcept override { return crash_dump; }
@@ -213,7 +215,7 @@ TEST(ExecutionTimelineTest, BoundedRingBufferDroppedEventsAccounting) {
         debugger::DebugEvent ev{};
         ev.sequence = i;
         ev.kind = debugger::DebugEventKind::SingleStepCompleted;
-        ev.pid = target.pid;
+        ev.pid = target.process->instance.pid;
         ev.tid = 500u;
         ev.address = 0x401000u + i;
         ev.summary = "step";
@@ -337,7 +339,7 @@ TEST(ExecutionTimelineTest, MonotonicSequenceAcrossInterleavedDebuggerAndSnapsho
     debugger::DebugEvent dbg1{};
     dbg1.sequence = 1u;
     dbg1.kind = debugger::DebugEventKind::ProcessStarted;
-    dbg1.pid = target.pid;
+    dbg1.pid = target.process->instance.pid;
     dbg1.tid = 100u;
     dbg1.address = 0x401000u;
     dbg1.summary = "Process started";
@@ -389,7 +391,7 @@ TEST(ExecutionTimelineTest, MonotonicSequenceAcrossInterleavedDebuggerAndSnapsho
     debugger::DebugEvent dbg2{};
     dbg2.sequence = 2u;
     dbg2.kind = debugger::DebugEventKind::BreakpointHit;
-    dbg2.pid = target.pid;
+    dbg2.pid = target.process->instance.pid;
     dbg2.tid = 100u;
     dbg2.address = 0x401200u;
     dbg2.summary = "Hit main";
@@ -417,7 +419,7 @@ TEST(ExecutionTimelineTest, RecycledOsTidProducesDistinctThreadIdentityLanes) {
         debugger::DebugEvent ev{};
         ev.sequence = seq;
         ev.kind = kind;
-        ev.pid = target.pid;
+        ev.pid = target.process->instance.pid;
         ev.tid = 900u;
         ev.address = ip;
         return timeline.ingest_debug_event(ev, make_stamp(target, seq, seq * 1'000'000u, true));
@@ -519,7 +521,7 @@ TEST(ExecutionTimelineTest, TimelineSourcesReportHonestStatusAndSequenceGaps) {
     mock_dbg->event_log.push_back(debugger::DebugEvent{
         .sequence = 1u,
         .kind = debugger::DebugEventKind::ProcessStarted,
-        .pid = target.pid,
+        .pid = target.process->instance.pid,
         .tid = 100u,
         .address = 0x401000u,
         .summary = "start",
@@ -528,7 +530,7 @@ TEST(ExecutionTimelineTest, TimelineSourcesReportHonestStatusAndSequenceGaps) {
     mock_dbg->event_log.push_back(debugger::DebugEvent{
         .sequence = 5u,
         .kind = debugger::DebugEventKind::BreakpointHit,
-        .pid = target.pid,
+        .pid = target.process->instance.pid,
         .tid = 100u,
         .address = 0x401050u,
         .summary = "bp",
@@ -571,7 +573,7 @@ TEST(ExecutionTimelineTest, ResolveTimelineNavigationTargetsAllPanels) {
     debugger::DebugEvent bp{};
     bp.sequence = 1u;
     bp.kind = debugger::DebugEventKind::BreakpointHit;
-    bp.pid = target.pid;
+    bp.pid = target.process->instance.pid;
     bp.tid = 777u;
     bp.address = 0x401234u;
     (void)timeline.ingest_debug_event(bp, make_stamp(target, 1u, 1000u, true));

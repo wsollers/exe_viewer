@@ -23,7 +23,7 @@
 #include <nfd.h>
 
 #include <peelf/analysis/decode/disassembler.hpp>
-#include <peelf/storage/mapping/file_mapping.hpp>
+#include <peelf/storage/paths.hpp>
 #include <peelf/images/common/file_summary.hpp>
 #include <peelf/gui/workspace/logger.hpp>
 #include <peelf/gui/rendering/vulkan/vulkan_manager.h>
@@ -223,7 +223,7 @@ void Application::init_imgui() {
 
     const std::filesystem::path font_path = find_monospace_font();
     if (!font_path.empty()) {
-        const std::string font_path_string = peelf::path_to_utf8(font_path);
+        const std::string font_path_string = peelf::storage::path_label(font_path).text;
         if (io.Fonts->AddFontFromFileTTF(font_path_string.c_str(), kUiFontSize) != nullptr) {
             Log().info("Loaded UI monospace font: {}", font_path_string);
         } else {
@@ -244,7 +244,7 @@ void Application::init_imgui() {
 #ifdef _WIN32
     const std::filesystem::path ui_font = LR"(C:\Windows\Fonts\segoeui.ttf)";
     if (std::filesystem::exists(ui_font)) {
-        if (auto* font = io.Fonts->AddFontFromFileTTF(peelf::path_to_utf8(ui_font).c_str(), kUiFontSize)) {
+        if (auto* font = io.Fonts->AddFontFromFileTTF(peelf::storage::path_label(ui_font).text.c_str(), kUiFontSize)) {
             io.FontDefault = font;
         }
     }
@@ -415,7 +415,7 @@ void Application::open_debug_symbols_dialog() {
     if (result == NFD_OKAY && out_path) {
         const std::string path(out_path.get());
         out_path.reset();
-        ui_->load_debug_symbols(peelf::path_from_utf8(path));
+        ui_->load_debug_symbols(peelf::storage::selected_path(path));
     } else if (result == NFD_ERROR) {
         Log().error("Debug symbol dialog error: {}", NFD_GetError());
     }
@@ -451,10 +451,10 @@ void Application::analysis_file_dialog(int action) {
         }};
         if (NFD_OpenDialog(&raw_path, filters.data(), static_cast<nfdfiltersize_t>(filters.size()), nullptr) == NFD_OKAY) {
             UniqueNfdPath guard(raw_path);
-            const std::filesystem::path selected = peelf::path_from_utf8(guard.get());
+            const std::filesystem::path selected = peelf::storage::selected_path(guard.get());
             guard.reset();
             if (auto cmp = ui_->compare_with_binary(selected); cmp) {
-                Log().info("Compared binary against: {}", peelf::path_to_utf8(selected));
+                Log().info("Compared binary against: {}", peelf::storage::path_label(selected).text);
             } else {
                 Log().error("Binary Diff: {}", cmp.error().message);
             }
@@ -470,13 +470,13 @@ void Application::analysis_file_dialog(int action) {
         : NFD_SaveDialog(&raw_path, &filter, 1, nullptr, nullptr);
     UniqueNfdPath guard(raw_path);
     if (result == NFD_OKAY && guard) {
-        const std::filesystem::path selected = peelf::path_from_utf8(guard.get());
+        const std::filesystem::path selected = peelf::storage::selected_path(guard.get());
         guard.reset();
         auto saved = action == 0
             ? ui_->open_project(selected)
             : action == 1 ? ui_->save_project(selected) : ui_->save_patch_report(selected);
         if (saved) {
-            Log().info("{}: {}", action == 0 ? "Project restored" : "Saved", peelf::path_to_utf8(selected));
+            Log().info("{}: {}", action == 0 ? "Project restored" : "Saved", peelf::storage::path_label(selected).text);
         } else {
             Log().error("Analysis file: {}", saved.error().message);
         }
@@ -513,7 +513,7 @@ void Application::save_patched_as_dialog() {
     if (result == NFD_OKAY && out_path) {
         const std::string path(out_path.get());
         out_path.reset();
-        auto saved = model_.save_patched_as(peelf::path_from_utf8(path));
+        auto saved = model_.save_patched_as(peelf::storage::selected_path(path));
         if (saved) {
             Log().info("Saved patched image: {}", path);
         } else {

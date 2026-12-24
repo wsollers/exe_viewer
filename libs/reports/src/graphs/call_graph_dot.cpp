@@ -4,7 +4,8 @@
 #include <peelf/platform/subprocess.hpp>
 
 #include <cstdlib>
-#include <fstream>
+#include <peelf/storage/workspace.hpp>
+#include <peelf/storage/output.hpp>
 #include <sstream>
 #include <string>
 #include <string_view>
@@ -286,27 +287,28 @@ GraphRenderCommand make_graphviz_render_command(const std::filesystem::path& dot
         .arguments = {
             "-T" + std::string(graphviz_format_name(format)),
             "-o",
-            output_path.string(),
-            dot_path.string(),
+            peelf::storage::native_path_to_utf8(output_path).value_or(""),
+            peelf::storage::native_path_to_utf8(dot_path).value_or(""),
         },
     };
 }
 
-GraphRenderResult render_graph_with_graphviz(const CallGraph& graph,
-                                             const std::filesystem::path& output_path,
-                                             GraphRenderFormat format,
-                                             const IProcessRunner& runner) {
-    const std::filesystem::path dot_path = output_path.string() + ".dot";
-    {
-        std::ofstream out(dot_path, std::ios::binary);
-        if (!out) {
-            return GraphRenderResult{.success = false, .exit_code = -1, .diagnostic = "failed to create DOT file"};
-        }
-        out << to_dot(graph);
-    }
-
-    const GraphRenderCommand command = make_graphviz_render_command(dot_path, output_path, format);
-    return runner.run(command.executable, command.arguments);
+peelf::Result<peelf::storage::ByteLease> render_graph_with_graphviz(
+    const CallGraph& graph, GraphRenderFormat format, const IProcessRunner& runner) {
+    namespace storage = peelf::storage;
+    auto workspace = storage::NativeWorkspaceFactory{}.create();
+    if (!workspace) return std::unexpected(storage::to_error(workspace.error()));
+    const auto dot = workspace->folder() / "graph.dot";
+    if (auto saved = storage::save_file(dot, to_dot(graph), storage::report_output); !saved)
+        return std::unexpected(saved.error());
+    const auto output = workspace->folder() / "rendered";
+    const auto command = make_graphviz_render_command(dot, output, format);
+    auto result = runner.run(command.executable, command.arguments);
+    if (!result.success) return peelf::make_error("Graphviz 'dot' rendering failed: " + result.diagnostic);
+    auto bytes = workspace->read("rendered", storage::text_limit);
+    if (!bytes) return std::unexpected(storage::to_error(bytes.error()));
+    if (bytes->empty()) return peelf::make_error("Graphviz produced empty output");
+    return std::move(*bytes);
 }
 
 GraphRenderResult DefaultProcessRunner::run(std::string_view executable,
@@ -317,7 +319,7 @@ GraphRenderResult DefaultProcessRunner::run(std::string_view executable,
     opts.search_path = true;
 
     const peelf::SubprocessResult sub =
-        peelf::run_subprocess_bounded(std::filesystem::path(executable), arguments, opts);
+        peelf::run_subprocess_bounded(peelf::storage::argument_path(executable), arguments, opts);
 
     if (sub.cancelled) {
         return GraphRenderResult{
