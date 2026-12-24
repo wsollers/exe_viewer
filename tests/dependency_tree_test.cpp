@@ -12,6 +12,7 @@
 #include <fstream>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 #ifdef __linux__
@@ -890,4 +891,163 @@ TEST(DependencyTreeTest, ElfPtInterpResolvesViaSearchRootWithoutHostSystemDirs) 
     EXPECT_EQ(g.edges[0].resolution_status, peelf::DependencyResolutionStatus::ResolvedOnDisk);
 }
 
+namespace {
 
+std::size_t count_tree_items(const peelf::DependencyTreeItem& item) {
+    std::size_t total = 1u;
+    for (const auto& child : item.children) {
+        total += count_tree_items(child);
+    }
+    return total;
+}
+
+} // namespace
+
+TEST(DependencyTreeTest, SharedDependenciesAreExpandedOnceSoTheTreeStaysLinear) {
+    peelf_test::ScopedTempDir temp_dir("peelf_shared_deps_linear");
+    const fs::path& scratch = temp_dir.path();
+
+    // Seven fully connected layers of eight libraries. Expanding every path would create
+    // more than two million items (8 + 8^2 + ... + 8^7) from 57 nodes and 392 edges.
+    constexpr std::size_t kLayers = 7u;
+    constexpr std::size_t kWidth = 8u;
+    const auto layer_names = [](std::size_t layer) {
+        std::vector<std::string> names;
+        for (std::size_t i = 0u; i < kWidth; ++i) {
+            names.push_back("libl" + std::to_string(layer) + "_" + std::to_string(i) + ".so");
+        }
+        return names;
+    };
+    for (std::size_t layer = 0u; layer < kLayers; ++layer) {
+        for (const std::string& name : layer_names(layer)) {
+            SynthElfSpec spec;
+            spec.soname = name;
+            spec.runpath = "$ORIGIN";
+            if (layer + 1u < kLayers) {
+                spec.needed = layer_names(layer + 1u);
+            }
+            write_bytes(scratch / name, build_synthetic_elf(spec));
+        }
+    }
+    const fs::path main_path = scratch / "main.elf";
+    write_bytes(main_path, build_synthetic_elf(SynthElfSpec{
+        .e_type = 2,
+        .runpath = "$ORIGIN",
+        .needed = layer_names(0u),
+    }));
+
+    peelf::DependencyResolveOptions opts;
+    opts.include_default_system_dirs = false;
+    const auto graph_res = peelf::build_dependency_graph_from_file(main_path, opts);
+    ASSERT_TRUE(graph_res.has_value()) << graph_res.error().message;
+    const peelf::DependencyGraph& g = *graph_res;
+
+    ASSERT_EQ(g.nodes.size(), 1u + kLayers * kWidth);
+    ASSERT_EQ(g.edges.size(), kWidth + (kLayers - 1u) * kWidth * kWidth);
+    EXPECT_EQ(count_tree_items(g.root_tree), g.edges.size() + 1u);
+    EXPECT_EQ(g.summary.cycle_edges, 0u);
+
+    ASSERT_EQ(g.root_tree.children.size(), kWidth);
+    const auto& first = g.root_tree.children[0];
+    const auto& second = g.root_tree.children[1];
+    ASSERT_EQ(first.children.size(), kWidth);
+    ASSERT_EQ(second.children.size(), kWidth);
+    EXPECT_EQ(first.children[0].node_id, second.children[0].node_id);
+    EXPECT_FALSE(first.children[0].expanded_elsewhere);
+    EXPECT_FALSE(first.children[0].children.empty());
+    EXPECT_TRUE(second.children[0].is_diamond_ref);
+    EXPECT_TRUE(second.children[0].expanded_elsewhere);
+    EXPECT_TRUE(second.children[0].children.empty());
+}
+
+TEST(DependencyTreeTest, SharedDependencyIsExpandedAtItsShallowestPosition) {
+    peelf_test::ScopedTempDir temp_dir("peelf_shared_deps_shallowest");
+    const fs::path& scratch = temp_dir.path();
+
+    // main -> liba -> libb -> libc -> libd, and main -> libb. With max_depth 3, expanding libb
+    // where it is first met (depth 2) would lose libd, which is in range through main -> libb.
+    const std::vector<std::pair<std::string, std::vector<std::string>>> libs{
+        {"liba.so", {"libb.so"}},
+        {"libb.so", {"libc.so"}},
+        {"libc.so", {"libd.so"}},
+        {"libd.so", {}},
+    };
+    for (const auto& [name, needed] : libs) {
+        write_bytes(scratch / name, build_synthetic_elf(SynthElfSpec{
+            .soname = name,
+            .runpath = "$ORIGIN",
+            .needed = needed,
+        }));
+    }
+    const fs::path main_path = scratch / "main.elf";
+    write_bytes(main_path, build_synthetic_elf(SynthElfSpec{
+        .e_type = 2,
+        .runpath = "$ORIGIN",
+        .needed = {"liba.so", "libb.so"},
+    }));
+
+    peelf::DependencyResolveOptions opts;
+    opts.max_depth = 3u;
+    opts.include_default_system_dirs = false;
+    const auto graph_res = peelf::build_dependency_graph_from_file(main_path, opts);
+    ASSERT_TRUE(graph_res.has_value()) << graph_res.error().message;
+    const auto& root = graph_res->root_tree;
+
+    ASSERT_EQ(root.children.size(), 2u);
+    ASSERT_EQ(root.children[0].children.size(), 1u);
+    EXPECT_TRUE(root.children[0].children[0].expanded_elsewhere);
+    EXPECT_TRUE(root.children[0].children[0].children.empty());
+
+    const auto& libb = root.children[1];
+    EXPECT_FALSE(libb.expanded_elsewhere);
+    ASSERT_EQ(libb.children.size(), 1u);
+    ASSERT_EQ(libb.children[0].children.size(), 1u);
+    EXPECT_EQ(libb.children[0].children[0].requested_name, "libd.so");
+}
+
+TEST(DependencyTreeTest, CycleBetweenTwoDirectDependenciesIsStillCounted) {
+    peelf_test::ScopedTempDir temp_dir("peelf_sibling_cycle");
+    const fs::path& scratch = temp_dir.path();
+
+    // Both halves of the cycle are direct dependencies, so neither is expanded below the other.
+    for (const auto& [name, needed] : std::vector<std::pair<std::string, std::string>>{
+             {"liba.so", "libb.so"}, {"libb.so", "liba.so"}}) {
+        write_bytes(scratch / name, build_synthetic_elf(SynthElfSpec{
+            .soname = name,
+            .runpath = "$ORIGIN",
+            .needed = {needed},
+        }));
+    }
+    const fs::path main_path = scratch / "main.elf";
+    write_bytes(main_path, build_synthetic_elf(SynthElfSpec{
+        .e_type = 2,
+        .runpath = "$ORIGIN",
+        .needed = {"liba.so", "libb.so"},
+    }));
+
+    peelf::DependencyResolveOptions opts;
+    opts.include_default_system_dirs = false;
+    const auto graph_res = peelf::build_dependency_graph_from_file(main_path, opts);
+    ASSERT_TRUE(graph_res.has_value()) << graph_res.error().message;
+    EXPECT_EQ(graph_res->summary.cycle_edges, 1u);
+}
+
+TEST(DependencyTreeTest, OpensBinariesInNonAsciiDirectories) {
+    peelf_test::ScopedTempDir temp_dir("peelf_non_ascii_deps");
+    const fs::path dir = temp_dir.path() / fs::path(u8"caf\u00e9");
+
+    write_bytes(dir / "libdep.so", build_synthetic_elf(SynthElfSpec{.soname = "libdep.so"}));
+    const fs::path main_path = dir / "main.elf";
+    write_bytes(main_path, build_synthetic_elf(SynthElfSpec{
+        .e_type = 2,
+        .needed = {"libdep.so"},
+    }));
+
+    peelf::DependencyResolveOptions opts;
+    opts.include_default_system_dirs = false;
+    opts.search_roots = {dir};
+    const auto graph_res = peelf::build_dependency_graph_from_file(main_path, opts);
+    ASSERT_TRUE(graph_res.has_value()) << graph_res.error().message;
+    ASSERT_EQ(graph_res->nodes.size(), 2u);
+    EXPECT_EQ(graph_res->nodes[1].status, peelf::DependencyResolutionStatus::ResolvedOnDisk);
+}

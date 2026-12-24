@@ -101,6 +101,12 @@ void push_unique_path(std::vector<std::filesystem::path>& vec, const std::filesy
     }
 }
 
+/// `FileMapping::open(std::string)` takes UTF-8, but `path::string()` is ANSI on Windows.
+[[nodiscard]] std::string path_to_utf8(const std::filesystem::path& p) {
+    const auto utf8 = p.u8string();
+    return {utf8.begin(), utf8.end()};
+}
+
 [[nodiscard]] std::vector<std::string> split_colon_list(std::string_view text) {
     std::vector<std::string> parts;
     std::size_t start = 0;
@@ -653,7 +659,7 @@ private:
             return &it->second;
         }
         FileMapping<std::uint8_t, NativeFileMappingBackend> mapped;
-        if (auto ec = mapped.open(path.string(), MapMode::read_only); ec) {
+        if (auto ec = mapped.open(path_to_utf8(path), MapMode::read_only); ec) {
             return nullptr;
         }
         auto parsed = open_binary_image(mapped.view(), open_opts);
@@ -1785,20 +1791,58 @@ private:
             item.is_cycle = is_cycle;
             item.is_diamond_ref = is_diamond;
 
-            if (is_cycle) {
-                if (counted_cycle_edges_.insert(pc.edge_idx).second) {
-                    ++cycle_edge_count_;
+            if (!is_cycle && pc.child_img != nullptr &&
+                (pc.status == DependencyResolutionStatus::ResolvedOnDisk ||
+                 pc.status == DependencyResolutionStatus::ResolvedInLiveProcess)) {
+                // Expand each node once. Doing it at the shallowest position keeps everything
+                // that is within `max_depth` in the tree.
+                const std::uint32_t shallowest = min_bfs_depth_.at(pc.child_id);
+                if (child_depth == shallowest && expanded_in_tree_.insert(pc.child_id).second) {
+                    tree_ancestors.push_back(pc.child_id);
+                    build_tree_children(pc.child_id, child_depth, tree_ancestors, item);
+                    tree_ancestors.pop_back();
+                } else if (has_direct_requests_.at(pc.child_id)) {
+                    item.expanded_elsewhere = shallowest < opts_.max_depth;
+                    item.truncated_by_depth = child_depth >= opts_.max_depth;
                 }
-            } else if (pc.child_img != nullptr &&
-                       (pc.status == DependencyResolutionStatus::ResolvedOnDisk ||
-                        pc.status == DependencyResolutionStatus::ResolvedInLiveProcess)) {
-                tree_ancestors.push_back(pc.child_id);
-                build_tree_children(pc.child_id, child_depth, tree_ancestors, item);
-                tree_ancestors.pop_back();
             }
 
             tree_out.children.push_back(std::move(item));
         }
+    }
+
+    /// Counts edges back to a node on the current path of a depth-first walk that visits each
+    /// node once. The tree cannot supply this, because it does not repeat shared subtrees.
+    [[nodiscard]] std::size_t count_cycle_edges() const {
+        struct Frame {
+            std::size_t node_id{0};
+            std::size_t next_child{0};
+        };
+        std::size_t count = 0;
+        std::vector<bool> visited(graph_.nodes.size(), false);
+        std::vector<bool> on_path(graph_.nodes.size(), false);
+        std::vector<Frame> stack{Frame{}};
+        visited[0] = true;
+        on_path[0] = true;
+        while (!stack.empty()) {
+            Frame& frame = stack.back();
+            const auto children_it = direct_children_by_node_.find(frame.node_id);
+            if (children_it == direct_children_by_node_.end() ||
+                frame.next_child >= children_it->second.size()) {
+                on_path[frame.node_id] = false;
+                stack.pop_back();
+                continue;
+            }
+            const std::size_t child_id = children_it->second[frame.next_child++].child_id;
+            if (on_path[child_id]) {
+                ++count;
+            } else if (!visited[child_id]) {
+                visited[child_id] = true;
+                on_path[child_id] = true;
+                stack.push_back(Frame{.node_id = child_id});
+            }
+        }
+        return count;
     }
 
     template <typename PendingVec>
@@ -1994,7 +2038,7 @@ private:
                     break;
             }
         }
-        s.cycle_edges = cycle_edge_count_;
+        s.cycle_edges = count_cycle_edges();
 
         std::unordered_set<std::string> unique_missing_syms;
         for (const DependencyEdge& e : graph_.edges) {
@@ -2032,8 +2076,7 @@ private:
     std::unordered_map<std::size_t, bool> has_direct_requests_{};
     std::unordered_map<std::size_t, std::vector<PendingChild>> direct_children_by_node_{};
     std::unordered_set<std::size_t> seen_in_tree_{};
-    std::unordered_set<std::size_t> counted_cycle_edges_{};
-    std::size_t cycle_edge_count_{0};
+    std::unordered_set<std::size_t> expanded_in_tree_{};
 };
 
 } // namespace
@@ -2241,14 +2284,14 @@ Result<DependencyGraph> build_dependency_graph_from_file(
     DependencyResolveOptions options,
     IProcessSession* live_session) {
     FileMapping<std::uint8_t, NativeFileMappingBackend> mapped;
-    if (auto ec = mapped.open(binary_path.string(), MapMode::read_only); ec) {
+    if (auto ec = mapped.open(path_to_utf8(binary_path), MapMode::read_only); ec) {
         return make_error(std::format("Failed to open binary '{}': {}",
-                                      binary_path.string(), ec.message()));
+                                      path_to_utf8(binary_path), ec.message()));
     }
     auto parsed = parse_image(mapped.view());
     if (!parsed.has_value() || !*parsed) {
         return make_error(std::format("Failed to parse binary '{}': {}",
-                                      binary_path.string(),
+                                      path_to_utf8(binary_path),
                                       parsed.has_value() ? "null image" : parsed.error().message));
     }
     if (options.root_path.empty()) {
