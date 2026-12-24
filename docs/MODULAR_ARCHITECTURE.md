@@ -87,39 +87,50 @@ Only presentation details such as docking and font selection are specific to a f
 Prepare the following artifacts against the revision that includes the ongoing repairs. The [source homes](architecture/REPOSITORY_STRUCTURE.md#source-homes) define file placement. These tables describe responsibility and future capability requirements. The checkpoint remains open until the inventory and assignments are complete.
 
 - [ ] **Map shared services.** Inventory duplicate helpers and native calls. Approve [contracts, owners and provider selection](SHARED_SERVICES.md#registration-and-selection), the direct replacement for each caller and the provider substitution test.
+  - [ ] [Re-scan changed code](CODE_GUIDELINES.md#final-review) before committing.
 - [ ] **Separate host and target.** Approve the [two-way Windows and Linux analysis matrix](SHARED_SERVICES.md#windows-and-linux-cross-host-analysis). Assign the target description, filesystem mappings, offline dependency isolation and cross-host fixtures to named owners. Require workers to preserve target identity and ABI.
+  - [ ] [Re-scan changed code](CODE_GUIDELINES.md#final-review) before committing.
 - [ ] **Approve runtime observation.** Follow the [process sampling contract and native validation plan](PROCESS_RUNTIME.md). The session owner controls target identity and capture order. Linux and Windows providers return bounded observations. Analysis workers receive immutable records. Prove repeated sampling in WU-51C.
+  - [ ] [Re-scan changed code](CODE_GUIDELINES.md#final-review) before committing.
 - [ ] **Approve remote sessions.** Define the [agent boundary](REMOTE_AGENT.md), protocol versions, identity and local access rules, control lease, failed-detach recovery, performance budgets and four viewer/agent test pairings. Keep this protocol separate from local analysis-worker jobs.
+  - [ ] [Re-scan changed code](CODE_GUIDELINES.md#final-review) before committing.
 - [ ] **Map operations.** List every existing action, current entry points, affected files, side effects, providers, tests and availability in each interface. Mark missing routes and genuine presentation-only actions. Record the baseline revision and known failures.
-- [x] **Map dependencies.** The [source map](architecture/SOURCE_MAP.tsv) and [module guide](architecture/REPOSITORY_STRUCTURE.md) record the direct cutover. [CMake](../cmake/Modules.cmake) checks link order and the [boundary test](../tests/contracts/module_boundaries.py) checks translation unit ownership and includes. Run these checks alongside domain tests for each new module.
+  - [ ] [Re-scan changed code](CODE_GUIDELINES.md#final-review) before committing.
+- [x] **Map dependencies.** The [source map](architecture/SOURCE_MAP.tsv) and [module guide](architecture/REPOSITORY_STRUCTURE.md) record the direct cutover. [CMake](../cmake/Modules.cmake) checks link order and the [boundary test](../tests/contracts/module_boundaries.py) checks translation unit ownership and includes. Run these checks alongside domain tests for each new module. [Review on change](CODE_GUIDELINES.md#final-review)
 - [ ] **Define contracts.** Specify request, result, evidence, error, lifetime, concurrency and compatibility rules from §2. Include the worker protocol in §5, fixture inputs, expected outputs and at least one failure case per boundary.
-- [ ] **Assign responsibility.** Give each work package one accountable maintainer or agent role, a reviewer from a consuming module, explicit file scope, upstream prerequisites, integration order and test commands. Resolve overlapping write scopes before dispatch.
+  - [ ] [Re-scan changed code](CODE_GUIDELINES.md#final-review) before committing.
+- [ ] **Assign responsibility.** Give each work package one accountable maintainer or agent role, a reviewer from a consuming module, explicit file scope, upstream prerequisites, integration order, test commands and the [final review step](CODE_GUIDELINES.md#adding-work). Resolve overlapping write scopes before dispatch.
+  - [ ] [Re-scan changed code](CODE_GUIDELINES.md#final-review) before committing.
 - [ ] **Agree on verification.** Define the single-worker reference results, representative performance corpus and resource budgets. Specify how CLI, TUI, GUI and Lua will demonstrate parity. Review the design against the product workflows and record unresolved decisions.
+  - [ ] [Re-scan changed code](CODE_GUIDELINES.md#final-review) before committing.
 
 ### Ownership and integration
 
-| Accountable role | Owns and may change | Required handoff |
-|---|---|---|
-| Architecture and integration | Public contract versions, operation catalog, target graph, top-level build files and migration order | Publish the common interfaces, compatibility policy and example consumer. Coordinate changes that affect several teams. |
-| Foundation, storage and host services | Path and text boundaries, byte owners, native I/O adapters, staged writes and host resources | Publish narrow contracts, fake storage and clock fixtures, and failure tests before provider teams begin parallel implementation. |
-| Execution runtime | Scheduling, CPU and memory accounting, worker protocol, cancellation, process supervision and job telemetry | Supply a deterministic executor, fake worker and failure tests for all domain owners. |
-| Images and symbols | Immutable image revisions, symbol matching, address translation and frozen lookup tables | Give analysis owners a read-only snapshot and identity fixtures. |
-| Disassembly and indexing | Decode contexts, function discovery, control-flow graphs, cross-references and deterministic merging | Publish immutable function and graph records for decompilation and navigation. |
-| Decompilation and types | Built-in lifting, type analysis, external provider capabilities, workspace ownership and output ranges | Publish per-function results with provider identity, completeness and source mapping. |
-| Runtime inspection | Live and dump sessions, capture ordering, target control and session teardown | Supply owned captures and explicitly ordered operations. Retain OS handles and control authority here. |
-| Remote agent and client | Agent packaging, authenticated transport, policy enforcement, session lifecycle and remote operation adapters | Coordinate with runtime owners on debugger cleanup and monitor owners on sampling. Publish a simulated endpoint, compatibility fixtures and cross-platform integration tests. |
-| System monitoring | Host and device provider interfaces, subscription scheduling, instance history, grouped queries and widget definitions | Integrate native samples with the runtime inspection owner. Provide a replay fixture for all interfaces. Keep layout and rendering with interface owners. |
-| Projects and reports | Transactions, durable storage, version migration, report formats and output publication | Verify that interruption or worker failure cannot replace an existing artifact with incomplete output. |
-| Interface owners | Separate CLI, TUI, GUI and Lua bindings and their own presentation tests | Consume published operations and demonstrate equivalent results without duplicating analysis. |
-| Quality and performance | Shared fixtures, benchmark methodology, cross-interface tests and release evidence | Independently report parity, scaling, memory, failure recovery and unsupported configurations. |
+| Accountable role | Owns and may change | Required handoff | Final step |
+|---|---|---|---|
+| Architecture and integration | Public contract versions, operation catalog, target graph, top-level build files and migration order | Publish the common interfaces, compatibility policy and example consumer. Coordinate changes that affect several teams. | [Re-scan changed code](CODE_GUIDELINES.md#final-review) |
+| Foundation, storage and host services | Path and text boundaries, byte owners, native I/O adapters, staged writes and host resources | Publish narrow contracts, fake storage and clock fixtures, and failure tests before provider teams begin parallel implementation. | [Re-scan changed code](CODE_GUIDELINES.md#final-review) |
+| Execution runtime | Scheduling, CPU and memory accounting, worker protocol, cancellation, process supervision and job telemetry | Supply a deterministic executor, fake worker and failure tests for all domain owners. | [Re-scan changed code](CODE_GUIDELINES.md#final-review) |
+| Images and symbols | Immutable image revisions, symbol matching, address translation and frozen lookup tables | Give analysis owners a read-only snapshot and identity fixtures. | [Re-scan changed code](CODE_GUIDELINES.md#final-review) |
+| Disassembly and indexing | Decode contexts, function discovery, control-flow graphs, cross-references and deterministic merging | Publish immutable function and graph records for decompilation and navigation. | [Re-scan changed code](CODE_GUIDELINES.md#final-review) |
+| Decompilation and types | Built-in lifting, type analysis, external provider capabilities, workspace ownership and output ranges | Publish per-function results with provider identity, completeness and source mapping. | [Re-scan changed code](CODE_GUIDELINES.md#final-review) |
+| Runtime inspection | Live and dump sessions, capture ordering, target control and session teardown | Supply owned captures and explicitly ordered operations. Retain OS handles and control authority here. | [Re-scan changed code](CODE_GUIDELINES.md#final-review) |
+| Remote agent and client | Agent packaging, authenticated transport, policy enforcement, session lifecycle and remote operation adapters | Coordinate with runtime owners on debugger cleanup and monitor owners on sampling. Publish a simulated endpoint, compatibility fixtures and cross-platform integration tests. | [Re-scan changed code](CODE_GUIDELINES.md#final-review) |
+| System monitoring | Host and device provider interfaces, subscription scheduling, instance history, grouped queries and widget definitions | Integrate native samples with the runtime inspection owner. Provide a replay fixture for all interfaces. Keep layout and rendering with interface owners. | [Re-scan changed code](CODE_GUIDELINES.md#final-review) |
+| Projects and reports | Transactions, durable storage, version migration, report formats and output publication | Verify that interruption or worker failure cannot replace an existing artifact with incomplete output. | [Re-scan changed code](CODE_GUIDELINES.md#final-review) |
+| Interface owners | Separate CLI, TUI, GUI and Lua bindings and their own presentation tests | Consume published operations and demonstrate equivalent results without duplicating analysis. | [Re-scan changed code](CODE_GUIDELINES.md#final-review) |
+| Quality and performance | Shared fixtures, benchmark methodology, cross-interface tests and release evidence | Independently report parity, scaling, memory, failure recovery and unsupported configurations. | [Re-scan changed code](CODE_GUIDELINES.md#final-review) |
 
 One contributor can fill several roles. Each shared file has one editor for a given change. A provider proposes a contract change with examples, a consumer reviews it, and integration publishes the accepted version before dependent implementations proceed. Independent agents work against those versions and fixture providers. Keep shared build wiring out of their individual change sets.
 
 ### WU-51B onward · Implementation after the checkpoint
 
 1. **WU-51B · Establish the common runtime.** Capture characterization tests. Verify that [viewer CMake](../apps/viewer/CMakeLists.txt) and [test CMake](../tests/CMakeLists.txt) link their owning targets. Implement the single-worker reference executor, thread pool and supervised worker processes behind the same job contract. Verify failure and cancellation with small synthetic tasks.
+   - [Re-scan changed code](CODE_GUIDELINES.md#final-review) before committing.
 2. **WU-51C · Prove a complete workflow.** Open file → validate symbols → decode functions → decompile a selected batch → export. Exercise a Windows PDB and a stripped ELF with matching and mismatched symbols. Compare single-worker, threaded and multiprocess results. Test the library, installed CLI, Lua, keyboard-driven TUI and GUI. Build and test the three non-graphical routes with the GUI disabled.
+   - [Re-scan changed code](CODE_GUIDELINES.md#final-review) before committing.
 3. **WU-51D · Migrate by domain.** Move navigation and queries, indexing and graphs, projects and reports, then observations and execution control. Preserve existing commands and saved formats. Remove duplicates in the same change as their replacement. Close every operation inventory gap with a documented route and parity tests. A generic command runner can provide early coverage.
+   - [Re-scan changed code](CODE_GUIDELINES.md#final-review) before committing.
 
 ## 5. Multicore execution contract
 
@@ -169,3 +180,5 @@ Apply safeguards during extraction, then audit the resulting boundaries against 
 | Bounded and recoverable? | Exercise constrained and single-core environments, race detection on supported builds, forced failures, simultaneous clients and shutdown. Record queue maxima, abandoned jobs and remaining child processes. |
 
 **Ready for parallel work** means two contributors can build and test their assigned modules independently against the published contracts, then integrate without editing each other's private files. The release gate additionally checks feature parity, backward compatibility, cancellation, failure recovery and clean installations on Windows and Linux.
+
+- [ ] Before committing, [re-scan changed code](CODE_GUIDELINES.md#final-review) and record the results.

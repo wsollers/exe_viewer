@@ -68,6 +68,10 @@ git status --short
 ## Integration decisions in priority order
 
 1. **Stabilize inputs.** The [parallel assignments](../../MODULAR_ARCHITECTURE.md#ownership-and-integration) own file transactions, artifact matching and observation meaning. Their briefs were available for review. Their final contracts were unavailable here. Agree on lifetime, identity, quality, redaction and deadlines before approving adapters. Keep process reads under the sampling owner and monitor projections under the query owner.
+   - [Re-scan changed code](../../CODE_GUIDELINES.md#final-review) before committing.
 2. **Freeze the common operations.** The application and integration owners decide public IDs, schema, exits, launcher routes and CMake dependencies. Use the [runtime design](../../MODULAR_ARCHITECTURE.md#5-multicore-execution-contract) for shared budgets, generation checks, last-interest cancellation and ordered publication. Keep remote authority outside the worker channel.
+   - [Re-scan changed code](../../CODE_GUIDELINES.md#final-review) before committing.
 3. **Prove one vertical slice.** Run a fake host through two subscribers, a recorded gap and replay into all five interfaces. Then use a fake remote session with denied inspection and disconnect. Require matching ordered observations, no native replay access and no leaked interests before adding providers.
+   - [Re-scan changed code](../../CODE_GUIDELINES.md#final-review) before committing.
 4. **Measure before expansion.** Investigate the Windows timeout. Add real serial, threaded, process and mixed scheduler modes at the specified CPU tiers. Measure peak memory, cancellation, worker failure, cache state and export independently. Neither scheduler scaling nor multi-interface equivalence is demonstrated by the stock CLI. Enable native agent features only after the per-platform safety and packaging gates pass.
+   - [Re-scan changed code](../../CODE_GUIDELINES.md#final-review) before committing.

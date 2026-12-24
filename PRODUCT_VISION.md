@@ -95,15 +95,15 @@ A second person should complete the tour in ten minutes using only the packaged 
 
 The [repository structure](docs/architecture/REPOSITORY_STRUCTURE.md) records the source cutover. Use the [active backlog](ToDo.md) and [architecture plan](docs/MODULAR_ARCHITECTURE.md) to track the remaining work. Continue verifying repairs against the revision that contains them throughout migration.
 
-| Order | Proposed scope | Deliverable and exit decision |
-|---|---|---|
-| **WU-51A** | Define the architecture and responsibilities first | Map source ownership and dependencies. Specify operation and worker contracts, integration order, fixtures and independent assignments before moving code. |
-| **WU-51B–D** | Build the shared multicore runtime and migrate workflows | Demonstrate file opening, symbol validation, disassembly, batch decompilation and export through all four interfaces. Extend the same execution model to the other analysis workloads. |
-| **WU-52** | Verify best practices, scaling and independent development | Enforce boundaries and measure speed, memory, responsiveness and reproducibility across worker counts. Test independent integration and the repairs described in [codequality.md](codequality.md). |
-| **WU-53** | Verify the actual release candidate | Fresh Windows and Linux packages, version consistency, upgrade and clean-install tests, optional-provider absence, evidence redaction, and documentation matching the shipped behavior. Record skipped configurations. |
-| **Next** | File identity, symbol coverage and portable findings | Build a shared overview for PE and ELF, explain compiler clues and missing symbols, then export a reviewed function finding for a friend to reopen offline. |
-| **Follow-up** | Complete the two-build Photo Catalog investigation | Import a bounded recording, join sampled stacks to the correct build, compare functions and resource counts, then review and share the result. |
-| **Then** | Improve analysis depth | Extend ABI-aware decompilation, optimized and stripped code, runtime-specific browsers and diagnostic profiling. Expand each feature when the fixture matrix supports its claims. |
+| Order | Proposed scope | Deliverable and exit decision | Final step |
+|---|---|---|---|
+| **WU-51A** | Define the architecture and responsibilities first | Map source ownership and dependencies. Specify operation and worker contracts, integration order, fixtures and independent assignments before moving code. | [Re-scan changed code](docs/CODE_GUIDELINES.md#final-review) |
+| **WU-51B–D** | Build the shared multicore runtime and migrate workflows | Demonstrate file opening, symbol validation, disassembly, batch decompilation and export through all four interfaces. Extend the same execution model to the other analysis workloads. | [Re-scan changed code](docs/CODE_GUIDELINES.md#final-review) |
+| **WU-52** | Verify best practices, scaling and independent development | Enforce boundaries and measure speed, memory, responsiveness and reproducibility across worker counts. Test independent integration and the repairs described in [codequality.md](codequality.md). | [Re-scan changed code](docs/CODE_GUIDELINES.md#final-review) |
+| **WU-53** | Verify the actual release candidate | Fresh Windows and Linux packages, version consistency, upgrade and clean-install tests, optional-provider absence, evidence redaction, and documentation matching the shipped behavior. Record skipped configurations. | [Re-scan changed code](docs/CODE_GUIDELINES.md#final-review) |
+| **Next** | File identity, symbol coverage and portable findings | Build a shared overview for PE and ELF, explain compiler clues and missing symbols, then export a reviewed function finding for a friend to reopen offline. | [Re-scan changed code](docs/CODE_GUIDELINES.md#final-review) |
+| **Follow-up** | Complete the two-build Photo Catalog investigation | Import a bounded recording, join sampled stacks to the correct build, compare functions and resource counts, then review and share the result. | [Re-scan changed code](docs/CODE_GUIDELINES.md#final-review) |
+| **Then** | Improve analysis depth | Extend ABI-aware decompilation, optimized and stripped code, runtime-specific browsers and diagnostic profiling. Expand each feature when the fixture matrix supports its claims. | [Re-scan changed code](docs/CODE_GUIDELINES.md#final-review) |
 
 No calendar dates or staffing assumptions are attached. The detailed [capability audit and acceptance tests](docs/CAPABILITY_AUDIT.md) explain the engineering work behind these milestones.
 

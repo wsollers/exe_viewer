@@ -94,10 +94,10 @@ Use a C++23 toolchain matching the project presets. For a complete headless view
 
 Reserve these responsibilities in the design. Add targets with their first implementation. The cutover alone does not deliver the following features.
 
-| Planned location | Responsibility and dependency limit |
-|---|---|
-| `libs/execution/` and `apps/worker/` | Shared scheduler, bounded thread pool and supervised local workers for independently schedulable analysis. Pass immutable jobs, publish deterministic results and leave session authority with the owner. |
-| `libs/remote_contracts/`, `libs/remote_client/` and `apps/agent/` | [Remote agent](../REMOTE_AGENT.md) with independent permissions for monitoring, inspection and debugging. Keep remote transport and authorization separate from local workers. Limit the target build to necessary native providers and transport. Keep heavy analysis on the viewer. |
+| Planned location | Responsibility and dependency limit | Final step |
+|---|---|---|
+| `libs/execution/` and `apps/worker/` | Shared scheduler, bounded thread pool and supervised local workers for independently schedulable analysis. Pass immutable jobs, publish deterministic results and leave session authority with the owner. | [Re-scan changed code](../CODE_GUIDELINES.md#final-review) |
+| `libs/remote_contracts/`, `libs/remote_client/` and `apps/agent/` | [Remote agent](../REMOTE_AGENT.md) with independent permissions for monitoring, inspection and debugging. Keep remote transport and authorization separate from local workers. Limit the target build to necessary native providers and transport. Keep heavy analysis on the viewer. | [Re-scan changed code](../CODE_GUIDELINES.md#final-review) |
 
 ## Integration rules
 
@@ -105,3 +105,4 @@ Reserve these responsibilities in the design. Add targets with their first imple
 2. Verify the final source map, then update all consumers directly. Check package resource destinations, generated shader references, test fixture paths, compiler and lint input lists and installed-headless startup. Remove stale include roots and obsolete target references.
 3. Configure fresh build directories. Run Windows MSVC and Linux Clang builds, including GUI-disabled mode, with warnings as errors. Run unit, contract, integration and system tests plus applicable static analysis, sanitizers and fuzz smoke checks. Report failures and skips separately from historical results.
 4. Compare existing CLI output, project round trips and symbol resolution on PE, ELF and Mach-O fixtures. Exercise the installed CLI without a display and check the GUI loads its resources. Apply worker, monitor and agent acceptance tests as those features arrive. Record platform-specific gaps explicitly.
+5. Before committing, [re-scan changed code](../CODE_GUIDELINES.md#final-review) and record the results.

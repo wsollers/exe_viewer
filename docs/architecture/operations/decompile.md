@@ -73,3 +73,5 @@ provider output. A synchronous provider that ignores cancellation can block
 until it returns. A hard timeout requires a supervised worker process.
 
 Run `ctest --test-dir BUILD -R "OfflineDecompile|HeadlessDissectionCli|FunctionResolve|OfflineDisassembly"`.
+
+[Re-scan changed code](../../CODE_GUIDELINES.md#final-review) before committing any follow-up.

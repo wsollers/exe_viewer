@@ -45,3 +45,5 @@ The isolated T3 worktree based on `e6a5333` passed 33 focused tests per host. Bo
 | Ubuntu 24.04 under WSL2, Clang 18 and libc++ | 761 | 22 | 0 |
 
 A separate Linux build with `-fsanitize=thread -fno-omit-frame-pointer` ran `AnalysisSnapshotTest.*` with `TSAN_OPTIONS=halt_on_error=1`. All four tests passed. This run covers the snapshot tests only. The eight architecture validators and module boundary check also passed.
+
+[Re-scan changed code](../../CODE_GUIDELINES.md#final-review) before committing any follow-up.

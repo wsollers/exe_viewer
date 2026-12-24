@@ -49,24 +49,24 @@ Viewer loss marks data stale, inserts a gap and terminates subscriptions. Reconn
 
 ## Implementation order and ownership
 
-| Single editor and proposed path | Prerequisite and acceptance | Reviewer |
-|---|---|---|
-| Contract owner, `libs/remote_contracts/` | Approve envelopes, compatibility and limits. Test truncation, unknown required fields and length overflow using inert vectors. | Client and session owners |
-| Policy owner, `apps/agent/session/` | Contract frozen. Fake clock and providers must pass the traces below plus revocation during delivery, two viewers and audit failure. | Runtime owner |
-| Client owner, `libs/remote_client/` | Contract frozen. Fake endpoint must preserve partial results, reject stale data, mark uncertainty and replay offline. | Monitor owner |
-| Packaging owner, `apps/agent/` excluding session | Review transport dependency, platform trust stores and native provider split. Verify install contents and idle behavior on both OS families. | Build owner |
-| Integration owner, composition and build files | All prior gates. Independently enable only proven capabilities. Run the matrix with operator-owned fixtures. | Platform owners |
+| Single editor and proposed path | Prerequisite and acceptance | Reviewer | Final step |
+|---|---|---|---|
+| Contract owner, `libs/remote_contracts/` | Approve envelopes, compatibility and limits. Test truncation, unknown required fields and length overflow using inert vectors. | Client and session owners | [Re-scan changed code](../../CODE_GUIDELINES.md#final-review) |
+| Policy owner, `apps/agent/session/` | Contract frozen. Fake clock and providers must pass the traces below plus revocation during delivery, two viewers and audit failure. | Runtime owner | [Re-scan changed code](../../CODE_GUIDELINES.md#final-review) |
+| Client owner, `libs/remote_client/` | Contract frozen. Fake endpoint must preserve partial results, reject stale data, mark uncertainty and replay offline. | Monitor owner | [Re-scan changed code](../../CODE_GUIDELINES.md#final-review) |
+| Packaging owner, `apps/agent/` excluding session | Review transport dependency, platform trust stores and native provider split. Verify install contents and idle behavior on both OS families. | Build owner | [Re-scan changed code](../../CODE_GUIDELINES.md#final-review) |
+| Integration owner, composition and build files | All prior gates. Independently enable only proven capabilities. Run the matrix with operator-owned fixtures. | Platform owners | [Re-scan changed code](../../CODE_GUIDELINES.md#final-review) |
 
 Use C++23 owning values, fixed-width identifiers, checked frame arithmetic and typed [Result](../../../libs/foundation/include/peelf/foundation/error.hpp) failures. Contain exceptions at executor and transport boundaries. Avoid callbacks into a locked owner. No OS or transport headers in the shared schema. Keep UI, GPU, Lua, symbol readers, analysis providers and local worker dependencies out of the agent. Verify a standalone monitor-only build by inspecting dependencies and the installed manifest. The existing runtime dependency chain needs review before linking it wholesale.
 
 ## Acceptance matrix
 
-| Viewer → agent | Additional evidence required |
-|---|---|
-| Windows → Windows | Compare local and remote observations of one instance under equal rights. |
-| Windows → Linux | Check namespace scope and matching ELF/DWARF evidence from a recording. |
-| Linux → Windows | Check target path semantics and PE/PDB identity with a missing-symbol case. |
-| Linux → Linux | Compare scoped native readings across restart and PID reuse. |
+| Viewer → agent | Additional evidence required | Final step |
+|---|---|---|
+| Windows → Windows | Compare local and remote observations of one instance under equal rights. | [Re-scan changed code](../../CODE_GUIDELINES.md#final-review) |
+| Windows → Linux | Check namespace scope and matching ELF/DWARF evidence from a recording. | [Re-scan changed code](../../CODE_GUIDELINES.md#final-review) |
+| Linux → Windows | Check target path semantics and PE/PDB identity with a missing-symbol case. | [Re-scan changed code](../../CODE_GUIDELINES.md#final-review) |
+| Linux → Linux | Compare scoped native readings across restart and PID reuse. | [Re-scan changed code](../../CODE_GUIDELINES.md#final-review) |
 
 For each pair exercise monitor-only, passive partial inspection, denied control and separately approved control on an owned fixture. Check normal and interrupted cleanup with an independent local observer. Compare ordered records across interfaces. Measure a release build for 10 minutes with one viewer, 250 visible processes and 1 s samples. Target average CPU below 1% of a logical core, resident memory below 32 MiB and average outbound below 100 KiB/s after inventory. Report peak memory, traffic, sample p95, missed intervals, package size, no-subscriber idle cost and separate detail costs. Stop periodic inventory when idle. These targets have no measurements yet.
 

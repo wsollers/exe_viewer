@@ -68,3 +68,5 @@ guarantee across power loss.
 
 Run the focused checks with
 `ctest --test-dir BUILD -R "OperationExport|OperationContract|Architecture.OperationExamples|OfflineDecompile" --output-on-failure`.
+
+[Re-scan changed code](../../CODE_GUIDELINES.md#final-review) before committing any follow-up.

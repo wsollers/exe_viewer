@@ -20,23 +20,23 @@ History, symbols, disassembly,               ├─ Native process inspection
 decompilation and recording                  └─ Optional native debugger
 ```
 
-| Owner | Proposed location | Responsibility |
-|---|---|---|
-| Build and packaging | `apps/agent/` | Produce an independently installable foreground executable. Support an agent-only build with viewer, GUI and analysis dependencies disabled. Publish version, platform, dependency and size reports. |
-| Shared contracts | `libs/remote_contracts/` | Versioned messages, limits, target identities, capability reasons, test vectors and compatibility policy. Keep transport and OS headers private. |
-| Agent session owner | `apps/agent/session/` | Authenticate peers, enforce local policy, manage subscriptions, serialize target control, track expiry and own cleanup and local diagnostics. |
-| Native provider owners | [Runtime and platform families](SHARED_SERVICES.md#where-code-belongs) | Reuse the Windows and Linux providers behind narrow contracts. A target-side OS handle or debugger object never crosses the connection. |
-| Viewer integration | `libs/remote_client/` | Adapt remote results to monitor, inspection and debugger operations. Own time correlation, caching, recording, offline replay and presentation of interruptions. |
+| Owner | Proposed location | Responsibility | Final step |
+|---|---|---|---|
+| Build and packaging | `apps/agent/` | Produce an independently installable foreground executable. Support an agent-only build with viewer, GUI and analysis dependencies disabled. Publish version, platform, dependency and size reports. | [Re-scan changed code](CODE_GUIDELINES.md#final-review) |
+| Shared contracts | `libs/remote_contracts/` | Versioned messages, limits, target identities, capability reasons, test vectors and compatibility policy. Keep transport and OS headers private. | [Re-scan changed code](CODE_GUIDELINES.md#final-review) |
+| Agent session owner | `apps/agent/session/` | Authenticate peers, enforce local policy, manage subscriptions, serialize target control, track expiry and own cleanup and local diagnostics. | [Re-scan changed code](CODE_GUIDELINES.md#final-review) |
+| Native provider owners | [Runtime and platform families](SHARED_SERVICES.md#where-code-belongs) | Reuse the Windows and Linux providers behind narrow contracts. A target-side OS handle or debugger object never crosses the connection. | [Re-scan changed code](CODE_GUIDELINES.md#final-review) |
+| Viewer integration | `libs/remote_client/` | Adapt remote results to monitor, inspection and debugger operations. Own time correlation, caching, recording, offline replay and presentation of interruptions. | [Re-scan changed code](CODE_GUIDELINES.md#final-review) |
 
 The integration owner should select only the [runtime and host services](architecture/REPOSITORY_STRUCTURE.md#planned-extensions) needed by the agent. The agent should build without a window system, GPU, embedded scripting engine, PDB/DWARF readers, disassembler, decompiler or external analysis tool. Keep the native debugger optional so monitoring-only deployments can omit it. Starting the viewer must never install or start the agent on another machine.
 
 ## Three independently authorized services
 
-| Service | User experience | Agent contract |
-|---|---|---|
-| Monitor | Browse a remote host in [System Monitor](SYSTEM_MONITOR.md), pin process instances, group workloads and record selected time ranges | Provide permitted host, device and process summaries. Share one sampler across subscribers. No debugger attachment or process suspension. |
-| Inspect | Open one process in the existing inspector. Request modules, mappings, threads, resource counts, files and endpoints as permitted | Recheck identity and rights for each detail request. Return bounded snapshots with coverage, provenance and redaction. Mark fields that require stopping the target unavailable in passive mode. |
-| Debug | Explicitly attach to an approved running instance. Inspect stop reason, registers, stack and source context. Use supported breakpoint, pause, continue, step and detach operations | Require a separate short-lived control grant and one controller per target. Use the agent's native debugger and expose only operations the target and policy permit. A monitor or inspector cannot acquire control implicitly. |
+| Service | User experience | Agent contract | Final step |
+|---|---|---|---|
+| Monitor | Browse a remote host in [System Monitor](SYSTEM_MONITOR.md), pin process instances, group workloads and record selected time ranges | Provide permitted host, device and process summaries. Share one sampler across subscribers. No debugger attachment or process suspension. | [Re-scan changed code](CODE_GUIDELINES.md#final-review) |
+| Inspect | Open one process in the existing inspector. Request modules, mappings, threads, resource counts, files and endpoints as permitted | Recheck identity and rights for each detail request. Return bounded snapshots with coverage, provenance and redaction. Mark fields that require stopping the target unavailable in passive mode. | [Re-scan changed code](CODE_GUIDELINES.md#final-review) |
+| Debug | Explicitly attach to an approved running instance. Inspect stop reason, registers, stack and source context. Use supported breakpoint, pause, continue, step and detach operations | Require a separate short-lived control grant and one controller per target. Use the agent's native debugger and expose only operations the target and policy permit. A monitor or inspector cannot acquire control implicitly. | [Re-scan changed code](CODE_GUIDELINES.md#final-review) |
 
 Use the current [process backend](../libs/runtime/include/peelf/runtime/contracts/process.hpp#L517), [debug session](../libs/runtime/include/peelf/runtime/debugger/debugger.hpp#L195) and [native attach](../libs/runtime/include/peelf/runtime/debugger/debugger.hpp#L267) as integration points. Keep the existing [GDB remote provider](../libs/runtime/include/peelf/runtime/gdb/gdb_remote.hpp#L590) available for compatible stubs. It is a separate provider. The agent must work without a GDB server and must not expose an unauthenticated debugger port.
 
@@ -63,13 +63,15 @@ Use the current [process backend](../libs/runtime/include/peelf/runtime/contract
 
 **WU-51A** defines contracts, ownership, local trust and consent, failure handling, target identity, test fixtures and resource budgets. **WU-51B–C** supplies a fake endpoint and a headless demonstration of monitoring, selecting an instance and replaying the capture. Implement the native agent in stages after the shared boundaries are established.
 
-| Viewer | Agent | Required test on an owned fixture |
-|---|---|---|
-| Windows | Linux | Observe a workload, inspect an ELF module, verify DWARF mapping, debug and detach |
-| Linux | Windows | Observe a workload, inspect a PE module, verify PDB mapping, debug and detach |
-| Windows | Windows | Compare local and remote observations and debugger state for the same instance |
-| Linux | Linux | Compare local and remote observations under matching namespace and access limits |
+| Viewer | Agent | Required test on an owned fixture | Final step |
+|---|---|---|---|
+| Windows | Linux | Observe a workload, inspect an ELF module, verify DWARF mapping, debug and detach | [Re-scan changed code](CODE_GUIDELINES.md#final-review) |
+| Linux | Windows | Observe a workload, inspect a PE module, verify PDB mapping, debug and detach | [Re-scan changed code](CODE_GUIDELINES.md#final-review) |
+| Windows | Windows | Compare local and remote observations and debugger state for the same instance | [Re-scan changed code](CODE_GUIDELINES.md#final-review) |
+| Linux | Linux | Compare local and remote observations under matching namespace and access limits | [Re-scan changed code](CODE_GUIDELINES.md#final-review) |
 
 For every pairing, test monitoring without debugger rights, inspection under partial permissions and separately authorized debugging. Exercise the GUI, TUI, CLI and Lua through the same operation catalog. Verify an agent-only build, no GUI on the target and no target-side analysis dependency. Compare normalized outcomes against local providers on the target.
 
 Require rejection tests for untrusted peers, expired grants, incompatible versions, stale IDs, duplicate control requests and a second controller. Exercise target exit, PID reuse, delayed frames, policy revocation, disconnect during a stop, agent restart and failed detach. Confirm an independently paused fixture stays paused. Replay recordings offline with network access disabled. Extend the existing [consent tests](../tests/integration/gdb_remote_debug_test.cpp#L729) with equivalent agent-specific tests and an independent native cleanup check.
+
+- [ ] Before committing, [re-scan changed code](CODE_GUIDELINES.md#final-review) and record the results.
