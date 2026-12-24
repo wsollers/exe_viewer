@@ -1,0 +1,8 @@
+peelf_module(peelf_foundation
+  SOURCES
+    src/endian_reader.cpp
+    src/sha256.cpp
+    src/target_layout.cpp
+)
+
+target_compile_definitions(peelf_foundation PUBLIC PEELF_VERSION_STRING="${PROJECT_VERSION}")

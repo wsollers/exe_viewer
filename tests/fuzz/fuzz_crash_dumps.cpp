@@ -1,8 +1,8 @@
 #include "fuzz_targets.hpp"
 
-#include <peelf/crash_dump.hpp>
-#include <peelf/process.hpp>
-#include <peelf/process_internals.hpp>
+#include <peelf/runtime/dumps/crash_dump.hpp>
+#include <peelf/runtime/contracts/process.hpp>
+#include <peelf/runtime/processes/common/process_internals.hpp>
 
 #include <algorithm>
 #include <array>

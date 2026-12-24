@@ -101,7 +101,7 @@ ctest --test-dir out/build/msvc-debug -C Debug --output-on-failure
 
 #### Relocatable Installation & Portable `CPack` Archives
 
-`cmake --install` stages a self-contained runtime tree (`INSTALL_RPATH` configured with `$ORIGIN` on Linux; `peelf_gui.dll` and `resources/` beside `peelf_viewer.exe` on Windows), and `cpack` packages single-archive portable distributions (`TGZ` on Linux/macOS, `ZIP` on Windows):
+`cmake --install` stages a relocatable runtime tree (`INSTALL_RPATH` configured with `$ORIGIN` on Linux; `peelf_gui.dll` and `resources/` beside `peelf_viewer.exe` on Windows), and `cpack` packages single-archive distributions (`TGZ` on Linux/macOS, `ZIP` on Windows):
 
 ```bash
 # Linux / WSL2 Release install + portable .tar.gz archive
@@ -118,7 +118,7 @@ C:\Tools\peelf-explorer\bin\peelf_viewer.exe --version
 cpack --config out/build/msvc-debug/CPackConfig.cmake -C Release -B dist
 ```
 
-Official `v1.0.0` (and tagged `v*`) releases automatically build, smoke-test, checksum (`SHA256SUMS.txt`), and publish `peelf-explorer-<ver>-linux-x86_64.tar.gz` and `peelf-explorer-<ver>-windows-x64.zip` via [`.github/workflows/release.yml`](../.github/workflows/release.yml).
+Tagged `v*` release workflows automatically build, smoke-test, checksum (`SHA256SUMS.txt`), and publish `peelf-explorer-<ver>-linux-x86_64.tar.gz` and `peelf-explorer-<ver>-windows-x64.zip` via [`.github/workflows/release.yml`](../.github/workflows/release.yml).
 
 #### Launch Interactive GUI or Headless CLI
 
@@ -147,7 +147,7 @@ The GUI needs its graphics dependencies and bundled resources. Static inspection
 3. **Graphviz (`dot`) — Graph Layout**:
    - Interactive `Flow Graph` cards render natively in ImGui. Installing `graphviz` (`dot` on `PATH`) additionally enables Graphviz coordinate layout. The current graph toolbar does not expose image export.
 4. **Symbol Discovery Paths, Cross-Platform PDB, `.dSYM` & `debuginfod`**:
-   - **Cross-Platform PDB (`peelf/pdb.hpp` + Optional Windows DIA)**: Built-in MSF 7.00 & CodeView parsing loads `.pdb` public/module symbols, C13 source file:line mappings, and TPI structs/unions/enums/bitfields natively on **both Linux and Windows** without external SDKs; on Windows, `msdia140.dll` supplements recovery when installed. Pre-populated local symbol caches in `_NT_SYMBOL_PATH` or sibling `.pdb` files can also be selected via **File > Open Debug Symbols...**.
+   - **Cross-Platform PDB (`peelf/symbols/pdb/pdb.hpp` + Optional Windows DIA)**: Built-in MSF 7.00 & CodeView parsing loads `.pdb` public/module symbols, C13 source file:line mappings, and TPI structs/unions/enums/bitfields natively on **both Linux and Windows** without external SDKs; on Windows, `msdia140.dll` supplements recovery when installed. Pre-populated local symbol caches in `_NT_SYMBOL_PATH` or sibling `.pdb` files can also be selected via **File > Open Debug Symbols...**.
    - **Linux Split Debug / `debuginfod`**: The DWARF loader automatically searches `.gnu_debuglink` (sibling directory, `.debug/`, and `/usr/lib/debug/...`) and `.note.gnu.build-id` (`/usr/lib/debug/.build-id/xx/yyyy....debug`, plus `$HOME/.cache/debuginfod_client/<buildid>/debuginfo`).
    - **macOS / Apple `.dSYM` Bundles**: Embedded `__DWARF,__debug_*` sections and companion `<binary>.dSYM/Contents/Resources/DWARF/<name>` bundles (matching thin or Universal slices via 16-byte `LC_UUID`) are discovered automatically, or you can pass either a `.dSYM` bundle directory or inner DWARF file to **File > Open Debug Symbols...**.
 
@@ -192,7 +192,7 @@ flowchart LR
 | **`Ctrl+O`** | `File > Open...` | Open a static PE, ELF, or Mach-O binary |
 | Menu command | `File > Attach to Process...` | Open the read-only attach dialog. The menu advertises `Ctrl+P`, but this revision does not register that keyboard shortcut. |
 | **`Ctrl+Shift+S`** | `File > Save Patched As...` | Write staged patches to a new binary file (never overwrites original) |
-| **`Ctrl+K`** / **`Ctrl+Shift+P`** | `Navigate > Command Palette...` | Open fuzzy Omni-Search across functions, symbols, strings, types, bookmarks, panels, presets, and commands |
+| **`Ctrl+K`** / **`Ctrl+Shift+P`** | `Navigate > Command Palette / Omni-Search...` | Open fuzzy Omni-Search across functions, symbols, strings, types, bookmarks, panels, presets, and commands |
 | **`Ctrl+G`** | `Navigate > Go to Address / Expression...` | Evaluate a VA, `rva:...`, `off:...`, `sym + offset`, `.section + offset`, `$entry`, or register expression |
 | **`Ctrl+F5`** | `File > Refresh Process Memory Map` | Re-enumerate live process regions and modules |
 | **`Alt+Left`** / **`Backspace`** | `Navigate > Back` | Navigate backward in address selection history |
@@ -297,16 +297,16 @@ Toggle **View > Demangle symbols** (enabled by default) to decode mangled compil
 - **Rust v0 (`_R...`) & Legacy Rust (`_ZN...17h<hex>E`)** — Clean crate/module/trait paths without trailing hash noise
 - **MSVC C++ (`?...`)** — Visual C++ decorated functions, constructors/destructors, templates, and vtables
 
-### 3.2 Cross-Platform CodeView / PDB (`peelf/pdb.hpp`) & RSDS GUID+Age Verification
+### 3.2 Cross-Platform CodeView / PDB (`peelf/symbols/pdb/pdb.hpp`) & RSDS GUID+Age Verification
 
 1. When opening a PE executable or DLL containing an `IMAGE_DEBUG_DIRECTORY` (`IMAGE_DEBUG_TYPE_CODEVIEW` `RSDS` record), PE / ELF Explorer extracts the embedded **PDB GUID**, **Age**, and `.pdb` path.
 2. Sibling and configured paths are checked automatically, or you can load an explicit `.pdb` via **File > Open Debug Symbols...**.
-3. **PDB Identity Verification & Clean-Room Cross-Platform Parsing (`WU-34`)**: Before merging symbols, the built-in MSF 7.00 & CodeView parser (`peelf/pdb.hpp`) decodes the superblock, PDB Info Stream (Stream 1), and DBI Stream (Stream 3) to verify that the **GUID and Age match** the binary's `RSDS` record (rejecting mismatched or corrupt `.pdb` files with an explicit diagnostic), and natively extracts GSI/PSI public symbols (`S_PUB32`), module procedure symbols (`S_GPROC32`/`S_LPROC32`), C13 `DEBUG_S_LINES` source file:line tables, and TPI Stream 2 `LF_STRUCTURE`/`LF_CLASS`/`LF_UNION`/`LF_ENUM`/`LF_BITFIELD` layouts on **both Linux and Windows** without external SDKs.
+3. **PDB Identity Verification & Clean-Room Cross-Platform Parsing (`WU-34`)**: Before merging symbols, the built-in MSF 7.00 & CodeView parser (`peelf/symbols/pdb/pdb.hpp`) decodes the superblock, PDB Info Stream (Stream 1), and DBI Stream (Stream 3) to verify that the **GUID and Age match** the binary's `RSDS` record (rejecting mismatched or corrupt `.pdb` files with an explicit diagnostic), and natively extracts GSI/PSI public symbols (`S_PUB32`), module procedure symbols (`S_GPROC32`/`S_LPROC32`), C13 `DEBUG_S_LINES` source file:line tables, and TPI Stream 2 `LF_STRUCTURE`/`LF_CLASS`/`LF_UNION`/`LF_ENUM`/`LF_BITFIELD` layouts on **both Linux and Windows** without external SDKs.
 4. On Windows hosts where `msdia140.dll` is installed, the DIA bridge can additionally supplement symbol recovery—and all recovered symbols/types rebase automatically onto live ASLR module base addresses when attached to a running process.
 
 ### 3.3 Cross-Platform ELF, MinGW & Mach-O DWARF v2–v5 + `.debug` / `.dSYM` Sidecars
 
-On Windows and Linux hosts without external libraries, the built-in DWARF v2–v5 reader (`peelf/dwarf.hpp`) parses both ELF/MinGW `.debug_*` sections and Mach-O `__DWARF,__debug_*` sections (including 16-character truncated `__DWARF,__debug_str_offs`):
+On Windows and Linux hosts without external libraries, the built-in DWARF v2–v5 reader (`peelf/symbols/dwarf/dwarf.hpp`) parses both ELF/MinGW `.debug_*` sections and Mach-O `__DWARF,__debug_*` sections (including 16-character truncated `__DWARF,__debug_str_offs`):
 
 - `.debug_info`, `.debug_abbrev`, `.debug_str`, `.debug_line_str`, `.debug_str_offsets` / `__debug_str_offs` (`DW_FORM_strx*`), `.debug_addr` (`DW_FORM_addrx*`), `.debug_line` (source file + line numbers), `.debug_ranges`, and DWARF v5 `.debug_rnglists` (`DW_RLE_*`).
 - Recovering function boundaries (`DW_TAG_subprogram`), variables, formal parameters, source file:line mappings, and composite `DW_TAG_structure_type` / `DW_TAG_union_type` layouts.
@@ -461,7 +461,7 @@ Open **Structure View** (**View > Structure View**) to overlay strongly typed la
    - **Linux Runtime**: `r_debug64`, `link_map64`
 2. **Interactive Custom C Type Definitions (`WU-37`) & Debug Types (`Debug / User` Category)**:
    - Click **`Define Custom C Types...`** in **Structure View** (or **Data Structures**) to write or paste standard C header declarations (`struct`, `union`, `enum`, `typedef`, nested structs, pointers, multi-dimensional arrays, C ABI bitfields `: width`, `#pragma pack(push, 1)` / `#pragma pack(pop)`, and `__attribute__((packed))`) with live `line:col` syntax diagnostics. Parsed custom C source persists directly inside `.peproj` v2 session files, and enum/bitfield members decode symbolically in **Structure View**.
-   - C/C++ `struct`, `union`, and `enum` layouts from cross-platform `.pdb` (`peelf/pdb.hpp`), Windows DIA, ELF/MinGW/Mach-O DWARF v2–v5 (`.debug` / `.dSYM`), or Ghidra also populate the **`Debug / User`** schema group automatically.
+   - C/C++ `struct`, `union`, and `enum` layouts from cross-platform `.pdb` (`peelf/symbols/pdb/pdb.hpp`), Windows DIA, ELF/MinGW/Mach-O DWARF v2–v5 (`.debug` / `.dSYM`), or Ghidra also populate the **`Debug / User`** schema group automatically.
    - Browse all discovered and user-defined layouts at any time via **View > Data Structures**.
 3. **Address Mode, Endianness, Array Stride & Pointer Dereferencing**:
    - Choose **`Virtual Addr`** or **`File Offset`** on static files (live processes read **`Live VA`** directly through `read_memory_tolerant`, rendering unreadable guard pages cleanly without failing the rest of the struct).
@@ -761,7 +761,7 @@ Read-only connections query available memory, registers, mappings, and modules w
 
 ## 13. Security audit
 
-The security audit selects applicable checks from 25 security hardening rules (`peelf/security_audit.hpp`), viewable in **PEB / TEB & Flags > Security Audit (BinSkim)** and exported via `--headless`. Filter by severity or text, and inspect the evidence and remediation for each finding. Only rules applicable to the format and available runtime data run; a missing observation is not proof of a secure setting:
+The security audit selects applicable checks from 25 security hardening rules (`peelf/analysis/audit/security_audit.hpp`), viewable in **PEB / TEB & Flags > Security Audit (BinSkim)** and exported via `--headless`. Filter by severity or text, and inspect the evidence and remediation for each finding. Only rules applicable to the format and available runtime data run; a missing observation is not proof of a secure setting:
 
 ### 13.1 Windows PE Rules (`PE1001 .. PE1008`)
 
@@ -837,7 +837,7 @@ flowchart LR
     gate -->|Policy Violation| e2["Exit Code 2"]
 ```
 
-`peelf_viewer --headless` runs completely inside `peelf_viewer` + `peelf_core` (plus headless Capstone/Graphviz graph builders for `--graph`) without loading `peelf_gui`, initializing GLFW, or requiring a GPU/display server.
+`peelf_viewer --headless` uses the launcher and headless libraries (plus headless Capstone/Graphviz graph builders for `--graph`) without loading `peelf_gui`, initializing GLFW, or requiring a GPU/display server.
 
 ### 14.1 CLI Synopsis, Options & Exit Codes
 
@@ -850,9 +850,10 @@ peelf_viewer --headless [<binary_or_dump>] [options]
 | `--headless` | Run in Vulkan-free CLI mode (passing `--headless` alone with no path performs a fast readiness check and exits `0`) |
 | `<binary_or_dump>` | Path to a PE, ELF, Mach-O / Universal fat binary, Windows `.dmp` Minidump, Linux ELF `ET_CORE`, or macOS/iOS Mach-O `MH_CORE` file |
 | `--slice <index\|arch>` | Select a specific Universal Mach-O slice by 0-based index (e.g. `0`, `1`) or architecture name (e.g. `arm64`, `arm64e`, `x86_64`) |
-| `--rules <path>` | Repeatable `.yar`/`.yara` file or directory of YARA-lite rules; matches are emitted in `--format json` (`signatures.yara_matches`) and `--format sarif`, and participate in `--fail-on` policy gates |
+| `--rules <path>` | Repeatable path to a YARA-lite rule file (directories are not accepted); matches are emitted in `--format json` (`signatures.yara_matches`) and `--format sarif`, and participate in `--fail-on` policy gates |
+| `--no-builtin-rules` | Disable the built-in YARA-lite starter rules; custom `--rules` files still run |
 | `--compare <other_binary>` | Run structural, function, and byte-hunk `BinaryDiff` against `<other_binary>` (static binaries only; matches Universal Mach-O slices automatically or via `--slice`) |
-| `--format <json\|sarif\|csv\|text>` | Output format: structured `json` (default for audits), **OASIS SARIF 2.1.0** (`sarif`), **RFC 4180 CSV** (`csv`, emitting properly quoted `summary`, `section`, `import`, `export`, `finding`, `yara_match`, `crypto_packer`, and `diff` rows), or human-readable `text` for scripts. Audits accept `json` (default), `sarif`, or `csv`; scripts accept `text` (default) or `json` |
+| `--format <json\|sarif\|csv\|text>` | Output format: structured `json` (default for audits), **OASIS SARIF 2.1.0** (`sarif`), **RFC 4180 CSV** (`csv`, emitting properly quoted `summary`, `section`, `import`, `export`, `finding`, `yara_match`, `crypto_packer`, and `diff` rows), or human-readable `text`. Audits accept `json` (default), `sarif`, `csv`, or `text`; scripts accept `text` (default) or `json` |
 | `--output <path>` | Write audit report, `--graph` artifact, or `--script` output atomically to `<path>` instead of `stdout` |
 | `--debug-file <path>` | Repeatable explicit external `.pdb` (MSF 7.00, RSDS GUID/Age verified) or DWARF `.debug` / `.dSYM` bundle path located outside the target binary directory; hydrates symbols, C13/DWARF `source_file`/`source_line` tables, and DWARF/PDB parameters & local variables across `--headless`, `--graph`, `--decompile`, `--xrefs`, `--trace-to`, and `--dissect` |
 | `--graph <entry\|fanout\|cfg[,...]>` | Export one or more static code-flow graphs (repeatable or comma-separated, e.g. `--graph fanout,cfg`): `entry` (entry-point reachability call graph), `fanout` (1-hop incoming callers + multi-hop outgoing callees centered on `--symbol`), and `cfg` (basic-block CFG for `--symbol` with resolved call targets). With `--graph-format json`, resolved DWARF/PDB `source_file` & `source_line` are emitted on nodes and instructions; requesting multiple `--graph` kinds, multiple `--symbol`s, or `--symbols-file` emits `peelf_graph_batch/1` in a single parse pass |
@@ -869,16 +870,17 @@ peelf_viewer --headless [<binary_or_dump>] [options]
 | `--dissect <symbol\|0xVA>` | Repeatable unified `peelf_dissection/1` LLM function dissection bundle (compatible with `--symbols-file`, `--max-instructions <1..4096>`, `--max-xrefs <1..512>`), combining `posture` (`stack_frame_bytes`, `has_stack_canary`, `has_indirect_branch_tracking`, `dangerous_callees`), DWARF/PDB/stack `parameters` & `locals` (`is_buffer`), `xrefs_to`, `xrefs_from`, `cfg_summary` (`loop_headers`, `guard_branches`), `pseudo_c`, and `annotated_disassembly` in a single pass |
 | `--script <file.lua>` | Execute a sandboxed Lua 5.4 script (`peelf.*` API) against `<binary_or_dump>` in **read-only mode by default** |
 | `--script-allow-mutations` | Explicitly permit `--script` to stage and `peelf.commit()` byte patches and workspace annotations on static binaries |
+| `--allow-modified-binary` | In script mode, allow loading a `.peproj` whose recorded source SHA-256 differs from the input binary |
 | `--output-binary <path>` | Write committed `--script` byte patches to `<path>` (requires `--script-allow-mutations` and `peelf.commit()`; never overwrites input by default) |
 | `--project <workspace.peproj>` | Load existing `.peproj` v2 annotations before `--script` runs and persist committed labels/comments/bookmarks + patch metadata on success |
 | `--script-max-instructions <N>` | Override `ScriptLimits::max_instructions` quota for `--script` (default `1000000`) |
-| `--script-timeout-ms <ms>` | Override wall-clock execution timeout without repeating the full initial analysis for `--script` (default `5000`) |
+| `--script-timeout-ms <ms>` | Override wall-clock execution timeout for `--script` (default `5000`) |
 | `--search-root <dir>` | Repeatable sysroot / staging directory prefix for resolving `DT_NEEDED` / DLL dependencies |
 | `--include-strings` | Extract and embed printable ASCII/UTF-8/UTF-16 strings in the JSON report |
 | `--min-string-len <N>` | Minimum character length for `--include-strings` (default `4`) |
-| `--clr` | Parse `.NET` / CLR ECMA-335 metadata across `text`, `json`, RFC 4180 `csv`, and **SARIF 2.1.0** (`CLR5001` sensitive native P/Invoke warnings, `CLR5002` P/Invoke boundary notes, `CLR5003` metadata anomalies) |
+| `--clr` | Parse `.NET` / CLR ECMA-335 metadata and export runtime version, assembly identity, `AssemblyRef` list, `TypeDef`/`MethodDef` counts, and `ImplMap` P/Invoke imports across `text`, `json`, RFC 4180 `csv`, and **SARIF 2.1.0** (`CLR5001` sensitive native P/Invoke warnings, `CLR5002` P/Invoke boundary notes, `CLR5003` metadata anomalies) |
 | `--rtti` | Recover C++ RTTI class hierarchies (MSVC & Itanium ABIs), base-class subobjects, and virtual method tables (`vftable` / `_ZTV`) across `text`, `json`, RFC 4180 `csv`, and **SARIF 2.1.0** (`RTTI6001` anomalies, `RTTI6002` `-fno-rtti` orphan vtables, `RTTI6003` multiple/virtual/diamond hierarchies) |
-| `--fail-on <none\|error\|warning>` | CI policy gate (`none` default):<br/>• `error`: exits `2` on any security `Error` finding, missing library, arch mismatch, or unresolved symbol<br/>• `warning`: exits `2` on those dependency errors or any security `Error` **or** `Warning` finding |
+| `--fail-on <none\|error\|warning>` | CI policy gate (`none` default), including YARA-lite match severities:<br/>• `error`: exits `2` on any security `Error` finding, error/high/critical rule match, missing library, arch mismatch, or unresolved symbol<br/>• `warning`: exits `2` on those dependency errors or any security `Error` **or** `Warning` finding or non-informational rule match |
 | `-V`, `--version` | Print deterministic version string (`peelf_viewer 1.0.0`) and exit `0` |
 | `-h`, `--help` | Print CLI usage and exit `0` |
 
@@ -888,7 +890,7 @@ peelf_viewer --headless [<binary_or_dump>] [options]
 - **`1`** — Invalid CLI arguments, unreadable/malformed input, unresolved/ambiguous `--symbol` or unavailable Graphviz `dot` for `--graph`, or Lua `--script` syntax/runtime/quota/mutation-permission failure.
 - **`2`** — Analysis succeeded, but one or more findings violated `--fail-on error` or `--fail-on warning`.
 
-Audit options (`--compare`, `--search-root`, `--include-strings`, `--min-string-len`, `--rules`, `--clr`, and `--fail-on`), `--graph` options (`--graph`, `--symbol`, `--graph-depth`, `--graph-max-nodes`, `--graph-format`), and `--script` options are mutually exclusive modes. All three modes accept `--slice` and `--output` (`--format` is also accepted as an alias for `--graph-format` in `--graph` mode). `--graph` and `--script` require an input binary path. Mutation permission permits staging; a successful `peelf.commit()` is also required to persist changes.
+Audit options (`--compare`, `--search-root`, `--include-strings`, `--min-string-len`, `--rules`, `--no-builtin-rules`, `--clr`, and `--fail-on`), `--graph` options (`--graph`, `--symbol`, `--graph-depth`, `--graph-max-nodes`, `--graph-format`), and `--script` options are mutually exclusive modes. All three modes accept `--slice` and `--output` (`--format` is also accepted as an alias for `--graph-format` in `--graph` mode). `--graph` and `--script` require an input binary path. Mutation permission permits staging; a successful `peelf.commit()` is also required to persist changes.
 
 ### 14.2 Common Headless Recipes
 
@@ -995,9 +997,9 @@ jobs:
 | Symptom / Question | Cause & Resolution |
 |---|---|
 | **Linux live attach or opt-in `ptrace` says `Permission denied (EPERM)`** | Linux Yama LSM restricts non-child `ptrace` / `/proc/<pid>/mem` reads by default (`kernel.yama.ptrace_scope = 1`). Attach to processes you launched, run with `CAP_SYS_PTRACE`, or temporarily allow same-UID attach during local debugging via `sudo sysctl -w kernel.yama.ptrace_scope=0`. |
-| **Ghidra decompilation falls back to `StructuredPseudoC` or is slow on WSL2** | Verify the Ghidra root and Java executable in **Backend settings** and check that Java meets the installed Ghidra release’s requirements. On WSL2, ensure neither `XDG_CACHE_HOME` nor the target binary resides on `/mnt/c` (9P cross-OS I/O slows JVM startup by 10x+). |
+| **Ghidra decompilation fails or is slow on WSL2** | Verify the Ghidra root and Java executable in **Backend settings** and check that Java meets the installed Ghidra release’s requirements. On WSL2, ensure neither `XDG_CACHE_HOME` nor the target binary resides on `/mnt/c` (cross-filesystem I/O can slow analysis). For a local alternative, select **Structured Pseudo-C (built-in)** or click **Decompile with Structured Pseudo-C** after a failure. |
 | **`Patch Set` says `Assembler Unavailable` on ARM64 / RISC-V / MIPS / PowerPC** | `x86` and `x86_64` assemble in-process via `AsmTK`, whereas non-x86 targets invoke `llvm-mc`. Install LLVM (`sudo apt install llvm-18` or add `llvm-mc` to `PATH`) and re-select the instruction. |
 | **`PE1005` (`SignBinaryWithAuthenticode`) shows `[NOTE]` instead of `[PASS]` on Linux** | Expected design: on Linux/WSL2, PE / ELF Explorer validates the structural `WIN_CERTIFICATE` table (`Note: Authenticode certificate present, cryptographic chain unverified on non-Windows host`) rather than falsely claiming cryptographic `WinVerifyTrust` verification. Run on Windows to evaluate OS root-store trust. |
 | **PDB file is rejected when using `File > Open Debug Symbols...`** | Check the **Log** panel: `debug_symbols.cpp` verifies the MSF 7.00 `RSDS` **GUID and Age** against the binary's `IMAGE_DEBUG_DIRECTORY`. Ensure the `.pdb` came from the exact same link invocation as the `.exe`/`.dll`. |
-| **Headless CLI fails to start on a minimal Docker container** | Make sure you pass `--headless` (or build with `-DPEELF_BUILD_GUI=OFF`). `peelf_viewer` links only `peelf_core` and `libdl`, so `--headless` never loads `libpeelf_gui.so`, `libvulkan.so.1`, or X11/Wayland libraries. |
+| **Headless CLI fails to start on a minimal Docker container** | Make sure you pass `--headless` (or build with `-DPEELF_BUILD_GUI=OFF`). The launcher uses its headless targets. The `--headless` path does not load `libpeelf_gui.so`, `libvulkan.so.1`, or X11/Wayland libraries. |
 | **Panels look crowded or moved off-screen after resizing monitors** | Click **View > Reset Layout** to rebuild the default dockspace and adjust **View > Interface scale**  for HiDPI displays. |

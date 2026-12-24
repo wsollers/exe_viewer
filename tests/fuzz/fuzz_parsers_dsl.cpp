@@ -1,12 +1,12 @@
 #include "fuzz_targets.hpp"
 
-#include "analysis/c_type_parser.hpp"
+#include <peelf/analysis/types/c_type_parser.hpp>
 
-#include <peelf/endian_reader.hpp>
-#include <peelf/gdb_remote.hpp>
-#include <peelf/memory_search.hpp>
-#include <peelf/patch_bundle.hpp>
-#include <peelf/signatures.hpp>
+#include <peelf/foundation/endian_reader.hpp>
+#include <peelf/runtime/gdb/gdb_remote.hpp>
+#include <peelf/runtime/memory/memory_search.hpp>
+#include <peelf/editing/patches/patch_bundle.hpp>
+#include <peelf/analysis/signatures/signatures.hpp>
 
 #include <algorithm>
 #include <array>
