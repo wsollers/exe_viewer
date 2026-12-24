@@ -65,6 +65,8 @@ add_library(peelf_core ${_peelf_core_lib_type}
   src/gdb_remote_session.cpp
   src/gdb_remote_debug.cpp
   src/scripting.cpp
+  src/lua_interruptible_lib.cpp
+  src/lua_interruptible_lib.hpp
   src/memory_heatmap.cpp
   src/byte_viz.cpp
   src/timeline_viewport.cpp

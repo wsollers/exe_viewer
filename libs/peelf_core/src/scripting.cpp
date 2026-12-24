@@ -1,5 +1,7 @@
 #include <peelf/scripting.hpp>
 
+#include "lua_interruptible_lib.hpp"
+
 #include <peelf/endian_reader.hpp>
 #include <peelf/security_audit.hpp>
 
@@ -346,6 +348,13 @@ Result<void> ScriptTransaction::apply_to_host(PagedBinaryImage* paged_image,
 //      `SecurityAuditReport`, `ScriptTransaction`) executes inside `noexcept` helper
 //      functions that never invoke throwing/allocating Lua C APIs and finish running
 //      all C++ destructors before returning a POD status to the outer C trampoline.
+//
+// NO SCRIPT CODE WHILE HOST SCRATCH STATE IS LIVE:
+// The bindings read the shared `scratch_*` containers while they call allocating Lua APIs,
+// and any allocation can run the garbage collector. A `__gc` finalizer would therefore run
+// script code in the middle of a binding, and Lua disables hooks inside finalizers, so it
+// would also escape every time limit. `lua_sandbox_setmetatable` refuses `__gc`, and
+// `lua_peelf_guarded` refuses nested `peelf.*` calls as a second line of defence.
 // ---------------------------------------------------------------------------
 
 namespace {
@@ -356,6 +365,14 @@ constexpr std::size_t kDefaultDisasmCount = 16u;
 constexpr std::size_t kMaxDisasmCount = 4096u;
 constexpr std::size_t kDefaultStringsLimit = 4096u;
 constexpr std::size_t kMaxStringsLimit = 65536u;
+// VM instructions between two count hooks. One instruction can cost milliseconds when it
+// compares or converts a string that fills the memory quota, so this must stay small.
+constexpr std::uint64_t kMaxHookStep = 32u;
+// Bytes a host loop handles between two time limit checks.
+constexpr std::size_t kHostBytesPerPoll = 4096u;
+// Script source is fed to the Lua compiler in pieces of this size, with a time limit check
+// before each one.
+constexpr std::size_t kLoadPieceBytes = 1024u;
 
 [[nodiscard]] std::optional<std::uint64_t> checked_add(std::uint64_t a,
                                                        std::uint64_t b) noexcept {
@@ -435,6 +452,8 @@ struct ScriptRuntimeState {
     std::stop_token stop_token{};
     std::chrono::steady_clock::time_point start_time{};
     int hook_step{1};
+    // True while a `peelf.*` binding may be using the scratch buffers below.
+    bool binding_active{false};
 
     std::string_view script_source{};
     std::string chunk_label{};
@@ -542,7 +561,8 @@ void set_scratch_error(ScriptRuntimeState* rt, std::string_view msg) noexcept {
     }
 }
 
-[[noreturn]] int raise_scratch_error(lua_State* L, const ScriptRuntimeState* rt) {
+[[noreturn]] int raise_scratch_error(lua_State* L, ScriptRuntimeState* rt) {
+    rt->binding_active = false;
     if (!rt->scratch_error.empty()) {
         lua_pushlstring(L, rt->scratch_error.data(), rt->scratch_error.size());
     } else {
@@ -553,17 +573,26 @@ void set_scratch_error(ScriptRuntimeState* rt, std::string_view msg) noexcept {
 }
 
 [[noreturn]] int raise_literal_error(lua_State* L, const char* msg) {
+    get_runtime_upvalue(L)->binding_active = false;
     lua_pushstring(L, msg);
     lua_error(L);
     std::unreachable();
 }
 
-[[nodiscard]] const char* check_hook_limits_noexcept(ScriptRuntimeState* rt) noexcept {
-    const auto step = static_cast<std::uint64_t>(rt->hook_step > 0 ? rt->hook_step : 1);
-    if (rt->instructions_executed <= (std::numeric_limits<std::uint64_t>::max() - step)) {
-        rt->instructions_executed += step;
-    } else {
-        rt->instructions_executed = std::numeric_limits<std::uint64_t>::max();
+/// Returns the message of the quota that already stopped the script, or null.
+[[nodiscard]] const char* pending_abort_noexcept(const ScriptRuntimeState* rt) noexcept {
+    if (rt->fatal_abort_kind == ScriptErrorKind::None) {
+        return nullptr;
+    }
+    return rt->fatal_abort_message.empty() ? "script stopped by a sandbox limit"
+                                           : rt->fatal_abort_message.c_str();
+}
+
+/// Checks cancellation and the wall clock. Returns an error message when the script must
+/// stop, and keeps returning it so that error handlers cannot outlive the limit.
+[[nodiscard]] const char* check_time_limits_noexcept(ScriptRuntimeState* rt) noexcept {
+    if (const char* pending = pending_abort_noexcept(rt); pending != nullptr) {
+        return pending;
     }
 
     if (rt->stop_token.stop_requested()) {
@@ -574,20 +603,6 @@ void set_scratch_error(ScriptRuntimeState* rt, std::string_view msg) noexcept {
         }
         return rt->fatal_abort_message.empty()
             ? "script cancelled via stop_token"
-            : rt->fatal_abort_message.c_str();
-    }
-
-    if (rt->limits.max_instructions == 0u ||
-        rt->instructions_executed > rt->limits.max_instructions) {
-        rt->fatal_abort_kind = ScriptErrorKind::InstructionLimitExceeded;
-        try {
-            rt->fatal_abort_message = std::format(
-                "script exceeded max_instructions quota ({})",
-                rt->limits.max_instructions);
-        } catch (...) {
-        }
-        return rt->fatal_abort_message.empty()
-            ? "script exceeded max_instructions quota"
             : rt->fatal_abort_message.c_str();
     }
 
@@ -611,15 +626,58 @@ void set_scratch_error(ScriptRuntimeState* rt, std::string_view msg) noexcept {
     return nullptr;
 }
 
-void sandbox_instruction_hook(lua_State* L, lua_Debug* /*ar*/) {
+[[nodiscard]] const char* check_hook_limits_noexcept(ScriptRuntimeState* rt) noexcept {
+    const auto step = static_cast<std::uint64_t>(rt->hook_step > 0 ? rt->hook_step : 1);
+    if (rt->instructions_executed <= (std::numeric_limits<std::uint64_t>::max() - step)) {
+        rt->instructions_executed += step;
+    } else {
+        rt->instructions_executed = std::numeric_limits<std::uint64_t>::max();
+    }
+
+    if (const char* err = check_time_limits_noexcept(rt); err != nullptr) {
+        return err;
+    }
+
+    if (rt->limits.max_instructions == 0u ||
+        rt->instructions_executed > rt->limits.max_instructions) {
+        rt->fatal_abort_kind = ScriptErrorKind::InstructionLimitExceeded;
+        try {
+            rt->fatal_abort_message = std::format(
+                "script exceeded max_instructions quota ({})",
+                rt->limits.max_instructions);
+        } catch (...) {
+        }
+        return rt->fatal_abort_message.empty()
+            ? "script exceeded max_instructions quota"
+            : rt->fatal_abort_message.c_str();
+    }
+
+    return nullptr;
+}
+
+/// Runs every `hook_step` instructions and before every call. The call event matters
+/// because a script can chain slow C functions using very few instructions.
+void sandbox_limit_hook(lua_State* L, lua_Debug* ar) {
     void* ud = nullptr;
     (void)lua_getallocf(L, &ud);
     auto* rt = static_cast<ScriptRuntimeState*>(ud);
     if (rt == nullptr) {
         return;
     }
-    const char* err = check_hook_limits_noexcept(rt);
+    const char* err = (ar->event == LUA_HOOKCOUNT) ? check_hook_limits_noexcept(rt)
+                                                   : check_time_limits_noexcept(rt);
     if (err != nullptr) {
+        lua_pushstring(L, err);
+        lua_error(L);
+    }
+}
+
+/// Lets long-running library functions stop at the time limit.
+void sandbox_library_poll(lua_State* L) {
+    void* ud = nullptr;
+    (void)lua_getallocf(L, &ud);
+    if (const char* err = check_time_limits_noexcept(static_cast<ScriptRuntimeState*>(ud));
+        err != nullptr) {
         lua_pushstring(L, err);
         lua_error(L);
     }
@@ -641,8 +699,13 @@ bool append_log_piece_noexcept(ScriptRuntimeState* rt,
         if (add_tab) {
             rt->scratch_text.push_back('\t');
         }
+        // Keep at most one byte more than the output quota has left. That is enough for
+        // `finish_log_line_noexcept` to report the overflow without buffering it all.
+        const std::size_t cap = rt->limits.max_output_bytes;
+        const std::size_t used = rt->output.size() + rt->scratch_text.size();
+        const std::size_t room = (used <= cap) ? (cap - used + 1u) : 0u;
         if (ptr != nullptr && len > 0u) {
-            rt->scratch_text.append(ptr, len);
+            rt->scratch_text.append(ptr, std::min(len, room));
         }
         return true;
     } catch (...) {
@@ -679,13 +742,17 @@ const char* finish_log_line_noexcept(ScriptRuntimeState* rt) noexcept {
 int lua_sandbox_print(lua_State* L) {
     auto* rt = get_runtime_upvalue(L);
     const int nargs = lua_gettop(L);
+    // Convert everything first: a `__tostring` metamethod can call `print` or `peelf.*`,
+    // which use the same scratch buffer.
+    for (int i = 1; i <= nargs; ++i) {
+        luaL_tolstring(L, i, nullptr);
+        lua_replace(L, i);
+    }
     begin_log_line_noexcept(rt);
     for (int i = 1; i <= nargs; ++i) {
         std::size_t piece_len = 0u;
-        const char* piece_ptr = luaL_tolstring(L, i, &piece_len);
-        const bool piece_ok = append_log_piece_noexcept(rt, i > 1, piece_ptr, piece_len);
-        lua_pop(L, 1);
-        if (!piece_ok) {
+        const char* piece_ptr = lua_tolstring(L, i, &piece_len);
+        if (!append_log_piece_noexcept(rt, i > 1, piece_ptr, piece_len)) {
             return raise_scratch_error(L, rt);
         }
     }
@@ -697,7 +764,7 @@ int lua_sandbox_print(lua_State* L) {
 }
 
 // ---------------------------------------------------------------------------
-// Sandboxed `pcall`, `xpcall`, and text-only `load`
+// Sandboxed `setmetatable`, `pcall`, `xpcall`, and text-only `load`
 // ---------------------------------------------------------------------------
 
 int lua_sandbox_pcall(lua_State* L) {
@@ -720,6 +787,42 @@ int lua_sandbox_pcall(lua_State* L) {
     return lua_gettop(L);
 }
 
+/// Stock `setmetatable`, except that it refuses finalizers. Lua only registers an object for
+/// finalization when its metatable has `__gc` at this point; adding the field later has no
+/// effect.
+int lua_sandbox_setmetatable(lua_State* L) {
+    const int type = lua_type(L, 2);
+    luaL_checktype(L, 1, LUA_TTABLE);
+    luaL_argexpected(L, type == LUA_TNIL || type == LUA_TTABLE, 2, "nil or table");
+    if (luaL_getmetafield(L, 1, "__metatable") != LUA_TNIL) {
+        return luaL_error(L, "cannot change a protected metatable");
+    }
+    lua_settop(L, 2);
+    if (type == LUA_TTABLE) {
+        lua_pushliteral(L, "__gc");
+        if (lua_rawget(L, 2) != LUA_TNIL) {
+            return luaL_error(L, "sandbox forbids '__gc' finalizers");
+        }
+        lua_settop(L, 2);
+    }
+    lua_setmetatable(L, 1);
+    return 1;
+}
+
+/// Message handler for `xpcall`. Upvalues: runtime state, the script's own handler.
+///
+/// Lua calls the handler at the point of the error. For an error raised by the limit hook
+/// that is inside the hook, where hooks are disabled, so script code must not run there.
+int lua_sandbox_message_handler(lua_State* L) {
+    if (pending_abort_noexcept(get_runtime_upvalue(L)) != nullptr) {
+        return 1; // keep the original message
+    }
+    lua_pushvalue(L, lua_upvalueindex(2));
+    lua_insert(L, 1);
+    lua_call(L, 1, 1);
+    return 1;
+}
+
 int lua_sandbox_xpcall(lua_State* L) {
     auto* rt = get_runtime_upvalue(L);
     const int top = lua_gettop(L);
@@ -730,7 +833,9 @@ int lua_sandbox_xpcall(lua_State* L) {
         return raise_literal_error(L, "bad argument #2 to 'xpcall' (function expected)");
     }
     // Stack: [1]=f, [2]=msgh, [3..top]=args -> move msgh to [1], f to [2], args to [3..top]
+    lua_pushlightuserdata(L, rt);
     lua_pushvalue(L, 2);
+    lua_pushcclosure(L, &lua_sandbox_message_handler, 2);
     lua_remove(L, 2);
     lua_insert(L, 1);
     const int rc = lua_pcall(L, top - 2, LUA_MULTRET, 1);
@@ -750,32 +855,55 @@ int lua_sandbox_xpcall(lua_State* L) {
     return lua_gettop(L);
 }
 
+/// Source for `sandbox_chunk_reader`: either one whole buffer, or a Lua reader function at
+/// stack index 1 whose latest result is anchored in the reserved slot 5.
 struct SandboxReaderState {
-    bool done{false};
+    ScriptRuntimeState* rt{nullptr};
+    const char* piece{nullptr};
+    std::size_t piece_bytes{0};
+    bool from_function{false};
 };
 
+/// Feeds the compiler small pieces so that slow-to-compile source stops at the time limit.
 const char* sandbox_chunk_reader(lua_State* L, void* data, std::size_t* size) {
     auto* st = static_cast<SandboxReaderState*>(data);
-    if (st->done) {
-        *size = 0u;
+    if (const char* err = check_time_limits_noexcept(st->rt); err != nullptr) {
+        lua_pushstring(L, err);
+        lua_error(L);
+    }
+    if (st->piece_bytes == 0u && st->from_function) {
+        luaL_checkstack(L, 2, "too many nested functions");
+        lua_pushvalue(L, 1); // reader function at index 1
+        lua_call(L, 0, 1);
+        if (lua_isnil(L, -1)) {
+            lua_pop(L, 1);
+        } else if (lua_type(L, -1) != LUA_TSTRING) {
+            luaL_error(L, "reader function must return a string");
+        } else {
+            // Keep the string anchored in slot 5 so the pointer stays valid until it is used up.
+            lua_replace(L, 5);
+            st->piece = lua_tolstring(L, 5, &st->piece_bytes);
+        }
+    }
+    if (st->piece_bytes == 0u) {
+        *size = 0u; // end of the chunk
         return nullptr;
     }
-    luaL_checkstack(L, 2, "too many nested functions");
-    lua_pushvalue(L, 1); // reader function at index 1
-    lua_call(L, 0, 1);
-    if (lua_isnil(L, -1)) {
-        lua_pop(L, 1);
-        st->done = true;
-        *size = 0u;
-        return nullptr;
-    }
-    if (lua_type(L, -1) != LUA_TSTRING) {
-        return static_cast<const char*>(
-            (luaL_error(L, "reader function must return a string"), nullptr));
-    }
-    // Keep returned string anchored in reserved slot 5 so pointer remains valid until next call.
-    lua_replace(L, 5);
-    return lua_tolstring(L, 5, size);
+    const char* const out = st->piece;
+    *size = std::min(st->piece_bytes, kLoadPieceBytes);
+    st->piece += *size;
+    st->piece_bytes -= *size;
+    return out;
+}
+
+/// Compiles a text chunk held in one buffer. Returns the `lua_load` status.
+int load_text_buffer(lua_State* L,
+                     ScriptRuntimeState* rt,
+                     const char* source,
+                     std::size_t source_bytes,
+                     const char* chunk_name) {
+    SandboxReaderState reader_state{.rt = rt, .piece = source, .piece_bytes = source_bytes};
+    return lua_load(L, &sandbox_chunk_reader, &reader_state, chunk_name, "t");
 }
 
 int lua_sandbox_load(lua_State* L) {
@@ -826,11 +954,11 @@ int lua_sandbox_load(lua_State* L) {
             return 2;
         }
         const char* effective_name = (chunk_name != nullptr) ? chunk_name : src_ptr;
-        status = luaL_loadbufferx(L, src_ptr, src_len, effective_name, "t");
+        status = load_text_buffer(L, rt, src_ptr, src_len, effective_name);
     } else {
         const char* effective_name = (chunk_name != nullptr) ? chunk_name : "=(load)";
         lua_settop(L, 5); // reserve slot 5 for reader anchor
-        SandboxReaderState reader_state{};
+        SandboxReaderState reader_state{.rt = rt, .from_function = true};
         status = lua_load(L, &sandbox_chunk_reader, &reader_state, effective_name, "t");
     }
 
@@ -938,8 +1066,18 @@ int lua_sandbox_load(lua_State* L) {
     return make_error("No static binary backing image is attached");
 }
 
+/// Checks the time limits every `kHostBytesPerPoll` bytes of a per-byte host loop.
+[[nodiscard]] Result<void> poll_host_loop(ScriptRuntimeState& rt, std::size_t index) {
+    if (index % kHostBytesPerPoll == 0u) {
+        if (const char* err = check_time_limits_noexcept(&rt); err != nullptr) {
+            return make_error(err);
+        }
+    }
+    return {};
+}
+
 [[nodiscard]] Result<std::vector<std::uint8_t>> read_effective_va_span(
-    const ScriptRuntimeState& rt,
+    ScriptRuntimeState& rt,
     std::uint64_t va,
     std::size_t len) {
     if (len > kMaxSingleReadBytes) {
@@ -976,6 +1114,9 @@ int lua_sandbox_load(lua_State* L) {
         }
 
         for (std::size_t i = 0u; i < len; ++i) {
+            if (auto in_time = poll_host_loop(rt, i); !in_time.has_value()) {
+                return std::unexpected(in_time.error());
+            }
             const std::uint64_t cur_va = va + static_cast<std::uint64_t>(i);
             const auto maybe_off = ctx.image->virtual_address_to_file_offset(cur_va);
             if (maybe_off.has_value()) {
@@ -1733,7 +1874,7 @@ int lua_peelf_offset_to_va(lua_State* L) {
     return false;
 }
 
-[[nodiscard]] std::size_t probe_readable_disasm_window(const ScriptRuntimeState& rt,
+[[nodiscard]] std::size_t probe_readable_disasm_window(ScriptRuntimeState& rt,
                                                        std::uint64_t va,
                                                        std::size_t max_bytes) {
     if (max_bytes == 0u) {
@@ -2423,6 +2564,10 @@ bool stage_patch_bytes_noexcept(ScriptRuntimeState* rt,
         bool has_prev_new = false;
 
         for (std::size_t i = 0u; i < len; ++i) {
+            if (auto in_time = poll_host_loop(*rt, i); !in_time.has_value()) {
+                rt->scratch_error = in_time.error().message;
+                return false;
+            }
             const std::uint64_t cur_va = va + static_cast<std::uint64_t>(i);
             const auto maybe_off = ctx.image->virtual_address_to_file_offset(cur_va);
             if (!maybe_off.has_value()) {
@@ -2639,13 +2784,33 @@ int lua_peelf_rollback(lua_State* L) {
 // Protected Lua VM bootstrap (`pmain`)
 // ---------------------------------------------------------------------------
 
-void register_peelf_fn(lua_State* L,
-                       ScriptRuntimeState* rt,
-                       const char* name,
-                       lua_CFunction fn) {
+/// Runs one `peelf.*` binding and refuses to start it inside another one, which would
+/// overwrite the scratch buffers the outer binding is still reading. The error helpers
+/// clear the flag; an out-of-memory error leaves it set, but that always ends the script.
+template <lua_CFunction Binding>
+int lua_peelf_guarded(lua_State* L) {
+    auto* rt = get_runtime_upvalue(L);
+    if (rt->binding_active) {
+        return luaL_error(L, "peelf functions cannot be called from inside each other");
+    }
+    rt->binding_active = true;
+    const int result_count = Binding(L);
+    rt->binding_active = false;
+    return result_count;
+}
+
+void register_sandbox_fn(lua_State* L,
+                         ScriptRuntimeState* rt,
+                         const char* name,
+                         lua_CFunction fn) {
     lua_pushlightuserdata(L, rt);
     lua_pushcclosure(L, fn, 1);
     lua_setfield(L, -2, name);
+}
+
+template <lua_CFunction Binding>
+void register_peelf_fn(lua_State* L, ScriptRuntimeState* rt, const char* name) {
+    register_sandbox_fn(L, rt, name, &lua_peelf_guarded<Binding>);
 }
 
 int lua_protected_main(lua_State* L) {
@@ -2679,7 +2844,13 @@ int lua_protected_main(lua_State* L) {
         lua_setglobal(L, name);
     }
 
-    // 3. Install hermetic replacements for `print`, `load`, `pcall`, and `xpcall`.
+    // 3. Install hermetic replacements for `print`, `load`, `setmetatable`, `pcall`, and
+    //    `xpcall`, and for library functions that could outrun the time limit.
+    detail::install_interruptible_lua_functions(L, &sandbox_library_poll);
+
+    lua_pushcfunction(L, &lua_sandbox_setmetatable);
+    lua_setglobal(L, "setmetatable");
+
     lua_pushlightuserdata(L, rt);
     lua_pushcclosure(L, &lua_sandbox_print, 1);
     lua_setglobal(L, "print");
@@ -2698,33 +2869,33 @@ int lua_protected_main(lua_State* L) {
 
     // 4. Register `peelf` module table.
     lua_createtable(L, 0, 24);
-    register_peelf_fn(L, rt, "log", &lua_sandbox_print);
-    register_peelf_fn(L, rt, "target_info", &lua_peelf_target_info);
-    register_peelf_fn(L, rt, "capabilities", &lua_peelf_capabilities);
-    register_peelf_fn(L, rt, "sections", &lua_peelf_sections);
-    register_peelf_fn(L, rt, "segments", &lua_peelf_segments);
-    register_peelf_fn(L, rt, "symbols", &lua_peelf_symbols);
-    register_peelf_fn(L, rt, "imports", &lua_peelf_imports);
-    register_peelf_fn(L, rt, "exports", &lua_peelf_exports);
-    register_peelf_fn(L, rt, "strings", &lua_peelf_strings);
-    register_peelf_fn(L, rt, "read_bytes", &lua_peelf_read_bytes);
-    register_peelf_fn(L, rt, "read_u8", &lua_peelf_read_uint<1u>);
-    register_peelf_fn(L, rt, "read_u16", &lua_peelf_read_uint<2u>);
-    register_peelf_fn(L, rt, "read_u32", &lua_peelf_read_uint<4u>);
-    register_peelf_fn(L, rt, "read_u64", &lua_peelf_read_uint<8u>);
-    register_peelf_fn(L, rt, "va_to_offset", &lua_peelf_va_to_offset);
-    register_peelf_fn(L, rt, "offset_to_va", &lua_peelf_offset_to_va);
-    register_peelf_fn(L, rt, "disassemble", &lua_peelf_disassemble);
-    register_peelf_fn(L, rt, "security_audit", &lua_peelf_security_audit);
-    register_peelf_fn(L, rt, "set_label", &lua_peelf_set_label);
-    register_peelf_fn(L, rt, "get_label", &lua_peelf_get_label);
-    register_peelf_fn(L, rt, "set_comment", &lua_peelf_set_comment);
-    register_peelf_fn(L, rt, "get_comment", &lua_peelf_get_comment);
-    register_peelf_fn(L, rt, "add_bookmark", &lua_peelf_add_bookmark);
-    register_peelf_fn(L, rt, "bookmarks", &lua_peelf_bookmarks);
-    register_peelf_fn(L, rt, "stage_patch", &lua_peelf_stage_patch);
-    register_peelf_fn(L, rt, "commit", &lua_peelf_commit);
-    register_peelf_fn(L, rt, "rollback", &lua_peelf_rollback);
+    register_sandbox_fn(L, rt, "log", &lua_sandbox_print);
+    register_peelf_fn<&lua_peelf_target_info>(L, rt, "target_info");
+    register_peelf_fn<&lua_peelf_capabilities>(L, rt, "capabilities");
+    register_peelf_fn<&lua_peelf_sections>(L, rt, "sections");
+    register_peelf_fn<&lua_peelf_segments>(L, rt, "segments");
+    register_peelf_fn<&lua_peelf_symbols>(L, rt, "symbols");
+    register_peelf_fn<&lua_peelf_imports>(L, rt, "imports");
+    register_peelf_fn<&lua_peelf_exports>(L, rt, "exports");
+    register_peelf_fn<&lua_peelf_strings>(L, rt, "strings");
+    register_peelf_fn<&lua_peelf_read_bytes>(L, rt, "read_bytes");
+    register_peelf_fn<&lua_peelf_read_uint<1u>>(L, rt, "read_u8");
+    register_peelf_fn<&lua_peelf_read_uint<2u>>(L, rt, "read_u16");
+    register_peelf_fn<&lua_peelf_read_uint<4u>>(L, rt, "read_u32");
+    register_peelf_fn<&lua_peelf_read_uint<8u>>(L, rt, "read_u64");
+    register_peelf_fn<&lua_peelf_va_to_offset>(L, rt, "va_to_offset");
+    register_peelf_fn<&lua_peelf_offset_to_va>(L, rt, "offset_to_va");
+    register_peelf_fn<&lua_peelf_disassemble>(L, rt, "disassemble");
+    register_peelf_fn<&lua_peelf_security_audit>(L, rt, "security_audit");
+    register_peelf_fn<&lua_peelf_set_label>(L, rt, "set_label");
+    register_peelf_fn<&lua_peelf_get_label>(L, rt, "get_label");
+    register_peelf_fn<&lua_peelf_set_comment>(L, rt, "set_comment");
+    register_peelf_fn<&lua_peelf_get_comment>(L, rt, "get_comment");
+    register_peelf_fn<&lua_peelf_add_bookmark>(L, rt, "add_bookmark");
+    register_peelf_fn<&lua_peelf_bookmarks>(L, rt, "bookmarks");
+    register_peelf_fn<&lua_peelf_stage_patch>(L, rt, "stage_patch");
+    register_peelf_fn<&lua_peelf_commit>(L, rt, "commit");
+    register_peelf_fn<&lua_peelf_rollback>(L, rt, "rollback");
     lua_setglobal(L, "peelf");
 
     // 5. Reject precompiled binary Lua bytecode (`\x1bLua`) and load text-only chunk.
@@ -2735,12 +2906,8 @@ int lua_protected_main(lua_State* L) {
         std::unreachable();
     }
 
-    const int load_rc = luaL_loadbufferx(
-        L,
-        rt->script_source.data(),
-        rt->script_source.size(),
-        rt->chunk_label.c_str(),
-        "t");
+    const int load_rc = load_text_buffer(
+        L, rt, rt->script_source.data(), rt->script_source.size(), rt->chunk_label.c_str());
     if (load_rc != LUA_OK) {
         if (load_rc != LUA_ERRMEM) {
             rt->load_error_kind = ScriptErrorKind::SyntaxOrLoadError;
@@ -2750,7 +2917,7 @@ int lua_protected_main(lua_State* L) {
     }
 
     // 6. Arm instruction / timeout / stop_token hook and execute chunk.
-    lua_sethook(L, &sandbox_instruction_hook, LUA_MASKCOUNT, rt->hook_step);
+    lua_sethook(L, &sandbox_limit_hook, LUA_MASKCOUNT | LUA_MASKCALL, rt->hook_step);
     lua_call(L, 0, 0);
     return 0;
 }
@@ -2804,7 +2971,7 @@ ScriptExecutionResult LuaScriptingEngine::execute(
     rt.stop_token = std::move(stop_token);
     rt.start_time = start;
     rt.hook_step = static_cast<int>(
-        std::clamp<std::uint64_t>(limits.max_instructions, 1u, 256u));
+        std::clamp<std::uint64_t>(limits.max_instructions, 1u, kMaxHookStep));
     rt.script_source = script_source;
     rt.chunk_label = chunk_name.empty()
         ? std::string{"@script.lua"}

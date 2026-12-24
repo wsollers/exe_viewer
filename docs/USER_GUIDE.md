@@ -547,6 +547,7 @@ Open **Scripting** (**View > Scripting** or **Edit > Scripting console**) to aut
 1. **Hardened Execution Sandbox & Quotas (`ScriptLimits`)**:
    - Standard host-escape libraries (`io`, `os`, `debug`, `package`, `dofile`, `loadfile`) are **never loaded**, and precompiled Lua bytecode chunks are rejected (`"t"` text-only loader).
    - Configure **Max Insns** (default `1,000,000`), **Memory (MiB)** (default `16 MiB` via custom `lua_Alloc`), and **Timeout (ms)** (default `5,000 ms`). Scripts run in the background. Use **Run Script** to execute and **Cancel** to request cancellation; review output and the mutation summary before saving results.
+   - The timeout and **Cancel** also stop error handlers and single long calls, such as a slow `string.find` pattern. To make that possible, `setmetatable` refuses metatables with a `__gc` finalizer.
 2. **Dry-Run Staging by Default vs. Opt-In `Allow Target Mutations`**:
    - **Starter Templates**: Pick from built-in templates via the **Template** combo (*Inspect Target & Sections*, *Scan High-Entropy / RWX Sections*, *Auto-Label Entry & Exports (Dry-Run)*, *Stage NOP Patch + Commit*).
    - **Mutation Permission and Dry Runs**: **Allow Target Mutations** must be enabled even to stage a dry-run patch or annotation. With permission disabled, mutation calls fail. With permission enabled, omit `peelf.commit()` to preview changes without applying them. A successful run that calls `peelf.commit()` applies the transaction; errors, cancellation, or quota failures roll it back. Reads within the run see staged bytes.
