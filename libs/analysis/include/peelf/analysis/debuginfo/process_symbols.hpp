@@ -26,6 +26,8 @@ symbol_targets(peelf::IProcessSession& session, std::span<const peelf::ModuleInf
 struct NamedFrame {
     std::uint64_t address = 0;
     std::string label{}; ///< `module!function+0x10`, `module+0x10`, or empty outside all modules.
+    /// Found by searching the stack for code addresses, so it can be left over from an older call.
+    bool guess = false;
 };
 
 struct NamedCallStack {
@@ -33,6 +35,7 @@ struct NamedCallStack {
     std::vector<NamedFrame> frames{};
 };
 
+/// Leaves out guesses that the symbols show to be outside any function.
 [[nodiscard]] std::vector<NamedCallStack>
 named_call_stacks(peelf::IProcessSession& session, std::span<const peelf::ModuleInfo> modules,
                   std::span<const peelf::MemoryRegion> regions,

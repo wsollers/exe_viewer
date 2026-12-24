@@ -914,6 +914,7 @@ std::string format_headless_report_json(const HeadlessAnalysisReport& report) {
                 out += (f == 0u) ? "\n      " : ",\n      ";
                 out += std::format("{{ \"address\": {}, ", stack.frames[f].address);
                 key("label"); target_text(stack.frames[f].label);
+                out += std::format(", \"guess\": {}", stack.frames[f].guess);
                 out += " }";
             }
             out += "] }";
@@ -2069,7 +2070,8 @@ std::string format_headless_report_text(const HeadlessAnalysisReport& report) {
     for (const viewer::NamedCallStack& stack : report.call_stacks) {
         out += std::format("\n[Call Stack of Thread {}]\n", stack.thread_id);
         for (const viewer::NamedFrame& frame : stack.frames) {
-            out += std::format("  0x{:016X} {}\n", frame.address, printable(frame.label));
+            out += std::format("  0x{:016X} {}{}\n", frame.address, printable(frame.label),
+                               frame.guess ? " (guess)" : "");
         }
     }
 

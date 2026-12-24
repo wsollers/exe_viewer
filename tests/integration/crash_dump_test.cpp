@@ -972,6 +972,63 @@ TEST(CrashDumpTest, MinidumpRecordsTheNameOfThePdb) {
                                                     "crash_demo.pdb"}));
 }
 
+TEST(CrashDumpTest, StackSearchKeepsOnlyAddressesInsideKnownFunctions) {
+    constexpr std::uint64_t image = 0x00007FF610000000u;
+    constexpr std::uint64_t stack = 0x000000990010F000u;
+    auto dump = build_synthetic_amd64_minidump();
+    // Without the program's code and frame pointers, only a search of the stack is left.
+    std::vector<std::uint8_t> marker;
+    append_u64_le(marker, stack + 0xE0u);
+    append_u64_le(marker, image + 0x240u);
+    const auto frame = std::ranges::search(dump, marker);
+    ASSERT_FALSE(frame.empty());
+    const auto at = static_cast<std::size_t>(frame.begin() - dump.begin());
+    std::vector<std::uint8_t> frame_register;
+    append_u64_le(frame_register, stack + 0xA0u);
+    const auto saved = std::ranges::search(dump, frame_register);
+    ASSERT_FALSE(saved.empty());
+    write_u64_le_at(dump, static_cast<std::size_t>(saved.begin() - dump.begin()), 0u);
+    write_u64_le_at(dump, at, 0u);
+    write_u64_le_at(dump, at + 8u, image + 0x1810u);  // data
+    write_u64_le_at(dump, at + 16u, image + 0x1240u); // a function
+    std::vector<std::uint8_t> range;
+    append_u64_le(range, image);
+    append_u64_le(range, make_minimal_mapped_pe64(image).size());
+    const auto memory = std::ranges::search(dump, range);
+    ASSERT_FALSE(memory.empty());
+    write_u64_le_at(dump, static_cast<std::size_t>(memory.begin() - dump.begin()), 0x10000u);
+
+    auto opened = peelf::open_crash_dump_bytes(dump, "small.dmp");
+    ASSERT_TRUE(opened) << opened.error().message;
+    const auto modules = (*opened)->modules();
+    const auto regions = (*opened)->memory_regions();
+    const auto threads = (*opened)->threads();
+    ASSERT_TRUE(modules && regions && threads);
+    const auto labels = [&](std::span<const viewer::ModuleSymbols> symbols) {
+        std::vector<std::string> found;
+        for (const auto& thread :
+             viewer::named_call_stacks(**opened, *modules, *regions, *threads, symbols)) {
+            for (const auto& entry : thread.frames) {
+                found.push_back(entry.label + (entry.guess ? " (guess)" : ""));
+            }
+        }
+        return found;
+    };
+    EXPECT_EQ(labels({}), (std::vector<std::string>{"crash_demo.exe+0x214",
+                                                    "crash_demo.exe+0x1810 (guess)",
+                                                    "crash_demo.exe+0x1240 (guess)"}));
+    const std::vector<viewer::ModuleSymbols> symbols{
+        {.name = "crash_demo.exe",
+         .base_address = image,
+         .size = 0x2000u,
+         .symbols = {{.name = "crash", .virtual_address = image + 0x200u, .function = true},
+                     {.name = "caller", .virtual_address = image + 0x1200u, .function = true},
+                     {.name = "table", .virtual_address = image + 0x1800u, .function = false}}}};
+    EXPECT_EQ(labels(symbols),
+              (std::vector<std::string>{"crash_demo.exe!crash+0x14",
+                                        "crash_demo.exe!caller+0x40 (guess)"}));
+}
+
 namespace {
 
 const std::vector<std::uint8_t> kDemoBuildId{0x11u, 0x22u, 0x33u, 0x44u, 0x55u, 0x66u, 0x77u, 0x88u};

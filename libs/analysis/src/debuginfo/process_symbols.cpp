@@ -51,21 +51,35 @@ first_threads(std::span<const peelf::ThreadInfo> threads) {
     return found;
 }
 
-[[nodiscard]] std::string frame_label(std::uint64_t address, bool is_return_address,
-                                      std::span<const peelf::ModuleInfo> modules,
-                                      std::span<const ModuleSymbols> symbols) {
+/// Small dumps contain no code, so the stack search cannot check that a call precedes an address.
+/// Pointers to data in a module then look like return addresses. Symbols tell them apart.
+[[nodiscard]] bool outside_known_functions(std::uint64_t address,
+                                           std::span<const ModuleSymbols> symbols) {
+    const auto match = find_module_symbol(symbols, address - 1);
+    return match ? !match->symbol->function
+                 : std::ranges::any_of(symbols, [address](const ModuleSymbols& module) {
+                       return !module.symbols.empty() && address >= module.base_address &&
+                              address - module.base_address < module.size;
+                   });
+}
+
+[[nodiscard]] NamedFrame named_frame(std::uint64_t address, bool is_return_address, bool guess,
+                                     std::span<const peelf::ModuleInfo> modules,
+                                     std::span<const ModuleSymbols> symbols) {
     // A call that never returns can be the last instruction of its function. The address after it
     // then belongs to the next one.
     const std::uint64_t back = is_return_address && address != 0 ? 1 : 0;
     if (auto match = find_module_symbol(symbols, address - back)) {
         match->offset += back;
-        return match->label();
+        return {address, match->label(), guess};
     }
     const auto module = std::ranges::find_if(
         modules, [address](const peelf::ModuleInfo& m) { return m.contains(address); });
-    return module == modules.end()
-               ? std::string{}
-               : module->name + "+" + peelf::format_hex(address - module->base_address);
+    return {address,
+            module == modules.end()
+                ? std::string{}
+                : module->name + "+" + peelf::format_hex(address - module->base_address),
+            guess};
 }
 
 } // namespace
@@ -107,8 +121,12 @@ std::vector<NamedCallStack> named_call_stacks(peelf::IProcessSession& session,
         NamedCallStack stack{.thread_id = thread.tid};
         for (const peelf::StackFrame& frame : unwound.frames) {
             const std::uint64_t address = frame.instruction_pointer;
+            const bool guess = frame.unwind_method == "stack-scan";
+            if (guess && outside_known_functions(address, symbols)) {
+                continue;
+            }
             stack.frames.push_back(
-                {address, frame_label(address, !stack.frames.empty(), modules, symbols)});
+                named_frame(address, !stack.frames.empty(), guess, modules, symbols));
         }
         stacks.push_back(std::move(stack));
     }
