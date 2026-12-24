@@ -6,6 +6,7 @@
 #include <cctype>
 #include <charconv>
 #include <chrono>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
@@ -737,6 +738,32 @@ struct TempStepBreakpoint {
     std::uint64_t address{0};
     std::uint32_t z_kind{1};
     std::vector<std::uint8_t> original_bytes{};
+};
+
+// Grants the lock in the order it was asked for. wait_for_stop() releases the session only for an
+// instant between polls, and std::mutex may hand it straight back to the same thread, which kept a
+// concurrent pause_execution() from sending its interrupt.
+class SessionMutex {
+public:
+    void lock() {
+        std::unique_lock lock(mutex_);
+        const std::uint64_t ticket = next_ticket_++;
+        turn_cv_.wait(lock, [&] { return ticket == now_serving_; });
+    }
+
+    void unlock() {
+        {
+            const std::scoped_lock lock(mutex_);
+            ++now_serving_;
+        }
+        turn_cv_.notify_all();
+    }
+
+private:
+    std::mutex mutex_{};
+    std::condition_variable turn_cv_{};
+    std::uint64_t next_ticket_{0u};
+    std::uint64_t now_serving_{0u};
 };
 
 class GdbRemoteDebugSession final : public IGdbRemoteDebugSession {
@@ -3370,7 +3397,7 @@ private:
         }
     }
 
-    mutable std::mutex mutex_{};
+    mutable SessionMutex mutex_{};
     RspClient client_;
     DebugRemoteProcessSession remote_view_;
     RspVContCapabilities vcont_{};
