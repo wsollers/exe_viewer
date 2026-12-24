@@ -195,7 +195,7 @@ TEST(DebugSymbols, ConfiguredDiaBackendLoadsBuildPdb) {
     }
 
     const viewer::DebugSymbolLoadResult mismatched = viewer::load_pdb_debug_symbols(pdb_path, *image);
-    EXPECT_EQ(mismatched.status, viewer::DebugSymbolLoadStatus::BackendError);
+    EXPECT_EQ(mismatched.status, viewer::DebugSymbolLoadStatus::IdentityMismatch);
     EXPECT_NE(mismatched.diagnostic.find("RSDS"), std::string::npos);
 
     const std::filesystem::path matching_exe{PEELF_TESTS_EXE};
@@ -418,12 +418,12 @@ TEST(DebugSymbols, LocalCodeViewPdbVerifiesMsf7GuidAndAge) {
 
     // 5. Manual load_pdb_debug_symbols also verifies CodeView RSDS GUID/Age before loading RVAs
     const auto wrong_guid_res = viewer::load_pdb_debug_symbols(pdb_path, **image);
-    EXPECT_EQ(wrong_guid_res.status, viewer::DebugSymbolLoadStatus::BackendError);
+    EXPECT_EQ(wrong_guid_res.status, viewer::DebugSymbolLoadStatus::IdentityMismatch);
     EXPECT_NE(wrong_guid_res.diagnostic.find("RSDS"), std::string::npos);
 
     write_file(pdb_path, make_msf7_pdb(guid, 1u, 1u));
     const auto stale_age_res = viewer::load_pdb_debug_symbols(pdb_path, **image);
-    EXPECT_EQ(stale_age_res.status, viewer::DebugSymbolLoadStatus::BackendError);
+    EXPECT_EQ(stale_age_res.status, viewer::DebugSymbolLoadStatus::IdentityMismatch);
     EXPECT_NE(stale_age_res.diagnostic.find("RSDS"), std::string::npos);
 }
 

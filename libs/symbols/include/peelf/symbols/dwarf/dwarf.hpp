@@ -99,9 +99,20 @@ struct DwarfSectionViews {
 /// Extracts `.note.gnu.build-id` and `.gnu_debuglink` metadata from an ELF image.
 [[nodiscard]] ElfDebugLinkInfo extract_elf_debug_link_info(const IBinaryImage& image);
 
+/// Explains why `debug_image` cannot describe `target_image`, or returns nullopt when nothing
+/// contradicts the pairing. Compares format, architecture, width and byte order, then the ELF
+/// build ID, then the `.gnu_debuglink` CRC of `debug_file_bytes` (the whole debug file).
+/// A complete, unstripped image is not the file a debug link names, so its executable section
+/// layout is compared instead of the CRC. Mach-O UUIDs are checked by the callers.
+[[nodiscard]] std::optional<std::string> find_debug_file_mismatch(
+    const IBinaryImage& debug_image,
+    std::span<const std::uint8_t> debug_file_bytes,
+    const IBinaryImage& target_image);
+
 /// Searches standard separate-debug locations (ELF `.gnu_debuglink` sibling / `.debug/` /
 /// `/usr/lib/debug`, `.note.gnu.build-id` `.build-id/xx/yyyy.debug`, `<bin>.debug`, and
 /// Mach-O `LC_UUID`-verified `<bin>.dSYM/Contents/Resources/DWARF/*` bundles).
+/// Skips candidates that `find_debug_file_mismatch` rejects.
 [[nodiscard]] std::optional<std::filesystem::path> find_separate_debug_file(
     const std::filesystem::path& binary_path,
     const IBinaryImage& image,

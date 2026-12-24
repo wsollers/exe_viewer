@@ -11,6 +11,8 @@
 
 #include <gtest/gtest.h>
 
+#include "test_temp_dir.hpp"
+
 #include <algorithm>
 #include <array>
 #include <cstdint>
@@ -333,6 +335,55 @@ TEST(DwarfMatrixTest, DiscoversSidecarsAndParsesFunctionsAndLinesAcrossAllArchit
         });
         EXPECT_TRUE(has_valid_line);
     }
+}
+
+TEST(DebugFileIdentityTest, RejectsDebugFilesOfAnotherArchitectureOrBuild) {
+    const auto bin_bytes = read_file_bytes(bin_matrix_path("elf-linux-x86_64-64-le-callgraph.elf"));
+    const auto target = peelf::parse_image(bin_bytes);
+    ASSERT_TRUE(target.has_value()) << target.error().message;
+
+    // The 32-bit x86 build defines the same function names at other addresses.
+    const auto wrong_arch = viewer::load_debug_symbols_file(
+        bin_matrix_path("elf-linux-x86-32-le-callgraph.debug"), **target);
+    EXPECT_EQ(wrong_arch.status, viewer::DebugSymbolLoadStatus::IdentityMismatch);
+    EXPECT_TRUE(wrong_arch.symbols.empty());
+    EXPECT_NE(wrong_arch.diagnostic.find("architecture"), std::string::npos) << wrong_arch.diagnostic;
+
+    // Same architecture, different build: only the .gnu_debuglink CRC tells them apart.
+    const auto wrong_build = viewer::load_debug_symbols_file(
+        bin_matrix_path("elf-linux-x86_64-64-le-callgraph.so.debug"), **target);
+    EXPECT_EQ(wrong_build.status, viewer::DebugSymbolLoadStatus::IdentityMismatch);
+    EXPECT_NE(wrong_build.diagnostic.find("CRC"), std::string::npos) << wrong_build.diagnostic;
+}
+
+TEST(DebugFileIdentityTest, ComparesUnstrippedCopiesByCodeLayoutInsteadOfDebugLinkCrc) {
+    const auto elf_bytes = read_file_bytes(bin_matrix_path("elf-linux-x86_64-64-le-callgraph.elf"));
+    const auto so_bytes = read_file_bytes(bin_matrix_path("elf-linux-x86_64-64-le-callgraph.so"));
+    const auto target = peelf::parse_image(elf_bytes);
+    const auto same_program = peelf::parse_image(elf_bytes);
+    const auto other_program = peelf::parse_image(so_bytes);
+    ASSERT_TRUE(target.has_value() && same_program.has_value() && other_program.has_value());
+
+    EXPECT_FALSE(peelf::find_debug_file_mismatch(**same_program, elf_bytes, **target).has_value());
+    EXPECT_TRUE(peelf::find_debug_file_mismatch(**other_program, so_bytes, **target).has_value());
+}
+
+TEST(DebugFileIdentityTest, DiscoverySkipsMismatchedCandidateAndUsesTheNextMatch) {
+    const peelf_test::ScopedTempDir tmp("debug_file_identity");
+    const auto bin_path = tmp.path() / "app.elf";
+    const auto link_path = tmp.path() / "elf-linux-x86_64-64-le-callgraph.debug";
+    std::filesystem::copy_file(bin_matrix_path("elf-linux-x86_64-64-le-callgraph.elf"), bin_path);
+    std::filesystem::copy_file(bin_matrix_path("elf-linux-x86-32-le-callgraph.debug"), link_path);
+    const auto target = peelf::parse_image(read_file_bytes(bin_path));
+    ASSERT_TRUE(target.has_value()) << target.error().message;
+
+    EXPECT_FALSE(peelf::find_separate_debug_file(bin_path, **target).has_value());
+
+    const auto sibling = tmp.path() / "app.elf.debug";
+    std::filesystem::copy_file(bin_matrix_path("elf-linux-x86_64-64-le-callgraph.debug"), sibling);
+    const auto found = peelf::find_separate_debug_file(bin_path, **target);
+    ASSERT_TRUE(found.has_value());
+    EXPECT_EQ(found->filename(), sibling.filename());
 }
 
 TEST(DwarfReaderTest, ParsesSyntheticBigEndianDwarfV5StructsUnionsAndSubprograms) {

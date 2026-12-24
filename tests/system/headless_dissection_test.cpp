@@ -216,6 +216,23 @@ TEST(HeadlessDissectionCli, ExplicitDebugFileHydratesStrippedBinaryFromSeparateD
     }
 }
 
+TEST(HeadlessDissectionCli, MismatchedDebugFileStopsEveryModeWithoutOutput) {
+    const std::filesystem::path matrix_dir{PEELF_BIN_MATRIX_DIR};
+    const std::string elf = (matrix_dir / "elf-linux-x86_64-64-le-callgraph.elf").string();
+    const std::string wrong = (matrix_dir / "elf-linux-x86-32-le-callgraph.debug").string();
+    const auto expect_rejected = [](std::initializer_list<std::string_view> args) {
+        std::string out{};
+        std::string err{};
+        EXPECT_EQ(run_cli(args, out, err), 1);
+        EXPECT_TRUE(out.empty()) << out;
+        EXPECT_NE(err.find("architecture"), std::string::npos) << err;
+    };
+    expect_rejected({"--headless", elf, "--format", "json", "--debug-file", wrong});
+    expect_rejected({"--headless", elf, "--decompile", "first", "--debug-file", wrong});
+    expect_rejected({"--headless", elf, "--dissect", "first", "--debug-file", wrong});
+    expect_rejected({"--headless", elf, "--graph", "cfg", "--symbol", "first", "--debug-file", wrong});
+}
+
 TEST(HeadlessDissectionCli, XrefsHarvestsFunctionCallersOutgoingStringsGlobalsImportsAndStringSubstrings) {
     const std::string fixture = PEELF_DISSECTION_FIXTURE_EXE;
 

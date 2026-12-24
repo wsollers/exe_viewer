@@ -6,6 +6,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <format>
 #include <fstream>
 #include <limits>
 #include <optional>
@@ -1961,22 +1962,84 @@ void append_dsym_bundle_candidates(const std::filesystem::path& dsym_bundle_dir,
     }
 }
 
-[[nodiscard]] bool macho_dsym_candidate_matches_image(const std::filesystem::path& cand_path,
-                                                      const IBinaryImage& target_image) {
-    constexpr std::uintmax_t kMaxDsymFileSize = 512ull * 1024ull * 1024ull;
+[[nodiscard]] std::optional<std::vector<std::uint8_t>> read_debug_candidate(
+    const std::filesystem::path& path) {
+    constexpr std::uintmax_t kMaxDebugFileSize = 512ull * 1024ull * 1024ull;
     std::error_code ec;
-    const auto fsize = std::filesystem::file_size(cand_path, ec);
-    if (ec || fsize < 28u || fsize > kMaxDsymFileSize) {
-        return false;
+    const auto fsize = std::filesystem::file_size(path, ec);
+    if (ec || fsize < 28u || fsize > kMaxDebugFileSize) {
+        return std::nullopt;
     }
 
-    std::ifstream file(cand_path, std::ios::binary);
-    if (!file) {
-        return false;
-    }
+    std::ifstream file(path, std::ios::binary);
     std::vector<std::uint8_t> bytes(static_cast<std::size_t>(fsize));
     if (!file.read(reinterpret_cast<char*>(bytes.data()),
                    static_cast<std::streamsize>(bytes.size()))) {
+        return std::nullopt;
+    }
+    return bytes;
+}
+
+[[nodiscard]] bool debug_candidate_matches_image(const std::filesystem::path& cand_path,
+                                                 const IBinaryImage& target_image) {
+    const auto bytes = read_debug_candidate(cand_path);
+    if (!bytes.has_value()) {
+        return false;
+    }
+    const auto parsed = open_binary_image(*bytes);
+    return parsed.has_value() && !find_debug_file_mismatch(**parsed, *bytes, target_image).has_value();
+}
+
+[[nodiscard]] consteval std::array<std::uint32_t, 256> make_debug_link_crc_table() noexcept {
+    std::array<std::uint32_t, 256> table{};
+    for (std::uint32_t i = 0u; i < table.size(); ++i) {
+        std::uint32_t crc = i;
+        for (int bit = 0; bit < 8; ++bit) {
+            crc = (crc >> 1u) ^ ((crc & 1u) != 0u ? 0xEDB8'8320u : 0u);
+        }
+        table[i] = crc;
+    }
+    return table;
+}
+
+[[nodiscard]] std::uint32_t debug_link_crc32(std::span<const std::uint8_t> bytes) noexcept {
+    static constexpr auto kTable = make_debug_link_crc_table();
+    std::uint32_t crc = 0xFFFF'FFFFu;
+    for (const std::uint8_t b : bytes) {
+        crc = (crc >> 8u) ^ kTable[(crc ^ b) & 0xFFu];
+    }
+    return ~crc;
+}
+
+struct CodeSection {
+    std::string_view name{};
+    std::uint64_t offset_from_base = 0;
+    std::uint64_t size = 0;
+
+    bool operator==(const CodeSection&) const = default;
+};
+
+[[nodiscard]] std::vector<CodeSection> code_sections(const IBinaryImage& image) {
+    std::vector<CodeSection> out;
+    for (const Section& sec : image.sections()) {
+        if (sec.executable && sec.virtual_size != 0u) {
+            out.push_back({sec.name, sec.virtual_address - image.image_base(), sec.virtual_size});
+        }
+    }
+    return out;
+}
+
+/// Debug-only files keep executable section headers but none of their bytes.
+[[nodiscard]] bool contains_code_bytes(const IBinaryImage& image) {
+    return std::ranges::any_of(image.sections(), [](const Section& sec) {
+        return sec.executable && sec.file_offset != 0u && sec.file_size != 0u;
+    });
+}
+
+[[nodiscard]] bool macho_dsym_candidate_matches_image(const std::filesystem::path& cand_path,
+                                                      const IBinaryImage& target_image) {
+    const auto bytes = read_debug_candidate(cand_path);
+    if (!bytes.has_value()) {
         return false;
     }
 
@@ -1984,7 +2047,7 @@ void append_dsym_bundle_candidates(const std::filesystem::path& dsym_bundle_dir,
     if (target_image.architecture() != Architecture::Unknown) {
         opts.preferred_architecture = target_image.architecture();
     }
-    auto parsed = open_binary_image(bytes, opts);
+    auto parsed = open_binary_image(*bytes, opts);
     if (!parsed) {
         return false;
     }
@@ -2023,6 +2086,51 @@ ElfDebugLinkInfo extract_elf_debug_link_info(const IBinaryImage& image) {
     }
 
     return info;
+}
+
+std::optional<std::string> find_debug_file_mismatch(
+    const IBinaryImage& debug_image,
+    std::span<const std::uint8_t> debug_file_bytes,
+    const IBinaryImage& target_image) {
+    if (debug_image.format() != target_image.format()) {
+        return std::format("file format differs (expected {}, found {})",
+                           to_string(target_image.format()), to_string(debug_image.format()));
+    }
+    if (debug_image.architecture() != target_image.architecture() ||
+        debug_image.is_64bit() != target_image.is_64bit() ||
+        debug_image.endianness() != target_image.endianness()) {
+        const auto describe = [](const IBinaryImage& image) {
+            return std::format("{} {}-bit {}", to_string(image.architecture()),
+                               image.is_64bit() ? 64 : 32, to_string(image.endianness()));
+        };
+        return std::format("architecture differs (expected {}, found {})",
+                           describe(target_image), describe(debug_image));
+    }
+
+    const ElfDebugLinkInfo expected = extract_elf_debug_link_info(target_image);
+    const ElfDebugLinkInfo actual = extract_elf_debug_link_info(debug_image);
+    if (!expected.build_id_hex.empty() && !actual.build_id_hex.empty()) {
+        if (expected.build_id_hex == actual.build_id_hex) {
+            return std::nullopt;
+        }
+        return std::format("build ID differs (expected {}, found {})",
+                           expected.build_id_hex, actual.build_id_hex);
+    }
+    if (!expected.has_debuglink) {
+        return std::nullopt;
+    }
+    if (contains_code_bytes(debug_image)) {
+        if (code_sections(debug_image) == code_sections(target_image)) {
+            return std::nullopt;
+        }
+        return "executable section layout differs";
+    }
+    const std::uint32_t crc = debug_link_crc32(debug_file_bytes);
+    if (crc == expected.debuglink_crc32) {
+        return std::nullopt;
+    }
+    return std::format("debug link CRC differs (expected {:08x}, found {:08x})",
+                       expected.debuglink_crc32, crc);
 }
 
 std::optional<std::filesystem::path> find_separate_debug_file(
@@ -2149,7 +2257,9 @@ std::optional<std::filesystem::path> find_separate_debug_file(
                 continue;
             }
         }
-        return cand;
+        if (debug_candidate_matches_image(cand, image)) {
+            return cand;
+        }
     }
 
     return std::nullopt;
