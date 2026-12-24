@@ -1,6 +1,8 @@
 #if defined(__linux__)
 #include "../common/native_observer.hpp"
 
+#include <peelf/runtime/processes/common/linux_host.hpp>
+
 #include <array>
 #include <cerrno>
 #include <charconv>
@@ -85,7 +87,7 @@ Count descriptors(int pin, std::stop_token stop) {
 }
 
 ProcessCounters observe(ProcessId pid, const SampleRequest& request, std::stop_token stop,
-                        bool optional, long page_size) {
+                        bool optional, long page_size, Labels& labels) {
     ProcessCounters row{.pid = pid};
     row.read.begin_ns = now_ns();
     Fd dir(::open(("/proc/" + std::to_string(pid)).c_str(), O_DIRECTORY | O_CLOEXEC | O_RDONLY));
@@ -93,6 +95,7 @@ ProcessCounters observe(ProcessId pid, const SampleRequest& request, std::stop_t
     row.read.end_ns = now_ns();
     if (!text) {
         missing(row, request, text.error());
+        row.entry_reason = text.error();
         return row;
     }
     const auto stat = parse_linux_task_stat_sample(*text);
@@ -121,7 +124,11 @@ ProcessCounters observe(ProcessId pid, const SampleRequest& request, std::stop_t
             }
         }
     }
-    if (optional && !stop.stop_requested() && request.wants(MetricGroup::Io)) {
+    if (!optional) {
+        skip_optional(row, request);
+        return row;
+    }
+    if (!stop.stop_requested() && request.wants(MetricGroup::Io)) {
         const auto io = read_at(dir.value, "io");
         const auto field = [&](std::string_view key) {
             return io ? number(*io, key) : Count::missing(io.error());
@@ -131,8 +138,26 @@ ProcessCounters observe(ProcessId pid, const SampleRequest& request, std::stop_t
         row.io_read_ops = field("syscr:");
         row.io_write_ops = field("syscw:");
     }
-    if (optional && !stop.stop_requested() && request.wants(MetricGroup::Objects)) {
+    if (!stop.stop_requested() && request.wants(MetricGroup::Objects)) {
         row.object_count = descriptors(dir.value, stop);
+    }
+    if (!stop.stop_requested() && request.wants(MetricGroup::Owner)) {
+        const auto status = read_at(dir.value, "status");
+        const auto uid = status ? parse_linux_status_uid(*status) : std::nullopt;
+        row.owner = uid      ? labels.add(std::to_string(*uid))
+                    : status ? Label::missing(Reason::SourceFailed)
+                             : Label::missing(status.error());
+    }
+    if (!stop.stop_requested() && request.wants(MetricGroup::Placement)) {
+        row.job = Label::missing(Reason::Unsupported);
+        const auto text_of_group = read_at(dir.value, "cgroup");
+        if (const auto place = text_of_group ? parse_linux_cgroup(*text_of_group) : std::nullopt) {
+            row.cgroup = labels.add(place->cgroup);
+            row.service = labels.add(place->service);
+        } else {
+            row.cgroup = row.service = Label::missing(text_of_group ? Reason::SourceFailed
+                                                                    : text_of_group.error());
+        }
     }
     return row;
 }
@@ -146,9 +171,9 @@ Result<void> collect_native(CounterFrame& frame, const SampleRequest& request, s
     frame.cpu_units_per_second = static_cast<std::uint64_t>(units);
     frame.logical_cpus = cpus > 0 ? Reading<std::uint32_t>::complete(static_cast<std::uint32_t>(cpus))
                                   : Reading<std::uint32_t>::missing(Reason::SourceFailed);
+    Labels labels(frame.labels);
     const auto add = [&](ProcessId pid) {
-        const auto optional = now_ns() - frame.collection.begin_ns < 50'000'000;
-        auto row = observe(pid, request, stop, optional, page_size);
+        auto row = observe(pid, request, stop, within_budget(frame, request), page_size, labels);
         if (row.cpu_user.reason() != Reason::Exited || !request.targets.empty()) {
             frame.rows.push_back(std::move(row));
         }

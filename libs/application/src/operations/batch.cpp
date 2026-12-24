@@ -4,7 +4,7 @@
 #include <peelf/storage/bytes.hpp>
 #include <peelf/projects/project.hpp>
 #include <peelf/foundation/text.hpp>
-#include <peelf/reports/json.hpp>
+#include <peelf/foundation/json.hpp>
 #include <peelf/analysis/dissection/binary_dissection.hpp>
 #include <peelf/foundation/format_hex.hpp>
 #include <peelf/symbols/discovery/debug_symbols.hpp>

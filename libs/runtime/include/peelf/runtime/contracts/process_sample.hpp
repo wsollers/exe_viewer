@@ -135,6 +135,70 @@ struct ProcessCounters {
     Reading<std::uint64_t> resident_bytes{}, private_commit_bytes{};
     Reading<std::uint64_t> io_read_bytes{}, io_write_bytes{}, io_read_ops{}, io_write_ops{};
     Reading<std::uint64_t> thread_count{}, object_count{};
+    /// Why the parent, name and lifecycle are unknown. None when they were read.
+    ReadingReason entry_reason{ReadingReason::None};
+    /// Indexes into the frame's `labels`: the account (UID or SID), the control group, the
+    /// service manager's unit or service, and the job object.
+    Reading<std::uint32_t> owner{}, cgroup{}, service{}, job{};
+};
+
+/// A block device as the operating system names it. Partitions repeat the traffic of their
+/// parent disk, so never add the two.
+struct DeviceCounters {
+    std::string name{};
+    bool partition{};
+    Reading<std::uint64_t> read_bytes{}, write_bytes{}, read_ops{}, write_ops{};
+};
+
+struct InterfaceCounters {
+    std::string name{};
+    bool loopback{};
+    Reading<std::uint64_t> receive_bytes{}, transmit_bytes{};
+    Reading<std::uint64_t> receive_errors{}, transmit_errors{};
+};
+
+/// A mounted volume. Network and user-space file systems are listed without being queried,
+/// because an unreachable server would block the read.
+struct FilesystemUsage {
+    std::string name{};    ///< Mount point or drive.
+    std::string type{};
+    Reading<std::uint64_t> total_bytes{}, available_bytes{};
+};
+
+/// Time in native units. `total` includes idle time, so it is the exact denominator.
+struct CpuTime {
+    Reading<std::uint64_t> busy{}, total{};
+};
+
+/// The operating system's processor number. Offline processors leave gaps in it.
+struct CoreTime {
+    std::uint32_t id{};
+    CpuTime time{};
+};
+
+/// Cumulative microseconds in which some or all runnable work waited for a resource.
+struct PressureTimes {
+    Reading<std::uint64_t> cpu_some{}, memory_some{}, memory_full{}, io_some{}, io_full{};
+};
+
+/// Totals for the observed machine. A container can see host totals beside smaller limits.
+struct HostCounters {
+    ReadInterval read{};
+    CpuTime cpu{};
+    std::vector<CoreTime> cores{};
+    ReadingReason cores_reason{ReadingReason::NotRequested};    ///< None when the list was read.
+    Reading<std::uint64_t> load_1m{}, load_5m{}, load_15m{};    ///< Thousandths of a runnable task.
+    Reading<std::uint64_t> memory_total_bytes{}, memory_available_bytes{};
+    Reading<std::uint64_t> swap_total_bytes{}, swap_used_bytes{};
+    Reading<std::uint64_t> commit_limit_bytes{}, commit_used_bytes{};
+    Reading<std::uint64_t> uptime_ns{};
+    PressureTimes pressure{};
+    ReadingReason devices_reason{ReadingReason::NotRequested};
+    std::vector<DeviceCounters> devices{};
+    ReadingReason interfaces_reason{ReadingReason::NotRequested};
+    std::vector<InterfaceCounters> interfaces{};
+    ReadingReason filesystems_reason{ReadingReason::NotRequested};
+    std::vector<FilesystemUsage> filesystems{};
 };
 
 struct CounterFrame {
@@ -144,6 +208,8 @@ struct CounterFrame {
     ReadInterval collection{};
     std::vector<ProcessCounters> rows{};
     bool rows_capped{};
+    std::vector<std::string> labels{};   ///< Distinct texts that rows refer to by index.
+    std::optional<HostCounters> host{};  ///< Present when the Host group was requested.
 };
 
 /// Numerator stays in native counter units. Perform conversion only for display.
@@ -169,6 +235,42 @@ struct ProcessRates {
                                         const CounterFrame& current_frame,
                                         const ProcessCounters& current,
                                         std::chrono::nanoseconds interval) noexcept;
+
+struct Share {
+    std::uint64_t part{};
+    std::uint64_t whole{};
+    bool operator==(const Share&) const = default;
+};
+struct DeviceRates {
+    Reading<Ratio> read{}, write{};
+};
+struct InterfaceRates {
+    Reading<Ratio> receive{}, transmit{};
+};
+/// Waiting time in nanoseconds against the elapsed time.
+struct PressureShares {
+    Reading<Share> cpu_some{}, memory_some{}, memory_full{}, io_some{}, io_full{};
+};
+
+/// Lists have the same order and size as the current frame's host lists.
+struct HostRates {
+    Reading<Share> cpu{};
+    std::vector<Reading<Share>> cores{};
+    PressureShares pressure{};
+    std::vector<DeviceRates> devices{};
+    std::vector<InterfaceRates> interfaces{};
+};
+
+/// The host's part of a baseline.
+struct HostSample {
+    IdentityScope scope{};
+    HostCounters counters{};
+};
+
+/// Devices and interfaces are matched by name. A new one has no rate until its second sample.
+[[nodiscard]] HostRates derive_host_rates(const std::optional<HostSample>& baseline,
+                                          const CounterFrame& current,
+                                          std::chrono::nanoseconds interval);
 
 /// A direct reading taken together with a creation stamp on the source's monotonic clock.
 struct CpuObservation {

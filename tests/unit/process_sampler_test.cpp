@@ -152,6 +152,71 @@ TEST(ProcessSamplerTest, LimitsFailureAndShutdownWakeWaiters) {
     EXPECT_FALSE(sub->wait_next());
 }
 
+TEST(ProcessSamplerTest, AReadThatFailsAfterASuccessIsRetriedAndFiveInARowEndTheSource) {
+    class Flaky final : public IProcessObserver {
+    public:
+        std::atomic<unsigned> calls{};
+        Result<CounterFrame> collect(const SampleRequest&, std::stop_token) override {
+            const auto n = ++calls;
+            if (n == 2 || n > 3) { return make_error("process.proc_unavailable"); }
+            return example(n);
+        }
+        Result<ProcessDetail> detail(const DetailRequest&, std::stop_token) override {
+            return make_error("unexpected");
+        }
+    };
+    auto observer = std::make_unique<Flaky>();
+    auto* counted = observer.get();
+    ProcessSampler sampler(std::move(observer), {.min_interval = 1ms});
+    auto reader = sampler.subscribe({.interval = 2ms}, 8);
+    ASSERT_TRUE(reader);
+    EXPECT_TRUE(reader->wait_next());
+    EXPECT_TRUE(reader->wait_next()) << "The second read failed and the third did not";
+    const auto ended = reader->wait_next();
+    ASSERT_FALSE(ended);
+    EXPECT_EQ(ended.error().message, "process.proc_unavailable");
+    EXPECT_TRUE(reader->finished());
+    EXPECT_EQ(counted->calls, 8u);
+    EXPECT_EQ(sampler.status().failed, 6u);
+}
+
+TEST(ProcessSamplerTest, ADetailThatHangsReturnsAtItsDeadlineAndKeepsItsPlace) {
+    class Hanging final : public IProcessObserver {
+    public:
+        std::mutex mutex;
+        std::condition_variable cv;
+        bool hold{true};
+        std::atomic<unsigned> calls{};
+        Result<CounterFrame> collect(const SampleRequest&, std::stop_token) override {
+            return example(1);
+        }
+        Result<ProcessDetail> detail(const DetailRequest& request, std::stop_token) override {
+            ++calls;
+            std::unique_lock lock(mutex);
+            cv.wait(lock, [&] { return !hold; });  // A system call that ignores cancellation.
+            return ProcessDetail{.target = request.target, .kind = request.kind};
+        }
+    };
+    auto observer = std::make_unique<Hanging>();
+    auto* hanging = observer.get();
+    ProcessSampler sampler(std::move(observer), {.max_concurrent_details = 1});
+    const auto ask = [&](ProcessId pid) {
+        return sampler.detail({.target = {CaptureScope{"capture:example"},
+                                          {pid, {17, CreationUnit::LinuxTicksSinceBoot}}},
+                               .deadline = std::chrono::steady_clock::now() + 30ms});
+    };
+    const auto begin = std::chrono::steady_clock::now();
+    EXPECT_FALSE(ask(1));
+    EXPECT_FALSE(ask(2));  // The first call still runs, so this one never starts.
+    EXPECT_LT(std::chrono::steady_clock::now() - begin, 5s);
+    EXPECT_EQ(hanging->calls, 1u);
+    {
+        const std::lock_guard lock(hanging->mutex);
+        hanging->hold = false;
+    }
+    hanging->cv.notify_all();
+}
+
 TEST(ProcessSamplerTest, RecordingRecomputesRatesPreservesCountersAndBreaksAtSeekAndGap) {
     peelf_test::ScopedTempDir tmp("peelf_sampling");
     const auto path = tmp / "sample.pfs";
@@ -207,6 +272,36 @@ TEST(ProcessSamplerTest, RecordingRecomputesRatesPreservesCountersAndBreaksAtSee
 }
 
 #if defined(_WIN32) || defined(__linux__)
+TEST(ProcessObserverTest, HostTotalsDescribeThisMachineAndMovingCountersNeverRunBackwards) {
+    const auto observer = create_native_process_observer();
+    const SampleRequest request{.groups = kAllMetricGroups};
+    const auto first = observer->collect(request, {});
+    std::this_thread::sleep_for(100ms);
+    const auto second = observer->collect(request, {});
+    ASSERT_TRUE(first);
+    ASSERT_TRUE(second);
+    ASSERT_TRUE(first->host);
+    ASSERT_TRUE(second->host);
+    const auto& host = *second->host;
+    EXPECT_EQ(host.cores.size(), second->logical_cpus.value().value_or(0));
+    EXPECT_GT(host.memory_total_bytes.value().value_or(0), 0u);
+    EXPECT_LE(host.memory_available_bytes.value().value_or(0), *host.memory_total_bytes.value());
+    EXPECT_GE(host.uptime_ns.value().value_or(0), first->host->uptime_ns.value().value_or(0));
+    EXPECT_GT(host.cpu.total.value().value_or(0), first->host->cpu.total.value().value_or(0));
+    EXPECT_GE(host.cpu.busy.value().value_or(0), first->host->cpu.busy.value().value_or(0));
+    EXPECT_LE(host.cpu.busy.value().value_or(0), host.cpu.total.value().value_or(0));
+    EXPECT_EQ(host.filesystems_reason, ReadingReason::None);
+    for (const auto& volume : host.filesystems) {
+        if (volume.total_bytes.value() && volume.available_bytes.value()) {
+            EXPECT_LE(*volume.available_bytes.value(), *volume.total_bytes.value()) << volume.name;
+        }
+    }
+    // Windows denies the times of protected processes, but its process list counts their threads.
+    for (const auto& row : second->rows) {
+        if (row.name == "System") { EXPECT_GT(row.thread_count.value().value_or(0), 0u); }
+    }
+}
+
 TEST(ProcessObserverTest, SelfHasFreshPinnedCountersAndBoundedIdentityCheckedDetails) {
     auto session = create_native_process_backend()->open_process(current_process_id());
     ASSERT_TRUE(session);

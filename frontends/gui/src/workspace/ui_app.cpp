@@ -172,6 +172,14 @@ UiApp::UiApp(BinaryModel& model, VulkanManager& vulkan)
                   }
               });
           })
+    , monitor_panel_(
+          model.process_source(),
+          [this](const peelf::ProcessInstanceKey& process, MonitorDestination destination) {
+              // Attaching replaces what other panels show, so wait until none is being drawn.
+              pending_navigations_.enqueue_custom([this, process, destination]() {
+                  open_monitored_process(process, destination);
+              });
+          })
     , scripting_panel_(model, annotations_, pending_navigations_)
     , log_panel_()
     , pe_headers_panel_(model)
@@ -229,6 +237,7 @@ UiApp::UiApp(BinaryModel& model, VulkanManager& vulkan)
     capabilities_panel_.set_visible(false);
     executable_settings_panel_.set_visible(false);
     timeline_panel_.set_visible(false);
+    monitor_panel_.set_visible(false);
     scripting_panel_.set_visible(false);
     dependencies_panel_.set_visible(false);
     initialize_decompiler();
@@ -1059,6 +1068,7 @@ void UiApp::render() {
     capabilities_panel_.draw();
     executable_settings_panel_.draw();
     timeline_panel_.draw();
+    monitor_panel_.draw();
     scripting_panel_.draw();
     if (show_decompiler_) render_decompiler();
     if (focus_references_) {

@@ -16,6 +16,7 @@
 
 #include <windows.h>
 #include <psapi.h>
+#include <sddl.h>
 #include <tlhelp32.h>
 
 #include <algorithm>
@@ -1569,8 +1570,74 @@ Reason win_failure() noexcept {
     return error == ERROR_INVALID_PARAMETER ? Reason::Exited : Reason::SourceFailed;
 }
 
+/// Running services by process. One process can host several.
+class ServiceNames {
+public:
+    void load() {
+        const SC_HANDLE manager = ::OpenSCManagerW(nullptr, nullptr, SC_MANAGER_ENUMERATE_SERVICE);
+        if (manager == nullptr) {
+            reason_ = win_failure();
+            return;
+        }
+        std::vector<std::uint8_t> buffer(256u << 10u);
+        DWORD resume = 0;
+        reason_ = Reason::None;
+        for (;;) {
+            DWORD needed = 0, count = 0;
+            const BOOL done = ::EnumServicesStatusExW(
+                manager, SC_ENUM_PROCESS_INFO, SERVICE_WIN32, SERVICE_ACTIVE, buffer.data(),
+                static_cast<DWORD>(buffer.size()), &needed, &count, &resume, nullptr);
+            if (!done && ::GetLastError() != ERROR_MORE_DATA) {
+                reason_ = win_failure();
+                break;
+            }
+            const auto* rows = reinterpret_cast<const ENUM_SERVICE_STATUS_PROCESSW*>(buffer.data());
+            for (DWORD i = 0; i < count; ++i) {
+                auto& text = names_[rows[i].ServiceStatusProcess.dwProcessId];
+                if (!text.empty()) { text += ", "; }
+                text += wide_to_utf8(rows[i].lpServiceName);
+            }
+            if (done) { break; }
+            if (count == 0) {
+                reason_ = Reason::SourceCapped;
+                break;
+            }
+        }
+        ::CloseServiceHandle(manager);
+    }
+    [[nodiscard]] Label find(ProcessId pid, Labels& labels) const {
+        const auto it = names_.find(pid);
+        if (it != names_.end()) { return labels.add(it->second); }
+        return reason_ == Reason::None ? labels.add({}) : Label::missing(reason_);
+    }
+
+private:
+    std::map<ProcessId, std::string> names_;
+    Reason reason_{Reason::NotRequested};
+};
+
+Label owner_sid(HANDLE process, Labels& labels) {
+    HANDLE raw = nullptr;
+    if (!::OpenProcessToken(process, TOKEN_QUERY, &raw)) { return Label::missing(win_failure()); }
+    const ScopedWinHandle token(raw);
+    // The documented upper bound of a token user record.
+    alignas(TOKEN_USER) std::array<std::uint8_t, sizeof(TOKEN_USER) + SECURITY_MAX_SID_SIZE> buffer{};
+    DWORD used = 0;
+    wchar_t* text = nullptr;
+    if (!::GetTokenInformation(token.get(), TokenUser, buffer.data(),
+                               static_cast<DWORD>(buffer.size()), &used) ||
+        !::ConvertSidToStringSidW(reinterpret_cast<const TOKEN_USER*>(buffer.data())->User.Sid,
+                                  &text)) {
+        return Label::missing(win_failure());
+    }
+    const auto free_text = [](wchar_t* memory) { ::LocalFree(memory); };
+    const std::unique_ptr<wchar_t, decltype(free_text)> owned(text, free_text);
+    return labels.add(wide_to_utf8(text));
+}
+
 ProcessCounters observe(const PROCESSENTRY32W& entry, const SampleRequest& request,
-                        bool optional, std::stop_token stop) {
+                        bool optional, std::stop_token stop, const ServiceNames& services,
+                        Labels& labels) {
     ProcessCounters row{.pid = entry.th32ProcessID, .parent_pid = entry.th32ParentProcessID,
                         .name = wide_to_utf8(entry.szExeFile)};
     row.read.begin_ns = now_ns();
@@ -1579,6 +1646,10 @@ ProcessCounters observe(const PROCESSENTRY32W& entry, const SampleRequest& reque
     if (!process.valid() || !::GetProcessTimes(process.get(), &creation, &exit_time, &kernel, &user)) {
         const auto why = win_failure();
         missing(row, request, why);
+        // The process list itself holds the thread count, also for a protected process.
+        if (request.wants(MetricGroup::Threads) && why == ReadingReason::Denied) {
+            row.thread_count = Count::complete(entry.cntThreads);
+        }
         row.read.end_ns = now_ns();
         return row;
     }
@@ -1601,7 +1672,11 @@ ProcessCounters observe(const PROCESSENTRY32W& entry, const SampleRequest& reque
             row.resident_bytes = row.private_commit_bytes = Count::missing(win_failure());
         }
     }
-    if (optional && !stop.stop_requested() && request.wants(MetricGroup::Io)) {
+    if (!optional) {
+        skip_optional(row, request);
+        return row;
+    }
+    if (!stop.stop_requested() && request.wants(MetricGroup::Io)) {
         IO_COUNTERS io{};
         if (::GetProcessIoCounters(process.get(), &io)) {
             row.io_read_bytes = Count::complete(io.ReadTransferCount);
@@ -1613,10 +1688,19 @@ ProcessCounters observe(const PROCESSENTRY32W& entry, const SampleRequest& reque
                 Count::missing(win_failure());
         }
     }
-    if (optional && !stop.stop_requested() && request.wants(MetricGroup::Objects)) {
+    if (!stop.stop_requested() && request.wants(MetricGroup::Objects)) {
         DWORD count{};
         row.object_count = ::GetProcessHandleCount(process.get(), &count)
             ? Count::complete(count) : Count::missing(win_failure());
+    }
+    if (request.wants(MetricGroup::Owner)) { row.owner = owner_sid(process.get(), labels); }
+    if (request.wants(MetricGroup::Placement)) {
+        row.cgroup = Label::missing(Reason::Unsupported);
+        row.service = services.find(row.pid, labels);
+        // A job has no name that another process could ask for.
+        BOOL in_job = FALSE;
+        row.job = ::IsProcessInJob(process.get(), nullptr, &in_job)
+            ? labels.add(in_job ? "in a job" : "") : Label::missing(win_failure());
     }
     return row;
 }
@@ -1635,12 +1719,15 @@ Result<void> collect_native(CounterFrame& frame, const SampleRequest& request, s
     if (!snap.valid() || !::Process32FirstW(snap.get(), &entry)) {
         return make_error("process.enumeration_failed");
     }
+    Labels labels(frame.labels);
+    ServiceNames services;
+    if (request.wants(MetricGroup::Placement)) { services.load(); }
     do {
         if (stop.stop_requested()) { return make_error("process.cancelled"); }
         if (!entry.th32ProcessID || !selected(request, entry.th32ProcessID)) { continue; }
         if (frame.rows.size() >= request.max_rows) { frame.rows_capped = true; return {}; }
-        auto row = observe(entry, request, request.targets.size() == 1 ||
-            now_ns() - frame.collection.begin_ns < 50'000'000, stop);
+        auto row = observe(entry, request, within_budget(frame, request), stop,
+                           services, labels);
         // Never join a Tool Help row to a process created after enumeration started.
         if (row.creation && row.creation->value > filetime_units(snapshot_start)) { continue; }
         if (row.cpu_user.reason() != Reason::Exited) { frame.rows.push_back(std::move(row)); }

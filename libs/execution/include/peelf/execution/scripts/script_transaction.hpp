@@ -21,6 +21,8 @@
 
 namespace peelf {
 
+class IFrameSource;
+
 /// Deterministic resource quotas enforced on every untrusted Lua 5.4 script execution.
 struct ScriptLimits {
     std::size_t max_memory_bytes{16u * 1024u * 1024u};
@@ -197,6 +199,8 @@ struct ScriptContext {
     bool allow_mutations{true};
     bool is_read_only{false};
     bool remote_gdb_rsp{false};
+    /// Process samples for the script's `monitor` table, which is absent without a source.
+    IFrameSource* monitor{nullptr};
 };
 
 /// Inspectable summary of staged mutations produced during a script run (including dry-runs).

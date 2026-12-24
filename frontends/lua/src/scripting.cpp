@@ -2,6 +2,7 @@
 #include <peelf/monitoring/sample_table.hpp>
 
 #include "lua_interruptible_lib.hpp"
+#include "lua_monitor_lib.hpp"
 
 #include <peelf/foundation/endian_reader.hpp>
 #include <peelf/analysis/audit/security_audit.hpp>
@@ -192,6 +193,9 @@ struct ScriptRuntimeState {
     std::vector<ScratchDisasmItem> scratch_disasm{};
     SecurityAuditReport scratch_audit{};
     ScratchTargetInfo scratch_target_info{};
+
+    /// Present only when the host offers a source of samples.
+    std::optional<detail::LuaMonitor> monitor{};
 };
 
 void* sandbox_lua_alloc(void* ud, void* ptr, std::size_t osize, std::size_t nsize) noexcept {
@@ -2627,6 +2631,9 @@ int lua_protected_main(lua_State* L) {
     register_peelf_fn<&lua_peelf_commit>(L, rt, "commit");
     register_peelf_fn<&lua_peelf_rollback>(L, rt, "rollback");
     lua_setglobal(L, "peelf");
+    if (rt->monitor) {
+        rt->monitor->install(L, &sandbox_library_poll);
+    }
 
     // 5. Reject precompiled binary Lua bytecode (`\x1bLua`) and load text-only chunk.
     if (!rt->script_source.empty() && rt->script_source[0] == '\x1b') {
@@ -2713,6 +2720,9 @@ ScriptExecutionResult LuaScriptingEngine::execute(
     rt.fatal_abort_message.reserve(256u);
     rt.scratch_error.reserve(256u);
     rt.transaction.reset(context.workspace);
+    if (context.monitor != nullptr) {
+        rt.monitor.emplace(*context.monitor, rt.stop_token);
+    }
     if (context.workspace != nullptr) {
         for (const ScriptBookmark& bm : context.workspace->bookmarks()) {
             const std::size_t sz = sizeof(ScriptBookmark) + bm.label.size();

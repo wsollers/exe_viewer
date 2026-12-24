@@ -2,7 +2,7 @@
 #pragma once
 
 #include <peelf/analysis/graphs/call_neighborhood.hpp>
-#include <peelf/reports/json.hpp>
+#include <peelf/foundation/json.hpp>
 
 #include <format>
 #include <iostream>

@@ -3,6 +3,7 @@
 #include <peelf/runtime/contracts/process.hpp>
 #include <peelf/runtime/contracts/provenance.hpp>
 
+#include <algorithm>
 #include <limits>
 
 namespace peelf {
@@ -124,7 +125,99 @@ void update_rows(std::span<Row> rows, Map& previous, std::chrono::nanoseconds in
     previous.swap(next);
 }
 
+[[nodiscard]] Reading<Share> cpu_share(const CpuTime& before, const CpuTime& now, Reason reason,
+                                       std::uint64_t elapsed) noexcept {
+    const auto busy = counter_rate(before.busy, now.busy, reason, elapsed);
+    const auto total = counter_rate(before.total, now.total, reason, elapsed);
+    if (!busy.value() || !total.value()) {
+        return Reading<Share>::missing(!busy.value() ? busy.reason() : total.reason());
+    }
+    const auto part = busy.value()->amount;
+    const auto whole = total.value()->amount;
+    // Too short an interval for the clock to advance says nothing about the load.
+    if (whole == 0) {
+        return Reading<Share>::missing(Reason::NonpositiveInterval);
+    }
+    return part > whole ? Reading<Share>::missing(Reason::SourceFailed)
+                        : Reading<Share>::complete({part, whole});
+}
+
+[[nodiscard]] Reading<Share> stall_share(Counter before, Counter now, Reason reason,
+                                         std::uint64_t elapsed) noexcept {
+    const auto waited = counter_rate(before, now, reason, elapsed);
+    if (!waited.value()) {
+        return Reading<Share>::missing(waited.reason());
+    }
+    if (waited.value()->amount > kMax / 1000) {
+        return Reading<Share>::missing(Reason::Overflow);
+    }
+    // The two clocks are read a moment apart, so a full stall can exceed the interval slightly.
+    return Reading<Share>::complete({std::min(waited.value()->amount * 1000, elapsed), elapsed});
+}
+
+template <typename Item>
+[[nodiscard]] Item baseline_for(const std::vector<Item>& items, const std::string& name) {
+    const auto it = std::ranges::find(items, name, &Item::name);
+    return it == items.end() ? Item{} : *it;
+}
+
 }  // namespace
+
+HostRates derive_host_rates(const std::optional<HostSample>& baseline, const CounterFrame& current,
+                            std::chrono::nanoseconds interval) {
+    HostRates rates;
+    if (!current.host) {
+        return rates;
+    }
+    const auto& now = *current.host;
+    const HostCounters none;
+    const auto& before = baseline ? baseline->counters : none;
+    auto reason = Reason::None;
+    if (!has_identity_scope(current.scope)) {
+        reason = Reason::IdentityUnproven;
+    } else if (!baseline) {
+        reason = Reason::FirstSample;
+    } else if (baseline->scope != current.scope) {
+        reason = Reason::InstanceChanged;
+    } else {
+        reason = continuity(before.read.end_ns, now.read.end_ns, interval);
+    }
+    const auto elapsed = reason == Reason::None ? now.read.end_ns - before.read.end_ns : 0;
+
+    // A changed set of processors makes both the total and each index incomparable.
+    const auto cpu_reason =
+        reason == Reason::None &&
+                !std::ranges::equal(before.cores, now.cores, {}, &CoreTime::id, &CoreTime::id)
+            ? Reason::CapacityChanged
+            : reason;
+    rates.cpu = cpu_share(before.cpu, now.cpu, cpu_reason, elapsed);
+    rates.cores.reserve(now.cores.size());
+    for (std::size_t i = 0; i < now.cores.size(); ++i) {
+        rates.cores.push_back(cpu_share(i < before.cores.size() ? before.cores[i].time : CpuTime{},
+                                        now.cores[i].time, cpu_reason, elapsed));
+    }
+    const auto stall = [&](Counter PressureTimes::* resource) {
+        return stall_share(before.pressure.*resource, now.pressure.*resource, reason, elapsed);
+    };
+    rates.pressure = {stall(&PressureTimes::cpu_some), stall(&PressureTimes::memory_some),
+                      stall(&PressureTimes::memory_full), stall(&PressureTimes::io_some),
+                      stall(&PressureTimes::io_full)};
+    rates.devices.reserve(now.devices.size());
+    for (const auto& device : now.devices) {
+        const auto prior = baseline_for(before.devices, device.name);
+        rates.devices.push_back(
+            {counter_rate(prior.read_bytes, device.read_bytes, reason, elapsed),
+             counter_rate(prior.write_bytes, device.write_bytes, reason, elapsed)});
+    }
+    rates.interfaces.reserve(now.interfaces.size());
+    for (const auto& link : now.interfaces) {
+        const auto prior = baseline_for(before.interfaces, link.name);
+        rates.interfaces.push_back(
+            {counter_rate(prior.receive_bytes, link.receive_bytes, reason, elapsed),
+             counter_rate(prior.transmit_bytes, link.transmit_bytes, reason, elapsed)});
+    }
+    return rates;
+}
 
 ProcessRates derive_rates(const CounterFrame& baseline_frame, const ProcessCounters& baseline,
                           const CounterFrame& current_frame, const ProcessCounters& current,

@@ -2,7 +2,7 @@
 #include <peelf/reports/inspection.hpp>
 
 #include <peelf/images/common/file_summary.hpp>
-#include <peelf/reports/json.hpp>
+#include <peelf/foundation/json.hpp>
 #include <peelf/symbols/demangle/demangle.hpp>
 
 #include <algorithm>

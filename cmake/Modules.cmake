@@ -34,6 +34,7 @@ function(peelf_check_dependencies)
     peelf_storage peelf_platform peelf_images peelf_step_decoder
     peelf_runtime peelf_monitoring peelf_symbols peelf_project_io
     peelf_dependencies peelf_editing
+    peelf_monitor peelf_tui
     peelf_heatmap peelf_script_transactions
     peelf_analysis
     peelf_execution peelf_reports peelf_projects peelf_preview peelf_lua

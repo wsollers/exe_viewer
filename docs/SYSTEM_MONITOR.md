@@ -1,10 +1,10 @@
 # System Monitor
 
-**Proposed built-in utility** · [Product vision](../PRODUCT_VISION.md) · [Architecture](MODULAR_ARCHITECTURE.md) · [Native process audit](PROCESS_RUNTIME.md) · [Backlog](../ToDo.md)
+**Built-in utility** · [Product vision](../PRODUCT_VISION.md) · [Architecture](MODULAR_ARCHITECTURE.md) · [Native process audit](PROCESS_RUNTIME.md) · [Backlog](../ToDo.md)
 
 Open Explorer on a busy workstation without selecting an executable. See what the whole machine is doing, find the workload that changed, then follow one process into its threads, open resources, loaded images and code. The monitor should be useful every day even to someone who never opens a disassembler.
 
-**Where the repo stands.** The [process picker](../frontends/gui/src/workspace/ui_app_process.cpp#L397) already offers refresh, filtering, a PPID tree and sortable metrics. The [native session contract](../libs/runtime/include/peelf/runtime/contracts/process.hpp#L392) and [timeline](../libs/runtime/include/peelf/runtime/timeline/execution_timeline.hpp) supply richer observations. A picker is a poor place to own host history, scripting and long-lived selections. Make the picker a client of the same inventory as the monitor. The modes, commands and layouts below are targets. Resolve the [verified accuracy issues](PROCESS_RUNTIME.md#findings-in-priority-order) before publishing historical trends.
+**Where the repo stands.** Implemented on Linux and Windows: host, core, device, filesystem and interface totals beside the shared process samples, history, queries, grouping by account, service, control group and job, saved layouts, recordings, replay, remote streams, the `ps`, `top` and `monitor` commands, the terminal dashboard, the System Monitor panel and the Lua table. The attach dialogs read the same frames. The [contract](architecture/system-monitor/README.md) lists the limits and what is not built. The [user guide](USER_GUIDE.md#107-system-monitor) explains daily use. The tables below also describe later goals, such as GPU sensors, alerts and event tracing.
 
 ## One monitor with several ways in
 
@@ -65,11 +65,11 @@ Open Explorer on a busy workstation without selecting an executable. See what th
 
 ## Scriptable operations
 
-Proposed syntax for the existing launcher. These examples specify product behavior and are not available in the audited revision.
+These commands are available. See `peelf_viewer monitor --help` for every option.
 
 ```text
 peelf_viewer ps --fields pid,name,owner,rss_bytes --sort rss_bytes:desc --limit 20 --format json
-peelf_viewer top --interval 1s --count 60 --group user --format ndjson
+peelf_viewer top --interval 1s --count 60 --group owner --format ndjson
 peelf_viewer monitor --tui --layout overview
 peelf_viewer monitor --record import.peelfrec --duration 90s --interval 1s
 peelf_viewer monitor --replay import.peelfrec --from 35s --to 48s --format json

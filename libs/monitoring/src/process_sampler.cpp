@@ -1,9 +1,6 @@
-#include <peelf/monitoring/process_sampler.hpp>
+#include "publisher.hpp"
 
-#include <algorithm>
-#include <condition_variable>
-#include <deque>
-#include <mutex>
+#include <list>
 #include <set>
 #include <thread>
 
@@ -11,20 +8,6 @@ namespace peelf {
 namespace {
 using Clock = std::chrono::steady_clock;
 using Interval = std::chrono::nanoseconds;
-using FramePtr = std::shared_ptr<const SampleFrame>;
-struct Mailbox {
-    SampleRequest request;
-    std::size_t capacity{};
-    std::deque<FramePtr> frames{};
-    std::uint64_t dropped{};
-
-    Delivery pop() {
-        Delivery out{std::move(frames.front()), std::exchange(dropped, 0)};
-        frames.pop_front();
-        return out;
-    }
-};
-
 struct Cadence {
     Clock::time_point due{};
     SampleHistory history{};
@@ -65,6 +48,14 @@ void SampleHistory::apply(SampleFrame& frame, Interval interval) {
     }
     previous_ = std::move(next);
     scope_ = counters.scope;
+
+    frame.interval = interval;
+    frame.host_rates = derive_host_rates(host_, counters, interval);
+    if (counters.host && has_identity_scope(counters.scope) &&
+        (!host_ || host_->scope != counters.scope ||
+         counters.host->read.end_ns > host_->counters.read.end_ns)) {
+        host_ = HostSample{counters.scope, *counters.host};
+    }
 }
 
 std::vector<ProcessInventoryRow> inventory_rows(const SampleFrame& frame) {
@@ -98,38 +89,6 @@ std::vector<ProcessInventoryRow> inventory_rows(const SampleFrame& frame) {
     return rows;
 }
 
-struct PublisherState {
-    std::mutex mutex;
-    std::condition_variable_any changed;
-    std::map<std::uint64_t, Mailbox> clients;
-    std::uint64_t next_id{}, generation{};
-    bool closed{};
-    std::optional<Error> error{};
-
-    void close(std::optional<Error> why = {}) {
-        std::lock_guard lock(mutex);
-        error = std::move(why);
-        closed = true;
-        changed.notify_all();
-    }
-};
-
-struct Subscription::Impl {
-    Impl() = default;
-    Impl(const Impl&) = delete;
-    Impl& operator=(const Impl&) = delete;
-    Impl(Impl&&) = delete;
-    Impl& operator=(Impl&&) = delete;
-    std::shared_ptr<PublisherState> state;
-    std::uint64_t id{};
-    ~Impl() {
-        if (!state) { return; }
-        std::lock_guard lock(state->mutex);
-        state->clients.erase(id);
-        ++state->generation;
-        state->changed.notify_all();
-    }
-};
 Subscription::Subscription(std::unique_ptr<Impl> impl) noexcept : impl_(std::move(impl)) {}
 Subscription::Subscription(Subscription&&) noexcept = default;
 Subscription& Subscription::operator=(Subscription&&) noexcept = default;
@@ -141,7 +100,7 @@ std::optional<Delivery> Subscription::try_next() {
     std::lock_guard lock(state.mutex);
     auto& box = state.clients.at(impl_->id);
     if (box.frames.empty()) { return {}; }
-    return box.pop();
+    return state.take(box);
 }
 
 std::optional<Error> Subscription::failure() const {
@@ -160,28 +119,60 @@ Result<Delivery> Subscription::wait_next(std::stop_token stop) {
     auto& box = state.clients.at(impl_->id);
     state.changed.wait(lock, stop, [&] { return state.closed || !box.frames.empty(); });
     if (stop.stop_requested()) { return make_error("process.cancelled"); }
-    if (!box.frames.empty()) { return box.pop(); }
+    if (!box.frames.empty()) { return state.take(box); }
     if (state.error) { return std::unexpected(*state.error); }
     return make_error("process.closed");
 }
 
+std::optional<Error> Subscription::last_error() const {
+    if (!impl_) { return {}; }
+    auto& state = *impl_->state;
+    std::lock_guard lock(state.mutex);
+    return state.lost ? state.error : state.last_error;
+}
+
+bool Subscription::finished() const {
+    if (!impl_) { return true; }
+    auto& state = *impl_->state;
+    std::lock_guard lock(state.mutex);
+    return state.closed && state.clients.at(impl_->id).frames.empty();
+}
+
 struct ProcessSampler::Impl {
+    struct DetailJob {
+        ProcessInstanceKey target;
+        std::stop_source cancel{};
+        std::optional<Result<ProcessDetail>> value{};
+        bool ended{};
+        std::jthread worker{};
+    };
     std::unique_ptr<IProcessObserver> observer;
     SamplerLimits limits;
     std::shared_ptr<PublisherState> state = std::make_shared<PublisherState>();
     std::mutex detail_mutex;
-    std::set<ProcessInstanceKey> active;
+    std::condition_variable_any detail_changed;
+    std::list<DetailJob> details; ///< Includes reads whose caller has left.
     std::jthread publisher;
 
     Impl(std::unique_ptr<IProcessObserver> source, SamplerLimits bounds)
         : observer(std::move(source)), limits(bounds), publisher([this](std::stop_token stop) {
             try {
                 run(stop);
-                state->close();
+                // A failure that already ended the source keeps its reason.
+                std::lock_guard lock(state->mutex);
+                if (!state->closed) { state->end({}, false); }
             } catch (...) {
-                state->close(Error{"process.publisher_failed"});
+                state->close(Error{"process.publisher_failed"}, true);
             }
-        }) {}
+        }) { state->status.label = "This machine"; }
+    Impl(const Impl&) = delete;
+    Impl& operator=(const Impl&) = delete;
+    Impl(Impl&&) = delete;
+    Impl& operator=(Impl&&) = delete;
+    ~Impl() {
+        std::lock_guard lock(detail_mutex);
+        for (auto& job : details) { job.cancel.request_stop(); }
+    }
 
     // A complete inventory can prove disappearance. A capped one cannot.
     static void track_exits(Cadence& cadence, CounterFrame& frame, std::size_t limit) {
@@ -198,7 +189,10 @@ struct ProcessSampler::Impl {
                 row.pid = pid;
                 row.creation = birth;
                 row.lifecycle = Lifecycle::Exited;
+                row.entry_reason = ReadingReason::Exited;
                 row.read = frame.collection;
+                row.owner = row.cgroup = row.service = row.job =
+                    Reading<std::uint32_t>::missing(ReadingReason::Exited);
                 row.cpu_user = row.cpu_kernel = row.thread_count = row.object_count =
                     row.resident_bytes = row.private_commit_bytes = row.io_read_bytes =
                     row.io_write_bytes = row.io_read_ops = row.io_write_ops =
@@ -210,37 +204,23 @@ struct ProcessSampler::Impl {
         cadence.visible = std::move(current);
     }
 
-    static FramePtr select(const FramePtr& frame, const SampleRequest& request) {
-        if (request.targets.empty() && frame->counters.rows.size() <= request.max_rows) { return frame; }
-        auto view = std::make_shared<SampleFrame>(*frame);
-        auto& counters = view->counters;
-        counters.rows.clear();
-        view->rates.clear();
-        for (std::size_t i{}; i < frame->counters.rows.size(); ++i) {
-            const auto& row = frame->counters.rows[i];
-            if (!request.targets.empty()) {
-                const auto it = std::ranges::lower_bound(request.targets, row.pid, {},
-                    [](const auto& key) { return key.instance.pid; });
-                if (it == request.targets.end() || it->instance.pid != row.pid) { continue; }
-                if (it->scope != counters.scope || (row.creation && row.creation != it->instance.creation)) {
-                    ProcessCounters changed{.pid = row.pid};
-                    changed.cpu_user = changed.cpu_kernel =
-                        Reading<std::uint64_t>::missing(ReadingReason::InstanceChanged);
-                    counters.rows.push_back(std::move(changed));
-                    view->rates.push_back(derive_rates({}, {}, counters, counters.rows.back(), request.interval));
-                    continue;
-                }
-            }
-            if (counters.rows.size() == request.max_rows) { counters.rows_capped = true; break; }
-            counters.rows.push_back(row);
-            view->rates.push_back(frame->rates[i]);
+    /// Starts that passed during a read are lost. Running them late would only add load.
+    void advance(Cadence& cadence, Interval interval, Clock::time_point finished) {
+        cadence.due += interval;
+        if (cadence.due <= finished) {
+            const auto skipped = (finished - cadence.due) / interval + 1;
+            cadence.due += skipped * interval;
+            const auto count = static_cast<std::uint64_t>(skipped);
+            cadence.missed += count;
+            cadence.sequence += count;
+            state->status.missed += count;
         }
-        return view;
     }
 
     void run(std::stop_token stop) {
         std::map<Interval, Cadence> schedules;
         std::uint64_t generation{};
+        std::size_t failures{};
         auto& shared = *state;
         while (!stop.stop_requested()) {
             std::unique_lock lock(shared.mutex);
@@ -292,23 +272,38 @@ struct ProcessSampler::Impl {
             }
             if (merged.max_rows > limits.max_rows || targets.size() > limits.max_rows) {
                 lock.unlock();
-                state->close(Error{"process.invalid_limit"});
+                state->close(Error{"process.invalid_limit"}, true);
                 return;
             }
+            ++shared.status.collections;
             lock.unlock();
             auto collected = observer->collect(merged, stop);
             if (stop.stop_requested()) { return; }
             const auto finished = Clock::now();
             lock.lock();
+            shared.status.last_collection = finished - start;
             if (changed()) {
+                ++shared.status.discarded;
                 for (auto interval : due) { ++schedules.at(interval).missed; }
                 continue;
             }
             if (!collected) {
-                lock.unlock();
-                state->close(std::move(collected.error()));
-                return;
+                ++shared.status.failed;
+                shared.last_error = collected.error();
+                // Without any earlier frame the source does not work at all.
+                if (!shared.status.published || ++failures >= limits.max_failures) {
+                    shared.end(std::move(collected.error()), true);
+                    return;
+                }
+                for (auto interval : due) {
+                    auto& cadence = schedules.at(interval);
+                    ++cadence.missed;
+                    advance(cadence, interval, finished);
+                }
+                shared.changed.notify_all();
+                continue;
             }
+            failures = 0;
             for (auto interval : due) {
                 auto& cadence = schedules.at(interval);
                 auto frame = std::make_shared<SampleFrame>();
@@ -325,20 +320,12 @@ struct ProcessSampler::Impl {
                 cadence.history.apply(*frame, interval);
                 for (auto& [id, box] : shared.clients) {
                     if (box.request.interval != interval) { continue; }
-                    if (box.frames.size() == box.capacity) {
-                        box.frames.pop_front();
-                        ++box.dropped;
-                    }
-                    box.frames.push_back(select(frame, box.request));
+                    box.push(select_rows(frame, box.request));
                 }
-                cadence.due += interval;
-                if (cadence.due <= finished) {
-                    const auto skipped = (finished - cadence.due) / interval + 1;
-                    cadence.due += skipped * interval;
-                    cadence.missed = static_cast<std::uint64_t>(skipped);
-                    cadence.sequence += cadence.missed;
-                }
+                advance(cadence, interval, finished);
             }
+            ++shared.status.published;
+            shared.last_error.reset();
             shared.changed.notify_all();
         }
     }
@@ -350,15 +337,10 @@ ProcessSampler::~ProcessSampler() = default;
 
 Result<Subscription> ProcessSampler::subscribe(SampleRequest request, std::size_t capacity) {
     const auto& limits = impl_->limits;
-    if (!impl_->observer || request.interval < limits.min_interval || request.interval.count() <= 0 ||
-        request.interval > std::chrono::hours(24) || !capacity || capacity > limits.max_mailbox ||
-        !request.max_rows || request.max_rows > limits.max_rows || request.targets.size() > request.max_rows) {
-        return make_error("process.invalid_request");
+    if (!impl_->observer) { return make_error("process.invalid_request"); }
+    if (auto valid = prepare_request(request, capacity, limits); !valid) {
+        return std::unexpected(valid.error());
     }
-    std::ranges::sort(request.targets, {}, [](const auto& key) { return key.instance.pid; });
-    if (std::ranges::adjacent_find(request.targets, {}, [](const auto& key) {
-            return key.instance.pid;
-        }) != request.targets.end()) { return make_error("process.duplicate_pid"); }
     auto impl = std::make_unique<Subscription::Impl>();
     auto& state = *impl_->state;
     std::lock_guard lock(state.mutex);
@@ -374,42 +356,50 @@ Result<Subscription> ProcessSampler::subscribe(SampleRequest request, std::size_
         if (!added && it->second != key) { return make_error("process.instance_changed"); }
     }
     if (selected.size() > limits.max_rows) { return make_error("process.invalid_limit"); }
-    impl->id = ++state.next_id;
-    state.clients.emplace(impl->id, Mailbox{std::move(request), capacity});
-    impl->state = impl_->state;
-    ++state.generation;
-    state.changed.notify_all();
-    return Subscription(std::move(impl));
+    return add_reader(impl_->state, std::move(impl), std::move(request), capacity);
 }
 
+SourceStatus ProcessSampler::status() const { return status_of(*impl_->state); }
+
 Result<ProcessDetail> ProcessSampler::detail(DetailRequest request, std::stop_token stop) {
-    {
-        std::lock_guard lock(impl_->detail_mutex);
-        if (!impl_->observer || impl_->active.size() >= impl_->limits.max_concurrent_details ||
-            !impl_->active.insert(request.target).second) {
-            return make_error("process.detail_busy");
-        }
+    auto& owner = *impl_;
+    if (stop.stop_requested() || request.deadline <= Clock::now()) {
+        return make_error("process.cancelled");
     }
-    struct Release {
-        Impl& owner;
-        const ProcessInstanceKey& key;
-        Release(Impl& impl, const ProcessInstanceKey& target) : owner(impl), key(target) {}
-        Release(const Release&) = delete;
-        Release& operator=(const Release&) = delete;
-        Release(Release&&) = delete;
-        Release& operator=(Release&&) = delete;
-        ~Release() {
-            std::lock_guard lock(owner.detail_mutex);
-            owner.active.erase(key);
-        }
-    } release{*impl_, request.target};
-    Result<ProcessDetail> value = make_error("process.detail_failed");
+    std::list<Impl::DetailJob> finished; // Joined after the lock.
+    std::unique_lock lock(owner.detail_mutex);
+    for (auto it = owner.details.begin(); it != owner.details.end();) {
+        const auto next = std::next(it);
+        if (it->ended) { finished.splice(finished.end(), owner.details, it); }
+        it = next;
+    }
+    if (!owner.observer || owner.details.size() >= owner.limits.max_concurrent_details ||
+        std::ranges::contains(owner.details, request.target, &Impl::DetailJob::target)) {
+        return make_error("process.detail_busy");
+    }
+    const auto job = owner.details.insert(owner.details.end(), Impl::DetailJob{.target = request.target});
     try {
-        std::jthread worker([&] {
-            try { value = impl_->observer->detail(request, stop); }
+        job->worker = std::jthread([&owner, job, request] {
+            Result<ProcessDetail> value = make_error("process.detail_failed");
+            try { value = owner.observer->detail(request, job->cancel.get_token()); }
             catch (...) { value = make_error("process.detail_failed"); }
+            std::lock_guard guard(owner.detail_mutex);
+            job->value = std::move(value);
+            job->ended = true;
+            owner.detail_changed.notify_all();
         });
-    } catch (...) { return make_error("process.detail_launch_failed"); }
-    return value;
+    } catch (...) {
+        owner.details.erase(job);
+        return make_error("process.detail_launch_failed");
+    }
+    owner.detail_changed.wait_until(lock, stop, request.deadline, [&] { return job->ended; });
+    if (job->ended) {
+        auto value = std::move(*job->value);
+        finished.splice(finished.end(), owner.details, job);
+        lock.unlock();
+        return value;
+    }
+    job->cancel.request_stop();
+    return make_error("process.cancelled");
 }
 } // namespace peelf

@@ -1,6 +1,7 @@
 peelf_module(peelf_foundation
   SOURCES
     src/endian_reader.cpp
+    src/json.cpp
     src/sha256.cpp
     src/target_layout.cpp
     src/target_view.cpp

@@ -2,11 +2,11 @@
 
 #include <peelf/storage/output.hpp>
 
+#include <peelf/foundation/json.hpp>
 #include <peelf/foundation/sha256.hpp>
 
 #include <algorithm>
 #include <cctype>
-#include <charconv>
 #include <cstdlib>
 #include <format>
 #include <limits>
@@ -15,7 +15,6 @@
 #include <string>
 #include <string_view>
 #include <utility>
-#include <variant>
 #include <vector>
 
 namespace peelf {
@@ -75,348 +74,10 @@ namespace {
     return Architecture::Unknown;
 }
 
-void append_json_escaped(std::ostringstream& os, std::string_view sv) {
-    os << '"';
-    for (const char raw_ch : sv) {
-        const auto ch = static_cast<unsigned char>(raw_ch);
-        switch (ch) {
-            case '"':  os << "\\\""; break;
-            case '\\': os << "\\\\"; break;
-            case '\b': os << "\\b";  break;
-            case '\f': os << "\\f";  break;
-            case '\n': os << "\\n";  break;
-            case '\r': os << "\\r";  break;
-            case '\t': os << "\\t";  break;
-            default:
-                if (ch < 0x20u) {
-                    os << std::format("\\u{:04x}", static_cast<unsigned int>(ch));
-                } else {
-                    os << static_cast<char>(ch);
-                }
-                break;
-        }
-    }
-    os << '"';
-}
-
-// ---------------------------------------------------------------------------
-// Minimal strict RFC 8259 JSON DOM parser for `.pepatch.json`
-// ---------------------------------------------------------------------------
-
-struct JsonValue {
-    using Object = std::map<std::string, JsonValue, std::less<>>;
-    using Array = std::vector<JsonValue>;
-
-    std::variant<std::monostate, bool, std::uint64_t, std::int64_t, std::string, Array, Object> data{};
-
-    [[nodiscard]] bool is_null() const noexcept { return std::holds_alternative<std::monostate>(data); }
-    [[nodiscard]] const Object* as_object() const noexcept { return std::get_if<Object>(&data); }
-    [[nodiscard]] const Array* as_array() const noexcept { return std::get_if<Array>(&data); }
-    [[nodiscard]] const std::string* as_string() const noexcept { return std::get_if<std::string>(&data); }
-
-    [[nodiscard]] std::optional<std::uint64_t> as_u64() const noexcept {
-        if (const auto* u = std::get_if<std::uint64_t>(&data)) {
-            return *u;
-        }
-        if (const auto* i = std::get_if<std::int64_t>(&data); i != nullptr && *i >= 0) {
-            return static_cast<std::uint64_t>(*i);
-        }
-        return std::nullopt;
-    }
-
-    [[nodiscard]] std::optional<std::int64_t> as_i64() const noexcept {
-        if (const auto* i = std::get_if<std::int64_t>(&data)) {
-            return *i;
-        }
-        if (const auto* u = std::get_if<std::uint64_t>(&data);
-            u != nullptr &&
-            *u <= static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max())) {
-            return static_cast<std::int64_t>(*u);
-        }
-        return std::nullopt;
-    }
-};
-
-class JsonParser {
-public:
-    explicit JsonParser(std::string_view text) : text_(text) {}
-
-    [[nodiscard]] Result<JsonValue> parse_document() {
-        skip_ws();
-        auto val = parse_value(0);
-        if (!val.has_value()) {
-            return val;
-        }
-        skip_ws();
-        if (pos_ != text_.size()) {
-            return make_error(std::format("Unexpected trailing JSON content at byte {}", pos_));
-        }
-        return val;
-    }
-
-private:
-    static constexpr std::uint32_t kMaxDepth = 32u;
-
-    void skip_ws() noexcept {
-        while (pos_ < text_.size()) {
-            const char ch = text_[pos_];
-            if (ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n') {
-                ++pos_;
-            } else {
-                break;
-            }
-        }
-    }
-
-    [[nodiscard]] Result<JsonValue> parse_value(std::uint32_t depth) {
-        if (depth > kMaxDepth) {
-            return make_error("JSON nesting depth exceeded maximum");
-        }
-        skip_ws();
-        if (pos_ >= text_.size()) {
-            return make_error("Unexpected end of JSON input");
-        }
-        const char ch = text_[pos_];
-        if (ch == '{') return parse_object(depth + 1u);
-        if (ch == '[') return parse_array(depth + 1u);
-        if (ch == '"') {
-            auto s = parse_string();
-            if (!s.has_value()) return std::unexpected(s.error());
-            return JsonValue{.data = std::move(*s)};
-        }
-        if (ch == 't') {
-            if (text_.substr(pos_).starts_with("true")) {
-                pos_ += 4u;
-                return JsonValue{.data = true};
-            }
-            return make_error("Invalid JSON literal starting with 't'");
-        }
-        if (ch == 'f') {
-            if (text_.substr(pos_).starts_with("false")) {
-                pos_ += 5u;
-                return JsonValue{.data = false};
-            }
-            return make_error("Invalid JSON literal starting with 'f'");
-        }
-        if (ch == 'n') {
-            if (text_.substr(pos_).starts_with("null")) {
-                pos_ += 4u;
-                return JsonValue{.data = std::monostate{}};
-            }
-            return make_error("Invalid JSON literal starting with 'n'");
-        }
-        if (ch == '-' || (ch >= '0' && ch <= '9')) {
-            return parse_number();
-        }
-        return make_error(std::format("Unexpected character '{}' at JSON offset {}", ch, pos_));
-    }
-
-    [[nodiscard]] Result<std::string> parse_string() {
-        if (pos_ >= text_.size() || text_[pos_] != '"') {
-            return make_error("Expected '\"' at start of JSON string");
-        }
-        ++pos_;
-        std::string out;
-        while (pos_ < text_.size()) {
-            const unsigned char ch = static_cast<unsigned char>(text_[pos_++]);
-            if (ch == '"') {
-                return out;
-            }
-            if (ch < 0x20u) {
-                return make_error("Unescaped control character in JSON string");
-            }
-            if (ch != '\\') {
-                out.push_back(static_cast<char>(ch));
-                continue;
-            }
-            if (pos_ >= text_.size()) {
-                return make_error("Unterminated escape sequence in JSON string");
-            }
-            const char esc = text_[pos_++];
-            switch (esc) {
-                case '"':  out.push_back('"');  break;
-                case '\\': out.push_back('\\'); break;
-                case '/':  out.push_back('/');  break;
-                case 'b':  out.push_back('\b'); break;
-                case 'f':  out.push_back('\f'); break;
-                case 'n':  out.push_back('\n'); break;
-                case 'r':  out.push_back('\r'); break;
-                case 't':  out.push_back('\t'); break;
-                case 'u': {
-                    auto parse_hex4 = [this]() -> Result<std::uint32_t> {
-                        if (pos_ + 4u > text_.size()) {
-                            return make_error("Incomplete \\uXXXX escape in JSON string");
-                        }
-                        std::uint32_t unit = 0;
-                        for (std::size_t i = 0; i < 4u; ++i) {
-                            const char hc = text_[pos_++];
-                            unit <<= 4u;
-                            if (hc >= '0' && hc <= '9') {
-                                unit |= static_cast<std::uint32_t>(hc - '0');
-                            } else if (hc >= 'a' && hc <= 'f') {
-                                unit |= static_cast<std::uint32_t>(10 + (hc - 'a'));
-                            } else if (hc >= 'A' && hc <= 'F') {
-                                unit |= static_cast<std::uint32_t>(10 + (hc - 'A'));
-                            } else {
-                                return make_error("Invalid hex digit in \\uXXXX JSON escape");
-                            }
-                        }
-                        return unit;
-                    };
-
-                    const auto first = parse_hex4();
-                    if (!first) {
-                        return std::unexpected(first.error());
-                    }
-                    std::uint32_t codepoint = *first;
-                    if (codepoint >= 0xD800u && codepoint <= 0xDBFFu) {
-                        if (pos_ + 2u > text_.size() || text_[pos_] != '\\' || text_[pos_ + 1u] != 'u') {
-                            return make_error("Unpaired UTF-16 high surrogate in JSON string");
-                        }
-                        pos_ += 2u;
-                        const auto low = parse_hex4();
-                        if (!low) {
-                            return std::unexpected(low.error());
-                        }
-                        if (*low < 0xDC00u || *low > 0xDFFFu) {
-                            return make_error("Invalid UTF-16 low surrogate following high surrogate in JSON string");
-                        }
-                        codepoint = 0x10000u + (((codepoint - 0xD800u) << 10u) | (*low - 0xDC00u));
-                    } else if (codepoint >= 0xDC00u && codepoint <= 0xDFFFu) {
-                        return make_error("Unpaired UTF-16 low surrogate in JSON string");
-                    }
-
-                    if (codepoint <= 0x7Fu) {
-                        out.push_back(static_cast<char>(codepoint));
-                    } else if (codepoint <= 0x7FFu) {
-                        out.push_back(static_cast<char>(0xC0u | ((codepoint >> 6u) & 0x1Fu)));
-                        out.push_back(static_cast<char>(0x80u | (codepoint & 0x3Fu)));
-                    } else if (codepoint <= 0xFFFFu) {
-                        out.push_back(static_cast<char>(0xE0u | ((codepoint >> 12u) & 0x0Fu)));
-                        out.push_back(static_cast<char>(0x80u | ((codepoint >> 6u) & 0x3Fu)));
-                        out.push_back(static_cast<char>(0x80u | (codepoint & 0x3Fu)));
-                    } else {
-                        out.push_back(static_cast<char>(0xF0u | ((codepoint >> 18u) & 0x07u)));
-                        out.push_back(static_cast<char>(0x80u | ((codepoint >> 12u) & 0x3Fu)));
-                        out.push_back(static_cast<char>(0x80u | ((codepoint >> 6u) & 0x3Fu)));
-                        out.push_back(static_cast<char>(0x80u | (codepoint & 0x3Fu)));
-                    }
-                    break;
-                }
-                default:
-                    return make_error(std::format("Invalid JSON escape '\\{}'", esc));
-            }
-        }
-        return make_error("Unterminated JSON string");
-    }
-
-    [[nodiscard]] Result<JsonValue> parse_number() {
-        const std::size_t start = pos_;
-        const bool negative = (text_[pos_] == '-');
-        if (negative) {
-            ++pos_;
-        }
-        if (pos_ >= text_.size() || !std::isdigit(static_cast<unsigned char>(text_[pos_]))) {
-            return make_error("Invalid JSON number");
-        }
-        while (pos_ < text_.size() && std::isdigit(static_cast<unsigned char>(text_[pos_]))) {
-            ++pos_;
-        }
-        if (pos_ < text_.size() && (text_[pos_] == '.' || text_[pos_] == 'e' || text_[pos_] == 'E')) {
-            return make_error("Floating-point numbers are not valid for integer patch bundle fields");
-        }
-        const std::string_view token = text_.substr(start, pos_ - start);
-        if (negative) {
-            std::int64_t val = 0;
-            const auto [ptr, ec] = std::from_chars(token.data(), token.data() + token.size(), val);
-            if (ec != std::errc{} || ptr != token.data() + token.size()) {
-                return make_error(std::format("JSON integer out of range: '{}'", token));
-            }
-            return JsonValue{.data = val};
-        }
-        std::uint64_t uval = 0;
-        const auto [ptr, ec] = std::from_chars(token.data(), token.data() + token.size(), uval);
-        if (ec != std::errc{} || ptr != token.data() + token.size()) {
-            return make_error(std::format("JSON unsigned integer out of range: '{}'", token));
-        }
-        return JsonValue{.data = uval};
-    }
-
-    [[nodiscard]] Result<JsonValue> parse_array(std::uint32_t depth) {
-        ++pos_; // '['
-        JsonValue::Array arr;
-        skip_ws();
-        if (pos_ < text_.size() && text_[pos_] == ']') {
-            ++pos_;
-            return JsonValue{.data = std::move(arr)};
-        }
-        for (;;) {
-            auto elem = parse_value(depth);
-            if (!elem.has_value()) {
-                return elem;
-            }
-            arr.push_back(std::move(*elem));
-            skip_ws();
-            if (pos_ >= text_.size()) {
-                return make_error("Unterminated JSON array");
-            }
-            if (text_[pos_] == ']') {
-                ++pos_;
-                return JsonValue{.data = std::move(arr)};
-            }
-            if (text_[pos_] != ',') {
-                return make_error("Expected ',' or ']' in JSON array");
-            }
-            ++pos_;
-        }
-    }
-
-    [[nodiscard]] Result<JsonValue> parse_object(std::uint32_t depth) {
-        ++pos_; // '{'
-        JsonValue::Object obj;
-        skip_ws();
-        if (pos_ < text_.size() && text_[pos_] == '}') {
-            ++pos_;
-            return JsonValue{.data = std::move(obj)};
-        }
-        for (;;) {
-            skip_ws();
-            auto key = parse_string();
-            if (!key.has_value()) {
-                return std::unexpected(key.error());
-            }
-            skip_ws();
-            if (pos_ >= text_.size() || text_[pos_] != ':') {
-                return make_error("Expected ':' after JSON object key");
-            }
-            ++pos_;
-            auto val = parse_value(depth);
-            if (!val.has_value()) {
-                return val;
-            }
-            obj[*key] = std::move(*val);
-            skip_ws();
-            if (pos_ >= text_.size()) {
-                return make_error("Unterminated JSON object");
-            }
-            if (text_[pos_] == '}') {
-                ++pos_;
-                return JsonValue{.data = std::move(obj)};
-            }
-            if (text_[pos_] != ',') {
-                return make_error("Expected ',' or '}' in JSON object");
-            }
-            ++pos_;
-        }
-    }
-
-    std::string_view text_{};
-    std::size_t pos_{0};
-};
-
-[[nodiscard]] const JsonValue* find_field(const JsonValue::Object& obj, std::string_view key) noexcept {
-    const auto it = obj.find(key);
-    return it == obj.end() ? nullptr : &it->second;
+[[nodiscard]] std::string json_string(std::string_view text) {
+    std::string out;
+    append_json_escaped(out, text);
+    return out;
 }
 
 } // namespace
@@ -527,15 +188,15 @@ std::string encode_patch_bundle_json(const PatchBundle& bundle) {
     os << "{\n";
     os << "  \"schema_version\": " << bundle.schema_version << ",\n";
     os << "  \"name\": ";
-    append_json_escaped(os, bundle.name);
+    os << json_string(bundle.name);
     os << ",\n  \"description\": ";
-    append_json_escaped(os, bundle.description);
+    os << json_string(bundle.description);
     os << ",\n  \"target_format\": ";
-    append_json_escaped(os, format_to_json_token(bundle.target_format));
+    os << json_string(format_to_json_token(bundle.target_format));
     os << ",\n  \"target_arch\": ";
-    append_json_escaped(os, to_string(bundle.target_arch));
+    os << json_string(to_string(bundle.target_arch));
     os << ",\n  \"expected_sha256\": ";
-    append_json_escaped(os, to_lower_ascii(bundle.expected_sha256));
+    os << json_string(to_lower_ascii(bundle.expected_sha256));
     os << ",\n  \"expected_size\": " << bundle.expected_size << ",\n";
     os << "  \"entries\": [";
     for (std::size_t i = 0; i < bundle.entries.size(); ++i) {
@@ -549,20 +210,20 @@ std::string encode_patch_bundle_json(const PatchBundle& bundle) {
             os << "      \"virtual_address\": null,\n";
         }
         os << "      \"label\": ";
-        append_json_escaped(os, e.label);
+        os << json_string(e.label);
         os << ",\n      \"note\": ";
-        append_json_escaped(os, e.note);
+        os << json_string(e.note);
         os << ",\n      \"timestamp_unix_ms\": " << e.timestamp_unix_ms;
         os << ",\n      \"asm_source\": ";
         if (e.asm_source.has_value()) {
-            append_json_escaped(os, *e.asm_source);
+            os << json_string(*e.asm_source);
         } else {
             os << "null";
         }
         os << ",\n      \"original_bytes_hex\": ";
-        append_json_escaped(os, bytes_to_hex_string(e.original_bytes));
+        os << json_string(bytes_to_hex_string(e.original_bytes));
         os << ",\n      \"patched_bytes_hex\": ";
-        append_json_escaped(os, bytes_to_hex_string(e.patched_bytes));
+        os << json_string(bytes_to_hex_string(e.patched_bytes));
         os << "\n    }";
     }
     if (!bundle.entries.empty()) {
@@ -573,8 +234,7 @@ std::string encode_patch_bundle_json(const PatchBundle& bundle) {
 }
 
 Result<PatchBundle> decode_patch_bundle_json(std::string_view json_text) {
-    JsonParser parser(json_text);
-    auto root_res = parser.parse_document();
+    auto root_res = parse_json(json_text);
     if (!root_res.has_value()) {
         return std::unexpected(root_res.error());
     }

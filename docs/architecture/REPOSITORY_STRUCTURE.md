@@ -14,6 +14,7 @@ frontends/
   cli/                 headless command binding, help and exit codes
   gui/                 workspace, panels, rendering and graphical resources
   lua/                 scripting engine and bindings
+  tui/                 terminal dashboard
 libs/
   foundation/          target layout, errors, availability, byte readers, hashes
   platform/            runtime paths and subprocess management
@@ -22,13 +23,13 @@ libs/
   symbols/             PDB, DWARF, discovery, demangling and indexing
   runtime/             contracts, processes, debugger, dumps, GDB, stacks,
                        internals, memory, snapshots and timeline
-  monitoring/          process subscriptions, counter recording, replay and table projection
+  monitoring/          shared sampler, history, queries, recordings, replay and streams
   analysis/            decoding, disassembly, functions, references, strings,
                        graphs, types, languages, decompilation, comparison,
                        dissection, audit, signatures and byte visualization
   editing/             patches, assembly and previews
   execution/           analysis job controllers and script transactions
-  application/         sessions, batch operations and navigation
+  application/         sessions, batch and monitor operations, navigation
   projects/            saved project and recent-file state
   reports/             graph rendering, inspection and script reports
 tests/
@@ -61,16 +62,17 @@ The following build layers run from providers to consumers. Each target may use 
 | 1 | `peelf_storage`, `peelf_platform`, `peelf_images`, `peelf_step_decoder` | OS and file services, image parsers and isolated instruction decoding for step-over |
 | 2 | `peelf_runtime`, `peelf_symbols`, `peelf_project_io` | Sessions and snapshots, symbol providers and project storage independent of higher-level project state |
 | 3 | `peelf_dependencies`, `peelf_editing`, `peelf_monitoring` | Publish process frames and replay recordings. Resolve dependency graphs using image and runtime facts. Own assembly and patch staging. |
-| 4 | `peelf_heatmap`, `peelf_script_transactions` | Memory overlays and script transaction state consume editing and session contracts |
-| 5 | `peelf_analysis` | Indexing, graph construction, comparison, disassembly, decompilation and audit |
-| 6 | `peelf_execution`, `peelf_reports`, `peelf_projects`, `peelf_preview`, `peelf_lua` | Dispatch jobs, export graphs, persist project data, preview edits and bind Lua |
-| 7 | `peelf_application`, `peelf_batch` | Session operations and non-interactive graph and script operations |
-| 8 | `peelf_workspace`, `peelf_cli` | Portable workspace models and command parsing |
-| 9 | `peelf_viewer`, `peelf_gui` | Launcher and optional graphical module. The launcher links the CLI and loads the GUI dynamically. |
+| 4 | `peelf_monitor`, `peelf_tui` | Monitor operations shared by every interface, and the terminal dashboard on top of them |
+| 5 | `peelf_heatmap`, `peelf_script_transactions` | Memory overlays and script transaction state consume editing and session contracts |
+| 6 | `peelf_analysis` | Indexing, graph construction, comparison, disassembly, decompilation and audit |
+| 7 | `peelf_execution`, `peelf_reports`, `peelf_projects`, `peelf_preview`, `peelf_lua` | Dispatch jobs, export graphs, persist project data, preview edits and bind Lua |
+| 8 | `peelf_application`, `peelf_batch` | Session operations and non-interactive graph and script operations |
+| 9 | `peelf_workspace`, `peelf_cli` | Portable workspace models and command parsing |
+| 10 | `peelf_viewer`, `peelf_gui` | Launcher and optional graphical module. The launcher links the CLI and loads the GUI dynamically. |
 
 The session-facing parts of disassembly, patching, projects and structure reading live under `libs/application/src/operations/`. [Batch operations](../../libs/application/include/peelf/application/operations/batch.hpp) accept typed options and share the project codec with sessions. Callers supply a [script executor](../../libs/execution/include/peelf/execution/scripts/script_transaction.hpp) to both paths. Lua stays in the frontend. Scripts preserve supported project extensions on save and use the same rejection rules as interactive loads for unknown extensions.
 
-[Inspection](../../frontends/cli/src/inspection_cli.cpp) uses the analysis API and [serializers](../../libs/reports/include/peelf/reports/inspection.hpp) independently. [Call graph construction](../../libs/analysis/include/peelf/analysis/graphs/call_graph.hpp), [Graphviz export](../../libs/reports/include/peelf/reports/graphs/graphviz.hpp) and [interactive layout edits](../../frontends/gui/include/peelf/gui/rendering/layout_edit.hpp) have separate owners. A common operation catalog across every interface is still planned. Step-over currently uses Capstone. A future monitoring-only agent must avoid pulling the full runtime dependency chain into a minimal deployment.
+[Inspection](../../frontends/cli/src/inspection_cli.cpp) uses the analysis API and [serializers](../../libs/reports/include/peelf/reports/inspection.hpp) independently. [Call graph construction](../../libs/analysis/include/peelf/analysis/graphs/call_graph.hpp), [Graphviz export](../../libs/reports/include/peelf/reports/graphs/graphviz.hpp) and [interactive layout edits](../../frontends/gui/include/peelf/gui/rendering/layout_edit.hpp) have separate owners. Monitoring has one [operation module](../../libs/application/include/peelf/application/operations/monitor/run.hpp) for the CLI, TUI, GUI and Lua. A common catalog for the other operations is still planned. Step-over currently uses Capstone. A future monitoring-only agent must avoid pulling the full runtime dependency chain into a minimal deployment.
 
 - Use C++23 library targets and scoped headers. Names normally follow `peelf_<family>`. Separate targets such as `peelf_workspace`, `peelf_dependencies` and `peelf_step_decoder` isolate dependencies that do not belong to an entire family. Link optional SDKs only where consumed.
 - Keep the dependency graph acyclic. If a reader needs session data, pass a bounded read interface or immutable snapshot. If multiple domains share target layout, identifiers or status, move the common value below its consumers. Do not introduce a reverse dependency or a global service locator.
@@ -94,9 +96,7 @@ Reserve these responsibilities in the design. Add targets with their first imple
 
 | Planned location | Responsibility and dependency limit |
 |---|---|
-| `frontends/tui/` | Keyboard terminal using the same operations as CLI, GUI and Lua. No graphical dependency. |
 | `libs/execution/` and `apps/worker/` | Shared scheduler, bounded thread pool and supervised local workers for independently schedulable analysis. Pass immutable jobs, publish deterministic results and leave session authority with the owner. |
-| `libs/monitoring/` | [System Monitor](../SYSTEM_MONITOR.md) collection, subscriptions, history and grouped queries. Keep presentation and widget layout in frontends. |
 | `libs/remote_contracts/`, `libs/remote_client/` and `apps/agent/` | [Remote agent](../REMOTE_AGENT.md) with independent permissions for monitoring, inspection and debugging. Keep remote transport and authorization separate from local workers. Limit the target build to necessary native providers and transport. Keep heavy analysis on the viewer. |
 
 ## Integration rules

@@ -14,11 +14,26 @@ std::string_view to_string(ReadingReason reason) noexcept {
     return index < names.size() ? names[index] : "unknown";
 }
 
+std::string_view to_string(DetailKind kind) noexcept {
+    switch (kind) {
+    case DetailKind::Threads: return "threads";
+    case DetailKind::MemoryTotals: return "memory";
+    case DetailKind::Regions: return "regions";
+    case DetailKind::Objects: return "objects";
+    case DetailKind::Endpoints: return "endpoints";
+    case DetailKind::Modules: return "modules";
+    case DetailKind::CommandLine: return "command_line";
+    case DetailKind::Descriptor: return "descriptor";
+    }
+    return {};
+}
+
 namespace sampling {
 #if !defined(__linux__) && !defined(_WIN32)
 Result<std::unique_ptr<IProcessSession>> open_detail(const DetailRequest&, std::stop_token) {
     return make_error("process.unsupported");
 }
+HostCounters collect_host() { return {}; }
 #endif
 namespace {
 std::size_t extra(const ThreadInfo& t) {
@@ -71,9 +86,28 @@ public:
                     const auto pid = row.pid;
                     row = ProcessCounters{.pid = pid};
                     missing(row, request, Reason::InstanceChanged);
+                    row.entry_reason = Reason::InstanceChanged;
                 }
             }
+            // A provider that lists processes leaves out a target that has ended.
+            std::vector<ProcessCounters> ended;
+            for (const auto& key : normalized.targets) {
+                if (frame.rows.size() + ended.size() >= request.max_rows) {
+                    frame.rows_capped |= frame.rows.size() + ended.size() < normalized.targets.size();
+                    break;
+                }
+                if (std::ranges::binary_search(frame.rows, key.instance.pid, {}, &ProcessCounters::pid)) {
+                    continue;
+                }
+                auto& row = ended.emplace_back(ProcessCounters{.pid = key.instance.pid});
+                missing(row, request, Reason::Exited);
+                row.entry_reason = Reason::Exited;
+            }
+            frame.rows.insert(frame.rows.end(), std::make_move_iterator(ended.begin()),
+                              std::make_move_iterator(ended.end()));
+            std::ranges::sort(frame.rows, {}, &ProcessCounters::pid);
         }
+        if (request.wants(MetricGroup::Host)) { frame.host = collect_host(); }
         frame.collection.end_ns = now_ns();
         return frame;
 #else
@@ -88,7 +122,7 @@ public:
         if (cancelled()) { return make_error("process.cancelled"); }
         if (!request.max_bytes || !request.max_rows || request.max_bytes > (8u << 20u) ||
             request.max_rows > (request.kind == DetailKind::Regions ? 65536u : 4096u) ||
-            request.deadline > Clock::now() + std::chrono::seconds(2)) {
+            request.deadline > Clock::now() + kLongestDetail) {
             return make_error("process.invalid_limit");
         }
         ProcessDetail out{.target = request.target, .kind = request.kind};
@@ -98,7 +132,9 @@ public:
             query_process_creation_identity(pid) != request.target.instance.creation.value) {
             return make_error("process.instance_changed");
         }
-        auto opened = open_detail(request, stop);
+        auto opened = request.kind == DetailKind::Descriptor
+                          ? create_native_process_backend()->open_process(pid)
+                          : open_detail(request, stop);
         if (!opened) { return std::unexpected(opened.error()); }
         auto& session = **opened;
         if (session.process_key() != request.target || !session.is_alive()) {
@@ -161,6 +197,20 @@ public:
                 if (!info.sockets.value) { return make_error(info.sockets.status.detail); }
                 rows(*info.sockets.value, info.sockets.status);
             }
+            break;
+        }
+        case DetailKind::Descriptor: {
+            const auto& info = session.info();
+            const auto size = [](const auto& path) {
+                return path.native().size() * sizeof(std::filesystem::path::value_type);
+            };
+            if (sizeof(ProcessInfo) + info.command_line.size() + size(info.executable_path) +
+                    size(info.working_directory) > request.max_bytes) {
+                return make_error("process.source_capped");
+            }
+            out.data = info;
+            out.status = SubsystemStatus::available("process");
+            out.total = out.covered = 1;
             break;
         }
         case DetailKind::CommandLine: {

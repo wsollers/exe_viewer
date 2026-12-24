@@ -1,3 +1,16 @@
+peelf_module(peelf_monitor
+  SOURCES
+    src/operations/monitor/catalog.cpp
+    src/operations/monitor/detail_fetcher.cpp
+    src/operations/monitor/detail_table.cpp
+    src/operations/monitor/inventory.cpp
+    src/operations/monitor/problem.cpp
+    src/operations/monitor/recorder.cpp
+    src/operations/monitor/run.cpp
+    src/operations/monitor/session.cpp
+  PUBLIC peelf_monitoring peelf_storage
+)
+
 peelf_module(peelf_batch
   SOURCES
     src/operations/batch.cpp

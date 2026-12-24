@@ -16,6 +16,7 @@
 #include <vector>
 
 #include <peelf/projects/project.hpp>
+#include <peelf/application/operations/monitor/inventory.hpp>
 #include <peelf/analysis/strings/strings_index.hpp>
 #include <peelf/application/sessions/binary_model.hpp>
 #include <peelf/projects/recent_binaries.hpp>
@@ -33,6 +34,7 @@
 #include <peelf/gui/panels/ui_panels_debugger.hpp>
 #include <peelf/gui/panels/ui_panels_capabilities.hpp>
 #include <peelf/gui/panels/ui_panels_settings_overview.hpp>
+#include <peelf/gui/panels/ui_panels_monitor.hpp>
 #include <peelf/gui/panels/ui_panels_timeline.hpp>
 #include <peelf/gui/panels/ui_panels_scripting.hpp>
 #include <peelf/gui/panels/ui_panels_memory_heatmap.hpp>
@@ -260,6 +262,7 @@ namespace viewer {
         CapabilityMatrixPanel capabilities_panel_;
         ExecutableSettingsPanel executable_settings_panel_;
         ExecutionTimelinePanel timeline_panel_;
+        MonitorPanel    monitor_panel_;
         ScriptingPanel  scripting_panel_;
         LogPanel        log_panel_;
         PeHeadersPanel  pe_headers_panel_;
@@ -323,14 +326,13 @@ namespace viewer {
         // Live process attach & GDB Remote modal state
         ProcessSamplesWindow process_samples_window_{};
         bool open_attach_modal_next_frame_ = false;
-        std::vector<peelf::ProcessInventoryRow> cached_process_list_;
+        std::unique_ptr<monitor::ProcessInventory> process_inventory_{};  ///< Only while the dialog is open.
         char process_filter_buf_[128] = {};
         char manual_pid_buf_[32] = {};
         bool process_accessible_only_ = false;
         bool process_tree_hierarchy_ = false;
-        std::optional<peelf::ProcessId> selected_attach_pid_;
+        std::optional<peelf::ProcessInstanceKey> selected_process_;
         std::string attach_error_message_;
-        std::optional<peelf::Subscription> process_samples_{};
 
         bool open_gdb_remote_modal_next_frame_ = false;
         bool gdb_remote_modal_debug_mode_ = false;
@@ -495,7 +497,7 @@ namespace viewer {
         [[nodiscard]] std::filesystem::path active_recovery_key_path() const;
         void open_attach_process_modal();
         void open_gdb_remote_modal(bool debug_opt_in);
-        void refresh_process_list();
+        void open_monitored_process(const peelf::ProcessInstanceKey& process, MonitorDestination destination);
         void sync_live_process_view(bool navigate_to_entry);
         void render_call_graph_panel();
         void render_call_galaxy_view();

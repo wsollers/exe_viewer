@@ -281,6 +281,7 @@ All 41 workspace panels are listed below (`kWorkspaceLayoutSchemaVersion = 14`).
 | PEB / TEB & Flags | Run the security audit and inspect header flags, process blocks, and thread blocks. |
 | Handlers | Filter recovered handlers and inspect available Linux signal dispositions. |
 | Execution Timeline | Tracy-style GPU-instanced thread swimlanes, live thread state/IP monitor, and snapshot/debug event stream. |
+| System Monitor | Watch the machine and its processes, a recording or a remote stream. See [10.7](#107-system-monitor). |
 | Debugger | Control an opt-in session, breakpoints/watchpoints, registers, stack, and debug events. |
 | Decompiler | Select a backend, configure it, and inspect address-linked output. |
 | Log | Read timestamped load, analysis, backend, and error diagnostics. |
@@ -483,6 +484,8 @@ Open **Structure View** (**View > Structure View**) to overlay strongly typed la
 
 ### Sampling processes and replaying recordings
 
+This is the frame-by-frame view of single samples. For a dashboard with history, see [System Monitor](#107-system-monitor).
+
 Use **File → Process Samples**. Select **Live** for a one-second subscription. To review an existing file, enter its path and choose **Open recording**. Step with **Next frame** or **Restart**. The recording view cannot attach to a recorded PID. Expand **Source and coverage** to check clock units, logical CPU count, sequence numbers, limits and missed frames.
 
 ~~~sh
@@ -506,7 +509,7 @@ end
 
 Fields use strings to preserve full-width counters and reasons such as `first_sample`, `denied`, `instance_changed` and `not_captured`. CPU relative to one core may exceed 100 percent. Host share uses the recorded logical CPU count. Linux reports RSS, file descriptors and logical read/write bytes. Windows reports working set, handles and transfer bytes. The rates include more than disk activity. An interval longer than 2.5 requested periods invalidates rates. A measured zero remains a number.
 
-A recording contains process names, identifiers, source scope, times and counters. It excludes usernames, command lines, executable paths, environment contents, endpoints and memory bytes. Treat recordings as potentially sensitive. The writer creates a new file and refuses to overwrite one. Playback never consults a local PID. The on-disk limits are 64 MiB, 4,096 frames and 100,000 rows in total.
+A recording contains process names, identifiers, source scope, times and counters. It excludes usernames, command lines, executable paths, environment contents, endpoints and memory bytes. Treat recordings as potentially sensitive. The writer creates a new file and refuses to overwrite one. Playback never consults a local PID. This command keeps a recording in memory until it ends, up to 256 MiB. For longer recordings use `monitor --record`, which writes as it goes. Recordings made with the earlier `PEELF-SAMPLES/1` format are refused with a message.
 
 Snapshot capture now leaves process execution and environment variables alone by default. Select **Pause and capture thread contexts** or **Capture environment** explicitly in the settings panel if needed.
 
@@ -762,6 +765,66 @@ Track how a live or debugged process evolves over time without losing uncertaint
 To compare snapshots in **Executable Settings**, capture at least two, select **Baseline** and **Target**, then click **Diff Snapshots**. **Pause during capture** requests a more stable capture when supported; **Clear Snapshots** removes the retained snapshots.
 
 In **Execution Timeline**, start with **Capture Baseline Snapshot**, then use **Record Snapshot Delta** after the target changes. **Pause to capture** controls capture behavior. Choose **Per-Thread Swimlanes** or **Chronological Event Stream**, filter event categories/text, and enable **Auto-scroll** as needed. **Ring Capacity** sets retained event capacity; **Clear Timeline** clears the timeline. Select an event to inspect its details and follow its linked address. This is sampled observation, not a recording of every executed instruction.
+
+---
+
+### 10.7 System Monitor
+
+See what the whole machine is doing, without opening a file and without attaching to anything. The same numbers appear in the panel, the terminal, the commands and in Lua. A value that could not be read shows its reason, such as `denied` or `first sample`, and never a zero.
+
+**Panel.** Open **View > System Monitor**. Choose **This machine**, **Open recording** or **Remote stream**. Select a row to inspect it. **Hold** freezes the display while sampling goes on. **Pin** marks a moment to compare with, so the growth and change tables have a starting point. **Tree** shows families and **Group** adds up accounts, services, control groups or jobs. The buttons above a selected process open it in the inspector, memory map, threads, modules, its program file or the debugger. All but **Debug** attach read-only. Expand **Sampling, recording and layout files** to change the interval and history length, record, or save the arrangement.
+
+**Commands.**
+
+```sh
+peelf_viewer ps --sort rss_bytes:desc --limit 20             # one list
+peelf_viewer top --interval 1s --count 60 --group owner      # repeated, grouped by account
+peelf_viewer ps --where 'cpu_percent>5' --format json        # filter, machine-readable
+peelf_viewer monitor                                         # dashboard in the terminal
+peelf_viewer monitor --details threads --pid 1234            # one process in depth
+peelf_viewer monitor --record import.peelfrec --duration 90s
+peelf_viewer monitor --replay import.peelfrec --from 35s --to 48s --format csv
+peelf_viewer monitor --script watch.lua --duration 60s
+```
+
+Durations need a unit: `ms`, `s`, `m` or `h`. An unknown field name prints the list of fields. The exit code is `0` when complete, `2` for an invalid request, `3` when something was missing or cut, `4` for a failure and `130` after Ctrl+C.
+
+**Another machine.** The remote side needs the same program and nothing that listens:
+
+```sh
+ssh HOST peelf_viewer monitor --stream | peelf_viewer monitor --connect -
+```
+
+Accounts, control groups and services are left out of recordings and streams unless you add `--include-owners`. The other way of recording, `--processes --record`, writes the same format, so either command can replay either file. A recording or a stream never falls back to your own machine, and it holds no process details.
+
+**Terminal keys.**
+
+| Key | Action |
+|---|---|
+| Arrows, `Enter`, `d` | Select a row, inspect it, next kind of detail |
+| `/` | Filter, for example `name~sql` or `rss_bytes>1GiB` |
+| `<` `>`, `g`, `t` | Sort column, group, family tree |
+| `Space`, Left, Right | Hold, then step through the last samples |
+| `p`, `Tab` | Pin the row, switch the view |
+| `:` | Commands: `columns`, `sort`, `group`, `layout`, `interval 500ms`, `history 600`, `record`, `stop`, `save` |
+| `?`, `q` | More keys, quit |
+
+**Lua.** Scripts run with `monitor --script`, and scripts in the **Scripting** panel, have a `monitor` table:
+
+| Function | Result |
+|---|---|
+| `monitor.inventory(options)` | One list. `values` holds the numbers, `missing` the reasons. |
+| `monitor.subscribe{interval="1s"}` | A stream with `next()` and `close()` |
+| `monitor.query(options)`, `monitor.export(options, format)` | The same filters and formats as the commands |
+| `monitor.range(field, {pid=, from=, to=})`, `monitor.growth(field, limit)`, `monitor.changes(limit)` | Minimum, mean, maximum and gaps, the largest changes since the pin, and the processes that started or ended since it |
+| `monitor.pin()`, `monitor.details(pid, kind)` | Keep the newest sample for comparison, read one process |
+| `monitor.fields(scope)`, `monitor.source()` | Available fields, and what is being read |
+
+A script cannot open files or choose another source.
+
+**Layouts and scopes.** The built-in layouts are `overview`, `cpu`, `memory`, `storage`, `network`, `services` and `compact`. `--scope` lists something other than processes: `host`, `core`, `device`, `filesystem` or `interface`.
+
+**What the numbers mean.** CPU is percent of one core, and `host_cpu_percent` is the share of the machine. Read and write rates count what a process transferred, including pipes and the network on Windows, so they are not disk traffic. Pressure is the share of time in which work waited for a resource, and only Linux reports it. Network and user-space file systems are listed without sizes, because asking an unreachable server would block. A partition repeats the traffic of its disk. Resident memory of several processes added together counts shared pages more than once. A process that starts and ends between two samples is not seen.
 
 ---
 

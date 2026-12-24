@@ -4,7 +4,7 @@
 
 | Unit | Delivered | Demonstrated | Remaining gate |
 |---|---|---|---|
-| [System Monitor](../system-monitor/README.md) | Subscriptions, query semantics, eight widgets, recording, ownership and interface routes | One synthetic source read per tick for two consumers, ranking, coverage, zero, gaps, eviction and PID reuse. Six negative checks. | Sampling field agreement, real accounting, native readings and five-interface replay |
+| [System Monitor](../system-monitor/README.md) | Subscriptions, query semantics, 13 widgets, recording, ownership and interface routes | One synthetic source read per tick for two consumers, ranking, coverage, zero, gaps, eviction and PID reuse. Six negative checks. | Sampling field agreement, real accounting, native readings and five-interface replay |
 | [Remote sessions](../remote-sessions/README.md) | Session lifecycle, [envelopes](../remote-sessions/PROTOCOL.md), permissions, packaging and four-pair acceptance matrix | 25 synthetic policy traces and 25 altered outcomes rejected | Transport and trust review, native cleanup evidence, release budgets and real cross-host tests |
 | [Verification](README.md) | Hashed [fixtures](corpus.json), benchmark, comparator, scaling and parity protocol | Seven CLI cases on two hosts, five repeat samples each after an initial run. Clock tolerance and 11 negative checks. | Release corpus, isolated stages, scheduled execution, cancellation, resource instrumentation and interface parity |
 

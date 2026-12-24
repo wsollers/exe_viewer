@@ -17,7 +17,8 @@ def require(condition, reason):
 def check_catalog(widgets):
     ids = {w["id"] for w in widgets}
     require(len(ids) == len(widgets) and ids == {
-        "cpu", "memory", "storage", "network", "processes", "threads", "growth", "resources"
+        "cpu", "cores", "memory", "pressure", "storage", "volumes", "network", "processes",
+        "services", "threads", "growth", "changes", "resources"
     }, "catalog")
     for w in widgets:
         require(w["version"] == 1 and w["fallback"] == "table" and
@@ -142,6 +143,6 @@ if __name__ == "__main__":
                                     for name in ("widgets.json", "recording.json", "expected.json")]
     check_catalog(catalog)
     verify(recording, expected)
-    print("8 widgets and monitor replay passed")
+    print("13 widgets and monitor replay passed")
     if args.self_test:
         self_test(recording, expected)

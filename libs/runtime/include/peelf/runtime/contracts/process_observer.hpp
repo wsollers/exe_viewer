@@ -3,13 +3,21 @@
 #include <peelf/runtime/processes/common/process_internals.hpp>
 #include <peelf/runtime/contracts/provenance.hpp>
 
+#include <concepts>
 #include <stop_token>
+#include <utility>
 
 namespace peelf {
 
 enum class MetricGroup : std::uint32_t {
     Identity = 1, Cpu = 2, Memory = 4, Threads = 8, Io = 16, Objects = 32,
+    Owner = 64, Placement = 128, ///< Control group, service and job of a process.
+    Host = 256,                  ///< Totals for the machine, its devices and interfaces.
 };
+[[nodiscard]] constexpr std::uint32_t metric_mask(std::same_as<MetricGroup> auto... groups) noexcept {
+    return (0u | ... | std::to_underlying(groups));
+}
+inline constexpr std::uint32_t kAllMetricGroups = 511;
 struct SampleRequest {
     std::vector<ProcessInstanceKey> targets{}; // empty means all visible
     std::uint32_t groups{63};
@@ -23,7 +31,10 @@ struct SampleRequest {
 
 enum class DetailKind : std::uint8_t {
     Threads, MemoryTotals, Regions, Objects, Endpoints, Modules, CommandLine,
+    Descriptor, ///< Paths, command line, account, architecture and access. Private data.
 };
+/// A detail request may ask for no more time than this.
+inline constexpr std::chrono::seconds kLongestDetail{2};
 struct DetailRequest {
     ProcessInstanceKey target;
     DetailKind kind{};
@@ -41,7 +52,7 @@ struct ProcessDetail {
     SubsystemStatus status{};
     std::variant<std::vector<ThreadInfo>, ProcessMemorySummary, std::vector<MemoryRegion>,
                  std::vector<ProcessHandleEntry>, std::vector<ProcessSocketEntry>,
-                 std::vector<ModuleInfo>, std::string> data{};
+                 std::vector<ModuleInfo>, std::string, ProcessInfo> data{};
 };
 
 class IProcessObserver {
@@ -57,5 +68,6 @@ public:
 [[nodiscard]] std::unique_ptr<IProcessObserver> create_native_process_observer();
 [[nodiscard]] Result<CounterFrame> sample_native_process(const ProcessInstanceKey& key);
 [[nodiscard]] std::string_view to_string(ReadingReason reason) noexcept;
+[[nodiscard]] std::string_view to_string(DetailKind kind) noexcept;
 
 } // namespace peelf

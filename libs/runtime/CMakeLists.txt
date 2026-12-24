@@ -16,13 +16,16 @@ peelf_module(peelf_runtime
     src/internals/handlers.cpp
     src/internals/runtime_structures.cpp
     src/memory/memory_search.cpp
+    src/processes/common/linux_host.cpp
     src/processes/common/process_common.cpp
     src/processes/common/process_internals_common.cpp
     src/processes/common/process_sample.cpp
     src/processes/common/process_observer.cpp
+    src/processes/linux/host_linux.cpp
     src/processes/linux/observer_linux.cpp
     src/processes/linux/process_internals_linux.cpp
     src/processes/linux/process_linux.cpp
+    src/processes/win32/host_win32.cpp
     src/processes/win32/process_internals_win32.cpp
     src/processes/win32/process_win32.cpp
     src/snapshots/process_snapshot.cpp
@@ -44,5 +47,5 @@ if(WIN32 AND PEELF_DIA_INCLUDE_DIR AND PEELF_DIA_GUIDS_LIBRARY)
 endif()
 
 if(WIN32)
-  target_link_libraries(peelf_runtime PRIVATE ws2_32 advapi32 psapi)
+  target_link_libraries(peelf_runtime PRIVATE ws2_32 iphlpapi advapi32 psapi)
 endif()

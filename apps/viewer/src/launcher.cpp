@@ -1,4 +1,5 @@
 #include <peelf/cli/headless_cli.hpp>
+#include <peelf/cli/monitor_cli.hpp>
 #include <peelf/platform/runtime_paths.hpp>
 
 #include <peelf/storage/paths.hpp>
@@ -37,6 +38,9 @@ int main(int argc, char** argv) {
         }
     }
 
+    if (const auto exit_code = viewer::try_run_monitor_program(args)) {
+        return *exit_code;
+    }
     if (const auto cli_exit = viewer::try_run_headless_or_help_cli(args, std::cout, std::cerr);
         cli_exit.has_value()) {
         return *cli_exit;
