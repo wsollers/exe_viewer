@@ -1013,7 +1013,7 @@ TEST(CrashDumpTest, FetchedSymbolsNameTheCallStackOfTheRightProgramOnly) {
     const ScopedTempDumpFile core("named.core", core_without_code_pages());
     const ScopedTempDumpFile debug("named.debug", demo_debug_file(kDemoBuildId));
     viewer::BinaryModel model;
-    ASSERT_TRUE(model.load_file(core.path())) << model.last_diagnostic();
+    ASSERT_TRUE(model.load_file(core.path().string())) << model.last_diagnostic();
     const auto targets = model.symbol_download_targets(viewer::SymbolScope::CallStacks);
     ASSERT_FALSE(targets.empty());
     EXPECT_EQ(targets[0].identity.elf_build_id_hex, "1122334455667788");
