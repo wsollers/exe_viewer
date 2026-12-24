@@ -204,6 +204,34 @@ constexpr std::chrono::milliseconds kTerminateTimeout{2000};
     return ctx;
 }
 
+#if defined(__x86_64__) || defined(__i386__)
+[[nodiscard]] std::optional<std::uint64_t> peek_debug_register(ThreadId tid, std::size_t index) noexcept {
+    // PEEKUSER uses offsets in the tracer's ABI. All ones is a valid register value.
+    const auto offset = offsetof(user, u_debugreg) + index * sizeof(user::u_debugreg[0]);
+    errno = 0;
+    const long value = ::ptrace(PTRACE_PEEKUSER, static_cast<pid_t>(tid),
+                                reinterpret_cast<void*>(offset), nullptr);
+    if (value == -1L && errno != 0) return std::nullopt;
+    return static_cast<unsigned long>(value);
+}
+
+[[nodiscard]] Result<X86DebugRegisters> read_debug_bank(ThreadId tid) {
+    X86DebugRegisters bank;
+    for (std::size_t index : std::array<std::size_t, 6>{0, 1, 2, 3, 6, 7}) {
+        const auto value = peek_debug_register(tid, index);
+        if (!value) {
+            const int error = errno;
+            return make_error(std::format("PTRACE_PEEKUSER DR{} for TID {} failed: {}",
+                                          index, tid, std::strerror(error)));
+        }
+        if (index == 6u) bank.status = *value;
+        else if (index == 7u) bank.control = *value;
+        else bank.addresses[index] = *value;
+    }
+    return bank;
+}
+#endif
+
 #if defined(__x86_64__)
 [[nodiscard]] Result<void> write_ptrace_register_by_name(ThreadId tid,
                                                          std::string_view reg_name,
@@ -284,15 +312,7 @@ constexpr std::chrono::milliseconds kTerminateTimeout{2000};
 }
 
 [[nodiscard]] std::uint64_t read_x86_dr6(ThreadId tid) noexcept {
-    errno = 0;
-    const long v = ::ptrace(PTRACE_PEEKUSER,
-                            static_cast<pid_t>(tid),
-                            reinterpret_cast<void*>(offsetof(user, u_debugreg[6])),
-                            nullptr);
-    if (v == -1L && errno != 0) {
-        return 0u;
-    }
-    return static_cast<std::uint64_t>(static_cast<unsigned long>(v));
+    return peek_debug_register(tid, 6u).value_or(0u);
 }
 
 void clear_x86_dr6(ThreadId tid) noexcept {
@@ -668,7 +688,7 @@ private:
 
         [[nodiscard]] Result<std::vector<ThreadInfo>> threads() override {
             std::lock_guard<std::mutex> lk(owner_.mutex_);
-            if (!owner_.paused_threads_.empty()) {
+            if (owner_.state() == DebugSessionState::Paused && !owner_.paused_threads_.empty()) {
                 return owner_.paused_threads_;
             }
             if (owner_.inner_session_ != nullptr) {
@@ -679,7 +699,8 @@ private:
 
         [[nodiscard]] ThreadContext thread_context(ThreadId tid) override {
             std::lock_guard<std::mutex> lk(owner_.mutex_);
-            if (const auto it = owner_.paused_contexts_.find(tid); it != owner_.paused_contexts_.end()) {
+            if (const auto it = owner_.paused_contexts_.find(tid);
+                owner_.state() == DebugSessionState::Paused && it != owner_.paused_contexts_.end()) {
                 return it->second;
             }
             ThreadContext empty{};
@@ -832,6 +853,10 @@ private:
         paused_threads_.clear();
         for (ThreadId tid : traced_tids_) {
             if (auto ctx = read_ptrace_thread_context(tid); ctx.has_value()) {
+#if defined(__x86_64__) || defined(__i386__)
+                // Only the tracer thread can read this bank. Capture it at the same stop.
+                append_x86_debug_registers(*ctx, read_debug_bank(tid));
+#endif
                 ThreadInfo ti{};
                 ti.tid = tid;
                 ti.name = (tid == pid_) ? fallback_info_.name : std::format("LWP {}", tid);
@@ -953,9 +978,12 @@ private:
         }
         for (ThreadId tid : traced_tids_) {
             if (auto r = apply_x86_debug_registers(tid, hw_plan_); !r.has_value()) {
+                // The kernel may have accepted only part of a plan.
+                refresh_paused_snapshot_locked();
                 return r;
             }
         }
+        refresh_paused_snapshot_locked();
         return {};
     }
 

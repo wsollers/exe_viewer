@@ -48,6 +48,33 @@ constexpr DWORD kStatusWx86SingleStep = 0x4000001EUL;
 #endif
 }
 
+[[nodiscard]] Result<X86DebugRegisters> read_debug_bank(HANDLE thread, Architecture arch) {
+    if (thread == nullptr) return make_error("No debug-event handle for this thread");
+#if defined(_M_X64) || defined(__x86_64__)
+    if (arch == Architecture::X86) {
+        WOW64_CONTEXT regs{};
+        regs.ContextFlags = WOW64_CONTEXT_DEBUG_REGISTERS;
+        if (!::Wow64GetThreadContext(thread, &regs)) {
+            return make_error(std::format("Wow64GetThreadContext failed (Win32 error {})", ::GetLastError()));
+        }
+        return X86DebugRegisters{{regs.Dr0, regs.Dr1, regs.Dr2, regs.Dr3}, regs.Dr6, regs.Dr7};
+    }
+#endif
+#if defined(_M_X64) || defined(__x86_64__) || defined(_M_IX86) || defined(__i386__)
+    if (arch == host_win32_arch()) {
+        CONTEXT regs{};
+        regs.ContextFlags = CONTEXT_DEBUG_REGISTERS;
+        if (!::GetThreadContext(thread, &regs)) {
+            return make_error(std::format("GetThreadContext failed (Win32 error {})", ::GetLastError()));
+        }
+        return X86DebugRegisters{{regs.Dr0, regs.Dr1, regs.Dr2, regs.Dr3}, regs.Dr6, regs.Dr7};
+    }
+#else
+    (void)arch;
+#endif
+    return make_error("Unsupported debug register layout");
+}
+
 [[nodiscard]] std::string lower_ascii_win(std::string_view sv) {
     std::string out(sv.size(), '\0');
     for (std::size_t i = 0; i < sv.size(); ++i) {
@@ -368,14 +395,22 @@ private:
         }
 
         [[nodiscard]] ThreadContext thread_context(ThreadId tid) override {
-            std::unique_lock<std::mutex> lk(owner_.mutex_);
-            IProcessSession* inner = owner_.inner_session_.get();
-            lk.unlock();
-            if (inner != nullptr) return inner->thread_context(tid);
-            ThreadContext empty{};
-            empty.tid = tid;
-            empty.status = SubsystemStatus::unavailable("debugger_win32", "Debug session inactive");
-            return empty;
+            // Keep the debug event outstanding and the session/handle alive across both reads.
+            std::lock_guard lk(owner_.mutex_);
+            if (!owner_.inner_session_ || owner_.state() != DebugSessionState::Paused) {
+                ThreadContext empty{};
+                empty.tid = tid;
+                empty.status = SubsystemStatus::unavailable("debugger_win32", "No paused debug session");
+                return empty;
+            }
+            auto context = owner_.inner_session_->thread_context(tid);
+            const auto arch = context.layout.architecture;
+            if (context.status.has_data() && (arch == Architecture::X86 || arch == Architecture::X86_64)) {
+                const auto it = owner_.thread_handles_.find(tid);
+                const HANDLE thread = it == owner_.thread_handles_.end() ? nullptr : it->second;
+                append_x86_debug_registers(context, read_debug_bank(thread, arch));
+            }
+            return context;
         }
 
         [[nodiscard]] Result<std::size_t> read_memory(std::uint64_t address,
@@ -715,6 +750,8 @@ private:
         const auto plan = build_x86_debug_register_plan(target_arch_, breakpoints_);
         if (!plan.has_value()) return make_error(plan.status.detail);
         hw_plan_ = *plan.value;
+        // Invalidate cached views even if only some thread updates succeed.
+        ++stop_status_.stop_revision;
         for (auto& [tid, ht] : thread_handles_) {
             if (ht == nullptr) continue;
             if (auto r = apply_win_hw_plan_to_thread_locked(tid, ht); !r.has_value()) {

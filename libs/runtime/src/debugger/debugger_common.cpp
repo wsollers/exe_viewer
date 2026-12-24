@@ -353,6 +353,31 @@ std::optional<std::uint8_t> match_x86_dr6_triggered_slot(
     return std::nullopt;
 }
 
+void append_x86_debug_registers(ThreadContext& context, const Result<X86DebugRegisters>& bank) {
+    const auto arch = context.layout.architecture;
+    if (!context.status.has_data() || (arch != Architecture::X86 && arch != Architecture::X86_64)) {
+        return;
+    }
+    if (!bank) {
+        context.status.availability = Availability::Partial;
+        if (!context.status.detail.empty()) context.status.detail += ". ";
+        context.status.detail += "Debug registers unavailable: " + bank.error().message;
+        return;
+    }
+
+    const std::uint16_t bits = arch == Architecture::X86 ? 32u : 64u;
+    auto append = [&](std::string name, std::uint64_t value) {
+        if (bits == 32u) value = static_cast<std::uint32_t>(value);
+        context.registers.push_back(make_reg_val(
+            std::move(name), RegisterCategory::Debug, bits, value, Endianness::Little));
+    };
+    for (std::size_t slot = 0; slot < bank->addresses.size(); ++slot) {
+        append(std::format("dr{}", slot), bank->addresses[slot]);
+    }
+    append("dr6", bank->status);
+    append("dr7", bank->control);
+}
+
 ThreadContext decode_linux_prstatus_regset(
     ThreadId tid,
     const TargetLayout& layout,
