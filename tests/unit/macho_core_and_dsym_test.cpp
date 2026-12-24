@@ -1116,13 +1116,13 @@ TEST(MachOCoreAndDsymTest, DiscoversAndLoadsDsymBundlesHydratesDwarfAndRejectsUu
     write_binary_file(bin_path, stripped_exe);
 
     // 1. When `.dSYM` has a MISMATCHED `LC_UUID`, `find_separate_debug_file` must ignore it
-    //    and `load_debug_symbols_file` must reject it with `BackendError` + UUID diagnostic!
+    //    and `load_debug_symbols_file` must reject it with `IdentityMismatch` + UUID diagnostic!
     write_binary_file(inner_dwarf, mismatched_dsym);
     EXPECT_FALSE(peelf::find_separate_debug_file(bin_path, **parsed_exe).has_value());
 
     const viewer::DebugSymbolLoadResult bad_file_res =
         viewer::load_debug_symbols_file(inner_dwarf, **parsed_exe);
-    EXPECT_EQ(bad_file_res.status, viewer::DebugSymbolLoadStatus::BackendError);
+    EXPECT_EQ(bad_file_res.status, viewer::DebugSymbolLoadStatus::IdentityMismatch);
     EXPECT_NE(bad_file_res.diagnostic.find("LC_UUID"), std::string::npos);
     EXPECT_NE(bad_file_res.diagnostic.find("10203040-5060-7080-90A0-B0C0D0E0F001"),
               std::string::npos);
@@ -1131,7 +1131,7 @@ TEST(MachOCoreAndDsymTest, DiscoversAndLoadsDsymBundlesHydratesDwarfAndRejectsUu
 
     const viewer::DebugSymbolLoadResult bad_bundle_res =
         viewer::load_debug_symbols_file(bundle_dir, **parsed_exe);
-    EXPECT_EQ(bad_bundle_res.status, viewer::DebugSymbolLoadStatus::BackendError);
+    EXPECT_EQ(bad_bundle_res.status, viewer::DebugSymbolLoadStatus::IdentityMismatch);
     EXPECT_NE(bad_bundle_res.diagnostic.find("LC_UUID"), std::string::npos);
 
     // 2. Replace with matching `LC_UUID` `.dSYM`: verify `find_separate_debug_file` AND

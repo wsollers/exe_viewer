@@ -1124,11 +1124,11 @@ TEST(DebugSymbolDisassemblyIntegration, PdbGuidAgeMatchMismatchOfflineGuaranteeA
 
     // 1. GUID mismatch and Age mismatch must be rejected cleanly.
     const auto bad_guid = viewer::load_pdb_debug_symbols(wrong_guid_pdb_path, *model.image());
-    EXPECT_EQ(bad_guid.status, viewer::DebugSymbolLoadStatus::BackendError);
+    EXPECT_EQ(bad_guid.status, viewer::DebugSymbolLoadStatus::IdentityMismatch);
     EXPECT_NE(bad_guid.diagnostic.find("GUID"), std::string::npos);
 
     const auto bad_age = viewer::load_pdb_debug_symbols(wrong_age_pdb_path, *model.image());
-    EXPECT_EQ(bad_age.status, viewer::DebugSymbolLoadStatus::BackendError);
+    EXPECT_EQ(bad_age.status, viewer::DebugSymbolLoadStatus::IdentityMismatch);
     EXPECT_NE(bad_age.diagnostic.find("age"), std::string::npos);
 
     // 2. Offline guarantee: an HTTP URL or UNC path in RSDS must never make network calls
@@ -1250,6 +1250,15 @@ TEST(DebugSymbolDisassemblyIntegration, SplitDwarfDebuglinkAndBuildIdResolveDisa
     ASSERT_TRUE(found_via_buildid.has_value());
     EXPECT_EQ(std::filesystem::weakly_canonical(*found_via_buildid),
               std::filesystem::weakly_canonical(buildid_debug_path));
+
+    // A different build ID is rejected although architecture and layout agree.
+    constexpr std::array<std::uint8_t, 8> kOtherBuildId = {
+        0x01u, 0x02u, 0x03u, 0x04u, 0x05u, 0x06u, 0x07u, 0x08u,
+    };
+    const auto other_debug = buildid_root.write_bytes("other.debug", build_split_dwarf_elf64(kOtherBuildId));
+    const auto wrong_id = viewer::load_dwarf_debug_symbols(other_debug, **img_no_link);
+    EXPECT_EQ(wrong_id.status, viewer::DebugSymbolLoadStatus::IdentityMismatch);
+    EXPECT_NE(wrong_id.diagnostic.find("build ID"), std::string::npos) << wrong_id.diagnostic;
 
     // 3. Load split DWARF into BinaryModel -> verify LinearDisassemblyView headers & call target labels!
     const auto dwarf_res = viewer::load_dwarf_debug_symbols(*found_via_link, *model.image());

@@ -2449,6 +2449,11 @@ std::vector<HeadlessExtractedString> extract_headless_strings(
             return make_error(std::format(
                 "Mach-O LC_UUID mismatch for '--debug-file {}'", eff_path.string()));
         }
+        if (const auto mismatch = find_debug_file_mismatch(**dbg_img, dbg_bytes, img);
+            mismatch.has_value()) {
+            return make_error(std::format(
+                "Debug file '{}' does not belong to this image: {}", eff_path.string(), *mismatch));
+        }
         auto dwarf = parse_dwarf_image(**dbg_img, dbg_bytes);
         if (!dwarf.has_value()) {
             return make_error(std::format(
