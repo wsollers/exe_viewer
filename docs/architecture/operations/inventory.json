@@ -1,0 +1,2105 @@
+{
+  "schema": "peelf_operation_inventory/1",
+  "baseline_revision": "3433f23cc8150dd88095479ad441ddec57d318a6",
+  "scope": "Offline workflow: open a local image, load symbols or continue without them, disassemble a function, decompile a batch, export results.",
+  "basis_values": {
+    "observed": "Seen in a run of the fresh baseline build. The observation record holds the command.",
+    "source": "Established by reading the baseline source. Not executed.",
+    "unverified": "Neither read to a conclusion nor executed."
+  },
+  "route_statuses": [
+    "available",
+    "partial",
+    "missing",
+    "presentation-only",
+    "unverified"
+  ],
+  "notes": [
+    "Every GUI route is established from source. The GUI was not built or run.",
+    "All operation IDs are proposed until the architecture owner accepts them.",
+    "Observed commands name the built viewer as peelf_viewer and run from the repository root unless they say scratch."
+  ],
+  "observations": [
+    {
+      "id": "OBS-01",
+      "command": "peelf_viewer --headless --decompile --function main --function add --format json tests/fixtures/hello.elf",
+      "result": "Exit 0. main at 0x1161 with size 52 and add at 0x1149 with size 24, in request order, provider Built-in Structured Pseudo-C."
+    },
+    {
+      "id": "OBS-02",
+      "command": "peelf_viewer --headless --decompile --function add --function nope --function main --function add --format json tests/fixtures/hello.elf",
+      "result": "Exit 0. functions holds add, main, add. errors holds nope. No field records that nope was the second request, and add was computed twice."
+    },
+    {
+      "id": "OBS-03",
+      "command": "peelf_viewer --headless --decompile --function helper dup.elf",
+      "result": "Scratch image built from two C files that each define a static helper, at 0x1129 and 0x113B. Exit 0 and only 0x1129 is returned. The partial name elper instead exits 1 and lists both candidates."
+    },
+    {
+      "id": "OBS-04",
+      "command": "peelf_viewer --headless --decompile --function 0x1151 --format json tests/fixtures/hello.elf",
+      "result": "Exit 0. 0x1151 lies inside add (0x1149, 24 bytes). The result is a synthetic sub_1151 with size 16, not add."
+    },
+    {
+      "id": "OBS-05",
+      "command": "peelf_viewer --headless --decompile --function first --debug-file bin-matrix/elf-linux-x86_64-64-le-callgraph.debug --format json bin-matrix/elf-linux-x86_64-64-le-callgraph.elf",
+      "result": "Exit 0. first at 0x40112A with size 30, typed as int32_t first(int32_t value), source line 26."
+    },
+    {
+      "id": "OBS-06",
+      "command": "peelf_viewer --headless --decompile --function first --debug-file bin-matrix/elf-linux-x86-32-le-callgraph.debug --format json bin-matrix/elf-linux-x86_64-64-le-callgraph.elf",
+      "result": "Exit 0 and no warning. The debug file is for 32-bit x86. first is reported at 0x401175 with size 24 and the pseudo-C is decoded from the wrong bytes. The correct address is 0x40112A."
+    },
+    {
+      "id": "OBS-07",
+      "command": "peelf_viewer --headless --decompile --function first --format json a.elf",
+      "result": "Scratch directory with the x86-64 ELF and the 32-bit debug file renamed to the debug-link name. No --debug-file given. Exit 0 with the same wrong 0x401175 result and no warning, although the link CRC cannot match."
+    },
+    {
+      "id": "OBS-08",
+      "command": "peelf_viewer --headless --dissect --function add --max-instructions 8 --format json tests/fixtures/hello.elf, and --graph cfg --function add --format json",
+      "result": "Exit 0 for both. Both contain decoded instructions for add. Neither contains instruction bytes."
+    },
+    {
+      "id": "OBS-09",
+      "command": "peelf_viewer --headless --decompile --provider ghidra ..., --decompile --jobs 2 ..., --script x.lua --debug-file ...",
+      "result": "Exit 1 for each. The option is rejected as unknown or incompatible."
+    },
+    {
+      "id": "OBS-10",
+      "command": "peelf_viewer --headless --script t.lua tests/fixtures/hello.elf",
+      "result": "Exit 0. Listed every peelf function. peelf.decompile, peelf.functions and peelf.open are nil. peelf.disassemble(0x1149, 3) returned three instructions with bytes."
+    },
+    {
+      "id": "OBS-11",
+      "command": "peelf_viewer --headless --decompile --slice 5 --function main tests/fixtures/hello.elf",
+      "result": "Exit 1. Selected slice index is out of range for non-Universal binary."
+    },
+    {
+      "id": "OBS-12",
+      "command": "peelf_viewer --headless --decompile --function main --format json --output out.json tests/fixtures/hello.elf",
+      "result": "Exit 0. Replaced an existing file and created a missing parent directory in a second run. Two runs produced identical bytes. A run for a missing function exited 1 and left the existing file unchanged."
+    },
+    {
+      "id": "OBS-13",
+      "command": "peelf_viewer --headless --format json --debug-file bin-matrix/elf-linux-x86_64-64-le-callgraph.debug bin-matrix/elf-linux-x86_64-64-le-callgraph.elf",
+      "result": "Exit 0. symbols, capabilities and debug_info are present. The structured decompiler is usable. Ghidra, RetDec and Binary Ninja are listed as unavailable on this host."
+    }
+  ],
+  "operations": [
+    {
+      "id": "image.open",
+      "version": 1,
+      "id_status": "proposed",
+      "title": "Open a local image and produce an immutable image revision",
+      "kind": "workflow",
+      "implementation": "existing",
+      "owner": "Images and symbols",
+      "provider": [
+        "peelf::open_binary_image (PE, ELF, Mach-O readers)"
+      ],
+      "side_effects": [
+        "reads the named host file",
+        "GUI replaces the active BinaryModel session"
+      ],
+      "prerequisites": [
+        "a readable local file"
+      ],
+      "sources": [
+        {
+          "path": "libs/images/src/common/binary_image.cpp",
+          "symbols": [
+            "open_binary_image"
+          ]
+        },
+        {
+          "path": "libs/analysis/src/dissection/binary_dissection.cpp",
+          "symbols": [
+            "BinaryDissectionSession::open"
+          ]
+        },
+        {
+          "path": "libs/application/src/sessions/binary_model.cpp",
+          "symbols": [
+            "BinaryModel::load_file"
+          ]
+        }
+      ],
+      "tests": [
+        {
+          "path": "tests/unit/scripting_test.cpp",
+          "test": "ScriptingTest.InspectsElfTargetMetadataSymbolsStringsDisasmAndAudit"
+        },
+        {
+          "path": "tests/system/headless_dissection_test.cpp",
+          "test": "HeadlessDissectionCli.DecompileCliSupportsTextCAndJsonWithDwarfTypeHydration"
+        }
+      ],
+      "routes": {
+        "cli": {
+          "status": "available",
+          "entry": "positional <binary> with --headless",
+          "evidence": [
+            {
+              "path": "frontends/cli/src/headless_cli.cpp",
+              "symbol": "BinaryDissectionSession::open",
+              "basis": "source"
+            },
+            {
+              "observation": "OBS-01",
+              "basis": "observed"
+            }
+          ]
+        },
+        "gui": {
+          "status": "available",
+          "entry": "File > Open..., Ctrl+O, File > Recent Binaries, palette cmd:open_binary",
+          "note": "Open... resets the active session after reading the bytes and before parsing succeeds, so a bad file loses the old session. Recent Binaries loads into a separate model first and keeps the old session on failure.",
+          "evidence": [
+            {
+              "path": "frontends/gui/src/application.cpp",
+              "symbol": "void Application::open_file_dialog()",
+              "basis": "source"
+            },
+            {
+              "path": "frontends/gui/src/workspace/command_palette.cpp",
+              "symbol": "cmd:open_binary",
+              "basis": "source"
+            },
+            {
+              "path": "frontends/gui/src/workspace/ui_app_menus_docking.cpp",
+              "symbol": "\"Recent Binaries\"",
+              "basis": "source"
+            }
+          ]
+        },
+        "lua": {
+          "status": "missing",
+          "note": "A script inspects the image its host already opened. No registered function opens an image.",
+          "evidence": [
+            {
+              "path": "frontends/lua/src/scripting.cpp",
+              "symbol": "\"target_info\"",
+              "basis": "source"
+            },
+            {
+              "observation": "OBS-10",
+              "basis": "observed"
+            }
+          ]
+        },
+        "tui": {
+          "status": "missing",
+          "note": "No terminal frontend exists at the baseline. frontends/tui/ is planned only.",
+          "evidence": []
+        }
+      }
+    },
+    {
+      "id": "image.select_slice",
+      "version": 1,
+      "id_status": "proposed",
+      "title": "Select one slice of a universal Mach-O container",
+      "kind": "workflow",
+      "implementation": "existing",
+      "owner": "Images and symbols",
+      "provider": [
+        "peelf::BinaryOpenOptions and peelf::inspect_binary_container"
+      ],
+      "side_effects": [
+        "none in the CLI",
+        "GUI replaces the active image and invalidates derived state"
+      ],
+      "prerequisites": [
+        "image.open"
+      ],
+      "sources": [
+        {
+          "path": "libs/analysis/src/dissection/binary_dissection.cpp",
+          "symbols": [
+            "parse_slice_opts"
+          ]
+        },
+        {
+          "path": "libs/application/src/operations/batch.cpp",
+          "symbols": [
+            "parse_slice_selector_options"
+          ]
+        },
+        {
+          "path": "libs/application/src/sessions/binary_model.cpp",
+          "symbols": [
+            "BinaryModel::select_container_slice"
+          ]
+        }
+      ],
+      "tests": [
+        {
+          "path": "tests/unit/scripting_test.cpp",
+          "test": "ScriptingTest.HeadlessCliScriptSupportsTextJsonSlicesAndQuotaExitCodes"
+        },
+        {
+          "path": "tests/integration/macho_audit_integration_test.cpp",
+          "test": "MachOAuditIntegrationTest.HeadlessCliUniversalSliceSelectionJsonAndSarifParity"
+        }
+      ],
+      "routes": {
+        "cli": {
+          "status": "available",
+          "entry": "--slice <index|arch>",
+          "note": "Two parsers implement the same selector grammar. The inspection report gives the slice count and selected slice, not a full slice list.",
+          "evidence": [
+            {
+              "path": "frontends/cli/src/headless_cli.cpp",
+              "symbol": "\"--slice\"",
+              "basis": "source"
+            },
+            {
+              "path": "frontends/cli/src/inspection_cli.cpp",
+              "symbol": "\"--slice\"",
+              "basis": "source"
+            },
+            {
+              "observation": "OBS-11",
+              "basis": "observed"
+            }
+          ]
+        },
+        "gui": {
+          "status": "available",
+          "entry": "File panel slice combo",
+          "evidence": [
+            {
+              "path": "frontends/gui/src/panels/ui_panels_file.cpp",
+              "symbol": "##UniversalSliceSelector",
+              "basis": "source"
+            },
+            {
+              "path": "frontends/gui/src/workspace/ui_app.cpp",
+              "symbol": "select_container_slice",
+              "basis": "source"
+            }
+          ]
+        },
+        "lua": {
+          "status": "missing",
+          "note": "The host picks the slice before the script starts, for example with --slice. A script cannot list or change slices.",
+          "evidence": [
+            {
+              "path": "frontends/cli/src/headless_cli.cpp",
+              "symbol": "\"--slice\"",
+              "basis": "source"
+            }
+          ]
+        },
+        "tui": {
+          "status": "missing",
+          "note": "No terminal frontend exists at the baseline. frontends/tui/ is planned only.",
+          "evidence": []
+        }
+      }
+    },
+    {
+      "id": "symbols.load",
+      "version": 1,
+      "id_status": "proposed",
+      "title": "Load an explicitly named debug file for an image",
+      "kind": "workflow",
+      "implementation": "existing",
+      "owner": "Images and symbols",
+      "provider": [
+        "load_debug_symbols_file: PDB (portable reader or DIA) and DWARF"
+      ],
+      "side_effects": [
+        "reads the named host file",
+        "adds symbols, lines and types to the session index"
+      ],
+      "prerequisites": [
+        "image.open"
+      ],
+      "sources": [
+        {
+          "path": "libs/symbols/src/discovery/debug_symbols.cpp",
+          "symbols": [
+            "load_debug_symbols_file",
+            "load_dwarf_debug_symbols"
+          ]
+        },
+        {
+          "path": "libs/analysis/src/dissection/binary_dissection.cpp",
+          "symbols": [
+            "load_debug_symbols_file"
+          ]
+        },
+        {
+          "path": "frontends/gui/src/workspace/ui_app.cpp",
+          "symbols": [
+            "UiApp::load_debug_symbols"
+          ]
+        }
+      ],
+      "tests": [
+        {
+          "path": "tests/system/headless_dissection_test.cpp",
+          "test": "HeadlessDissectionCli.ExplicitDebugFileHydratesStrippedBinaryFromSeparateDirectoryAndFailsClosedOnMissing"
+        },
+        {
+          "path": "tests/unit/pdb_parser_test.cpp",
+          "test": "PdbParserTest.EndToEndViewerLoadPdbSymbolsLinesStructureCatalogAndRebase"
+        }
+      ],
+      "routes": {
+        "cli": {
+          "status": "available",
+          "entry": "--debug-file <path>, repeatable",
+          "note": "Not accepted with --script. A load failure stops the command. Success does not prove the file belongs to the image, see symbols.verify.",
+          "evidence": [
+            {
+              "path": "frontends/cli/src/headless_cli.cpp",
+              "symbol": "\"--debug-file\"",
+              "basis": "source"
+            },
+            {
+              "path": "frontends/cli/src/inspection_cli.cpp",
+              "symbol": "\"--debug-file\"",
+              "basis": "source"
+            },
+            {
+              "observation": "OBS-05",
+              "basis": "observed"
+            },
+            {
+              "observation": "OBS-09",
+              "basis": "observed"
+            }
+          ]
+        },
+        "gui": {
+          "status": "available",
+          "entry": "File > Open Debug Symbols..., palette cmd:open_debug_symbols",
+          "note": "A failure is logged and the session continues without the file.",
+          "evidence": [
+            {
+              "path": "frontends/gui/src/workspace/ui_app_menus_docking.cpp",
+              "symbol": "\"Open Debug Symbols...\"",
+              "basis": "source"
+            },
+            {
+              "path": "frontends/gui/src/workspace/command_palette.cpp",
+              "symbol": "cmd:open_debug_symbols",
+              "basis": "source"
+            },
+            {
+              "path": "frontends/gui/src/workspace/ui_app.cpp",
+              "symbol": "void UiApp::load_debug_symbols",
+              "basis": "source"
+            }
+          ]
+        },
+        "lua": {
+          "status": "missing",
+          "note": "No binding loads debug data, and the CLI script mode rejects --debug-file, so the host cannot supply it either.",
+          "evidence": [
+            {
+              "observation": "OBS-09",
+              "basis": "observed"
+            },
+            {
+              "observation": "OBS-10",
+              "basis": "observed"
+            }
+          ]
+        },
+        "tui": {
+          "status": "missing",
+          "note": "No terminal frontend exists at the baseline. frontends/tui/ is planned only.",
+          "evidence": []
+        }
+      }
+    },
+    {
+      "id": "symbols.discover",
+      "version": 1,
+      "id_status": "proposed",
+      "title": "Find companion debug data without an explicit path",
+      "kind": "workflow",
+      "implementation": "existing",
+      "owner": "Images and symbols",
+      "provider": [
+        "PDB lookup from the CodeView record",
+        "DWARF sidecar search by debug link, build ID and dSYM layout"
+      ],
+      "side_effects": [
+        "probes host paths beside the image, recorded PDB paths and /usr/lib/debug",
+        "adds symbols to the session index"
+      ],
+      "prerequisites": [
+        "image.open"
+      ],
+      "sources": [
+        {
+          "path": "libs/symbols/src/dwarf/dwarf.cpp",
+          "symbols": [
+            "find_separate_debug_file",
+            "/usr/lib/debug"
+          ]
+        },
+        {
+          "path": "libs/symbols/src/discovery/debug_symbols.cpp",
+          "symbols": [
+            "find_local_codeview_pdb"
+          ]
+        },
+        {
+          "path": "libs/application/src/sessions/session_symbols.cpp",
+          "symbols": [
+            "auto_load_debug_info_for_current_image"
+          ]
+        }
+      ],
+      "tests": [
+        {
+          "path": "tests/unit/symbol_index_test.cpp",
+          "test": "DebugSymbols.DiscoversMissingCodeViewPdbAndReportsMissingExplicitPath"
+        },
+        {
+          "path": "tests/unit/demangle_dwarf_test.cpp",
+          "test": "DwarfMatrixTest.DiscoversSidecarsAndParsesFunctionsAndLinesAcrossAllArchitectures"
+        }
+      ],
+      "routes": {
+        "cli": {
+          "status": "partial",
+          "entry": "automatic when --debug-file is absent",
+          "note": "Runs for --decompile, --dissect, --xrefs and --trace-to. A failed or missing sidecar is not reported, and no flag disables the search. An ELF sidecar found by name is used without checking its CRC or build ID.",
+          "evidence": [
+            {
+              "path": "libs/analysis/src/dissection/binary_dissection.cpp",
+              "symbol": "auto_dbg",
+              "basis": "source"
+            },
+            {
+              "observation": "OBS-07",
+              "basis": "observed"
+            }
+          ]
+        },
+        "gui": {
+          "status": "available",
+          "entry": "automatic on open",
+          "note": "The result goes to the log.",
+          "evidence": [
+            {
+              "path": "frontends/gui/src/workspace/ui_app.cpp",
+              "symbol": "load_debug_symbols(*pdb)",
+              "basis": "source"
+            },
+            {
+              "path": "libs/application/src/sessions/session_symbols.cpp",
+              "symbol": "auto_load_debug_info_for_current_image",
+              "basis": "source"
+            }
+          ]
+        },
+        "lua": {
+          "status": "missing",
+          "note": "peelf.symbols() returns the image's own symbol table. No binding starts or reports discovery.",
+          "evidence": [
+            {
+              "path": "frontends/lua/src/scripting.cpp",
+              "symbol": "\"symbols\"",
+              "basis": "source"
+            }
+          ]
+        },
+        "tui": {
+          "status": "missing",
+          "note": "No terminal frontend exists at the baseline. frontends/tui/ is planned only.",
+          "evidence": []
+        }
+      }
+    },
+    {
+      "id": "symbols.verify",
+      "version": 1,
+      "id_status": "proposed",
+      "title": "Decide whether debug data belongs to an image",
+      "kind": "workflow",
+      "implementation": "existing",
+      "owner": "Images and symbols",
+      "provider": [
+        "PDB GUID and age comparison",
+        "Mach-O UUID comparison",
+        "no ELF comparison"
+      ],
+      "side_effects": [
+        "none"
+      ],
+      "prerequisites": [
+        "image.open",
+        "a candidate debug file"
+      ],
+      "sources": [
+        {
+          "path": "libs/symbols/src/discovery/debug_symbols.cpp",
+          "symbols": [
+            "load_dwarf_debug_symbols_from_image"
+          ]
+        },
+        {
+          "path": "libs/symbols/src/dwarf/dwarf.cpp",
+          "symbols": [
+            "extract_elf_debug_link_info",
+            "find_separate_debug_file"
+          ]
+        },
+        {
+          "path": "libs/runtime/include/peelf/runtime/contracts/provenance.hpp",
+          "symbols": [
+            "struct BackingImageIdentity"
+          ]
+        }
+      ],
+      "tests": [
+        {
+          "path": "tests/unit/symbol_index_test.cpp",
+          "test": "DebugSymbols.LocalCodeViewPdbVerifiesMsf7GuidAndAge"
+        },
+        {
+          "path": "tests/integration/golden_summary_and_debug_test.cpp",
+          "test": "DebugSymbolDisassemblyIntegration.PdbGuidAgeMatchMismatchOfflineGuaranteeAndDisassemblyLabels"
+        },
+        {
+          "path": "tests/unit/macho_core_and_dsym_test.cpp",
+          "test": "MachOCoreAndDsymTest.DiscoversAndLoadsDsymBundlesHydratesDwarfAndRejectsUuidMismatch"
+        }
+      ],
+      "routes": {
+        "cli": {
+          "status": "partial",
+          "entry": "side effect of --debug-file",
+          "note": "A PDB or dSYM mismatch is reported only as message text. A mismatched ELF debug file is accepted and exits 0, even when it is for another architecture.",
+          "evidence": [
+            {
+              "path": "libs/symbols/src/discovery/debug_symbols.cpp",
+              "symbol": "load_dwarf_debug_symbols_from_image",
+              "basis": "source"
+            },
+            {
+              "observation": "OBS-06",
+              "basis": "observed"
+            }
+          ]
+        },
+        "gui": {
+          "status": "partial",
+          "entry": "side effect of File > Open Debug Symbols...",
+          "note": "Uses the same loader, so the same ELF gap applies. The mismatch text goes to the log.",
+          "evidence": [
+            {
+              "path": "frontends/gui/src/workspace/ui_app.cpp",
+              "symbol": "load_debug_symbols_file(path, *img)",
+              "basis": "source"
+            }
+          ]
+        },
+        "lua": {
+          "status": "missing",
+          "note": "No symbol loading binding exists.",
+          "evidence": [
+            {
+              "observation": "OBS-10",
+              "basis": "observed"
+            }
+          ]
+        },
+        "tui": {
+          "status": "missing",
+          "note": "No terminal frontend exists at the baseline. frontends/tui/ is planned only.",
+          "evidence": []
+        }
+      }
+    },
+    {
+      "id": "symbols.list",
+      "version": 1,
+      "id_status": "proposed",
+      "title": "List symbols with address, size and origin",
+      "kind": "workflow",
+      "implementation": "existing",
+      "owner": "Images and symbols",
+      "provider": [
+        "SymbolIndex",
+        "IBinaryImage symbol table"
+      ],
+      "side_effects": [
+        "none"
+      ],
+      "prerequisites": [
+        "image.open"
+      ],
+      "sources": [
+        {
+          "path": "libs/symbols/include/peelf/symbols/index/symbol_index.hpp",
+          "symbols": [
+            "class SymbolIndex",
+            "struct SymbolRecord"
+          ]
+        },
+        {
+          "path": "libs/reports/src/inspection.cpp",
+          "symbols": [
+            "hydrated_symbol_count"
+          ]
+        }
+      ],
+      "tests": [
+        {
+          "path": "tests/unit/scripting_test.cpp",
+          "test": "ScriptingTest.InspectsPeTargetMetadataExportsDisassemblyAndAudit"
+        }
+      ],
+      "routes": {
+        "cli": {
+          "status": "available",
+          "entry": "--headless <binary> --format json, field symbols",
+          "evidence": [
+            {
+              "path": "libs/reports/src/inspection.cpp",
+              "symbol": "hydrated_symbol_count",
+              "basis": "source"
+            },
+            {
+              "observation": "OBS-13",
+              "basis": "observed"
+            }
+          ]
+        },
+        "gui": {
+          "status": "available",
+          "entry": "Functions & Names panel",
+          "evidence": [
+            {
+              "path": "frontends/gui/src/panels/ui_panels_symbols.cpp",
+              "symbol": "\"Functions & Names\"",
+              "basis": "source"
+            }
+          ]
+        },
+        "lua": {
+          "status": "partial",
+          "entry": "peelf.symbols(), peelf.exports()",
+          "note": "Image symbols and exports only. Debug symbols are not included and entries carry no origin.",
+          "evidence": [
+            {
+              "path": "frontends/lua/src/scripting.cpp",
+              "symbol": "\"symbols\"",
+              "basis": "source"
+            },
+            {
+              "observation": "OBS-10",
+              "basis": "observed"
+            }
+          ]
+        },
+        "tui": {
+          "status": "missing",
+          "note": "No terminal frontend exists at the baseline. frontends/tui/ is planned only.",
+          "evidence": []
+        }
+      }
+    },
+    {
+      "id": "address.convert",
+      "version": 1,
+      "id_status": "proposed",
+      "title": "Convert between virtual address, RVA and file offset",
+      "kind": "workflow",
+      "implementation": "existing",
+      "owner": "Images and symbols",
+      "provider": [
+        "IBinaryImage::virtual_address_to_file_offset"
+      ],
+      "side_effects": [
+        "none"
+      ],
+      "prerequisites": [
+        "image.open"
+      ],
+      "sources": [
+        {
+          "path": "libs/images/include/peelf/images/common/binary_image.hpp",
+          "symbols": [
+            "virtual_address_to_file_offset"
+          ]
+        },
+        {
+          "path": "frontends/gui/src/workspace/command_palette.cpp",
+          "symbols": [
+            "consume_prefix_keyword(\"rva:\")"
+          ]
+        }
+      ],
+      "tests": [
+        {
+          "path": "tests/unit/scripting_test.cpp",
+          "test": "ScriptingTest.InspectsElfTargetMetadataSymbolsStringsDisasmAndAudit"
+        }
+      ],
+      "routes": {
+        "cli": {
+          "status": "partial",
+          "note": "Results include both virtual_address and file_offset for a resolved function. No flag converts an arbitrary address, and targets accept a VA only.",
+          "evidence": [
+            {
+              "path": "libs/analysis/src/dissection/binary_dissection.cpp",
+              "symbol": "virtual_address_to_file_offset",
+              "basis": "source"
+            },
+            {
+              "observation": "OBS-01",
+              "basis": "observed"
+            }
+          ]
+        },
+        "gui": {
+          "status": "available",
+          "entry": "Go to Address / Expression with va:, rva: or off:",
+          "evidence": [
+            {
+              "path": "frontends/gui/src/workspace/command_palette.cpp",
+              "symbol": "consume_prefix_keyword(\"rva:\")",
+              "basis": "source"
+            }
+          ]
+        },
+        "lua": {
+          "status": "available",
+          "entry": "peelf.va_to_offset(va), peelf.offset_to_va(offset)",
+          "evidence": [
+            {
+              "path": "frontends/lua/src/scripting.cpp",
+              "symbol": "\"va_to_offset\"",
+              "basis": "source"
+            },
+            {
+              "path": "frontends/lua/src/scripting.cpp",
+              "symbol": "\"offset_to_va\"",
+              "basis": "source"
+            }
+          ]
+        },
+        "tui": {
+          "status": "missing",
+          "note": "No terminal frontend exists at the baseline. frontends/tui/ is planned only.",
+          "evidence": []
+        }
+      }
+    },
+    {
+      "id": "function.list",
+      "version": 1,
+      "id_status": "proposed",
+      "title": "List discovered functions with bounds and origin",
+      "kind": "workflow",
+      "implementation": "existing",
+      "owner": "Disassembly and indexing",
+      "provider": [
+        "FunctionIndex::discover"
+      ],
+      "side_effects": [
+        "none"
+      ],
+      "prerequisites": [
+        "image.open",
+        "a frozen symbol set"
+      ],
+      "sources": [
+        {
+          "path": "libs/analysis/include/peelf/analysis/functions/function_index.hpp",
+          "symbols": [
+            "class FunctionIndex",
+            "struct FunctionEntry"
+          ]
+        }
+      ],
+      "tests": [
+        {
+          "path": "tests/unit/multiarch_subsystems_test.cpp",
+          "test": "FunctionsAndStructuredDecompiler.DiscoversFunctionsAndDecompilesStructuredPseudoCWithVaMappings"
+        }
+      ],
+      "routes": {
+        "cli": {
+          "status": "missing",
+          "note": "The dissection session builds a FunctionIndex, but no headless mode prints it. A caller must filter the general symbol list.",
+          "evidence": [
+            {
+              "path": "libs/analysis/src/dissection/binary_dissection.cpp",
+              "symbol": "FunctionIndex",
+              "basis": "source"
+            }
+          ]
+        },
+        "gui": {
+          "status": "available",
+          "entry": "Functions panel",
+          "evidence": [
+            {
+              "path": "frontends/gui/src/panels/ui_panels_functions.cpp",
+              "symbol": "\"FunctionsTable\"",
+              "basis": "source"
+            }
+          ]
+        },
+        "lua": {
+          "status": "missing",
+          "note": "No binding returns functions or their bounds.",
+          "evidence": [
+            {
+              "observation": "OBS-10",
+              "basis": "observed"
+            }
+          ]
+        },
+        "tui": {
+          "status": "missing",
+          "note": "No terminal frontend exists at the baseline. frontends/tui/ is planned only.",
+          "evidence": []
+        }
+      }
+    },
+    {
+      "id": "function.resolve",
+      "version": 1,
+      "id_status": "proposed",
+      "title": "Turn a name or address into one function identity",
+      "kind": "workflow",
+      "implementation": "existing",
+      "owner": "Disassembly and indexing",
+      "provider": [
+        "BinaryDissectionSession::resolve_symbol",
+        "resolve_headless_graph_symbol",
+        "containing_function"
+      ],
+      "side_effects": [
+        "none"
+      ],
+      "prerequisites": [
+        "image.open",
+        "a frozen symbol set"
+      ],
+      "sources": [
+        {
+          "path": "libs/analysis/src/dissection/binary_dissection.cpp",
+          "symbols": [
+            "BinaryDissectionSession::resolve_symbol"
+          ]
+        },
+        {
+          "path": "libs/application/src/operations/batch.cpp",
+          "symbols": [
+            "resolve_headless_graph_symbol"
+          ]
+        },
+        {
+          "path": "libs/analysis/src/decompile/decompiler_symbols.cpp",
+          "symbols": [
+            "containing_function"
+          ]
+        }
+      ],
+      "tests": [
+        {
+          "path": "tests/unit/decompiler_test.cpp",
+          "test": "Decompiler.ContainingFunctionWinsOverInteriorBlock"
+        },
+        {
+          "path": "tests/unit/call_graph_test.cpp",
+          "test": "HeadlessGraphCli.ExportsEntryFanoutAndCfgWithDemangledHexAndSubstringLookup"
+        }
+      ],
+      "routes": {
+        "cli": {
+          "status": "partial",
+          "entry": "--symbol, --function, --symbols-file, --decompile <target>, --dissect <target>",
+          "note": "Internal step only. Two functions with the same exact name resolve silently to one of them, while a partial name reports candidates as text. An address inside a function starts a new synthetic function there.",
+          "evidence": [
+            {
+              "path": "libs/analysis/src/dissection/binary_dissection.cpp",
+              "symbol": "Ambiguous symbol",
+              "basis": "source"
+            },
+            {
+              "observation": "OBS-03",
+              "basis": "observed"
+            },
+            {
+              "observation": "OBS-04",
+              "basis": "observed"
+            }
+          ]
+        },
+        "gui": {
+          "status": "partial",
+          "entry": "palette search, Functions panel, current selection",
+          "note": "The user picks interactively. The rule differs from the CLI: an address inside a function selects the containing function.",
+          "evidence": [
+            {
+              "path": "frontends/gui/src/workspace/ui_decompile.cpp",
+              "symbol": "containing_function(*image, symbol_index_",
+              "basis": "source"
+            },
+            {
+              "path": "frontends/gui/src/panels/ui_panels_functions.cpp",
+              "symbol": "on_function_activated_",
+              "basis": "source"
+            }
+          ]
+        },
+        "lua": {
+          "status": "missing",
+          "note": "No binding resolves a function. A script can search peelf.symbols() for itself.",
+          "evidence": [
+            {
+              "observation": "OBS-10",
+              "basis": "observed"
+            }
+          ]
+        },
+        "tui": {
+          "status": "missing",
+          "note": "No terminal frontend exists at the baseline. frontends/tui/ is planned only.",
+          "evidence": []
+        }
+      }
+    },
+    {
+      "id": "function.disassemble",
+      "version": 1,
+      "id_status": "proposed",
+      "title": "Disassemble one identified function within its bounds",
+      "kind": "workflow",
+      "implementation": "existing",
+      "owner": "Disassembly and indexing",
+      "provider": [
+        "Capstone through the shared decoder and function CFG builder"
+      ],
+      "side_effects": [
+        "none"
+      ],
+      "prerequisites": [
+        "function.resolve"
+      ],
+      "sources": [
+        {
+          "path": "libs/analysis/src/graphs/call_graph_build.cpp",
+          "symbols": [
+            "discover_function_extent"
+          ]
+        },
+        {
+          "path": "libs/analysis/include/peelf/analysis/decode/disassembler.hpp",
+          "symbols": [
+            "class Disassembler"
+          ]
+        },
+        {
+          "path": "libs/application/src/operations/disassembly_session.cpp",
+          "symbols": [
+            "sync_disassembly"
+          ]
+        }
+      ],
+      "tests": [
+        {
+          "path": "tests/system/headless_dissection_test.cpp",
+          "test": "HeadlessDissectionCli.DissectEmitsUnifiedPeelfDissectionV1BundleWithPostureLocalsXrefsCfgAndDisasm"
+        },
+        {
+          "path": "tests/integration/linear_disassembly_test.cpp",
+          "test": "LinearDisassemblyViewTest.AlignsChunksToKnownSymbolBoundariesAndInvalidatesOnPatchRevision"
+        }
+      ],
+      "routes": {
+        "cli": {
+          "status": "partial",
+          "entry": "--dissect <target> --max-instructions N, or --graph cfg --symbol <target> --graph-format json",
+          "note": "Instructions arrive inside a larger bundle or grouped by CFG block. Neither includes instruction bytes. The dissect list is capped at 4096.",
+          "evidence": [
+            {
+              "path": "frontends/cli/src/headless_cli.cpp",
+              "symbol": "\"--dissect\"",
+              "basis": "source"
+            },
+            {
+              "observation": "OBS-08",
+              "basis": "observed"
+            }
+          ]
+        },
+        "gui": {
+          "status": "partial",
+          "entry": "Functions panel click, then the Disassembly view",
+          "note": "The view scrolls a linear listing to the function. No bounded, owned result exists for a caller.",
+          "evidence": [
+            {
+              "path": "frontends/gui/src/panels/ui_panels_functions.cpp",
+              "symbol": "on_function_activated_",
+              "basis": "source"
+            },
+            {
+              "path": "frontends/gui/src/workspace/ui_app_navigation.cpp",
+              "symbol": "sync_disassembly",
+              "basis": "source"
+            }
+          ]
+        },
+        "lua": {
+          "status": "partial",
+          "entry": "peelf.disassemble(va, count)",
+          "note": "The script must already know the address and instruction count. The decode does not stop at the function end.",
+          "evidence": [
+            {
+              "path": "frontends/lua/src/scripting.cpp",
+              "symbol": "\"disassemble\"",
+              "basis": "source"
+            },
+            {
+              "observation": "OBS-10",
+              "basis": "observed"
+            }
+          ]
+        },
+        "tui": {
+          "status": "missing",
+          "note": "No terminal frontend exists at the baseline. frontends/tui/ is planned only.",
+          "evidence": []
+        }
+      }
+    },
+    {
+      "id": "range.disassemble",
+      "version": 1,
+      "id_status": "proposed",
+      "title": "Disassemble a caller-supplied address range",
+      "kind": "workflow",
+      "implementation": "existing",
+      "owner": "Disassembly and indexing",
+      "provider": [
+        "Capstone"
+      ],
+      "side_effects": [
+        "none"
+      ],
+      "prerequisites": [
+        "image.open"
+      ],
+      "sources": [
+        {
+          "path": "frontends/lua/src/scripting.cpp",
+          "symbols": [
+            "lua_peelf_disassemble"
+          ]
+        },
+        {
+          "path": "libs/application/src/operations/disassembly_session.cpp",
+          "symbols": [
+            "sync_disassembly"
+          ]
+        }
+      ],
+      "tests": [
+        {
+          "path": "tests/unit/scripting_test.cpp",
+          "test": "ScriptingTest.InspectsMachOTargetMetadataSymbolsStringsDisassemblyAndAudit"
+        },
+        {
+          "path": "tests/integration/linear_disassembly_test.cpp",
+          "test": "LinearDisassemblyViewTest.MultiChunkContinuityMatchesMonolithicDecodeAndEvictsBoundedLru"
+        }
+      ],
+      "routes": {
+        "cli": {
+          "status": "missing",
+          "note": "No headless flag accepts a start and a length or end. --dissect and --graph need a function target.",
+          "evidence": [
+            {
+              "path": "frontends/cli/src/headless_cli.cpp",
+              "symbol": "\"--dissect\"",
+              "basis": "source"
+            }
+          ]
+        },
+        "gui": {
+          "status": "available",
+          "entry": "Disassembly view",
+          "evidence": [
+            {
+              "path": "frontends/gui/src/workspace/ui_app_navigation.cpp",
+              "symbol": "sync_disassembly",
+              "basis": "source"
+            }
+          ]
+        },
+        "lua": {
+          "status": "partial",
+          "entry": "peelf.disassemble(va, count)",
+          "note": "Count is limited to 1..4096 with no end address and no ARM Thumb choice.",
+          "evidence": [
+            {
+              "path": "frontends/lua/src/scripting.cpp",
+              "symbol": "lua_peelf_disassemble",
+              "basis": "source"
+            },
+            {
+              "observation": "OBS-10",
+              "basis": "observed"
+            }
+          ]
+        },
+        "tui": {
+          "status": "missing",
+          "note": "No terminal frontend exists at the baseline. frontends/tui/ is planned only.",
+          "evidence": []
+        }
+      }
+    },
+    {
+      "id": "function.cfg",
+      "version": 1,
+      "id_status": "proposed",
+      "title": "Build the control-flow graph of one function",
+      "kind": "supporting",
+      "implementation": "existing",
+      "owner": "Disassembly and indexing",
+      "provider": [
+        "call graph and CFG builder in libs/analysis"
+      ],
+      "side_effects": [
+        "GUI caches the graph in the session"
+      ],
+      "prerequisites": [
+        "function.resolve"
+      ],
+      "sources": [
+        {
+          "path": "libs/analysis/include/peelf/analysis/graphs/call_graph.hpp",
+          "symbols": [
+            "struct FunctionExtent",
+            "discover_function_extent"
+          ]
+        },
+        {
+          "path": "libs/application/src/operations/batch.cpp",
+          "symbols": [
+            "build_headless_graph"
+          ]
+        }
+      ],
+      "tests": [
+        {
+          "path": "tests/unit/call_graph_test.cpp",
+          "test": "HeadlessGraphCli.ExportsEntryFanoutAndCfgWithDemangledHexAndSubstringLookup"
+        },
+        {
+          "path": "tests/system/headless_dissection_test.cpp",
+          "test": "HeadlessDissectionCli.GraphBatchSupportsMultiKindMultiSymbolAndSymbolsFileInSinglePass"
+        }
+      ],
+      "routes": {
+        "cli": {
+          "status": "available",
+          "entry": "--graph cfg --symbol <target>, repeatable",
+          "note": "Batches many targets serially. This is graph batching and says nothing about batch decompilation.",
+          "evidence": [
+            {
+              "path": "frontends/cli/src/headless_cli.cpp",
+              "symbol": "\"--graph\"",
+              "basis": "source"
+            },
+            {
+              "observation": "OBS-08",
+              "basis": "observed"
+            }
+          ]
+        },
+        "gui": {
+          "status": "available",
+          "entry": "Flow graph view",
+          "evidence": [
+            {
+              "path": "frontends/gui/src/workspace/ui_app_graph.cpp",
+              "symbol": "\"Reload\"",
+              "basis": "source"
+            }
+          ]
+        },
+        "lua": {
+          "status": "missing",
+          "note": "No binding returns a graph.",
+          "evidence": [
+            {
+              "observation": "OBS-10",
+              "basis": "observed"
+            }
+          ]
+        },
+        "tui": {
+          "status": "missing",
+          "note": "No terminal frontend exists at the baseline. frontends/tui/ is planned only.",
+          "evidence": []
+        }
+      }
+    },
+    {
+      "id": "function.inspect",
+      "version": 1,
+      "id_status": "proposed",
+      "title": "Collect one function's posture, locals, references, graph, disassembly and pseudo-C",
+      "kind": "supporting",
+      "implementation": "existing",
+      "owner": "Disassembly and indexing",
+      "provider": [
+        "BinaryDissectionSession::dissect_function"
+      ],
+      "side_effects": [
+        "fills lazy caches inside the session"
+      ],
+      "prerequisites": [
+        "function.resolve"
+      ],
+      "sources": [
+        {
+          "path": "libs/analysis/src/dissection/binary_dissection.cpp",
+          "symbols": [
+            "BinaryDissectionSession::dissect_function"
+          ]
+        }
+      ],
+      "tests": [
+        {
+          "path": "tests/system/headless_dissection_test.cpp",
+          "test": "HeadlessDissectionCli.DissectEmitsUnifiedPeelfDissectionV1BundleWithPostureLocalsXrefsCfgAndDisasm"
+        }
+      ],
+      "routes": {
+        "cli": {
+          "status": "available",
+          "entry": "--dissect <target>, repeatable",
+          "note": "A decompile failure inside the bundle yields empty pseudo_c with no error.",
+          "evidence": [
+            {
+              "path": "frontends/cli/src/headless_cli.cpp",
+              "symbol": "\"--dissect\"",
+              "basis": "source"
+            },
+            {
+              "observation": "OBS-08",
+              "basis": "observed"
+            }
+          ]
+        },
+        "gui": {
+          "status": "partial",
+          "entry": "several panels",
+          "note": "Disassembly, graph, references and pseudo-C are separate views. No action collects them as one result.",
+          "evidence": [
+            {
+              "path": "frontends/gui/src/panels/ui_panels_functions.cpp",
+              "symbol": "on_function_activated_",
+              "basis": "source"
+            }
+          ]
+        },
+        "lua": {
+          "status": "missing",
+          "note": "No binding returns the bundle.",
+          "evidence": [
+            {
+              "observation": "OBS-10",
+              "basis": "observed"
+            }
+          ]
+        },
+        "tui": {
+          "status": "missing",
+          "note": "No terminal frontend exists at the baseline. frontends/tui/ is planned only.",
+          "evidence": []
+        }
+      }
+    },
+    {
+      "id": "function.decompile",
+      "version": 1,
+      "id_status": "proposed",
+      "title": "Decompile one identified function",
+      "kind": "workflow",
+      "implementation": "existing",
+      "owner": "Decompilation and types",
+      "provider": [
+        "StructuredPseudoCDecompiler",
+        "AnnotatedCodeDecompiler",
+        "GhidraDecompiler",
+        "BinaryNinjaDecompiler",
+        "RetDecDecompiler"
+      ],
+      "side_effects": [
+        "external providers start child processes and write workspace files",
+        "GUI writes its session decompile cache"
+      ],
+      "prerequisites": [
+        "function.resolve"
+      ],
+      "sources": [
+        {
+          "path": "libs/analysis/src/dissection/binary_dissection.cpp",
+          "symbols": [
+            "BinaryDissectionSession::decompile_function"
+          ]
+        },
+        {
+          "path": "libs/analysis/include/peelf/analysis/decompile/decompiler.hpp",
+          "symbols": [
+            "struct DecompileRequest",
+            "struct DecompiledUnit",
+            "enum class DecompileStatus"
+          ]
+        },
+        {
+          "path": "libs/execution/src/jobs/decompile_controller.cpp",
+          "symbols": [
+            "execute_decompile_job"
+          ]
+        },
+        {
+          "path": "frontends/gui/src/workspace/ui_decompile.cpp",
+          "symbols": [
+            "request_decompile"
+          ]
+        }
+      ],
+      "tests": [
+        {
+          "path": "tests/system/headless_dissection_test.cpp",
+          "test": "HeadlessDissectionCli.DecompileCliSupportsTextCAndJsonWithDwarfTypeHydration"
+        },
+        {
+          "path": "tests/contracts/decompiler_contract_test.cpp",
+          "test": "DecompilerContract.AllBackendsAndControllerContractWithoutExternalTools"
+        }
+      ],
+      "routes": {
+        "cli": {
+          "status": "available",
+          "entry": "--decompile <target>, or --decompile with --symbol or --function",
+          "note": "Built-in structured provider only. The result has no line addresses, status or diagnostics.",
+          "evidence": [
+            {
+              "path": "frontends/cli/src/headless_cli.cpp",
+              "symbol": "\"--decompile\"",
+              "basis": "source"
+            },
+            {
+              "observation": "OBS-01",
+              "basis": "observed"
+            },
+            {
+              "observation": "OBS-02",
+              "basis": "observed"
+            }
+          ]
+        },
+        "gui": {
+          "status": "available",
+          "entry": "F5, View > Decompile selection, palette cmd:decompile_current, context menu Follow in Decompiler, Functions panel double-click, Decompile button, Re-analyze",
+          "note": "All entries reach request_decompile. Output is not guaranteed equal to the CLI: function choice, extent limit, graph options and debug-derived overrides differ.",
+          "evidence": [
+            {
+              "path": "frontends/gui/src/workspace/ui_decompile.cpp",
+              "symbol": "void UiApp::request_decompile",
+              "basis": "source"
+            },
+            {
+              "path": "frontends/gui/src/workspace/command_palette.cpp",
+              "symbol": "cmd:decompile_current",
+              "basis": "source"
+            },
+            {
+              "path": "frontends/gui/src/workspace/context_actions.cpp",
+              "symbol": "FollowInDecompiler",
+              "basis": "source"
+            },
+            {
+              "path": "frontends/gui/src/panels/ui_panels_functions.cpp",
+              "symbol": "want_decompile",
+              "basis": "source"
+            },
+            {
+              "path": "frontends/gui/src/workspace/ui_app_menus_docking.cpp",
+              "symbol": "ImGuiKey_F5",
+              "basis": "source"
+            }
+          ]
+        },
+        "lua": {
+          "status": "missing",
+          "note": "No binding decompiles. peelf.decompile is nil.",
+          "evidence": [
+            {
+              "observation": "OBS-10",
+              "basis": "observed"
+            }
+          ]
+        },
+        "tui": {
+          "status": "missing",
+          "note": "No terminal frontend exists at the baseline. frontends/tui/ is planned only.",
+          "evidence": []
+        }
+      }
+    },
+    {
+      "id": "function.decompile_batch",
+      "version": 1,
+      "id_status": "proposed",
+      "title": "Decompile an ordered list of functions with per-item outcomes",
+      "kind": "workflow",
+      "implementation": "partial",
+      "owner": "Decompilation and types",
+      "provider": [
+        "serial loop over BinaryDissectionSession::decompile_function"
+      ],
+      "side_effects": [
+        "none beyond function.decompile"
+      ],
+      "prerequisites": [
+        "function.resolve for each item"
+      ],
+      "sources": [
+        {
+          "path": "frontends/cli/src/headless_cli.cpp",
+          "symbols": [
+            "session->decompile_function(q)"
+          ]
+        },
+        {
+          "path": "libs/execution/src/jobs/decompile_controller.cpp",
+          "symbols": [
+            "DecompileController::submit"
+          ]
+        }
+      ],
+      "tests": [
+        {
+          "path": "tests/system/headless_dissection_test.cpp",
+          "test": "HeadlessDissectionCli.DecompileCliSupportsTextCAndJsonWithDwarfTypeHydration"
+        }
+      ],
+      "routes": {
+        "cli": {
+          "status": "partial",
+          "entry": "--decompile with repeated --symbol or --function, or --symbols-file",
+          "note": "A serial batch exists. Successes and failures go into separate arrays with no request ordinal, duplicates are computed again, and there is no cancellation, deadline, progress, budget or provider choice.",
+          "evidence": [
+            {
+              "path": "frontends/cli/src/headless_cli.cpp",
+              "symbol": "session->decompile_function(q)",
+              "basis": "source"
+            },
+            {
+              "observation": "OBS-02",
+              "basis": "observed"
+            }
+          ]
+        },
+        "gui": {
+          "status": "missing",
+          "note": "Each request handles the current selection. The controller keeps one pending and one completed job, and a newer request cancels the older one, so it cannot hold a batch.",
+          "evidence": [
+            {
+              "path": "libs/execution/src/jobs/decompile_controller.cpp",
+              "symbol": "DecompileController::submit",
+              "basis": "source"
+            },
+            {
+              "path": "frontends/gui/src/workspace/ui_decompile.cpp",
+              "symbol": "void UiApp::request_decompile",
+              "basis": "source"
+            }
+          ]
+        },
+        "lua": {
+          "status": "missing",
+          "note": "No binding decompiles.",
+          "evidence": [
+            {
+              "observation": "OBS-10",
+              "basis": "observed"
+            }
+          ]
+        },
+        "tui": {
+          "status": "missing",
+          "note": "No terminal frontend exists at the baseline. frontends/tui/ is planned only.",
+          "evidence": []
+        }
+      }
+    },
+    {
+      "id": "decompiler.list",
+      "version": 1,
+      "id_status": "proposed",
+      "title": "List decompiler providers and whether each can run for this image",
+      "kind": "supporting",
+      "implementation": "existing",
+      "owner": "Decompilation and types",
+      "provider": [
+        "TargetCapabilityMatrix",
+        "discover_decompilers"
+      ],
+      "side_effects": [
+        "may probe installed tools"
+      ],
+      "prerequisites": [
+        "image.open"
+      ],
+      "sources": [
+        {
+          "path": "libs/runtime/src/contracts/capability_matrix.cpp",
+          "symbols": [
+            "ExternalGhidraDecompile"
+          ]
+        },
+        {
+          "path": "libs/analysis/include/peelf/analysis/decompile/decompiler.hpp",
+          "symbols": [
+            "discover_decompilers"
+          ]
+        }
+      ],
+      "tests": [
+        {
+          "path": "tests/contracts/decompiler_contract_test.cpp",
+          "test": "DecompilerContract.AllBackendsAndControllerContractWithoutExternalTools"
+        }
+      ],
+      "routes": {
+        "cli": {
+          "status": "available",
+          "entry": "--headless <binary> --format json, field capabilities",
+          "note": "Reports the external providers as well, though --decompile cannot use them.",
+          "evidence": [
+            {
+              "path": "libs/runtime/src/contracts/capability_matrix.cpp",
+              "symbol": "ExternalGhidraDecompile",
+              "basis": "source"
+            },
+            {
+              "observation": "OBS-13",
+              "basis": "observed"
+            }
+          ]
+        },
+        "gui": {
+          "status": "available",
+          "entry": "Decompiler panel provider list",
+          "evidence": [
+            {
+              "path": "frontends/gui/src/workspace/ui_decompile.cpp",
+              "symbol": "kDecompilerProviderItems",
+              "basis": "source"
+            }
+          ]
+        },
+        "lua": {
+          "status": "available",
+          "entry": "peelf.capabilities()",
+          "evidence": [
+            {
+              "path": "frontends/lua/src/scripting.cpp",
+              "symbol": "\"capabilities\"",
+              "basis": "source"
+            }
+          ]
+        },
+        "tui": {
+          "status": "missing",
+          "note": "No terminal frontend exists at the baseline. frontends/tui/ is planned only.",
+          "evidence": []
+        }
+      }
+    },
+    {
+      "id": "decompiler.configure",
+      "version": 1,
+      "id_status": "proposed",
+      "title": "Choose a provider and its settings",
+      "kind": "supporting",
+      "implementation": "existing",
+      "owner": "Decompilation and types",
+      "provider": [
+        "DecompilerSettings"
+      ],
+      "side_effects": [
+        "GUI writes decompiler.ini"
+      ],
+      "prerequisites": [],
+      "sources": [
+        {
+          "path": "libs/analysis/include/peelf/analysis/decompile/decompiler.hpp",
+          "symbols": [
+            "struct DecompilerSettings",
+            "save_decompiler_settings"
+          ]
+        }
+      ],
+      "tests": [
+        {
+          "path": "tests/unit/decompiler_test.cpp",
+          "test": "Decompiler.SettingsRoundTripAndValidation"
+        }
+      ],
+      "routes": {
+        "cli": {
+          "status": "missing",
+          "note": "No provider flag exists. --provider is rejected as unknown.",
+          "evidence": [
+            {
+              "observation": "OBS-09",
+              "basis": "observed"
+            }
+          ]
+        },
+        "gui": {
+          "status": "available",
+          "entry": "Decompiler panel provider combo and settings",
+          "evidence": [
+            {
+              "path": "frontends/gui/src/workspace/ui_decompile.cpp",
+              "symbol": "kDecompilerProviderItems",
+              "basis": "source"
+            },
+            {
+              "path": "frontends/gui/src/workspace/ui_decompile.cpp",
+              "symbol": "save_decompiler_settings",
+              "basis": "source"
+            }
+          ]
+        },
+        "lua": {
+          "status": "missing",
+          "note": "No binding selects a provider.",
+          "evidence": [
+            {
+              "observation": "OBS-10",
+              "basis": "observed"
+            }
+          ]
+        },
+        "tui": {
+          "status": "missing",
+          "note": "No terminal frontend exists at the baseline. frontends/tui/ is planned only.",
+          "evidence": []
+        }
+      }
+    },
+    {
+      "id": "job.cancel",
+      "version": 1,
+      "id_status": "proposed",
+      "title": "Stop a running operation and release its resources",
+      "kind": "workflow",
+      "implementation": "existing",
+      "owner": "Execution runtime",
+      "provider": [
+        "std::stop_token through DecompileController"
+      ],
+      "side_effects": [
+        "stops child processes",
+        "discards unpublished output"
+      ],
+      "prerequisites": [
+        "a running job"
+      ],
+      "sources": [
+        {
+          "path": "libs/execution/src/jobs/decompile_controller.cpp",
+          "symbols": [
+            "DecompileController::cancel_current"
+          ]
+        }
+      ],
+      "tests": [
+        {
+          "path": "tests/unit/decompiler_test.cpp",
+          "test": "DecompileController.CancelResetAndDestructorWhileBusyJoinCleanly"
+        },
+        {
+          "path": "tests/contracts/decompiler_contract_test.cpp",
+          "test": "DecompilerContract.AllBackendsAndControllerContractWithoutExternalTools"
+        },
+        {
+          "path": "tests/unit/scripting_test.cpp",
+          "test": "ScriptingTest.EnforcesCooperativeCancellationAndWallClockTimeout"
+        }
+      ],
+      "routes": {
+        "cli": {
+          "status": "missing",
+          "note": "--decompile and --dissect pass no stop token and offer no deadline. Ending the process is the only way to stop.",
+          "evidence": [
+            {
+              "path": "frontends/cli/src/headless_cli.cpp",
+              "symbol": "session->decompile_function(q)",
+              "basis": "source"
+            }
+          ]
+        },
+        "gui": {
+          "status": "partial",
+          "entry": "Cancel in the Decompiler panel",
+          "note": "Covers the current decompile job. Opening, symbol loading and disassembly have no cancel action.",
+          "evidence": [
+            {
+              "path": "frontends/gui/src/workspace/ui_decompile.cpp",
+              "symbol": "decompile_controller_.cancel_current()",
+              "basis": "source"
+            }
+          ]
+        },
+        "lua": {
+          "status": "missing",
+          "note": "The host can stop a whole script. A script cannot cancel one operation.",
+          "evidence": [
+            {
+              "path": "frontends/lua/src/scripting.cpp",
+              "symbol": "stop_token",
+              "basis": "source"
+            }
+          ]
+        },
+        "tui": {
+          "status": "missing",
+          "note": "No terminal frontend exists at the baseline. frontends/tui/ is planned only.",
+          "evidence": []
+        }
+      }
+    },
+    {
+      "id": "job.result",
+      "version": 1,
+      "id_status": "proposed",
+      "title": "Read progress, terminal status and the result of a job",
+      "kind": "workflow",
+      "implementation": "existing",
+      "owner": "Execution runtime",
+      "provider": [
+        "DecompileController::poll_completed"
+      ],
+      "side_effects": [
+        "GUI publishes accepted results to the session cache"
+      ],
+      "prerequisites": [
+        "a submitted job"
+      ],
+      "sources": [
+        {
+          "path": "libs/execution/src/jobs/decompile_controller.cpp",
+          "symbols": [
+            "DecompileController::poll_completed"
+          ]
+        },
+        {
+          "path": "libs/execution/include/peelf/execution/jobs/decompile_controller.hpp",
+          "symbols": [
+            "struct DecompileValidationStamp"
+          ]
+        }
+      ],
+      "tests": [
+        {
+          "path": "tests/unit/decompiler_test.cpp",
+          "test": "DecompileController.RejectsStaleCompletionsAcrossTargetEditAndSnapshotRevisions"
+        },
+        {
+          "path": "tests/unit/decompiler_test.cpp",
+          "test": "DecompileController.BurstOfRequestsCancelsIntermediatesAndDeliversLatest"
+        }
+      ],
+      "routes": {
+        "cli": {
+          "status": "partial",
+          "entry": "stdout and exit code",
+          "note": "The command waits and prints one final document. It reports no progress and no per-item status. Exit code 0 covers mixed success.",
+          "evidence": [
+            {
+              "path": "frontends/cli/src/headless_cli.cpp",
+              "symbol": "all_failed",
+              "basis": "source"
+            },
+            {
+              "observation": "OBS-02",
+              "basis": "observed"
+            }
+          ]
+        },
+        "gui": {
+          "status": "partial",
+          "entry": "Decompiler panel",
+          "note": "Shows the latest decompile job only. Stale results are discarded.",
+          "evidence": [
+            {
+              "path": "frontends/gui/src/workspace/ui_app.cpp",
+              "symbol": "decompile_controller_.poll_completed",
+              "basis": "source"
+            }
+          ]
+        },
+        "lua": {
+          "status": "missing",
+          "note": "Bindings are synchronous. No job value exists.",
+          "evidence": [
+            {
+              "path": "frontends/lua/src/scripting.cpp",
+              "symbol": "lua_peelf_disassemble",
+              "basis": "source"
+            }
+          ]
+        },
+        "tui": {
+          "status": "missing",
+          "note": "No terminal frontend exists at the baseline. frontends/tui/ is planned only.",
+          "evidence": []
+        }
+      }
+    },
+    {
+      "id": "result.export",
+      "version": 1,
+      "id_status": "proposed",
+      "title": "Write disassembly or decompilation results to a file",
+      "kind": "workflow",
+      "implementation": "existing",
+      "owner": "Projects and reports",
+      "provider": [
+        "report formatters",
+        "peelf::detail::write_text_atomically"
+      ],
+      "side_effects": [
+        "creates or replaces one file",
+        "creates missing parent directories"
+      ],
+      "prerequisites": [
+        "a completed result"
+      ],
+      "sources": [
+        {
+          "path": "libs/storage/src/transactions/atomic_file_writer.cpp",
+          "symbols": [
+            "write_text_atomically"
+          ]
+        },
+        {
+          "path": "frontends/cli/src/headless_cli.cpp",
+          "symbols": [
+            "format_decompile_report_json"
+          ]
+        }
+      ],
+      "tests": [
+        {
+          "path": "tests/system/headless_dissection_test.cpp",
+          "test": "HeadlessDissectionCli.DecompileCliSupportsTextCAndJsonWithDwarfTypeHydration"
+        }
+      ],
+      "routes": {
+        "cli": {
+          "status": "available",
+          "entry": "--output <path> with --format json|text|c",
+          "note": "Replaces an existing file without asking. A failed single-target command leaves the old file untouched.",
+          "evidence": [
+            {
+              "path": "frontends/cli/src/headless_cli.cpp",
+              "symbol": "write_text_atomically(*output_path",
+              "basis": "source"
+            },
+            {
+              "observation": "OBS-12",
+              "basis": "observed"
+            }
+          ]
+        },
+        "gui": {
+          "status": "missing",
+          "note": "No action saves disassembly or pseudo-C. The menus can save projects and patch reports, which do not contain them.",
+          "evidence": [
+            {
+              "path": "frontends/gui/src/workspace/ui_decompile.cpp",
+              "symbol": "\"Copy Line\"",
+              "basis": "source"
+            },
+            {
+              "path": "frontends/gui/src/workspace/ui_app_menus_docking.cpp",
+              "symbol": "\"Export Patch Report...\"",
+              "basis": "source"
+            }
+          ]
+        },
+        "lua": {
+          "status": "missing",
+          "note": "A script can only print. The host can write that printed report with --output. No binding writes a file.",
+          "evidence": [
+            {
+              "path": "frontends/lua/src/scripting.cpp",
+              "symbol": "register_peelf_fn",
+              "basis": "source"
+            },
+            {
+              "observation": "OBS-10",
+              "basis": "observed"
+            }
+          ]
+        },
+        "tui": {
+          "status": "missing",
+          "note": "No terminal frontend exists at the baseline. frontends/tui/ is planned only.",
+          "evidence": []
+        }
+      }
+    },
+    {
+      "id": "view.navigate",
+      "version": 1,
+      "id_status": "proposed",
+      "title": "Move the current view or selection",
+      "kind": "presentation",
+      "implementation": "existing",
+      "owner": "Interface owners",
+      "provider": [
+        "GUI navigation state"
+      ],
+      "side_effects": [
+        "changes selection and history only"
+      ],
+      "prerequisites": [
+        "image.open"
+      ],
+      "sources": [
+        {
+          "path": "frontends/gui/src/workspace/ui_app_navigation.cpp",
+          "symbols": [
+            "navigate_to_address"
+          ]
+        }
+      ],
+      "tests": [
+        {
+          "path": "tests/integration/workspace_context_actions_test.cpp",
+          "test": "ContextActionsTest.EnqueuesFollowInActionsOntoNavigationRequestQueueWithoutMidLoopMutation"
+        }
+      ],
+      "routes": {
+        "cli": {
+          "status": "presentation-only",
+          "note": "A headless command names its target in the request and has no current view.",
+          "evidence": []
+        },
+        "gui": {
+          "status": "presentation-only",
+          "entry": "Go to Address / Expression, Functions click, branch double-click, history keys",
+          "note": "The selection must be resolved before dispatch. It is not an operation input.",
+          "evidence": [
+            {
+              "path": "frontends/gui/src/workspace/ui_app_navigation.cpp",
+              "symbol": "navigate_to_address",
+              "basis": "source"
+            },
+            {
+              "path": "frontends/gui/src/workspace/command_palette.cpp",
+              "symbol": "cmd:goto_address",
+              "basis": "source"
+            }
+          ]
+        },
+        "lua": {
+          "status": "presentation-only",
+          "note": "A script names its target in each call and has no current view.",
+          "evidence": []
+        },
+        "tui": {
+          "status": "missing",
+          "note": "No terminal frontend exists at the baseline. frontends/tui/ is planned only. The terminal frontend will need its own navigation.",
+          "evidence": []
+        }
+      }
+    },
+    {
+      "id": "view.copy",
+      "version": 1,
+      "id_status": "proposed",
+      "title": "Copy displayed text or an address to the clipboard",
+      "kind": "presentation",
+      "implementation": "existing",
+      "owner": "Interface owners",
+      "provider": [
+        "ImGui clipboard"
+      ],
+      "side_effects": [
+        "replaces clipboard text"
+      ],
+      "prerequisites": [
+        "a visible item"
+      ],
+      "sources": [
+        {
+          "path": "frontends/gui/src/workspace/ui_decompile.cpp",
+          "symbols": [
+            "\"Copy Line\""
+          ]
+        },
+        {
+          "path": "frontends/gui/src/workspace/context_actions.cpp",
+          "symbols": [
+            "ContextActionKind"
+          ]
+        }
+      ],
+      "tests": [
+        {
+          "path": "tests/integration/workspace_context_actions_test.cpp",
+          "test": "ContextActionsTest.JsonSummaryEscapesSpecialAndControlCharactersPerRfc8259"
+        }
+      ],
+      "routes": {
+        "cli": {
+          "status": "presentation-only",
+          "note": "Standard output already carries the result.",
+          "evidence": []
+        },
+        "gui": {
+          "status": "presentation-only",
+          "entry": "Copy Line in the Decompiler, copy entries in the context menu",
+          "note": "This is not an export route. It copies one line or one entity.",
+          "evidence": [
+            {
+              "path": "frontends/gui/src/workspace/ui_decompile.cpp",
+              "symbol": "\"Copy Line\"",
+              "basis": "source"
+            }
+          ]
+        },
+        "lua": {
+          "status": "presentation-only",
+          "note": "Return values already carry the result.",
+          "evidence": []
+        },
+        "tui": {
+          "status": "missing",
+          "note": "No terminal frontend exists at the baseline. frontends/tui/ is planned only.",
+          "evidence": []
+        }
+      }
+    }
+  ]
+}
