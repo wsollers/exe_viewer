@@ -298,7 +298,7 @@ TEST(ResourceMatchTest, ReadsLinuxTables) {
 
 TEST(ResourceSearchTest, FindsAnOpenFileByPathFolderAndText) {
     const peelf_test::ScopedTempDir dir{"peelf_who"};
-    const auto path = dir / std::filesystem::path{u8"wanted file \u00e9.txt"};
+    const auto path = dir.path() / u8"wanted file \u00e9.txt";
     std::ofstream writer{path};
     std::ofstream{dir / "other.txt"} << "closed again";
     writer << "x" << std::flush;
