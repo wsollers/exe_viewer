@@ -119,10 +119,6 @@ public:
     explicit FakeAslrProcessBackend(std::shared_ptr<Session> session)
         : session_(std::move(session)) {}
 
-    [[nodiscard]] peelf::Result<std::vector<peelf::ProcessInfo>> list_processes() override {
-        return std::vector<peelf::ProcessInfo>{session_->info()};
-    }
-
     [[nodiscard]] peelf::Result<std::unique_ptr<peelf::IProcessSession>> open_process(
         peelf::ProcessId pid) override {
         if (pid != session_->info().pid) {

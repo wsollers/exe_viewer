@@ -126,6 +126,8 @@ enum class Lifecycle : std::uint8_t { Running, Exited };
 
 struct ProcessCounters {
     ProcessId pid{};
+    ProcessId parent_pid{};
+    std::string name{};
     std::optional<CreationStamp> creation{};
     Lifecycle lifecycle{Lifecycle::Running};
     ReadInterval read{};
@@ -152,6 +154,7 @@ struct Ratio {
 };
 
 struct ProcessRates {
+    std::uint64_t baseline_sequence{};
     Reading<Ratio> cpu{};
     Reading<Ratio> io_read{}, io_write{};
     ReadingReason host_share{ReadingReason::None};
@@ -187,7 +190,6 @@ struct ProcessInfo;
 /// One owner per consumer. Retains only keys and counters from the last inventory.
 class CpuBaselines {
 public:
-    void update(std::span<ProcessInfo> processes, std::chrono::nanoseconds interval);
     void update(std::span<ThreadInfo> threads, const std::optional<ProcessInstanceKey>& process,
                 std::chrono::nanoseconds interval);
     void reset() noexcept { previous_.clear(); }

@@ -18,7 +18,7 @@ peelf_module(peelf_application
     src/sessions/session_signatures.cpp
     src/sessions/session_symbols.cpp
     src/sessions/session_workspace.cpp
-  PUBLIC peelf_analysis peelf_reports peelf_execution peelf_projects peelf_preview peelf_script_transactions peelf_dependencies
+  PUBLIC peelf_monitoring peelf_analysis peelf_reports peelf_execution peelf_projects peelf_preview peelf_script_transactions peelf_dependencies
 )
 
 if(WIN32)

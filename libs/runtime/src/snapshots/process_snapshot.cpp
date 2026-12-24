@@ -1278,6 +1278,7 @@ ProcessStateSnapshot capture_process_snapshot(
             value = Observed<T>::unavailable(
                 ProvenanceTag::ProcOrOsApi, "Target process instance changed or unverified.", stamp);
         };
+        unavailable(rejected.counters);
         unavailable(rejected.regions);
         unavailable(rejected.modules);
         unavailable(rejected.threads);
@@ -1292,6 +1293,9 @@ ProcessStateSnapshot capture_process_snapshot(
         return identity_lost();
     }
 
+    if (session.supports_sampling() && (!session_id.process || !session.is_alive())) {
+        return identity_lost();
+    }
     std::optional<ScopedProcessPause> pause_guard{};
     if (options.pause_target_during_capture && !session.is_suspended() &&
         !session.is_crash_dump() && session.is_alive()) {
@@ -1331,8 +1335,39 @@ ProcessStateSnapshot capture_process_snapshot(
         return snapshot;
     }
 
-    // 1. Regions
     bool any_core_stream_degraded = false;
+    snapshot.counters = Observed<ProcessCounters>::unavailable(
+        os_prov, "process.not_captured", CaptureStamp::capture_now(
+            snapshot.target_id, snapshot.snapshot_revision, paused, CaptureAvailability::Unavailable));
+    if (session.supports_sampling()) {
+        const auto start = CaptureStamp::capture_now(snapshot.target_id, snapshot.snapshot_revision,
+                                                    paused, CaptureAvailability::Complete);
+        auto frame = session.sample_counters();
+        if (!frame || frame->rows.size() != 1 || frame->scope != session_id.process->scope) {
+            return identity_lost();
+        }
+        const auto& row = frame->rows.front();
+        if (row.creation != session_id.process->instance.creation ||
+            row.pid != session_id.process->instance.pid || row.lifecycle == Lifecycle::Exited) {
+            return identity_lost();
+        }
+        snapshot.cpu_units_per_second = frame->cpu_units_per_second;
+        snapshot.logical_cpus = frame->logical_cpus;
+        snapshot.counters.value = row;
+        const auto degraded = [](const auto& reading) {
+            return reading.availability() != CaptureAvailability::Complete &&
+                   reading.reason() != ReadingReason::Unsupported;
+        };
+        any_core_stream_degraded = degraded(row.cpu_user) || degraded(row.cpu_kernel) ||
+            degraded(row.thread_count) || degraded(row.object_count) || degraded(row.resident_bytes) ||
+            degraded(row.private_commit_bytes) || degraded(row.io_read_bytes) || degraded(row.io_write_bytes);
+        snapshot.counters.availability = any_core_stream_degraded
+            ? CaptureAvailability::Partial : CaptureAvailability::Complete;
+        snapshot.counters.stamp = CaptureStamp::capture_interval(start, snapshot.counters.availability);
+        snapshot.counters.note.clear();
+    }
+
+    // 1. Regions
     {
         const CaptureStamp reg_start = CaptureStamp::capture_now(
             snapshot.target_id, snapshot.snapshot_revision, paused, CaptureAvailability::Complete);
@@ -1659,6 +1694,13 @@ ProcessStateSnapshot capture_process_snapshot(
     if (const auto* dump_session = dynamic_cast<const ICrashDumpSession*>(&session);
         dump_session != nullptr &&
         dump_session->crash_summary().status.availability != Availability::Available) {
+        any_core_stream_degraded = true;
+    }
+    if (snapshot.counters && snapshot.threads.is_complete() &&
+        snapshot.counters.value->thread_count.value() != snapshot.threads.value->size()) {
+        snapshot.counters.value->thread_count = Reading<std::uint64_t>::missing(ReadingReason::SourceFailed);
+        snapshot.counters.availability = snapshot.counters.stamp.availability = CaptureAvailability::Partial;
+        snapshot.counters.note = "Thread membership changed during capture.";
         any_core_stream_degraded = true;
     }
     const CaptureAvailability final_snap_avail =

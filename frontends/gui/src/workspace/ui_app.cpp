@@ -990,6 +990,7 @@ void UiApp::render() {
     ImGui::End();
     render_dockspace();
     render_recovery_banner();
+    process_samples_window_.draw(model_);
     render_attach_process_modal();
     debugger_panel_.render_opt_in_modal();
     render_relocate_project_modal();

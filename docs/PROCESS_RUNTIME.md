@@ -2,6 +2,8 @@
 
 **WU-51A design and validation record** · Revision `2a97d29b11cd51eff1359f30fd89da9ed5ea5ae7` · [Architecture](MODULAR_ARCHITECTURE.md) · [Capability audit](CAPABILITY_AUDIT.md) · [Backlog](../ToDo.md)
 
+The [sampling implementation and validation record](architecture/process-sampling/handoff.md#implementation) supersedes the historical findings below. See the [usage guide](USER_GUIDE.md#sampling-processes-and-replaying-recordings) for capture and playback.
+
 Source links follow the [repository cutover](architecture/REPOSITORY_STRUCTURE.md). The observations below remain tied to the audited revision. Revalidate them after integration.
 
 **Decision.** Use the existing native collectors as the starting point. Fresh process records passed the checks below. Repeated observation, Windows memory accounting and thread states need repairs before users can rely on a live history. The proposed contract and tests below are open work. No production changes were made in this review.

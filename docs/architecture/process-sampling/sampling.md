@@ -4,9 +4,13 @@
 
 This is the read-only contract for observing processes on Windows and Linux. The CLI, TUI, GUI, Lua and recorded playback all receive the same records. A reader can always tell a measured zero from a value that is missing, old, or from another process that received the same PID.
 
-**Historical baseline** `3b22896fad26388b338c9b7d41610468ba1bcc16`. The probe ran at `b5c61ff`, and no runtime code changed in between. Baseline labels follow. **tested** means run on Linux for this work, **source** means read in the code at the baseline, **proposed** means not implemented, **unverified** means known from native API documentation but not checked here. The documentation sites were not reachable and no Windows host was available. Nothing here was run on Windows.
+**Historical baseline** `3b22896fad26388b338c9b7d41610468ba1bcc16`. The probe ran at `b5c61ff`, and no runtime code changed in between. Baseline labels follow. **tested** means run on Linux for this work, **source** means read in the code at the baseline, **proposed** means not implemented, **unverified** means known from native API documentation but not checked here. The documentation sites were not reachable and no Windows host was available. The original study ran only on Linux. The implementation record includes both hosts.
 
 ## 1. What the code does today
+
+See the [implementation and validation record](handoff.md#implementation) for the current S1–S6 behavior. The actual interfaces are [process observations](../../../libs/runtime/include/peelf/runtime/contracts/process_observer.hpp), [subscriptions](../../../libs/monitoring/include/peelf/monitoring/process_sampler.hpp) and [recording](../../../libs/monitoring/include/peelf/monitoring/recording.hpp). The API sketches below preserve the design discussion.
+
+### Historical findings after S1
 
 [Identity, readings and counters](../../../libs/runtime/include/peelf/runtime/contracts/process_sample.hpp) and the [common rate calculation](../../../libs/runtime/src/processes/common/process_sample.cpp) implement S1. Inventory, thread rows and the live monitor use the same counter rules. The [C++ tests](../../../tests/unit/process_sample_test.cpp) exercise rates and continuity. The [native self test](../../../tests/integration/process_internals_test.cpp) checks stamps and counters on the viewer's own process. Python replay scenarios still describe future sampling and delivery behavior.
 
@@ -196,7 +200,7 @@ The interface shows the host's own term and never adds these across hosts. The l
 
 ## 4. Requests, frames and subscriptions
 
-**Proposed.** The C++ header linked above defines the implemented types. The complete sampler and delivery interfaces below remain design examples. Records are immutable values. Collectors know nothing about consumers. The blocks in sections 2, 3, 4 and 6 belong to one header, shown here by topic.
+**Design examples.** See the implementation record for the shipped signatures. Records are immutable values. Collectors know nothing about consumers. The blocks in sections 2, 3, 4 and 6 belong to one header, shown here by topic.
 
 ```cpp
 enum class MetricGroup : std::uint32_t {

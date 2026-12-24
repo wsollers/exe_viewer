@@ -1,4 +1,5 @@
 #pragma once
+#include <peelf/monitoring/process_sampler.hpp>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
@@ -142,7 +143,7 @@ namespace viewer {
         // Live process inspection & attach API (100% strictly read-only by default).
         void set_process_backend(std::shared_ptr<peelf::IProcessBackend> backend);
         [[nodiscard]] peelf::IProcessBackend& process_backend();
-        [[nodiscard]] peelf::Result<std::vector<peelf::ProcessInfo>> list_processes();
+        [[nodiscard]] peelf::Result<peelf::Subscription> subscribe_processes();
         [[nodiscard]] peelf::Result<void> attach_process(peelf::ProcessId pid);
         [[nodiscard]] peelf::Result<void> attach_session(std::unique_ptr<peelf::IProcessSession> session);
         void detach_process();
@@ -499,7 +500,7 @@ namespace viewer {
             return environment_redaction_policy_;
         }
         void set_environment_redaction_policy(peelf::EnvironmentRedactionPolicy policy);
-        [[nodiscard]] peelf::Result<std::size_t> capture_snapshot(bool pause_during_capture = false);
+        [[nodiscard]] peelf::Result<std::size_t> capture_snapshot(bool pause_during_capture = false, bool environment = false);
         [[nodiscard]] peelf::Result<void> diff_snapshots(std::size_t before_index, std::size_t after_index);
         void clear_snapshots() noexcept;
         [[nodiscard]] std::span<const peelf::ProcessStateSnapshot> captured_snapshots() const noexcept {
@@ -639,6 +640,7 @@ namespace viewer {
         std::uint64_t annotation_revision_ = 0;
 
         std::shared_ptr<peelf::IProcessBackend> backend_;
+        std::shared_ptr<peelf::ProcessSampler> sampler_;
         std::shared_ptr<peelf::debugger::IDebugBackend> debug_backend_;
         std::shared_ptr<peelf::debugger::IDebugSession> debug_session_;
         std::shared_ptr<peelf::IProcessSession> session_;

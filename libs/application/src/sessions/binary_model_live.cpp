@@ -44,6 +44,13 @@ public:
     [[nodiscard]] const peelf::ProcessInfo& info() const noexcept override {
         return dbg_->session().info();
     }
+    [[nodiscard]] bool supports_sampling() const noexcept override {
+        return !is_remote() && dbg_->session().supports_sampling();
+    }
+    [[nodiscard]] peelf::Result<peelf::CounterFrame> sample_counters() const override {
+        if (is_remote()) { return peelf::make_error("process.not_captured"); }
+        return dbg_->session().sample_counters();
+    }
     [[nodiscard]] std::optional<peelf::ProcessInstanceKey> process_key() const override {
         return dbg_->session().process_key();
     }
@@ -183,12 +190,9 @@ private:
         return *backend_;
     }
 
-    peelf::Result<std::vector<peelf::ProcessInfo>> BinaryModel::list_processes() {
-        auto listed = process_backend().list_processes();
-        if (!listed) {
-            last_diagnostic_ = listed.error().message;
-        }
-        return listed;
+    peelf::Result<peelf::Subscription> BinaryModel::subscribe_processes() {
+        if (!sampler_) { sampler_ = std::make_shared<peelf::ProcessSampler>(); }
+        return sampler_->subscribe();
     }
 
     peelf::Result<void> BinaryModel::attach_process(peelf::ProcessId pid) {
@@ -1482,7 +1486,7 @@ private:
         }
     }
 
-    peelf::Result<std::size_t> BinaryModel::capture_snapshot(bool pause_during_capture) {
+    peelf::Result<std::size_t> BinaryModel::capture_snapshot(bool pause_during_capture, bool environment) {
         if (!is_live_process() || session_ == nullptr) {
             last_diagnostic_ = "Cannot capture process snapshot: no live process or crash dump attached.";
             return peelf::make_error(last_diagnostic_);
@@ -1492,6 +1496,8 @@ private:
         opts.target_id = target_instance_id_;
         opts.snapshot_revision = ++next_capture_revision_;
         opts.pause_target_during_capture = pause_during_capture;
+        opts.capture_thread_contexts = opts.capture_thread_stacks = pause_during_capture;
+        opts.capture_environment = environment;
         opts.environment_redaction_policy = environment_redaction_policy_;
         opts.launched_by_session = launched_debug_session_;
         opts.probe_module_identities = true;

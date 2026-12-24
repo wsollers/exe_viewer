@@ -32,7 +32,7 @@ function(peelf_check_dependencies)
   set(ordered_targets
     peelf_foundation
     peelf_storage peelf_platform peelf_images peelf_step_decoder
-    peelf_runtime peelf_symbols peelf_project_io
+    peelf_runtime peelf_monitoring peelf_symbols peelf_project_io
     peelf_dependencies peelf_editing
     peelf_heatmap peelf_script_transactions
     peelf_analysis

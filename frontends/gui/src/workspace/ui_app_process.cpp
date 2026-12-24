@@ -88,7 +88,7 @@ constexpr std::array<const char*, 9> kGdbFallbackArchLabels{{
     return ProcessSortColumn::Pid;
 }
 
-[[nodiscard]] std::string format_user_and_integrity(const peelf::ProcessInfo& proc) {
+[[nodiscard]] std::string format_user_and_integrity(const peelf::ProcessInventoryRow& proc) {
     std::string safe_user = sanitize_single_line_control_chars(proc.user);
     const std::string safe_il = sanitize_single_line_control_chars(proc.integrity_level);
     if (!safe_user.empty() && !safe_il.empty()) {
@@ -111,23 +111,30 @@ void UiApp::open_attach_process_modal() {
 }
 
 void UiApp::refresh_process_list() {
-    auto listed = model_.list_processes();
-    if (!listed) {
-        attach_error_message_ = "Failed to enumerate processes: " + listed.error().message;
-        cached_process_list_.clear();
-        selected_attach_pid_.reset();
-        process_cpu_baselines_.reset();
+    if (!process_samples_) {
+        auto sub = model_.subscribe_processes();
+        if (!sub) {
+            attach_error_message_ = sub.error().message;
+            return;
+        }
+        process_samples_ = std::move(*sub);
+    }
+    const auto delivery = process_samples_->try_next();
+    if (!delivery) {
+        if (const auto failure = process_samples_->failure()) {
+            attach_error_message_ = failure->message;
+            cached_process_list_.clear();
+            selected_attach_pid_.reset();
+        }
         return;
     }
-    // Manual refresh has no scheduler. Use the overview cadence as the continuity limit.
-    process_cpu_baselines_.update(*listed, std::chrono::seconds{1});
-
+    auto listed = peelf::inventory_rows(*delivery->frame);
     if (selected_attach_pid_.has_value()) {
         const peelf::ProcessId wanted = *selected_attach_pid_;
-        const auto previous = std::ranges::find(cached_process_list_, wanted, &peelf::ProcessInfo::pid);
+        const auto previous = std::ranges::find(cached_process_list_, wanted, &peelf::ProcessInventoryRow::pid);
         // A recycled PID must not silently inherit the user's selection on refresh.
         const bool still_present = previous != cached_process_list_.end() && previous->creation &&
-            std::ranges::any_of(*listed, [this, wanted, previous](const peelf::ProcessInfo& proc) {
+            std::ranges::any_of(listed, [this, wanted, previous](const peelf::ProcessInventoryRow& proc) {
                 if (proc.pid != wanted || proc.creation != previous->creation) {
                     return false;
                 }
@@ -141,7 +148,7 @@ void UiApp::refresh_process_list() {
             selected_attach_pid_.reset();
         }
     }
-    cached_process_list_ = std::move(*listed);
+    cached_process_list_ = std::move(listed);
 }
 
 void UiApp::open_gdb_remote_modal(bool debug_opt_in) {
@@ -344,8 +351,10 @@ void UiApp::render_attach_process_modal() {
     ImGui::SetNextWindowSize(ImVec2(1080.0f, 580.0f), ImGuiCond_FirstUseEver);
     bool modal_open = true;
     if (!ImGui::BeginPopupModal("Attach to Process", &modal_open)) {
+        process_samples_.reset();
         return;
     }
+    refresh_process_list();
 
     auto try_attach_pid = [this](peelf::ProcessId pid) {
         auto attached = model_.attach_process(pid);
@@ -366,6 +375,7 @@ void UiApp::render_attach_process_modal() {
                              sizeof(process_filter_buf_));
     ImGui::SameLine();
     if (ImGui::Button("Refresh")) {
+        process_samples_.reset();
         refresh_process_list();
     }
     ImGui::SameLine();
@@ -378,7 +388,7 @@ void UiApp::render_attach_process_modal() {
         const peelf::ProcessId wanted = *selected_attach_pid_;
         const bool still_accessible = std::ranges::any_of(
             cached_process_list_,
-            [wanted](const peelf::ProcessInfo& proc) {
+            [wanted](const peelf::ProcessInventoryRow& proc) {
                 return proc.pid == wanted &&
                        (proc.access == peelf::ProcessAccessStatus::Accessible ||
                         proc.access == peelf::ProcessAccessStatus::ReadOnly);
@@ -490,7 +500,7 @@ void UiApp::render_attach_process_modal() {
                 if (row.info == nullptr) {
                     continue;
                 }
-                const peelf::ProcessInfo& proc = *row.info;
+                const peelf::ProcessInventoryRow& proc = *row.info;
                 const bool is_accessible =
                     proc.access == peelf::ProcessAccessStatus::Accessible ||
                     proc.access == peelf::ProcessAccessStatus::ReadOnly;
@@ -534,7 +544,7 @@ void UiApp::render_attach_process_modal() {
                 if (proc.thread_count.has_value()) {
                     ImGui::Text("%" PRIu32, *proc.thread_count);
                 } else {
-                    ImGui::TextDisabled("-");
+                    ImGui::TextDisabled("%s", peelf::to_string(proc.threads_reason).data());
                 }
 
                 ImGui::TableNextColumn();
@@ -542,21 +552,21 @@ void UiApp::render_attach_process_modal() {
                     const std::string rss_str = format_compact_bytes(*proc.working_set_bytes);
                     ImGui::TextUnformatted(rss_str.c_str());
                 } else {
-                    ImGui::TextDisabled("-");
+                    ImGui::TextDisabled("%s", peelf::to_string(proc.memory_reason).data());
                 }
 
                 ImGui::TableNextColumn();
                 if (proc.handle_count.has_value()) {
                     ImGui::Text("%" PRIu64, *proc.handle_count);
                 } else {
-                    ImGui::TextDisabled("-");
+                    ImGui::TextDisabled("%s", peelf::to_string(proc.objects_reason).data());
                 }
 
                 ImGui::TableNextColumn();
                 if (proc.cpu_percent.has_value()) {
                     ImGui::Text("%.1f%%", *proc.cpu_percent);
                 } else {
-                    ImGui::TextDisabled("-");
+                    ImGui::TextDisabled("%s", peelf::to_string(proc.cpu_reason).data());
                 }
 
                 ImGui::TableNextColumn();

@@ -34,6 +34,15 @@ public:
     bool read_only{true};
     bool crash_dump{false};
     bool suspended{false};
+    bool sampling{};
+    int environment_calls{}, context_calls{};
+    bool supports_sampling() const noexcept override { return sampling; }
+    Result<CounterFrame> sample_counters() const override {
+        CounterFrame frame{.scope = key->scope, .cpu_units_per_second = 100};
+        frame.rows.push_back({.pid = key->instance.pid, .creation = key->instance.creation,
+                              .thread_count = Reading<std::uint64_t>::complete(1)});
+        return frame;
+    }
 
     Result<std::vector<MemoryRegion>> regions_result{std::vector<MemoryRegion>{}};
     Result<std::vector<ModuleInfo>> modules_result{std::vector<ModuleInfo>{}};
@@ -71,6 +80,7 @@ public:
     }
 
     [[nodiscard]] ThreadContext thread_context(ThreadId tid) override {
+        ++context_calls;
         if (const auto it = thread_contexts.find(tid); it != thread_contexts.end()) {
             return it->second;
         }
@@ -113,6 +123,7 @@ public:
     }
 
     [[nodiscard]] ForgivingValue<std::vector<std::string>> environment_variables() override {
+        ++environment_calls;
         return env_result;
     }
 };
@@ -236,6 +247,26 @@ public:
 
 }  // namespace
 
+TEST(ProcessSnapshotTest, DefaultIsPassiveAndConflictingThreadCountsAreUnavailable) {
+    MockProcessSession session;
+    session.sampling = true;
+    session.proc_info.pid = 42;
+    session.key = ProcessInstanceKey{CaptureScope{"capture:test"}, {42, {121}}};
+    session.threads_result = std::vector<ThreadInfo>{
+        {.tid = 10, .status = SubsystemStatus::available("fake")},
+        {.tid = 11, .status = SubsystemStatus::available("fake")}};
+    CaptureOptions options;
+    options.capture_handles_and_sockets = false;
+    const auto snapshot = capture_process_snapshot(session, options);
+    EXPECT_EQ(session.environment_calls, 0);
+    EXPECT_EQ(session.context_calls, 0);
+    EXPECT_FALSE(snapshot.paused_during_capture);
+    EXPECT_TRUE(snapshot.launch_environment.is_unavailable());
+    ASSERT_TRUE(snapshot.counters);
+    EXPECT_FALSE(snapshot.counters.value->thread_count.value());
+    EXPECT_TRUE(snapshot.counters.is_partial());
+}
+
 TEST(ProcessSnapshotTest, RejectsWrongCreationBeforeJoiningProcessDetails) {
     MockProcessSession session;
     session.proc_info.pid = 42u;
@@ -312,6 +343,8 @@ TEST(ProcessSnapshotTest, CaptureProcessSnapshotStampsCollectionsAndTolerantStac
 
     CaptureOptions opts{};
     opts.pause_target_during_capture = true;
+    opts.capture_environment = true;
+    opts.capture_thread_contexts = opts.capture_thread_stacks = true;
     opts.max_stack_bytes_per_thread = 64u;
     opts.capture_handles_and_sockets = false;
 

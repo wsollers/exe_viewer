@@ -2,7 +2,53 @@
 
 [Contract](sampling.md) · [Fields](fields.tsv) · [Cases](cases.json) · [Checker](validate.py)
 
-**Read first.** The reviewer decides section 1, then S1 can start. Everything here is proposed. Findings RT-01 to RT-06 and PS-01 to PS-08 are described in the [contract](sampling.md#1-what-the-code-does-today).
+## Implementation
+
+The following record covers the working tree based on `2d887bb`. The original review, proposed work packages and old Linux validation remain below as design history. See the [usage guide](../../USER_GUIDE.md#sampling-processes-and-replaying-recordings) for commands.
+
+| Package | Implementation and boundaries |
+|---|---|
+| S1 | [Counter contracts](../../../libs/runtime/include/peelf/runtime/contracts/process_sample.hpp) separate the scoped creation stamp, read interval, lifecycle, raw readings and rates. [Rate derivation](../../../libs/runtime/src/processes/common/process_sample.cpp) rejects an unconfirmed identity, reuse, decreased counters, nonpositive intervals and long gaps. |
+| S2 | [Linux observer](../../../libs/runtime/src/processes/linux/observer_linux.cpp) pins the proc directory and reads stat, statm, logical I/O and descriptor count relative to it. A measured zero stays present. [Endpoint attribution](../../../libs/runtime/src/processes/linux/process_internals_linux.cpp) propagates descriptor caps and table failures, with absent IPv6 tables optional. |
+| S3 | [Windows observer](../../../libs/runtime/src/processes/win32/process_win32.cpp) combines a Tool Help snapshot with limited-query handles. Thread state remains unknown unless the session knows it stopped the thread. Private commit, private resident and shareable resident bytes have separate fields. Working set queries visit all committed pages in batches of up to 4,096 and mark failed batches incomplete. Endpoint results carry table coverage. |
+| S4 | [Snapshots](../../../libs/runtime/src/snapshots/process_snapshot.cpp) collect fresh counters inside the capture interval with scoped identity checks. A counter that contradicts a complete thread inventory becomes unavailable. The session retains the descriptor only. Pausing, stack and register reads and environment capture are explicit. The timeline continues to use verified thread stamps and snapshot gaps. Dumps and remote sessions cannot fall back to the local observer. |
+| S5 | [Subscriptions](../../../libs/monitoring/src/process_sampler.cpp) use one publisher, independent interval histories, merged requests and bounded queues. Slow readers receive a coalesced count. Generation changes discard late results. Failed collectors wake waiters. [Detail requests](../../../libs/runtime/src/processes/common/process_observer.cpp) name a single instance and a data kind. They run separately, with two concurrent requests by default and one per instance. The caller waits for the detail result. |
+| S6 | [Process Samples](../../../frontends/gui/src/workspace/process_samples.cpp), [CLI and terminal](../../../frontends/cli/src/process_cli.cpp) and [Lua](../../../frontends/lua/src/scripting.cpp) consume the same [table projection](../../../libs/monitoring/src/sample_table.cpp). The attachment dialogs share the model's live publisher. Background inventories omit command line, path, account and environment data. The GUI no longer fetches these for every process. The dedicated recording window has no attachment actions. |
+
+[Recording and playback](../../../libs/monitoring/src/recording.cpp) stores raw counters, scope, timestamps, logical CPUs, units and gaps in `PEELF-SAMPLES/1`. Files use length-prefixed strings and decimal integers with bounded reads and create-only publication through storage. Replay recalculates rates without a live backend. A field omitted during capture is `not_captured` on playback. Seek and sequence gaps break continuity. This format is a counter recording. It contains no OS handles, memory pages, module files, detailed socket tables or debugger events.
+
+### Validation
+
+Full CTest runs after rebuilding the changed sources on both hosts completed with these results.
+
+| Debug build | Passed | Skipped | Failed |
+|---|---:|---:|---:|
+| Windows MSVC 19.44, GUI enabled | 736 | 18 | 0 |
+| Ubuntu 24.04 on WSL2, Clang 18 and libc++, GUI disabled | 757 | 22 | 0 |
+
+The Windows self-inspection regression also passed ten consecutive standalone runs. Both full runs completed live self-attachment.
+
+[Native and deterministic tests](../../../tests/unit/process_sampler_test.cpp) cover identity mismatch, measured zeros, slow consumers, generation changes, cancellation, exception containment, late pages in a Windows allocation, recording round trips, seek and gaps, full-width rounding, and CLI, terminal and Lua output. [Snapshot tests](../../../tests/integration/process_snapshot_test.cpp) check default passivity and inconsistent thread counts.
+
+During a cross-host smoke test with two samples 250 ms apart, both viewers replayed the other host's recording. The Linux frame had 68 rows and the Windows frame had 843. All measured fields agreed. The Windows collection took about 61 ms, exceeding the 50 ms optional-read budget. The only differing fields were 1,470 optional readings and derived rates marked `not_requested` live and `not_captured` on replay. The Linux collection took about 1.9 ms. These individual Debug observations do not guarantee throughput. In a second comparison the final Windows and Linux viewers produced identical parsed JSON for each recording, including missing reasons. Both temporary recordings and their JSON projections were removed after the comparison.
+
+The Linux native tests opened 4,100 descriptors to force a capped socket join and verified that a retained proc directory stopped serving a child after exit. The Windows residency test touched only the last 8 MiB of a 24 MiB commit. The detail test uses a two-second deadline for its row cap because the 250 ms default expired once on a busy Windows run. It tests deadline rejection independently with an already-expired request. The runtime default remains 250 ms.
+
+A Windows self-attachment run stalled with a sampler thread suspended. The inspector now declines peer register capture inside its own process, where suspending a thread holding a lock can deadlock the caller. It captures its calling thread with `RtlCaptureContext`. A regression test checks both paths. Local debugger proxies forward requests to the attached native session. Remote debugging cannot sample the viewer host on behalf of a remote target.
+
+The eight architecture validators and module boundary check passed. The process sampling validator covered 26 scenarios and 110 field rows. Its self-test rejected 16 faulty engines and 1,006 altered expectations. Windows clang-tidy checks covered six translation units for the sampler, recording, table projection, observer, CLI and GUI.
+
+Eight focused Linux tests passed with AddressSanitizer and UndefinedBehaviorSanitizer. The instrumented sampling code and native observer linked against the regular shared runtime. The first run reported an allocation mismatch also reproduced by a standalone libc++ exception test. The passing run used the [repository CI settings](../../../.github/workflows/ci.yml) with `alloc_dealloc_mismatch=0`. This excludes that check from the result.
+
+### Limits and follow-up
+
+- Execution limits apply to publication, mailbox capacity, output rows, data size and observer requests. A native call in progress may finish after cancellation or a deadline. Some detail providers build a bounded inventory before applying the caller's smaller output limit. The proposed CPU and aggregate allocator budgets still need a sustained load study.
+- The [field catalog](fields.tsv) distinguishes current counters from proposed extensions such as scheduler delay, context switches, peak memory and physical storage I/O. Remote stream transport, event tracing and the full System Monitor are separate work.
+- The terminal view advances on Enter. The GUI was built on Windows without a manual interaction test. Real PID recycling and abrupt changes in host CPU capacity were simulated. Full sanitizer builds and an installed-package matrix remain open.
+
+## Design history
+
+The findings RT-01 to RT-06 and PS-01 to PS-08 below belong to the original review.
 
 ## 1. Decisions needed
 

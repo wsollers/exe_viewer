@@ -25,6 +25,8 @@ void print_help_usage(std::ostream& stdout_stream) {
         << "  peelf_viewer                                  Launch Vulkan/ImGui desktop viewer\n"
         << "  peelf_viewer --headless                       Smoke check without loading GUI (exits 0)\n"
         << "  peelf_viewer --headless <binary> [options]    Run headless static, security, or Lua inspection\n"
+        << "  peelf_viewer --processes [--rates] [--samples N] [--interval-ms N]\n"
+        << "      [--format json|text|csv|tui] [--record FILE | --replay FILE] [--script FILE]\n"
         << "\nHeadless Inspection Options:\n"
         << "  --slice <index|arch>         Select Universal Mach-O slice by 0-based index or arch name\n"
         << "  --compare <other_binary>     Include static binary & relocation-tolerant function diff\n"
@@ -153,6 +155,11 @@ std::optional<int> try_run_headless_or_help_cli(
     if (help) {
         print_help_usage(stdout_stream);
         return 0;
+    }
+
+    if (!args.empty() && (args.front() == "--processes" ||
+        (args.front() == "--headless" && args.size() > 1 && args[1] == "--processes"))) {
+        return run_process_cli(args, std::cin, stdout_stream, stderr_stream);
     }
 
     if (version) {

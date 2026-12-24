@@ -121,7 +121,7 @@ enum class ProcessSortColumn : std::uint8_t {
 };
 
 struct ProcessInventoryRow {
-    const peelf::ProcessInfo* info = nullptr;
+    const peelf::ProcessInventoryRow* info = nullptr;
     std::size_t tree_depth = 0;
     bool has_children = false;
 };
@@ -130,7 +130,7 @@ struct ProcessInventoryRow {
 /// Guards against self-parenting (`pid == parent_pid`), zero/missing PPIDs, and arbitrary
 /// PPID cycles (`A -> B -> A`) so cyclic or orphaned hierarchies never loop infinitely.
 [[nodiscard]] std::vector<ProcessInventoryRow> build_process_inventory_view(
-    std::span<const peelf::ProcessInfo> processes,
+    std::span<const peelf::ProcessInventoryRow> processes,
     std::string_view filter,
     bool accessible_only,
     ProcessSortColumn sort_col = ProcessSortColumn::Pid,

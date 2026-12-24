@@ -619,6 +619,17 @@ private:
             return owner_.fallback_info_;
         }
 
+        [[nodiscard]] bool supports_sampling() const noexcept override {
+            std::lock_guard<std::mutex> lock(owner_.mutex_);
+            return owner_.inner_session_ && owner_.inner_session_->supports_sampling();
+        }
+
+        [[nodiscard]] Result<CounterFrame> sample_counters() const override {
+            std::lock_guard<std::mutex> lock(owner_.mutex_);
+            if (!owner_.inner_session_) { return make_error("process.not_captured"); }
+            return owner_.inner_session_->sample_counters();
+        }
+
         [[nodiscard]] std::optional<ProcessInstanceKey> process_key() const override {
             std::lock_guard<std::mutex> lk(owner_.mutex_);
             return owner_.inner_session_ ? owner_.inner_session_->process_key() : std::nullopt;

@@ -117,6 +117,7 @@ struct TargetInstanceId {
 };
 
 /// Native collectors only. The creation stamp belongs to the counter read.
+[[nodiscard]] const IdentityScope& local_observation_scope();
 [[nodiscard]] std::optional<ProcessInstanceKey> local_process_key(const ProcessInfo& info);
 [[nodiscard]] TargetInstanceId session_target_id(const IProcessSession& session);
 

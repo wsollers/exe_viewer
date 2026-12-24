@@ -377,6 +377,9 @@ void UiApp::render_main_menu() {
                 Log().error("Live Module Integrity Diff: {}", r.error().message);
             }
         }
+        if (ImGui::MenuItem("Process Samples...")) {
+            process_samples_window_.visible = true;
+        }
         if (ImGui::MenuItem("Attach to Process...", "Ctrl+P")) {
             open_attach_process_modal();
         }

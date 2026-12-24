@@ -201,12 +201,6 @@ std::optional<std::uint64_t> CpuObservation::total_ns() const noexcept {
     return user > kMax - kernel ? std::nullopt : to_ns(user + kernel);
 }
 
-void CpuBaselines::update(std::span<ProcessInfo> processes, std::chrono::nanoseconds interval) {
-    update_rows(processes, previous_, interval, [](const ProcessInfo& row) {
-        return local_process_key(row);
-    });
-}
-
 void CpuBaselines::update(std::span<ThreadInfo> threads,
                           const std::optional<ProcessInstanceKey>& process,
                           std::chrono::nanoseconds interval) {

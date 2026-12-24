@@ -188,6 +188,8 @@ struct LinuxTaskStatSample {
 
 /// Read-only, forgiving user-mode inspection of open handles/FDs, network sockets, and
 /// security/mitigation profile for `session`.
-[[nodiscard]] ProcessInternalsSnapshot inspect_process_internals(IProcessSession& session);
+enum class InternalsSelection : std::uint8_t { All, Objects, Endpoints };
+[[nodiscard]] ProcessInternalsSnapshot inspect_process_internals(
+    IProcessSession& session, InternalsSelection selection = InternalsSelection::All);
 
 }  // namespace peelf

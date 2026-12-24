@@ -237,8 +237,11 @@ TEST(ProcessInternalsTest, NativeSelfProcessAndThreadCountersCarryCreationStamps
     ASSERT_TRUE(session);
     const auto& process = (*session)->info();
     ASSERT_TRUE(process.creation);
-    ASSERT_TRUE(process.cpu_observation);
-    EXPECT_EQ(process.cpu_observation->total_ns(), process.cpu_time_ns);
+    const auto counters = (*session)->sample_counters();
+    ASSERT_TRUE(counters);
+    ASSERT_EQ(counters->rows.size(), 1u);
+    EXPECT_EQ(counters->rows.front().creation, process.creation);
+    EXPECT_TRUE(counters->rows.front().cpu_user.value());
     const auto key = (*session)->process_key();
     ASSERT_TRUE(key);
     EXPECT_EQ(key->instance.creation, *process.creation);
@@ -250,7 +253,7 @@ TEST(ProcessInternalsTest, NativeSelfProcessAndThreadCountersCarryCreationStamps
     });
     ASSERT_NE(thread, threads->end());
     EXPECT_EQ(thread->creation->unit, process.creation->unit);
-    EXPECT_EQ(thread->cpu_observation->units_per_second, process.cpu_observation->units_per_second);
+    EXPECT_EQ(thread->cpu_observation->units_per_second, counters->cpu_units_per_second);
     EXPECT_EQ(thread->cpu_observation->to_ns(thread->cpu_observation->user), thread->user_time_ns);
     EXPECT_EQ(thread->cpu_observation->to_ns(thread->cpu_observation->kernel), thread->kernel_time_ns);
 #if defined(_WIN32)

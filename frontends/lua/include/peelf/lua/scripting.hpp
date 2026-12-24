@@ -6,6 +6,8 @@ struct lua_State;
 
 namespace peelf {
 
+struct SampleTable;
+
 /// RAII custom deleter closing an embedded `lua_State*` via `lua_close`.
 struct LuaStateDeleter {
     void operator()(lua_State* state) const noexcept;
@@ -26,7 +28,8 @@ public:
         ScriptContext& context,
         const ScriptLimits& limits = {},
         std::stop_token stop_token = {},
-        std::string_view chunk_name = "script.lua") const;
+        std::string_view chunk_name = "script.lua",
+        const SampleTable* sample = nullptr) const;
 };
 
 /// Convenience entry point executing a Lua 5.4 script with transactional staging.

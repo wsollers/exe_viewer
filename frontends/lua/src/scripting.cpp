@@ -1,4 +1,5 @@
 #include <peelf/lua/scripting.hpp>
+#include <peelf/monitoring/sample_table.hpp>
 
 #include "lua_interruptible_lib.hpp"
 
@@ -150,6 +151,7 @@ private:
 };
 
 struct ScriptRuntimeState {
+    const SampleTable* sample{};
     ScriptContext* context{nullptr};
     TargetCapabilityMatrix capabilities{};
     bool effective_read_only{true};
@@ -1053,6 +1055,28 @@ void prepare_target_info_noexcept(ScriptRuntimeState* rt) noexcept {
     info.is_read_only = rt->effective_read_only || !ctx.allow_mutations;
     info.allow_mutations = ctx.allow_mutations && !rt->effective_read_only;
     rt->scratch_target_info = info;
+}
+
+// Only the supplied projection is visible. No OS lookups or owning temporaries across Lua calls.
+int lua_peelf_process_sample(lua_State* L) {
+    const auto* sample = get_runtime_upvalue(L)->sample;
+    if (!sample) { lua_pushnil(L); return 1; }
+    const auto push_fields = [L](const auto& fields) {
+        lua_createtable(L, 0, static_cast<int>(fields.size()));
+        for (const auto& [key, value] : fields) {
+            lua_pushlstring(L, value.data(), value.size());
+            lua_setfield(L, -2, key.c_str());
+        }
+    };
+    push_fields(sample->metadata);
+    lua_createtable(L, static_cast<int>(sample->rows.size()), 0);
+    lua_Integer index = 0;
+    for (const auto& row : sample->rows) {
+        push_fields(row);
+        lua_rawseti(L, -2, ++index);
+    }
+    lua_setfield(L, -2, "rows");
+    return 1;
 }
 
 int lua_peelf_target_info(lua_State* L) {
@@ -2575,6 +2599,7 @@ int lua_protected_main(lua_State* L) {
     // 4. Register `peelf` module table.
     lua_createtable(L, 0, 24);
     register_sandbox_fn(L, rt, "log", &lua_sandbox_print);
+    register_peelf_fn<&lua_peelf_process_sample>(L, rt, "process_sample");
     register_peelf_fn<&lua_peelf_target_info>(L, rt, "target_info");
     register_peelf_fn<&lua_peelf_capabilities>(L, rt, "capabilities");
     register_peelf_fn<&lua_peelf_sections>(L, rt, "sections");
@@ -2638,7 +2663,7 @@ ScriptExecutionResult LuaScriptingEngine::execute(
     ScriptContext& context,
     const ScriptLimits& limits,
     std::stop_token stop_token,
-    std::string_view chunk_name) const {
+    std::string_view chunk_name, const SampleTable* sample) const {
     const auto start = std::chrono::steady_clock::now();
     ScriptExecutionResult result{};
 
@@ -2672,6 +2697,7 @@ ScriptExecutionResult LuaScriptingEngine::execute(
 
     ScriptRuntimeState rt{};
     rt.context = &context;
+    rt.sample = sample;
     rt.limits = limits;
     rt.stop_token = std::move(stop_token);
     rt.start_time = start;

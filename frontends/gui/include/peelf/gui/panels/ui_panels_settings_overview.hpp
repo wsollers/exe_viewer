@@ -49,6 +49,7 @@ private:
     char filter_buf_[128]{};
     bool show_raw_manifest_xml_{false};
     bool pause_during_snapshot_{false};
+    bool capture_environment_{false};
     std::size_t diff_before_index_{0u};
     std::size_t diff_after_index_{0u};
     std::string snapshot_status_msg_{};

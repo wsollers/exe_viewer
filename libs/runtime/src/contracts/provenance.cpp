@@ -72,12 +72,16 @@ CaptureScope IProcessSession::capture_scope() const {
     return {std::format("{}/{}", observer_id(), capture_sequence_)};
 }
 
+const IdentityScope& local_observation_scope() {
+    static const IdentityScope scope = native_scope();
+    return scope;
+}
+
 std::optional<ProcessInstanceKey> local_process_key(const ProcessInfo& info) {
     if (!info.creation || info.pid == 0u) {
         return std::nullopt;
     }
-    static const IdentityScope scope = native_scope();
-    return ProcessInstanceKey{scope, {info.pid, *info.creation}};
+    return ProcessInstanceKey{local_observation_scope(), {info.pid, *info.creation}};
 }
 
 [[nodiscard]] TargetInstanceId session_target_id(const IProcessSession& session) {

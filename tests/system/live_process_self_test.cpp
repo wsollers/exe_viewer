@@ -44,13 +44,18 @@ TEST(LiveSelfProcess, EnumeratesProcessesAndAttachesToSelfReadOnlyWithStaticMeta
     const peelf::ProcessId self_pid = peelf::current_process_id();
     ASSERT_GT(self_pid, 0u);
 
-    auto processes = backend->list_processes();
-    ASSERT_TRUE(processes.has_value()) << processes.error().message;
+    peelf::ProcessSampler sampler;
+    auto sub = sampler.subscribe();
+    ASSERT_TRUE(sub);
+    auto delivery = sub->wait_next();
+    ASSERT_TRUE(delivery);
+    auto rows = peelf::inventory_rows(*delivery->frame);
+    const auto* processes = &rows;
     EXPECT_FALSE(processes->empty());
-    const auto self_it = std::ranges::find_if(*processes, [self_pid](const peelf::ProcessInfo& p) {
+    const auto self_it = std::ranges::find_if(*processes, [self_pid](const peelf::ProcessInventoryRow& p) {
         return p.pid == self_pid;
     });
-    ASSERT_NE(self_it, processes->end()) << "current_process_id() must appear in list_processes()";
+    ASSERT_NE(self_it, processes->end()) << "current_process_id() must appear in the counter frame";
 
     EXPECT_TRUE(self_it->thread_count.has_value());
     if (self_it->thread_count.has_value()) {
@@ -61,23 +66,28 @@ TEST(LiveSelfProcess, EnumeratesProcessesAndAttachesToSelfReadOnlyWithStaticMeta
         EXPECT_GT(*self_it->working_set_bytes, 0u);
     }
     EXPECT_TRUE(self_it->cpu_time_ns.has_value());
-    EXPECT_TRUE(self_it->handle_count.has_value());
-    if (self_it->handle_count.has_value()) {
-        EXPECT_GE(*self_it->handle_count, 3u);
-    }
-    EXPECT_FALSE(self_it->integrity_level.empty());
-#if defined(__linux__)
-    EXPECT_TRUE(self_it->integrity_level.starts_with("user") ||
-                self_it->integrity_level.starts_with("root"))
-        << self_it->integrity_level;
-#endif
-
+    // A busy inventory may shed optional reads. Check the exact count on the retained instance.
+    ASSERT_TRUE(self_it->creation);
+    const auto targeted = peelf::sample_native_process(
+        {delivery->frame->counters.scope, {self_pid, *self_it->creation}});
+    ASSERT_TRUE(targeted);
+    const auto handles = targeted->rows.front().object_count.value();
+    ASSERT_TRUE(handles);
+    EXPECT_GE(*handles, 3u);
     viewer::BinaryModel model;
     model.set_process_backend(backend);
     auto attached = model.attach_process(self_pid);
     ASSERT_TRUE(attached.has_value()) << attached.error().message;
 
     EXPECT_TRUE(model.is_live_process());
+    EXPECT_FALSE(model.process_session()->info().integrity_level.empty());
+#if defined(__linux__)
+    EXPECT_TRUE(model.process_session()->info().integrity_level.starts_with("user") ||
+                model.process_session()->info().integrity_level.starts_with("root"))
+        << model.process_session()->info().integrity_level;
+#endif
+
+
     EXPECT_TRUE(model.is_read_only());
     EXPECT_FALSE(model.memory_regions().empty());
     EXPECT_FALSE(model.process_modules().empty());

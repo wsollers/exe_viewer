@@ -132,7 +132,7 @@ void ExecutableSettingsPanel::draw_contents() {
 
 void ExecutableSettingsPanel::draw_snapshot_controls_bar(DeferredNav& /*pending_nav*/) {
     if (ImGui::Button("Capture Snapshot")) {
-        if (auto res = model_.capture_snapshot(pause_during_snapshot_); res.has_value()) {
+        if (auto res = model_.capture_snapshot(pause_during_snapshot_, capture_environment_); res.has_value()) {
             const std::size_t idx = *res;
             if (idx >= 1u) {
                 diff_before_index_ = idx - 1u;
@@ -151,7 +151,8 @@ void ExecutableSettingsPanel::draw_snapshot_controls_bar(DeferredNav& /*pending_
 
     if (!model_.is_crash_dump()) {
         ImGui::SameLine();
-        ImGui::Checkbox("Pause during capture", &pause_during_snapshot_);
+        ImGui::Checkbox("Pause and capture thread contexts", &pause_during_snapshot_);
+        ImGui::Checkbox("Capture environment", &capture_environment_);
     }
 
     const auto snapshots = model_.captured_snapshots();

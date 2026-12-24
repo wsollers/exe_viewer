@@ -55,7 +55,8 @@ private:
     std::array<char, 128> attach_filter_buf_{};
     std::array<char, 32> manual_pid_buf_{};
     bool attach_accessible_only_{false};
-    std::vector<peelf::ProcessInfo> cached_processes_{};
+    std::optional<peelf::Subscription> process_samples_{};
+    std::vector<peelf::ProcessInventoryRow> cached_processes_{};
     std::optional<peelf::ProcessId> selected_pid_{};
     std::string modal_error_{};
 

@@ -99,30 +99,35 @@ void DebuggerPanel::open_opt_in_modal() {
 }
 
 void DebuggerPanel::refresh_modal_process_list() {
-    if (auto listed = model_.list_processes(); listed.has_value()) {
-        cached_processes_ = std::move(*listed);
-        if (selected_pid_.has_value()) {
-            const bool still_valid = std::ranges::any_of(
-                cached_processes_,
-                [this](const peelf::ProcessInfo& proc) noexcept {
-                    if (proc.pid != *selected_pid_) {
-                        return false;
-                    }
-                    if (!attach_accessible_only_) {
-                        return true;
-                    }
-                    return proc.access == peelf::ProcessAccessStatus::Accessible ||
-                           proc.access == peelf::ProcessAccessStatus::ReadOnly;
-                });
-            if (!still_valid) {
-                selected_pid_.reset();
-            }
+    if (!process_samples_) {
+        auto sub = model_.subscribe_processes();
+        if (!sub) {
+            modal_error_ = sub.error().message;
+            return;
         }
-    } else {
-        cached_processes_.clear();
-        selected_pid_.reset();
-        modal_error_ = listed.error().message;
+        process_samples_ = std::move(*sub);
     }
+    const auto delivery = process_samples_->try_next();
+    if (!delivery) {
+        if (const auto failure = process_samples_->failure()) {
+            modal_error_ = failure->message;
+            cached_processes_.clear();
+            selected_pid_.reset();
+        }
+        return;
+    }
+    auto listed = peelf::inventory_rows(*delivery->frame);
+    if (selected_pid_) {
+        const auto before = std::ranges::find(cached_processes_, *selected_pid_, &peelf::ProcessInventoryRow::pid);
+        const auto after = std::ranges::find(listed, *selected_pid_, &peelf::ProcessInventoryRow::pid);
+        if (before == cached_processes_.end() || after == listed.end() || !before->creation ||
+            before->creation != after->creation ||
+            (attach_accessible_only_ && after->access != peelf::ProcessAccessStatus::ReadOnly &&
+             after->access != peelf::ProcessAccessStatus::Accessible)) {
+            selected_pid_.reset();
+        }
+    }
+    cached_processes_ = std::move(listed);
 }
 
 std::optional<std::uint64_t> DebuggerPanel::parse_address_or_symbol(std::string_view raw) const {
@@ -137,8 +142,10 @@ void DebuggerPanel::render_opt_in_modal() {
 
     ImGui::SetNextWindowSize(ImVec2(820.0f, 560.0f), ImGuiCond_FirstUseEver);
     if (!ImGui::BeginPopupModal("Start / Attach Debugger (Opt-In)", nullptr)) {
+        process_samples_.reset();
         return;
     }
+    refresh_modal_process_list();
 
     bool deferred_session_changed = false;
 
@@ -205,6 +212,7 @@ void DebuggerPanel::render_opt_in_modal() {
 
         if (ImGui::BeginTabItem("Attach to Running PID (Opt-In)")) {
             if (ImGui::Button("Refresh")) {
+                process_samples_.reset();
                 refresh_modal_process_list();
             }
             ImGui::SameLine();
@@ -216,7 +224,7 @@ void DebuggerPanel::render_opt_in_modal() {
                 attach_accessible_only_ && selected_pid_.has_value()) {
                 const bool still_accessible = std::ranges::any_of(
                     cached_processes_,
-                    [this](const peelf::ProcessInfo& proc) noexcept {
+                    [this](const peelf::ProcessInventoryRow& proc) noexcept {
                         return proc.pid == *selected_pid_ &&
                                (proc.access == peelf::ProcessAccessStatus::Accessible ||
                                 proc.access == peelf::ProcessAccessStatus::ReadOnly);
@@ -264,7 +272,7 @@ void DebuggerPanel::render_opt_in_modal() {
                 ImGui::TableSetupScrollFreeze(0, 1);
                 ImGui::TableHeadersRow();
 
-                for (const peelf::ProcessInfo& proc : cached_processes_) {
+                for (const peelf::ProcessInventoryRow& proc : cached_processes_) {
                     const bool accessible = proc.access == peelf::ProcessAccessStatus::Accessible ||
                                             proc.access == peelf::ProcessAccessStatus::ReadOnly;
                     if (attach_accessible_only_ && !accessible) continue;

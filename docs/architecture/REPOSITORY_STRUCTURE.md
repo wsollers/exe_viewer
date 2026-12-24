@@ -22,6 +22,7 @@ libs/
   symbols/             PDB, DWARF, discovery, demangling and indexing
   runtime/             contracts, processes, debugger, dumps, GDB, stacks,
                        internals, memory, snapshots and timeline
+  monitoring/          process subscriptions, counter recording, replay and table projection
   analysis/            decoding, disassembly, functions, references, strings,
                        graphs, types, languages, decompilation, comparison,
                        dissection, audit, signatures and byte visualization
@@ -59,7 +60,7 @@ The following build layers run from providers to consumers. Each target may use 
 | 0 | `peelf_foundation` | Target layout, checked readers and errors usable without image or process libraries |
 | 1 | `peelf_storage`, `peelf_platform`, `peelf_images`, `peelf_step_decoder` | OS and file services, image parsers and isolated instruction decoding for step-over |
 | 2 | `peelf_runtime`, `peelf_symbols`, `peelf_project_io` | Sessions and snapshots, symbol providers and project storage independent of higher-level project state |
-| 3 | `peelf_dependencies`, `peelf_editing` | Resolve dependency graphs using image and runtime facts. Own assembly and patch staging. |
+| 3 | `peelf_dependencies`, `peelf_editing`, `peelf_monitoring` | Publish process frames and replay recordings. Resolve dependency graphs using image and runtime facts. Own assembly and patch staging. |
 | 4 | `peelf_heatmap`, `peelf_script_transactions` | Memory overlays and script transaction state consume editing and session contracts |
 | 5 | `peelf_analysis` | Indexing, graph construction, comparison, disassembly, decompilation and audit |
 | 6 | `peelf_execution`, `peelf_reports`, `peelf_projects`, `peelf_preview`, `peelf_lua` | Dispatch jobs, export graphs, persist project data, preview edits and bind Lua |

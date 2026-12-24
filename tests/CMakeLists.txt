@@ -76,6 +76,7 @@ add_executable(peelf_tests
   unit/vmmap_explorer_test.cpp
   integration/process_internals_test.cpp
   unit/process_sample_test.cpp
+  unit/process_sampler_test.cpp
   unit/operation_contract_test.cpp
   integration/analysis_project_test.cpp
   unit/dependency_tree_test.cpp
@@ -134,7 +135,7 @@ target_compile_features(peelf_tests PRIVATE cxx_std_23)
 peelf_apply_project_warnings(peelf_tests)
 
 target_link_libraries(peelf_tests PRIVATE
-  peelf_lua peelf_batch peelf_cli peelf_workspace peelf_execution peelf_projects peelf_reports peelf_dependencies
+  peelf_monitoring peelf_lua peelf_batch peelf_cli peelf_workspace peelf_execution peelf_projects peelf_reports peelf_dependencies
   capstone
   peelf::graphviz
   peelf::asmtk

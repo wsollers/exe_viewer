@@ -1,6 +1,6 @@
 #include <gtest/gtest.h>
 
-#include <peelf/runtime/contracts/process.hpp>
+#include <peelf/monitoring/process_sampler.hpp>
 
 #include <array>
 #include <chrono>
@@ -189,15 +189,15 @@ TEST(ProcessSampleTest, ReplayUsesSourceUnitsAndCannotFillMissingValuesFromLocal
 }
 
 TEST(ProcessSampleTest, ConsumerRetainsOnlyAcceptedBaselinesAndNeverTransfersAcrossPidReuse) {
-    peelf::CpuBaselines baselines;
-    std::array<peelf::ProcessInfo, 1> rows{};
-    auto& row = rows.front();
-    row.pid = 977;
-    row.creation = kStart;
+    peelf::SampleHistory baselines;
+    auto row = sample(kSecond, 0, 0);
     const auto read = [&](std::uint64_t end, std::uint64_t user) {
-        row.cpu_observation = peelf::CpuObservation{user, 100, 100, end};
-        baselines.update(rows, 1s);
-        return row.cpu_percent;
+        row.read.end_ns = end;
+        row.cpu_user = Counter::complete(user);
+        peelf::SampleFrame frame{.counters = linux_frame()};
+        frame.counters.rows.push_back(row);
+        baselines.apply(frame, 1s);
+        return frame.rates.front().one_core_percent(100);
     };
     EXPECT_FALSE(read(kSecond, 500));
     EXPECT_FALSE(read(kSecond, 510));

@@ -481,6 +481,35 @@ Open **Structure View** (**View > Structure View**) to overlay strongly typed la
 
 ## 7. Dependencies
 
+### Sampling processes and replaying recordings
+
+Use **File → Process Samples**. Select **Live** for a one-second subscription. To review an existing file, enter its path and choose **Open recording**. Step with **Next frame** or **Restart**. The recording view cannot attach to a recorded PID. Expand **Source and coverage** to check clock units, logical CPU count, sequence numbers, limits and missed frames.
+
+~~~sh
+peelf_viewer --processes --format text
+peelf_viewer --processes --rates --interval-ms 500 --format csv
+peelf_viewer --processes --samples 10 --record run.pfs
+peelf_viewer --processes --replay run.pfs --format tui
+peelf_viewer --headless --processes --replay run.pfs --script summary.lua
+~~~
+
+The default output is one JSON object per frame, one frame for a live request and all frames for playback. `--samples N` limits output. `--rates` takes a baseline first and includes it in a new recording. The interval ranges from 250 to 60,000 ms and defaults to one second. Terminal mode accepts Enter to advance, `/name` or `/pid` to filter, `/` to clear and `q` to quit. Live input continues while the terminal waits. A slow reader receives the newest frame with a coalesced count.
+
+A script receives a private copy of each projected frame. For example, `summary.lua` can print each process and its CPU usage.
+
+~~~lua
+local frame = peelf.process_sample()
+for _, row in ipairs(frame.rows) do
+    print(row.pid, row.name, row.cpu_one_core_percent)
+end
+~~~
+
+Fields use strings to preserve full-width counters and reasons such as `first_sample`, `denied`, `instance_changed` and `not_captured`. CPU relative to one core may exceed 100 percent. Host share uses the recorded logical CPU count. Linux reports RSS, file descriptors and logical read/write bytes. Windows reports working set, handles and transfer bytes. The rates include more than disk activity. An interval longer than 2.5 requested periods invalidates rates. A measured zero remains a number.
+
+A recording contains process names, identifiers, source scope, times and counters. It excludes usernames, command lines, executable paths, environment contents, endpoints and memory bytes. Treat recordings as potentially sensitive. The writer creates a new file and refuses to overwrite one. Playback never consults a local PID. The on-disk limits are 64 MiB, 4,096 frames and 100,000 rows in total.
+
+Snapshot capture now leaves process execution and environment variables alone by default. Select **Pause and capture thread contexts** or **Capture environment** explicitly in the settings panel if needed.
+
 ### Resolving files from another machine
 
 **Behavior change.** Dependency predictions use the supplied files. The viewer no longer searches its own system directories, environment or working directory implicitly. This can change which library wins, which imports are missing and whether `--fail-on` returns exit code 2. Windows and Linux both use the portable PDB reader by default.

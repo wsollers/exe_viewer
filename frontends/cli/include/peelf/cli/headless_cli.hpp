@@ -7,6 +7,9 @@
 
 namespace viewer {
 
+int run_process_cli(std::span<const std::string_view> args, std::istream& input,
+                    std::ostream& output, std::ostream& errors);
+
 /// Handles `--help` / `-h`, `--version` / `-V`, and `--headless` CLI invocations for `peelf_viewer`.
 /// Supports `--headless <binary> --script <file.lua>` (with `--slice`,
 /// `--script-allow-mutations`, `--allow-modified-binary`, `--output-binary`,

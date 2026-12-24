@@ -56,6 +56,26 @@ struct ProcessInfo {
     Endianness endianness{Endianness::Little};
     bool is_64bit{true};
     ProcessAccessStatus access{ProcessAccessStatus::Unknown};
+    std::string integrity_level{};
+    std::optional<CreationStamp> creation{};
+
+    auto operator<=>(const ProcessInfo&) const = default;
+};
+
+/// Presentation value, never cached by an attached session.
+struct ProcessInventoryRow {
+    ProcessId pid{0};
+    ProcessId parent_pid{0};
+    std::string name{};
+    std::filesystem::path executable_path{};
+    std::string command_line{};
+    std::filesystem::path working_directory{};
+    std::string user{};
+    std::optional<std::uint32_t> uid{};
+    Architecture architecture{Architecture::Unknown};
+    Endianness endianness{Endianness::Little};
+    bool is_64bit{true};
+    ProcessAccessStatus access{ProcessAccessStatus::Unknown};
     std::optional<std::uint32_t> thread_count{};
     std::optional<std::uint64_t> working_set_bytes{};
     std::optional<std::uint64_t> handle_count{};
@@ -63,9 +83,9 @@ struct ProcessInfo {
     std::optional<double> cpu_percent{};
     std::string integrity_level{};
     std::optional<CreationStamp> creation{};
-    std::optional<CpuObservation> cpu_observation{};
+    ReadingReason cpu_reason{}, memory_reason{}, threads_reason{}, objects_reason{};
 
-    auto operator<=>(const ProcessInfo&) const = default;
+    auto operator<=>(const ProcessInventoryRow&) const = default;
 };
 
 enum class ThreadRunState : std::uint8_t {
@@ -229,6 +249,8 @@ struct MemoryRegionUsage {
     std::optional<std::uint64_t> committed_bytes{};
     std::optional<std::uint64_t> rss_bytes{};  ///< Resident Set Size (Linux) / Working Set (Win32)
     std::optional<std::uint64_t> pss_bytes{};  ///< Proportional Set Size (Linux smaps)
+    std::optional<std::uint64_t> private_resident_bytes{};
+    std::optional<std::uint64_t> shareable_resident_bytes{};
     std::optional<std::uint64_t> private_clean_bytes{};
     std::optional<std::uint64_t> private_dirty_bytes{};
     std::optional<std::uint64_t> shared_clean_bytes{};
@@ -246,6 +268,7 @@ struct MemoryRegionUsage {
     }
 
     [[nodiscard]] constexpr std::optional<std::uint64_t> private_bytes() const noexcept {
+        if (private_resident_bytes) { return private_resident_bytes; }
         if (!private_clean_bytes.has_value() && !private_dirty_bytes.has_value()) {
             return std::nullopt;
         }
@@ -253,6 +276,7 @@ struct MemoryRegionUsage {
     }
 
     [[nodiscard]] constexpr std::optional<std::uint64_t> shared_bytes() const noexcept {
+        if (shareable_resident_bytes) { return shareable_resident_bytes; }
         if (!shared_clean_bytes.has_value() && !shared_dirty_bytes.has_value()) {
             return std::nullopt;
         }
@@ -285,12 +309,15 @@ struct MemoryRegion {
 };
 
 struct ProcessMemorySummary {
+    std::optional<std::uint64_t> private_commit_bytes{};
     // Overall virtual & physical KPIs
     std::uint64_t total_virtual_bytes{0};
     std::uint64_t committed_bytes{0};
     std::uint64_t reserved_only_bytes{0};
     std::optional<std::uint64_t> rss_bytes{};
     std::optional<std::uint64_t> pss_bytes{};
+    std::optional<std::uint64_t> private_resident_bytes{};
+    std::optional<std::uint64_t> shareable_resident_bytes{};
     std::optional<std::uint64_t> private_clean_bytes{};
     std::optional<std::uint64_t> private_dirty_bytes{};
     std::optional<std::uint64_t> shared_clean_bytes{};
@@ -316,6 +343,7 @@ struct ProcessMemorySummary {
     std::size_t rwx_region_count{0};
 
     [[nodiscard]] constexpr std::optional<std::uint64_t> shared_bytes() const noexcept {
+        if (shareable_resident_bytes) { return shareable_resident_bytes; }
         if (!shared_clean_bytes.has_value() && !shared_dirty_bytes.has_value()) {
             return std::nullopt;
         }
@@ -396,6 +424,11 @@ public:
         return std::nullopt;
     }
     [[nodiscard]] ProcessId pid() const noexcept { return info().pid; }
+    /// Only native providers opt in. Recorded and remote sessions never query a local PID.
+    [[nodiscard]] virtual bool supports_sampling() const noexcept { return false; }
+    [[nodiscard]] virtual Result<CounterFrame> sample_counters() const {
+        return make_error("process.not_captured");
+    }
     [[nodiscard]] virtual bool is_alive() const noexcept = 0;
     [[nodiscard]] virtual bool is_read_only() const noexcept { return true; }
     [[nodiscard]] virtual bool is_crash_dump() const noexcept { return false; }
@@ -537,7 +570,6 @@ class IProcessBackend {
 public:
     virtual ~IProcessBackend() = default;
 
-    [[nodiscard]] virtual Result<std::vector<ProcessInfo>> list_processes() = 0;
     [[nodiscard]] virtual Result<std::unique_ptr<IProcessSession>> open_process(ProcessId pid) = 0;
 };
 

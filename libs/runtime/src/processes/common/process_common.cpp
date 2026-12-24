@@ -1124,6 +1124,23 @@ ProcessMemorySummary summarize_process_memory(std::span<const MemoryRegion> regi
         }
     }
 
+    bool complete = true;
+    bool resident_split = false;
+    std::uint64_t private_rss{}, shareable_rss{};
+    for (const auto& region : regions) {
+        const auto& usage = region.usage;
+        if (usage.private_resident_bytes && usage.shareable_resident_bytes) {
+            private_rss += *usage.private_resident_bytes;
+            shareable_rss += *usage.shareable_resident_bytes;
+            resident_split = true;
+        } else if (!usage.rss_bytes || *usage.rss_bytes != 0) {
+            complete = false;
+        }
+    }
+    if (complete && resident_split) {
+        sum.private_resident_bytes = private_rss;
+        sum.shareable_resident_bytes = shareable_rss;
+    }
     if (has_rss) {
         sum.rss_bytes = rss_acc;
     }
@@ -1599,9 +1616,6 @@ Result<std::unique_ptr<IBinaryImage>> load_live_module_image(
 namespace {
 class UnsupportedProcessBackend final : public IProcessBackend {
 public:
-    Result<std::vector<ProcessInfo>> list_processes() override {
-        return make_error("live process exploration is not supported on this platform");
-    }
     Result<std::unique_ptr<IProcessSession>> open_process(ProcessId) override {
         return make_error("live process exploration is not supported on this platform");
     }

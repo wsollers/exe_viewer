@@ -5,11 +5,13 @@
 #if defined(__linux__)
 
 #include <dirent.h>
+#include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
 #include <algorithm>
 #include <array>
+#include <cerrno>
 #include <charconv>
 #include <cstdint>
 #include <fstream>
@@ -28,10 +30,19 @@ constexpr std::size_t kMaxEnumeratedFds = 4096;
     if (!ifs.is_open()) {
         return false;
     }
-    std::ostringstream oss;
-    oss << ifs.rdbuf();
-    out = oss.str();
-    return true;
+    constexpr std::size_t limit = 8u << 20u;
+    std::array<char, 8192> block;
+    out.clear();
+    while (ifs.read(block.data(), block.size()) || ifs.gcount()) {
+        const auto n = static_cast<std::size_t>(ifs.gcount());
+        if (n > limit - out.size()) {
+            out.clear();
+            errno = EFBIG;
+            return false;
+        }
+        out.append(block.data(), n);
+    }
+    return ifs.eof() && !ifs.bad();
 }
 
 [[nodiscard]] std::string read_symlink_str(const std::string& path) {
@@ -45,7 +56,7 @@ constexpr std::size_t kMaxEnumeratedFds = 4096;
 
 }  // namespace
 
-ProcessInternalsSnapshot inspect_process_internals(IProcessSession& session) {
+ProcessInternalsSnapshot inspect_process_internals(IProcessSession& session, InternalsSelection selection) {
     if (session.is_crash_dump()) {
         if (const auto* dump = dynamic_cast<const ICrashDumpSession*>(&session)) {
             return dump->crash_internals();
@@ -62,7 +73,23 @@ ProcessInternalsSnapshot inspect_process_internals(IProcessSession& session) {
 
     ProcessInternalsSnapshot snap{};
     const ProcessId pid = session.pid();
-    const std::string proc_root = "/proc/" + std::to_string(pid);
+    struct PinnedDirectory {
+        int fd;
+        explicit PinnedDirectory(int value) noexcept : fd(value) {}
+        PinnedDirectory(const PinnedDirectory&) = delete;
+        PinnedDirectory& operator=(const PinnedDirectory&) = delete;
+        PinnedDirectory(PinnedDirectory&&) = delete;
+        PinnedDirectory& operator=(PinnedDirectory&&) = delete;
+        ~PinnedDirectory() { if (fd >= 0) { ::close(fd); } }
+    };
+    const PinnedDirectory pin{::open(("/proc/" + std::to_string(pid)).c_str(),
+                                     O_DIRECTORY | O_CLOEXEC | O_RDONLY)};
+    if (pin.fd < 0 || !session.is_alive()) {
+        snap.handles.status = snap.sockets.status = snap.security.status =
+            SubsystemStatus::unavailable("procfs", "Process exited or access denied");
+        return snap;
+    }
+    const std::string proc_root = "/proc/self/fd/" + std::to_string(pin.fd);
 
     // 1. Open file descriptors (/proc/<pid>/fd + /proc/<pid>/fdinfo/<fd>)
     {
@@ -103,7 +130,13 @@ ProcessInternalsSnapshot inspect_process_internals(IProcessSession& session) {
             bool capped = false;
             bool any_partial = false;
 
-            while (dirent* ent = ::readdir(dir.get())) {
+            for (;;) {
+                errno = 0;
+                const auto* ent = ::readdir(dir.get());
+                if (!ent) {
+                    if (errno) { any_partial = true; }
+                    break;
+                }
                 const std::string_view name(ent->d_name);
                 if (name == "." || name == "..") {
                     continue;
@@ -164,6 +197,8 @@ ProcessInternalsSnapshot inspect_process_internals(IProcessSession& session) {
         }
     }
 
+    if (selection == InternalsSelection::Objects) { return snap; }
+
     // 2. Network sockets (/proc/<pid>/net/{tcp,tcp6,udp,udp6,unix} correlated with socket:[ino] FDs)
     if (!snap.handles.has_value()) {
         snap.sockets.status = SubsystemStatus::unavailable(
@@ -184,10 +219,13 @@ ProcessInternalsSnapshot inspect_process_internals(IProcessSession& session) {
             {"/net/unix", SocketProtocol::Unix, true},
         }};
 
+        bool partial = !snap.handles.status.ok();
         std::size_t readable_tables = 0;
         for (const auto& src : kSources) {
             std::string content;
             if (!read_proc_file(proc_root + src.rel_path, content)) {
+                const bool ipv6 = src.proto == SocketProtocol::Tcp6 || src.proto == SocketProtocol::Udp6;
+                if (!ipv6 || errno != ENOENT) { partial = true; }
                 continue;
             }
             ++readable_tables;
@@ -205,11 +243,11 @@ ProcessInternalsSnapshot inspect_process_internals(IProcessSession& session) {
             auto matched = correlate_linux_process_sockets(*snap.handles.value, all_net);
             const std::size_t sock_count = matched.size();
             snap.sockets.value = std::move(matched);
-            if (readable_tables < kSources.size()) {
+            if (partial) {
                 snap.sockets.status = SubsystemStatus::partial(
                     "/proc/<pid>/net",
                     std::to_string(sock_count) +
-                        " process sockets matched (some /proc/net tables unavailable)");
+                        " process sockets matched (incomplete descriptor list or network tables)");
             } else {
                 snap.sockets.status = SubsystemStatus::available(
                     "/proc/<pid>/net",
@@ -217,6 +255,8 @@ ProcessInternalsSnapshot inspect_process_internals(IProcessSession& session) {
             }
         }
     }
+
+    if (selection != InternalsSelection::All) { return snap; }
 
     // 3. Security context, capabilities, seccomp, LSM, cgroup, namespaces
     {

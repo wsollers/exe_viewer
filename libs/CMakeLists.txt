@@ -1,6 +1,6 @@
 set(families foundation storage platform images symbols)
 if(PEELF_BUILD_ANALYSIS)
-  list(APPEND families runtime editing analysis projects execution)
+  list(APPEND families runtime monitoring editing analysis projects execution)
 endif()
 if(PEELF_BUILD_VIEWER OR PEELF_BUILD_TESTS)
   list(APPEND families reports application)

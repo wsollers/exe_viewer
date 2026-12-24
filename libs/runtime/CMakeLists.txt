@@ -19,6 +19,8 @@ peelf_module(peelf_runtime
     src/processes/common/process_common.cpp
     src/processes/common/process_internals_common.cpp
     src/processes/common/process_sample.cpp
+    src/processes/common/process_observer.cpp
+    src/processes/linux/observer_linux.cpp
     src/processes/linux/process_internals_linux.cpp
     src/processes/linux/process_linux.cpp
     src/processes/win32/process_internals_win32.cpp

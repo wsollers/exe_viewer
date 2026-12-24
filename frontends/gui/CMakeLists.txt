@@ -62,6 +62,7 @@ add_library(peelf_gui SHARED
     src/workspace/ui_app_menus_docking.cpp
     src/workspace/ui_app_navigation.cpp
     src/workspace/ui_app_process.cpp
+    src/workspace/process_samples.cpp
     src/workspace/ui_app_project.cpp
     src/workspace/ui_context_menu.cpp
     src/workspace/ui_decompile.cpp

@@ -1,4 +1,5 @@
 #pragma once
+#include <peelf/gui/workspace/process_samples.hpp>
 
 #include <chrono>
 #include <condition_variable>
@@ -320,15 +321,16 @@ namespace viewer {
         std::filesystem::path pending_recovery_key_path_;
 
         // Live process attach & GDB Remote modal state
+        ProcessSamplesWindow process_samples_window_{};
         bool open_attach_modal_next_frame_ = false;
-        std::vector<peelf::ProcessInfo> cached_process_list_;
+        std::vector<peelf::ProcessInventoryRow> cached_process_list_;
         char process_filter_buf_[128] = {};
         char manual_pid_buf_[32] = {};
         bool process_accessible_only_ = false;
         bool process_tree_hierarchy_ = false;
         std::optional<peelf::ProcessId> selected_attach_pid_;
         std::string attach_error_message_;
-        peelf::CpuBaselines process_cpu_baselines_{};
+        std::optional<peelf::Subscription> process_samples_{};
 
         bool open_gdb_remote_modal_next_frame_ = false;
         bool gdb_remote_modal_debug_mode_ = false;

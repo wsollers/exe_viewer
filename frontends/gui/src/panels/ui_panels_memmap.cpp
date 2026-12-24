@@ -392,6 +392,11 @@ void MemoryMapPanel::draw_contents() {
     ImGui::SameLine();
     ImGui::TextDisabled("|");
     ImGui::SameLine();
+    if (summary.private_commit_bytes || summary.private_resident_bytes) {
+        ImGui::Text("Private commit %s", format_opt_bytes(summary.private_commit_bytes).c_str());
+        ImGui::Text("Private resident %s", format_opt_bytes(summary.private_resident_bytes).c_str());
+        ImGui::Text("Shareable resident %s", format_opt_bytes(summary.shareable_resident_bytes).c_str());
+    }
     ImGui::Text("Priv Dirty: %s", format_opt_bytes(summary.private_dirty_bytes).c_str());
     ImGui::SameLine();
     ImGui::TextDisabled("|");

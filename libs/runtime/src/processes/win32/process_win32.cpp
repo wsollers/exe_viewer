@@ -11,6 +11,7 @@
 
 #include <peelf/foundation/endian_reader.hpp>
 #include <peelf/runtime/contracts/process.hpp>
+#include "../common/native_observer.hpp"
 #include <peelf/runtime/contracts/provenance.hpp>
 
 #include <windows.h>
@@ -228,20 +229,9 @@ void detect_win32_process_arch(HANDLE process, Architecture& out_arch, bool& out
     return (static_cast<std::uint64_t>(time.dwHighDateTime) << 32u) | time.dwLowDateTime;
 }
 
-void populate_win32_process_metrics(HANDLE process, ProcessInfo& info) {
+void populate_win32_process_identity(HANDLE process, ProcessInfo& info) {
     if (process == nullptr || process == INVALID_HANDLE_VALUE) {
         return;
-    }
-
-    PROCESS_MEMORY_COUNTERS pmc{};
-    pmc.cb = sizeof(pmc);
-    if (::GetProcessMemoryInfo(process, &pmc, sizeof(pmc)) != 0) {
-        info.working_set_bytes = static_cast<std::uint64_t>(pmc.WorkingSetSize);
-    }
-
-    DWORD handle_cnt = 0;
-    if (::GetProcessHandleCount(process, &handle_cnt) != 0) {
-        info.handle_count = static_cast<std::uint64_t>(handle_cnt);
     }
 
     FILETIME create_ft{};
@@ -250,9 +240,6 @@ void populate_win32_process_metrics(HANDLE process, ProcessInfo& info) {
     FILETIME user_ft{};
     if (::GetProcessTimes(process, &create_ft, &exit_ft, &kernel_ft, &user_ft) != 0) {
         info.creation = CreationStamp{filetime_units(create_ft), CreationUnit::Windows100nsSince1601};
-        info.cpu_observation = CpuObservation::now(
-            filetime_units(user_ft), filetime_units(kernel_ft), 10'000'000u);
-        info.cpu_time_ns = info.cpu_observation->total_ns();
     }
 
     HANDLE raw_token = nullptr;
@@ -510,11 +497,12 @@ public:
     Win32ProcessSession(ProcessInfo info,
                         ScopedWinHandle handle,
                         bool has_vm_read,
-                        PebInspectionData peb_data)
+                        PebInspectionData peb_data, std::stop_token stop = {},
+                        std::chrono::steady_clock::time_point deadline = std::chrono::steady_clock::time_point::max())
         : info_(std::move(info)),
           handle_(std::move(handle)),
           has_vm_read_(has_vm_read),
-          peb_data_(std::move(peb_data)) {}
+          peb_data_(std::move(peb_data)), detail_stop_(stop), detail_deadline_(deadline) {}
 
     ~Win32ProcessSession() noexcept override {
         if (suspended_ || !suspended_tids_.empty()) {
@@ -529,6 +517,12 @@ public:
     Win32ProcessSession(const Win32ProcessSession&) = delete;
     Win32ProcessSession& operator=(const Win32ProcessSession&) = delete;
 
+    [[nodiscard]] bool supports_sampling() const noexcept override { return true; }
+    [[nodiscard]] Result<CounterFrame> sample_counters() const override {
+        const auto key = process_key();
+        if (!key || !is_alive()) { return make_error("process.instance_changed"); }
+        return sample_native_process(*key);
+    }
     [[nodiscard]] const ProcessInfo& info() const noexcept override { return info_; }
     [[nodiscard]] std::optional<ProcessInstanceKey> process_key() const override {
         return local_process_key(info());
@@ -573,7 +567,13 @@ public:
         return result;
     }
 
+    [[nodiscard]] SubsystemStatus memory_regions_status() const override {
+        return incomplete_residency_ ? SubsystemStatus::partial("QueryWorkingSetEx", "Incomplete residency")
+                                     : SubsystemStatus::available("VirtualQueryEx");
+    }
+
     [[nodiscard]] Result<std::vector<MemoryRegion>> memory_regions() override {
+        incomplete_residency_ = false;
         if (!is_alive()) {
             return make_error("target process is no longer running");
         }
@@ -602,7 +602,7 @@ public:
                     ScopedWinHandle th(::OpenThread(THREAD_QUERY_LIMITED_INFORMATION,
                                                     FALSE,
                                                     static_cast<DWORD>(ti.tid)));
-                    if (!th.valid()) {
+                    if (!th.valid() || !thread_handle_belongs_to_pid(th.get(), info_.pid)) {
                         continue;
                     }
                     const auto teb = query_win32_thread_teb(th.get(), info_.is_64bit);
@@ -675,8 +675,7 @@ public:
             }
         }
 
-        // Reusable bounded batch buffer for QueryWorkingSetEx (max 4096 pages = 16 MiB exact,
-        // strided sampling above 16 MiB so multi-GiB mappings never allocate giant arrays).
+        // Query every page, reusing one bounded buffer.
         constexpr std::size_t kMaxWsBatchPages = 4096u;
         std::vector<PSAPI_WORKING_SET_EX_INFORMATION> ws_batch;
         ws_batch.reserve(256u);
@@ -748,50 +747,38 @@ public:
                 if (mbi.State == MEM_COMMIT) {
                     const std::uint64_t total_pages =
                         std::max<std::uint64_t>(1u, (region_size + page_size - 1u) / page_size);
-                    const std::size_t sample_pages = static_cast<std::size_t>(
-                        std::min<std::uint64_t>(total_pages, kMaxWsBatchPages));
-                    const std::uint64_t stride =
-                        total_pages > kMaxWsBatchPages ? (total_pages / kMaxWsBatchPages) : 1u;
-
-                    ws_batch.assign(sample_pages, PSAPI_WORKING_SET_EX_INFORMATION{});
-                    for (std::size_t p = 0; p < sample_pages; ++p) {
-                        ws_batch[p].VirtualAddress =
-                            reinterpret_cast<PVOID>(static_cast<std::uintptr_t>(
-                                base + static_cast<std::uint64_t>(p) * stride * page_size));
-                    }
-                    if (::QueryWorkingSetEx(
-                            handle_.get(),
-                            ws_batch.data(),
-                            static_cast<DWORD>(ws_batch.size() *
-                                               sizeof(PSAPI_WORKING_SET_EX_INFORMATION))) != 0) {
-                        std::uint64_t valid_pages = 0;
-                        std::uint64_t shared_pages = 0;
-                        std::uint64_t private_pages = 0;
-                        std::uint64_t locked_pages = 0;
+                    std::uint64_t resident{}, shareable{}, locked{};
+                    std::uint64_t visited{};
+                    while (visited < total_pages) {
+                        if (detail_stop_.stop_requested() || std::chrono::steady_clock::now() >= detail_deadline_) {
+                            return make_error("process.cancelled");
+                        }
+                        const auto count = static_cast<std::size_t>(
+                            std::min<std::uint64_t>(total_pages - visited, kMaxWsBatchPages));
+                        ws_batch.assign(count, PSAPI_WORKING_SET_EX_INFORMATION{});
+                        for (std::size_t p = 0; p < count; ++p) {
+                            ws_batch[p].VirtualAddress = reinterpret_cast<PVOID>(
+                                static_cast<std::uintptr_t>(base + (visited + p) * page_size));
+                        }
+                        if (!::QueryWorkingSetEx(handle_.get(), ws_batch.data(),
+                                static_cast<DWORD>(count * sizeof(PSAPI_WORKING_SET_EX_INFORMATION)))) {
+                            incomplete_residency_ = true;
+                            break;
+                        }
                         for (const auto& entry : ws_batch) {
                             if (entry.VirtualAttributes.Valid) {
-                                ++valid_pages;
-                                if (entry.VirtualAttributes.Shared) {
-                                    ++shared_pages;
-                                } else {
-                                    ++private_pages;
-                                }
-                                if (entry.VirtualAttributes.Locked) {
-                                    ++locked_pages;
-                                }
+                                resident += page_size;
+                                if (entry.VirtualAttributes.Shared) { shareable += page_size; }
+                                if (entry.VirtualAttributes.Locked) { locked += page_size; }
                             }
                         }
-                        const auto scale_bytes = [&](std::uint64_t count) -> std::uint64_t {
-                            if (sample_pages == total_pages) {
-                                return std::min<std::uint64_t>(count * page_size, region_size);
-                            }
-                            return std::min<std::uint64_t>(
-                                (count * total_pages / sample_pages) * page_size, region_size);
-                        };
-                        reg.usage.rss_bytes = scale_bytes(valid_pages);
-                        reg.usage.private_dirty_bytes = scale_bytes(private_pages);
-                        reg.usage.shared_clean_bytes = scale_bytes(shared_pages);
-                        reg.usage.locked_bytes = scale_bytes(locked_pages);
+                        visited += count;
+                    }
+                    if (visited == total_pages) {
+                        reg.usage.rss_bytes = resident;
+                        reg.usage.private_resident_bytes = resident - shareable;
+                        reg.usage.shareable_resident_bytes = shareable;
+                        reg.usage.locked_bytes = locked;
                     }
                 } else {
                     reg.usage.rss_bytes = 0;
@@ -826,12 +813,13 @@ public:
         if (::GetProcessMemoryInfo(handle_.get(),
                                    reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&pmc),
                                    sizeof(pmc)) != 0) {
-            if (!sum.rss_bytes.has_value() || *sum.rss_bytes == 0) {
-                sum.rss_bytes = static_cast<std::uint64_t>(pmc.WorkingSetSize);
-            }
-            if (!sum.private_dirty_bytes.has_value() && pmc.PrivateUsage > 0) {
-                sum.private_dirty_bytes = static_cast<std::uint64_t>(pmc.PrivateUsage);
-            }
+            sum.rss_bytes = static_cast<std::uint64_t>(pmc.WorkingSetSize);
+            sum.private_commit_bytes = static_cast<std::uint64_t>(pmc.PrivateUsage);
+        }
+        if (incomplete_residency_) {
+            if (!sum.private_commit_bytes) { sum.rss_bytes.reset(); }
+            sum.locked_bytes.reset();
+            return {sum, memory_regions_status()};
         }
         const SubsystemStatus st =
             sum.rss_bytes.has_value()
@@ -1153,6 +1141,13 @@ public:
 
         const bool is_self =
             (info_.pid == current_process_id() && tid == static_cast<ThreadId>(::GetCurrentThreadId()));
+        // A peer in the inspector may hold the allocator or loader lock. Suspending
+        // it, even briefly, can deadlock context formatting or the resume guard.
+        if (info_.pid == current_process_id() && !is_self) {
+            ctx.status = SubsystemStatus::unavailable("self_inspection",
+                "Cannot suspend another thread of the inspector for a register snapshot");
+            return ctx;
+        }
         const bool already_paused =
             std::ranges::find(suspended_tids_, tid) != suspended_tids_.end();
 
@@ -1222,7 +1217,9 @@ public:
 
         alignas(16) CONTEXT nctx{};
         nctx.ContextFlags = CONTEXT_FULL | CONTEXT_SEGMENTS;
-        if (::GetThreadContext(th.get(), &nctx) == 0) {
+        if (is_self) {
+            ::RtlCaptureContext(&nctx);
+        } else if (::GetThreadContext(th.get(), &nctx) == 0) {
             ctx.status = SubsystemStatus::unavailable("GetThreadContext", "failed to read x64 context");
             return ctx;
         }
@@ -1260,7 +1257,9 @@ public:
 #elif defined(_M_ARM64) || defined(__aarch64__)
         alignas(16) CONTEXT nctx{};
         nctx.ContextFlags = CONTEXT_FULL;
-        if (::GetThreadContext(th.get(), &nctx) == 0) {
+        if (is_self) {
+            ::RtlCaptureContext(&nctx);
+        } else if (::GetThreadContext(th.get(), &nctx) == 0) {
             ctx.status = SubsystemStatus::unavailable("GetThreadContext", "failed to read ARM64 context");
             return ctx;
         }
@@ -1289,7 +1288,9 @@ public:
 #elif defined(_M_IX86) || defined(__i386__)
         CONTEXT nctx{};
         nctx.ContextFlags = CONTEXT_FULL | CONTEXT_SEGMENTS;
-        if (::GetThreadContext(th.get(), &nctx) == 0) {
+        if (is_self) {
+            ::RtlCaptureContext(&nctx);
+        } else if (::GetThreadContext(th.get(), &nctx) == 0) {
             ctx.status = SubsystemStatus::unavailable("GetThreadContext", "failed to read x86 context");
             return ctx;
         }
@@ -1438,86 +1439,19 @@ private:
         return {};
     }
 
+    bool incomplete_residency_{};
     ProcessInfo info_;
     ScopedWinHandle handle_;
     bool has_vm_read_{false};
     PebInspectionData peb_data_{};
+    std::stop_token detail_stop_{};
+    std::chrono::steady_clock::time_point detail_deadline_{};
     std::vector<ThreadId> suspended_tids_;
     bool suspended_{false};
 };
 
 class Win32ProcessBackend final : public IProcessBackend {
 public:
-    Result<std::vector<ProcessInfo>> list_processes() override {
-        ScopedWinHandle snap(::CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0));
-        if (!snap.valid()) {
-            return make_error("CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS) failed");
-        }
-
-        std::vector<ProcessInfo> list;
-        PROCESSENTRY32W pe{};
-        pe.dwSize = sizeof(pe);
-        if (::Process32FirstW(snap.get(), &pe) != 0) {
-            do {
-                if (pe.th32ProcessID == 0) {
-                    continue;
-                }
-                ProcessInfo info;
-                info.pid = static_cast<ProcessId>(pe.th32ProcessID);
-                info.parent_pid = static_cast<ProcessId>(pe.th32ParentProcessID);
-                info.name = wide_to_utf8(pe.szExeFile);
-                info.endianness = Endianness::Little;
-                if (pe.cntThreads > 0) {
-                    info.thread_count = static_cast<std::uint32_t>(pe.cntThreads);
-                }
-
-                // Strictly read-only OpenProcess: never request PROCESS_VM_WRITE / PROCESS_VM_OPERATION.
-                bool has_vm_read = true;
-                ScopedWinHandle h(::OpenProcess(
-                    PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_VM_READ, FALSE, pe.th32ProcessID));
-                if (!h.valid()) {
-                    has_vm_read = false;
-                    h.reset(
-                        ::OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pe.th32ProcessID));
-                }
-
-                if (h.valid()) {
-                    info.access = ProcessAccessStatus::ReadOnly;
-                    std::array<wchar_t, MAX_PATH> path_buf{};
-                    DWORD path_len = static_cast<DWORD>(path_buf.size());
-                    if (::QueryFullProcessImageNameW(h.get(), 0, path_buf.data(), &path_len) != 0) {
-                        info.executable_path =
-                            std::filesystem::path(wide_to_utf8(path_buf.data()));
-                    }
-                    detect_win32_process_arch(h.get(), info.architecture, info.is_64bit);
-                    populate_win32_process_metrics(h.get(), info);
-                    if (has_vm_read) {
-                        const PebInspectionData peb = inspect_win32_peb(h.get(), info.is_64bit);
-                        info.command_line = peb.command_line;
-                        info.working_directory = peb.working_directory;
-                        if (info.executable_path.empty() && !peb.image_path.empty()) {
-                            info.executable_path = peb.image_path;
-                        }
-                        if (info.executable_path.empty() && !info.command_line.empty()) {
-                            if (const auto resolved = resolve_executable_from_command_line(
-                                    info.command_line, info.working_directory, {}, true)) {
-                                info.executable_path = *resolved;
-                            }
-                        }
-                    }
-                } else {
-                    info.access = ProcessAccessStatus::AccessDenied;
-                }
-                list.push_back(std::move(info));
-            } while (::Process32NextW(snap.get(), &pe) != 0);
-        }
-
-        std::ranges::sort(list, [](const ProcessInfo& a, const ProcessInfo& b) {
-            return a.pid < b.pid;
-        });
-        return list;
-    }
-
     Result<std::unique_ptr<IProcessSession>> open_process(ProcessId pid) override {
         if (pid == 0) {
             return make_error("invalid PID 0");
@@ -1556,7 +1490,7 @@ public:
             info.name = info.executable_path.filename().string();
         }
         detect_win32_process_arch(h.get(), info.architecture, info.is_64bit);
-        populate_win32_process_metrics(h.get(), info);
+        populate_win32_process_identity(h.get(), info);
 
         {
             ScopedWinHandle snap(::CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0));
@@ -1567,9 +1501,6 @@ public:
                     do {
                         if (pe.th32ProcessID == static_cast<DWORD>(pid)) {
                             info.parent_pid = static_cast<ProcessId>(pe.th32ParentProcessID);
-                            if (pe.cntThreads > 0) {
-                                info.thread_count = static_cast<std::uint32_t>(pe.cntThreads);
-                            }
                             break;
                         }
                     } while (::Process32NextW(snap.get(), &pe) != 0);
@@ -1604,6 +1535,120 @@ public:
 std::shared_ptr<IProcessBackend> create_native_process_backend() {
     return std::make_shared<Win32ProcessBackend>();
 }
+
+
+namespace sampling {
+Result<std::unique_ptr<IProcessSession>> open_detail(const DetailRequest& request, std::stop_token stop) {
+    const auto pid = request.target.instance.pid;
+    const bool memory = request.kind == DetailKind::Regions || request.kind == DetailKind::MemoryTotals ||
+                        request.kind == DetailKind::CommandLine;
+    const DWORD rights = memory ? PROCESS_QUERY_INFORMATION | PROCESS_VM_READ
+                                : PROCESS_QUERY_LIMITED_INFORMATION;
+    ScopedWinHandle handle(::OpenProcess(rights, FALSE, pid));
+    if (!handle.valid()) { return make_error("process.denied"); }
+    FILETIME birth{}, exit_time{}, kernel{}, user{};
+    if (!::GetProcessTimes(handle.get(), &birth, &exit_time, &kernel, &user) ||
+        filetime_units(birth) != request.target.instance.creation.value || filetime_units(exit_time)) {
+        return make_error("process.instance_changed");
+    }
+    ProcessInfo info{.pid = pid, .creation = request.target.instance.creation};
+    detect_win32_process_arch(handle.get(), info.architecture, info.is_64bit);
+    PebInspectionData peb{};
+    if (request.kind == DetailKind::CommandLine) {
+        peb = inspect_win32_peb(handle.get(), info.is_64bit);
+        info.command_line = peb.command_line;
+    }
+    return std::make_unique<Win32ProcessSession>(std::move(info), std::move(handle), memory,
+                                                 std::move(peb), stop, request.deadline);
+}
+
+namespace {
+Reason win_failure() noexcept {
+    const auto error = ::GetLastError();
+    if (error == ERROR_ACCESS_DENIED) { return Reason::Denied; }
+    return error == ERROR_INVALID_PARAMETER ? Reason::Exited : Reason::SourceFailed;
+}
+
+ProcessCounters observe(const PROCESSENTRY32W& entry, const SampleRequest& request,
+                        bool optional, std::stop_token stop) {
+    ProcessCounters row{.pid = entry.th32ProcessID, .parent_pid = entry.th32ParentProcessID,
+                        .name = wide_to_utf8(entry.szExeFile)};
+    row.read.begin_ns = now_ns();
+    ScopedWinHandle process(::OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, row.pid));
+    FILETIME creation{}, exit_time{}, kernel{}, user{};
+    if (!process.valid() || !::GetProcessTimes(process.get(), &creation, &exit_time, &kernel, &user)) {
+        const auto why = win_failure();
+        missing(row, request, why);
+        row.read.end_ns = now_ns();
+        return row;
+    }
+    row.read.end_ns = now_ns();
+    row.creation = CreationStamp{filetime_units(creation), CreationUnit::Windows100nsSince1601};
+    row.cpu_user = Count::complete(filetime_units(user));
+    row.cpu_kernel = Count::complete(filetime_units(kernel));
+    if (filetime_units(exit_time)) { row.lifecycle = Lifecycle::Exited; }
+    if (request.wants(MetricGroup::Threads)) {
+        row.thread_count = Count::complete(entry.cntThreads);
+    }
+    if (!stop.stop_requested() && request.wants(MetricGroup::Memory)) {
+        PROCESS_MEMORY_COUNTERS_EX pmc{};
+        pmc.cb = sizeof(pmc);
+        if (::GetProcessMemoryInfo(process.get(), reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&pmc),
+                                   sizeof(pmc))) {
+            row.resident_bytes = Count::complete(pmc.WorkingSetSize);
+            row.private_commit_bytes = Count::complete(pmc.PrivateUsage);
+        } else {
+            row.resident_bytes = row.private_commit_bytes = Count::missing(win_failure());
+        }
+    }
+    if (optional && !stop.stop_requested() && request.wants(MetricGroup::Io)) {
+        IO_COUNTERS io{};
+        if (::GetProcessIoCounters(process.get(), &io)) {
+            row.io_read_bytes = Count::complete(io.ReadTransferCount);
+            row.io_write_bytes = Count::complete(io.WriteTransferCount);
+            row.io_read_ops = Count::complete(io.ReadOperationCount);
+            row.io_write_ops = Count::complete(io.WriteOperationCount);
+        } else {
+            row.io_read_bytes = row.io_write_bytes = row.io_read_ops = row.io_write_ops =
+                Count::missing(win_failure());
+        }
+    }
+    if (optional && !stop.stop_requested() && request.wants(MetricGroup::Objects)) {
+        DWORD count{};
+        row.object_count = ::GetProcessHandleCount(process.get(), &count)
+            ? Count::complete(count) : Count::missing(win_failure());
+    }
+    return row;
+}
+} // namespace
+
+Result<void> collect_native(CounterFrame& frame, const SampleRequest& request, std::stop_token stop) {
+    frame.cpu_units_per_second = 10'000'000;
+    const auto cpus = ::GetActiveProcessorCount(ALL_PROCESSOR_GROUPS);
+    frame.logical_cpus = cpus ? Reading<std::uint32_t>::complete(cpus)
+                              : Reading<std::uint32_t>::missing(Reason::SourceFailed);
+    FILETIME snapshot_start{};
+    ::GetSystemTimeAsFileTime(&snapshot_start);
+    ScopedWinHandle snap(::CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0));
+    PROCESSENTRY32W entry{};
+    entry.dwSize = sizeof(entry);
+    if (!snap.valid() || !::Process32FirstW(snap.get(), &entry)) {
+        return make_error("process.enumeration_failed");
+    }
+    do {
+        if (stop.stop_requested()) { return make_error("process.cancelled"); }
+        if (!entry.th32ProcessID || !selected(request, entry.th32ProcessID)) { continue; }
+        if (frame.rows.size() >= request.max_rows) { frame.rows_capped = true; return {}; }
+        auto row = observe(entry, request, request.targets.size() == 1 ||
+            now_ns() - frame.collection.begin_ns < 50'000'000, stop);
+        // Never join a Tool Help row to a process created after enumeration started.
+        if (row.creation && row.creation->value > filetime_units(snapshot_start)) { continue; }
+        if (row.cpu_user.reason() != Reason::Exited) { frame.rows.push_back(std::move(row)); }
+    } while (::Process32NextW(snap.get(), &entry));
+    if (::GetLastError() != ERROR_NO_MORE_FILES) { return make_error("process.enumeration_failed"); }
+    return {};
+}
+} // namespace sampling
 
 }  // namespace peelf
 

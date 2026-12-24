@@ -9,6 +9,7 @@
 #include <peelf/foundation/endian_reader.hpp>
 #include <peelf/images/common/binary_image.hpp>
 #include <peelf/runtime/contracts/process.hpp>
+#include "../common/native_observer.hpp"
 #include <peelf/runtime/contracts/provenance.hpp>
 #include <peelf/runtime/processes/common/process_internals.hpp>
 
@@ -435,31 +436,6 @@ void apply_linux_counters(Row& row, const LinuxTaskStatSample& stat, long ticks_
                 (void)eptr;
                 effective_uid = (eec == std::errc{}) ? euid : ruid;
             }
-        } else if (line.starts_with("Threads:")) {
-            std::size_t pos = 8;
-            while (pos < line.size() && (line[pos] == ' ' || line[pos] == '\t')) {
-                ++pos;
-            }
-            std::uint32_t threads = 0;
-            const auto [ptr, ec] =
-                std::from_chars(line.data() + pos, line.data() + line.size(), threads);
-            (void)ptr;
-            if (ec == std::errc{} && threads > 0u) {
-                info.thread_count = threads;
-            }
-        } else if (line.starts_with("VmRSS:")) {
-            std::size_t pos = 6;
-            while (pos < line.size() && (line[pos] == ' ' || line[pos] == '\t')) {
-                ++pos;
-            }
-            std::uint64_t rss_kb = 0;
-            const auto [ptr, ec] =
-                std::from_chars(line.data() + pos, line.data() + line.size(), rss_kb);
-            (void)ptr;
-            if (ec == std::errc{} &&
-                rss_kb <= (std::numeric_limits<std::uint64_t>::max() / 1024ULL)) {
-                info.working_set_bytes = rss_kb * 1024ULL;
-            }
         } else if (line.starts_with("NoNewPrivs:")) {
             std::size_t pos = 11;
             while (pos < line.size() && (line[pos] == ' ' || line[pos] == '\t')) {
@@ -484,77 +460,11 @@ void apply_linux_counters(Row& row, const LinuxTaskStatSample& stat, long ticks_
         }
     }
 
-    if (!info.working_set_bytes.has_value()) {
-        const std::string statm = read_text_file(proc_dir / "statm", 256u);
-        if (!statm.empty()) {
-            const char* p = statm.data();
-            const char* end = p + statm.size();
-            std::uint64_t total_pages = 0;
-            auto [p1, ec1] = std::from_chars(p, end, total_pages);
-            if (ec1 == std::errc{}) {
-                while (p1 < end && (*p1 == ' ' || *p1 == '\t')) {
-                    ++p1;
-                }
-                std::uint64_t rss_pages = 0;
-                const auto [p2, ec2] = std::from_chars(p1, end, rss_pages);
-                (void)p2;
-                const long page_sz = ::sysconf(_SC_PAGESIZE);
-                if (ec2 == std::errc{} && page_sz > 0 && rss_pages > 0u) {
-                    const auto page_bytes = static_cast<std::uint64_t>(page_sz);
-                    if (rss_pages <= (std::numeric_limits<std::uint64_t>::max() / page_bytes)) {
-                        info.working_set_bytes = rss_pages * page_bytes;
-                    }
-                }
-            }
-        }
+    const auto sample = parse_linux_task_stat_sample(read_text_file(proc_dir / "stat", 8192u));
+    if (sample.start_ticks) {
+        info.creation = CreationStamp{*sample.start_ticks, CreationUnit::LinuxTicksSinceBoot};
     }
-
-    {
-        const auto sample = parse_linux_task_stat_sample(read_text_file(proc_dir / "stat", 8192u));
-        apply_linux_counters(info, sample, ::sysconf(_SC_CLK_TCK));
-        if (info.cpu_observation) {
-            info.cpu_time_ns = info.cpu_observation->total_ns();
-        }
-        if (info.parent_pid == 0u && sample.parent_pid) {
-            info.parent_pid = *sample.parent_pid;
-        }
-        if (!info.thread_count && sample.thread_count && *sample.thread_count > 0u) {
-            info.thread_count = sample.thread_count;
-        }
-    }
-
-    {
-        const std::string fd_dir_path = (proc_dir / "fd").string();
-        const int dir_fd =
-            ::open(fd_dir_path.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NONBLOCK);
-        if (dir_fd >= 0) {
-            DIR* dir = ::fdopendir(dir_fd);
-            if (dir != nullptr) {
-                const bool is_self = (pid == static_cast<ProcessId>(::getpid()));
-                std::uint64_t fd_count = 0u;
-                while (const struct dirent* ent = ::readdir(dir)) {
-                    const std::string_view dname(ent->d_name);
-                    if (dname.empty() || dname == "." || dname == "..") {
-                        continue;
-                    }
-                    if (is_self) {
-                        int parsed_fd = -1;
-                        const auto [p, ec] = std::from_chars(
-                            dname.data(), dname.data() + dname.size(), parsed_fd);
-                        if (ec == std::errc{} && p == dname.data() + dname.size() &&
-                            parsed_fd == dir_fd) {
-                            continue;
-                        }
-                    }
-                    ++fd_count;
-                }
-                ::closedir(dir);
-                info.handle_count = fd_count;
-            } else {
-                ::close(dir_fd);
-            }
-        }
-    }
+    if (!info.parent_pid && sample.parent_pid) { info.parent_pid = *sample.parent_pid; }
 
     if (!detect_exe_arch_from_file(
             proc_dir / "exe", info.architecture, info.is_64bit, info.endianness) &&
@@ -1248,6 +1158,12 @@ public:
     LinuxProcessSession(const LinuxProcessSession&) = delete;
     LinuxProcessSession& operator=(const LinuxProcessSession&) = delete;
 
+    [[nodiscard]] bool supports_sampling() const noexcept override { return true; }
+    [[nodiscard]] Result<CounterFrame> sample_counters() const override {
+        const auto key = process_key();
+        if (!key || !is_alive()) { return make_error("process.instance_changed"); }
+        return sample_native_process(*key);
+    }
     [[nodiscard]] const ProcessInfo& info() const noexcept override { return info_; }
     [[nodiscard]] std::optional<ProcessInstanceKey> process_key() const override {
         return local_process_key(info());
@@ -2415,50 +2331,17 @@ private:
 
 class LinuxProcessBackend final : public IProcessBackend {
 public:
-    Result<std::vector<ProcessInfo>> list_processes() override {
-        std::error_code ec;
-        std::vector<ProcessInfo> processes;
-        std::unordered_map<std::uint32_t, std::string> user_cache;
-
-        for (const auto& entry : std::filesystem::directory_iterator("/proc", ec)) {
-            if (ec) {
-                break;
-            }
-            if (!entry.is_directory(ec) || ec) {
-                ec.clear();
-                continue;
-            }
-            const std::string fname = entry.path().filename().string();
-            if (fname.empty() || !std::ranges::all_of(fname, [](unsigned char c) {
-                    return std::isdigit(c) != 0;
-                })) {
-                continue;
-            }
-            ProcessId pid = 0;
-            const auto [ptr, parse_ec] =
-                std::from_chars(fname.data(), fname.data() + fname.size(), pid);
-            if (parse_ec != std::errc{} || ptr != fname.data() + fname.size() || pid == 0) {
-                continue;
-            }
-
-            ProcessInfo info = inspect_linux_process(pid, user_cache);
-            if (info.access != ProcessAccessStatus::Exited) {
-                processes.push_back(std::move(info));
-            }
-        }
-
-        std::ranges::sort(processes, [](const ProcessInfo& a, const ProcessInfo& b) {
-            return a.pid < b.pid;
-        });
-        return processes;
-    }
-
     Result<std::unique_ptr<IProcessSession>> open_process(ProcessId pid) override {
         if (pid == 0) {
             return make_error("invalid PID 0");
         }
         std::unordered_map<std::uint32_t, std::string> user_cache;
+        const auto before = query_process_creation_identity(pid);
         ProcessInfo info = inspect_linux_process(pid, user_cache);
+        if (!before || !info.creation || info.creation->value != *before ||
+            query_process_creation_identity(pid) != before) {
+            return make_error("process.instance_changed");
+        }
         if (info.access == ProcessAccessStatus::Exited) {
             return make_error("process does not exist or has exited");
         }
@@ -2470,6 +2353,22 @@ public:
 };
 
 }  // namespace
+
+Result<std::unique_ptr<IProcessSession>> sampling::open_detail(
+    const DetailRequest& request, std::stop_token stop) {
+    const auto pid = request.target.instance.pid;
+    ProcessInfo info{.pid = pid, .creation = request.target.instance.creation};
+    const auto dir = std::filesystem::path("/proc") / std::to_string(pid);
+    if (request.kind == DetailKind::CommandLine) {
+        const auto raw = read_text_file(dir / "cmdline", request.max_bytes + 1);
+        if (raw.size() > request.max_bytes) { return make_error("process.source_capped"); }
+        info.command_line = format_display_cmdline(raw);
+    } else if (request.kind == DetailKind::Modules || request.kind == DetailKind::Threads) {
+        (void)detect_exe_arch_from_file(dir / "exe", info.architecture, info.is_64bit, info.endianness);
+    }
+    if (stop.stop_requested()) { return make_error("process.cancelled"); }
+    return std::make_unique<LinuxProcessSession>(std::move(info));
+}
 
 std::shared_ptr<IProcessBackend> create_native_process_backend() {
     return std::make_shared<LinuxProcessBackend>();

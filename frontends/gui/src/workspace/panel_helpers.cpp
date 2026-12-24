@@ -1598,7 +1598,7 @@ template <typename T>
 }
 
 [[nodiscard]] bool process_matches_filter(
-    const peelf::ProcessInfo& proc, std::string_view filter) {
+    const peelf::ProcessInventoryRow& proc, std::string_view filter) {
     if (filter.empty()) {
         return true;
     }
@@ -1627,8 +1627,8 @@ template <typename T>
 }
 
 [[nodiscard]] int compare_process_column(
-    const peelf::ProcessInfo& a,
-    const peelf::ProcessInfo& b,
+    const peelf::ProcessInventoryRow& a,
+    const peelf::ProcessInventoryRow& b,
     ProcessSortColumn sort_col,
     bool ascending) {
     switch (sort_col) {
@@ -1692,7 +1692,7 @@ template <typename T>
 } // namespace
 
 std::vector<ProcessInventoryRow> build_process_inventory_view(
-    std::span<const peelf::ProcessInfo> processes,
+    std::span<const peelf::ProcessInventoryRow> processes,
     std::string_view filter,
     bool accessible_only,
     ProcessSortColumn sort_col,
@@ -1701,7 +1701,7 @@ std::vector<ProcessInventoryRow> build_process_inventory_view(
     std::vector<std::size_t> matched_indices;
     matched_indices.reserve(processes.size());
     for (std::size_t idx = 0u; idx < processes.size(); ++idx) {
-        const peelf::ProcessInfo& proc = processes[idx];
+        const peelf::ProcessInventoryRow& proc = processes[idx];
         const bool is_accessible =
             proc.access == peelf::ProcessAccessStatus::Accessible ||
             proc.access == peelf::ProcessAccessStatus::ReadOnly;
@@ -1719,8 +1719,8 @@ std::vector<ProcessInventoryRow> build_process_inventory_view(
     }
 
     std::ranges::sort(matched_indices, [&](std::size_t ia, std::size_t ib) {
-        const peelf::ProcessInfo& a = processes[ia];
-        const peelf::ProcessInfo& b = processes[ib];
+        const peelf::ProcessInventoryRow& a = processes[ia];
+        const peelf::ProcessInventoryRow& b = processes[ib];
         const int cmp = compare_process_column(a, b, sort_col, ascending);
         if (cmp != 0) {
             return cmp < 0;
@@ -1741,7 +1741,7 @@ std::vector<ProcessInventoryRow> build_process_inventory_view(
     constexpr std::size_t kNoParent = std::numeric_limits<std::size_t>::max();
     std::vector<std::size_t> parent(count, kNoParent);
     for (std::size_t node = 0u; node < count; ++node) {
-        const peelf::ProcessInfo& proc = processes[matched_indices[node]];
+        const peelf::ProcessInventoryRow& proc = processes[matched_indices[node]];
         if (proc.parent_pid == 0u || proc.parent_pid == proc.pid) {
             continue;
         }

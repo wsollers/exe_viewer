@@ -230,7 +230,7 @@ private:
 
 }  // namespace
 
-ProcessInternalsSnapshot inspect_process_internals(IProcessSession& session) {
+ProcessInternalsSnapshot inspect_process_internals(IProcessSession& session, InternalsSelection selection) {
     if (session.is_crash_dump()) {
         if (const auto* dump = dynamic_cast<const ICrashDumpSession*>(&session)) {
             return dump->crash_internals();
@@ -248,143 +248,146 @@ ProcessInternalsSnapshot inspect_process_internals(IProcessSession& session) {
     ProcessInternalsSnapshot snap{};
     const DWORD pid = static_cast<DWORD>(session.pid());
 
-    HMODULE ntdll = ::GetModuleHandleW(L"ntdll.dll");
-    const auto nt_query_sys = ntdll != nullptr
-        ? reinterpret_cast<NtQuerySystemInformationFn>(
-              reinterpret_cast<void*>(::GetProcAddress(ntdll, "NtQuerySystemInformation")))
-        : nullptr;
-    const auto nt_query_obj = ntdll != nullptr
-        ? reinterpret_cast<NtQueryObjectFn>(
-              reinterpret_cast<void*>(::GetProcAddress(ntdll, "NtQueryObject")))
-        : nullptr;
-
-    ScopedHandle proc_dup(::OpenProcess(PROCESS_DUP_HANDLE | PROCESS_QUERY_LIMITED_INFORMATION,
-                                        FALSE,
-                                        pid));
     ScopedHandle proc_query(::OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid));
+    if (selection != InternalsSelection::Endpoints) {
+        HMODULE ntdll = ::GetModuleHandleW(L"ntdll.dll");
+        const auto nt_query_sys = ntdll != nullptr
+            ? reinterpret_cast<NtQuerySystemInformationFn>(
+                  reinterpret_cast<void*>(::GetProcAddress(ntdll, "NtQuerySystemInformation")))
+            : nullptr;
+        const auto nt_query_obj = ntdll != nullptr
+            ? reinterpret_cast<NtQueryObjectFn>(
+                  reinterpret_cast<void*>(::GetProcAddress(ntdll, "NtQueryObject")))
+            : nullptr;
 
-    if (proc_query.valid()) {
-        DWORD hcount = 0;
-        if (::GetProcessHandleCount(proc_query.h, &hcount) != FALSE) {
-            snap.total_os_handle_count = static_cast<std::uint32_t>(hcount);
-        }
-    }
-
-    // 1. Open Handles (NtQuerySystemInformation(SystemExtendedHandleInformation))
-    if (nt_query_sys == nullptr) {
-        snap.handles.status =
-            SubsystemStatus::unavailable("NtQuerySystemInformation", "ntdll export unavailable");
-    } else {
-        ULONG buf_size = 1u << 20;  // 1 MiB initial buffer
-        std::vector<std::uint8_t> buffer(buf_size);
-        LONG status = 0;
-        for (int attempt = 0; attempt < 8; ++attempt) {
-            ULONG ret_len = 0;
-            status = nt_query_sys(
-                kSystemExtendedHandleInformation, buffer.data(), buf_size, &ret_len);
-            if (status != kStatusInfoLengthMismatch) {
-                break;
+        ScopedHandle proc_dup(::OpenProcess(PROCESS_DUP_HANDLE | PROCESS_QUERY_LIMITED_INFORMATION,
+                                            FALSE,
+                                            pid));
+        if (proc_query.valid()) {
+            DWORD hcount = 0;
+            if (::GetProcessHandleCount(proc_query.h, &hcount) != FALSE) {
+                snap.total_os_handle_count = static_cast<std::uint32_t>(hcount);
             }
-            buf_size = (std::max)(buf_size * 2u, ret_len + 65536u);
-            if (buf_size > (256u << 20)) {
-                break;
-            }
-            buffer.resize(buf_size);
         }
 
-        if (status < 0) {
-            snap.handles.status = SubsystemStatus::unavailable(
-                "SystemExtendedHandleInformation", "NtQuerySystemInformation failed");
+        // 1. Open Handles (NtQuerySystemInformation(SystemExtendedHandleInformation))
+        if (nt_query_sys == nullptr) {
+            snap.handles.status =
+                SubsystemStatus::unavailable("NtQuerySystemInformation", "ntdll export unavailable");
         } else {
-            const auto* table =
-                reinterpret_cast<const SystemHandleInformationExCompat*>(buffer.data());
-            std::vector<ProcessHandleEntry> entries;
-            bool capped = false;
-
-            for (ULONG_PTR i = 0; i < table->NumberOfHandles; ++i) {
-                const auto& raw = table->Handles[i];
-                if (raw.UniqueProcessId != static_cast<ULONG_PTR>(pid)) {
-                    continue;
-                }
-                if (entries.size() >= kMaxWin32HandlesPerProcess) {
-                    capped = true;
+            ULONG buf_size = 1u << 20;  // 1 MiB initial buffer
+            std::vector<std::uint8_t> buffer(buf_size);
+            LONG status = 0;
+            for (int attempt = 0; attempt < 8; ++attempt) {
+                ULONG ret_len = 0;
+                status = nt_query_sys(
+                    kSystemExtendedHandleInformation, buffer.data(), buf_size, &ret_len);
+                if (status != kStatusInfoLengthMismatch) {
                     break;
                 }
+                buf_size = (std::max)(buf_size * 2u, ret_len + 65536u);
+                if (buf_size > (256u << 20)) {
+                    break;
+                }
+                buffer.resize(buf_size);
+            }
 
-                ProcessHandleEntry entry{};
-                entry.handle_or_fd = static_cast<std::uint64_t>(raw.HandleValue);
-                entry.access_or_flags =
-                    std::format("0x{:08X}", static_cast<std::uint32_t>(raw.GrantedAccess));
+            if (status < 0) {
+                snap.handles.status = SubsystemStatus::unavailable(
+                    "SystemExtendedHandleInformation", "NtQuerySystemInformation failed");
+            } else {
+                const auto* table =
+                    reinterpret_cast<const SystemHandleInformationExCompat*>(buffer.data());
+                std::vector<ProcessHandleEntry> entries;
+                bool capped = false;
 
-                if (proc_dup.valid() && nt_query_obj != nullptr) {
-                    HANDLE dup = nullptr;
-                    if (::DuplicateHandle(proc_dup.h,
-                                          reinterpret_cast<HANDLE>(raw.HandleValue),
-                                          ::GetCurrentProcess(),
-                                          &dup,
-                                          0,
-                                          FALSE,
-                                          DUPLICATE_SAME_ACCESS) != FALSE) {
-                        ScopedHandle dup_guard(dup);
-                        std::array<std::uint8_t, 1024> type_buf{};
-                        ULONG ret = 0;
-                        if (nt_query_obj(dup_guard.h,
-                                         kObjectTypeInformationClass,
-                                         type_buf.data(),
-                                         static_cast<ULONG>(type_buf.size()),
-                                         &ret) >= 0) {
-                            const auto* ti = reinterpret_cast<const ObjectTypeInformationCompat*>(
-                                type_buf.data());
-                            entry.type_name = wide_to_utf8_len(
-                                ti->TypeName.Buffer,
-                                static_cast<int>(ti->TypeName.Length / sizeof(wchar_t)));
-                            entry.kind = classify_win32_handle_type(entry.type_name);
-                        }
+                for (ULONG_PTR i = 0; i < table->NumberOfHandles; ++i) {
+                    const auto& raw = table->Handles[i];
+                    if (raw.UniqueProcessId != static_cast<ULONG_PTR>(pid)) {
+                        continue;
+                    }
+                    if (entries.size() >= kMaxWin32HandlesPerProcess) {
+                        capped = true;
+                        break;
+                    }
 
-                        // Deadlock-safe: NEVER query names on FILE_TYPE_PIPE / FILE_TYPE_CHAR.
-                        if (entry.kind == ProcessHandleKind::File) {
-                            const DWORD ftype = ::GetFileType(dup_guard.h);
-                            if (ftype == FILE_TYPE_DISK) {
-                                std::array<wchar_t, 512> path_buf{};
-                                const DWORD n = ::GetFinalPathNameByHandleW(
-                                    dup_guard.h,
-                                    path_buf.data(),
-                                    static_cast<DWORD>(path_buf.size()),
-                                    VOLUME_NAME_DOS);
-                                if (n > 0 && n < path_buf.size()) {
-                                    entry.target = wide_to_utf8_len(path_buf.data(),
-                                                                    static_cast<int>(n));
+                    ProcessHandleEntry entry{};
+                    entry.handle_or_fd = static_cast<std::uint64_t>(raw.HandleValue);
+                    entry.access_or_flags =
+                        std::format("0x{:08X}", static_cast<std::uint32_t>(raw.GrantedAccess));
+
+                    if (proc_dup.valid() && nt_query_obj != nullptr) {
+                        HANDLE dup = nullptr;
+                        if (::DuplicateHandle(proc_dup.h,
+                                              reinterpret_cast<HANDLE>(raw.HandleValue),
+                                              ::GetCurrentProcess(),
+                                              &dup,
+                                              0,
+                                              FALSE,
+                                              DUPLICATE_SAME_ACCESS) != FALSE) {
+                            ScopedHandle dup_guard(dup);
+                            std::array<std::uint8_t, 1024> type_buf{};
+                            ULONG ret = 0;
+                            if (nt_query_obj(dup_guard.h,
+                                             kObjectTypeInformationClass,
+                                             type_buf.data(),
+                                             static_cast<ULONG>(type_buf.size()),
+                                             &ret) >= 0) {
+                                const auto* ti = reinterpret_cast<const ObjectTypeInformationCompat*>(
+                                    type_buf.data());
+                                entry.type_name = wide_to_utf8_len(
+                                    ti->TypeName.Buffer,
+                                    static_cast<int>(ti->TypeName.Length / sizeof(wchar_t)));
+                                entry.kind = classify_win32_handle_type(entry.type_name);
+                            }
+
+                            // Deadlock-safe: NEVER query names on FILE_TYPE_PIPE / FILE_TYPE_CHAR.
+                            if (entry.kind == ProcessHandleKind::File) {
+                                const DWORD ftype = ::GetFileType(dup_guard.h);
+                                if (ftype == FILE_TYPE_DISK) {
+                                    std::array<wchar_t, 512> path_buf{};
+                                    const DWORD n = ::GetFinalPathNameByHandleW(
+                                        dup_guard.h,
+                                        path_buf.data(),
+                                        static_cast<DWORD>(path_buf.size()),
+                                        VOLUME_NAME_DOS);
+                                    if (n > 0 && n < path_buf.size()) {
+                                        entry.target = wide_to_utf8_len(path_buf.data(),
+                                                                        static_cast<int>(n));
+                                    }
+                                } else if (ftype == FILE_TYPE_PIPE) {
+                                    entry.kind = ProcessHandleKind::Pipe;
+                                    entry.target = "<pipe/socket handle>";
+                                } else if (ftype == FILE_TYPE_CHAR) {
+                                    entry.kind = ProcessHandleKind::Device;
+                                    entry.target = "<char device>";
                                 }
-                            } else if (ftype == FILE_TYPE_PIPE) {
-                                entry.kind = ProcessHandleKind::Pipe;
-                                entry.target = "<pipe/socket handle>";
-                            } else if (ftype == FILE_TYPE_CHAR) {
-                                entry.kind = ProcessHandleKind::Device;
-                                entry.target = "<char device>";
                             }
                         }
                     }
+                    if (entry.type_name.empty()) {
+                        entry.type_name = "Type#" + std::to_string(raw.ObjectTypeIndex);
+                    }
+                    entries.push_back(std::move(entry));
                 }
-                if (entry.type_name.empty()) {
-                    entry.type_name = "Type#" + std::to_string(raw.ObjectTypeIndex);
-                }
-                entries.push_back(std::move(entry));
-            }
 
-            const std::size_t h_count = entries.size();
-            snap.handles.value = std::move(entries);
-            if (!proc_dup.valid() || capped) {
-                snap.handles.status = SubsystemStatus::partial(
-                    "SystemExtendedHandleInformation",
-                    std::to_string(h_count) +
-                        " handles enumerated (PROCESS_DUP_HANDLE restricted or capped)");
-            } else {
-                snap.handles.status = SubsystemStatus::available(
-                    "SystemExtendedHandleInformation",
-                    std::to_string(h_count) + " handles inspected");
+                const std::size_t h_count = entries.size();
+                snap.handles.value = std::move(entries);
+                if (!proc_dup.valid() || capped) {
+                    snap.handles.status = SubsystemStatus::partial(
+                        "SystemExtendedHandleInformation",
+                        std::to_string(h_count) +
+                            " handles enumerated (PROCESS_DUP_HANDLE restricted or capped)");
+                } else {
+                    snap.handles.status = SubsystemStatus::available(
+                        "SystemExtendedHandleInformation",
+                        std::to_string(h_count) + " handles inspected");
+                }
             }
         }
+
     }
+    if (selection == InternalsSelection::Objects) { return snap; }
 
     // 2. Network Sockets (iphlpapi.dll GetExtendedTcpTable / GetExtendedUdpTable)
     {
@@ -402,16 +405,18 @@ ProcessInternalsSnapshot inspect_process_internals(IProcessSession& session) {
             snap.sockets.status = SubsystemStatus::unavailable(
                 "iphlpapi", "GetExtendedTcpTable/GetExtendedUdpTable unavailable");
         } else {
+            std::size_t tables{};
             std::vector<ProcessSocketEntry> socks;
 
             // TCPv4
             {
                 DWORD sz = 0;
                 (void)get_tcp(nullptr, &sz, TRUE, AF_INET, TCP_TABLE_OWNER_PID_ALL, 0);
-                if (sz > 0) {
+                if (sz > 0 && sz <= (8u << 20u)) {
                     std::vector<std::uint8_t> buf(sz);
                     if (get_tcp(buf.data(), &sz, TRUE, AF_INET, TCP_TABLE_OWNER_PID_ALL, 0) ==
                         NO_ERROR) {
+                        ++tables;
                         const auto* tbl = reinterpret_cast<const MIB_TCPTABLE_OWNER_PID*>(buf.data());
                         for (DWORD i = 0; i < tbl->dwNumEntries; ++i) {
                             const auto& r = tbl->table[i];
@@ -431,10 +436,11 @@ ProcessInternalsSnapshot inspect_process_internals(IProcessSession& session) {
             {
                 DWORD sz = 0;
                 (void)get_tcp(nullptr, &sz, TRUE, AF_INET6, TCP_TABLE_OWNER_PID_ALL, 0);
-                if (sz > 0) {
+                if (sz > 0 && sz <= (8u << 20u)) {
                     std::vector<std::uint8_t> buf(sz);
                     if (get_tcp(buf.data(), &sz, TRUE, AF_INET6, TCP_TABLE_OWNER_PID_ALL, 0) ==
                         NO_ERROR) {
+                        ++tables;
                         const auto* tbl = reinterpret_cast<const MIB_TCP6TABLE_OWNER_PID*>(buf.data());
                         for (DWORD i = 0; i < tbl->dwNumEntries; ++i) {
                             const auto& r = tbl->table[i];
@@ -454,10 +460,11 @@ ProcessInternalsSnapshot inspect_process_internals(IProcessSession& session) {
             {
                 DWORD sz = 0;
                 (void)get_udp(nullptr, &sz, TRUE, AF_INET, UDP_TABLE_OWNER_PID, 0);
-                if (sz > 0) {
+                if (sz > 0 && sz <= (8u << 20u)) {
                     std::vector<std::uint8_t> buf(sz);
                     if (get_udp(buf.data(), &sz, TRUE, AF_INET, UDP_TABLE_OWNER_PID, 0) ==
                         NO_ERROR) {
+                        ++tables;
                         const auto* tbl = reinterpret_cast<const MIB_UDPTABLE_OWNER_PID*>(buf.data());
                         for (DWORD i = 0; i < tbl->dwNumEntries; ++i) {
                             const auto& r = tbl->table[i];
@@ -477,10 +484,11 @@ ProcessInternalsSnapshot inspect_process_internals(IProcessSession& session) {
             {
                 DWORD sz = 0;
                 (void)get_udp(nullptr, &sz, TRUE, AF_INET6, UDP_TABLE_OWNER_PID, 0);
-                if (sz > 0) {
+                if (sz > 0 && sz <= (8u << 20u)) {
                     std::vector<std::uint8_t> buf(sz);
                     if (get_udp(buf.data(), &sz, TRUE, AF_INET6, UDP_TABLE_OWNER_PID, 0) ==
                         NO_ERROR) {
+                        ++tables;
                         const auto* tbl = reinterpret_cast<const MIB_UDP6TABLE_OWNER_PID*>(buf.data());
                         for (DWORD i = 0; i < tbl->dwNumEntries; ++i) {
                             const auto& r = tbl->table[i];
@@ -498,11 +506,18 @@ ProcessInternalsSnapshot inspect_process_internals(IProcessSession& session) {
             }
 
             const std::size_t s_count = socks.size();
-            snap.sockets.value = std::move(socks);
-            snap.sockets.status = SubsystemStatus::available(
-                "iphlpapi", std::to_string(s_count) + " TCP/UDP endpoints");
+            if (!tables) {
+                snap.sockets.status = SubsystemStatus::unavailable("iphlpapi", "No endpoint tables readable");
+            } else {
+                snap.sockets.value = std::move(socks);
+                snap.sockets.status = tables == 4
+                    ? SubsystemStatus::available("iphlpapi", std::to_string(s_count) + " TCP/UDP endpoints")
+                    : SubsystemStatus::partial("iphlpapi", std::to_string(tables) + " of 4 endpoint tables");
+            }
         }
     }
+
+    if (selection != InternalsSelection::All) { return snap; }
 
     // 3. Security Token, Integrity, Privileges & Mitigations
     if (!proc_query.valid()) {
@@ -705,7 +720,7 @@ ProcessInternalsSnapshot inspect_process_internals(IProcessSession& session) {
 
 namespace peelf {
 
-ProcessInternalsSnapshot inspect_process_internals(IProcessSession&) {
+ProcessInternalsSnapshot inspect_process_internals(IProcessSession&, InternalsSelection) {
     ProcessInternalsSnapshot snap{};
     snap.handles.status =
         SubsystemStatus::unavailable("unsupported", "process internals unavailable on this OS");

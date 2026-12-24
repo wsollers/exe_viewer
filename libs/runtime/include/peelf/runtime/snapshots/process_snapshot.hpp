@@ -33,13 +33,13 @@ struct CaptureOptions {
     std::optional<TargetInstanceId> target_id{};
     std::uint64_t snapshot_revision{0};  ///< 0 = assign next monotonic process-snapshot revision.
     bool pause_target_during_capture{false};
-    bool capture_thread_contexts{true};
-    bool capture_thread_stacks{true};
+    bool capture_thread_contexts{false};
+    bool capture_thread_stacks{false};
     std::size_t max_stack_bytes_per_thread{4096u};
     bool unwind_top_frames{true};
     std::size_t max_unwind_frames{16u};
     bool capture_handles_and_sockets{true};
-    bool capture_environment{true};
+    bool capture_environment{false};
     EnvironmentRedactionPolicy environment_redaction_policy{
         EnvironmentRedactionPolicy::RedactSensitiveDefault};
     bool launched_by_session{false};
@@ -54,6 +54,9 @@ struct ProcessStateSnapshot {
     std::uint64_t snapshot_revision{0};
     CaptureStamp snapshot_stamp{};
     ProcessInfo process_info{};
+    Observed<ProcessCounters> counters{};
+    std::uint64_t cpu_units_per_second{};
+    Reading<std::uint32_t> logical_cpus{};
     bool paused_during_capture{false};
 
     Observed<std::vector<ModuleInfo>> modules{};

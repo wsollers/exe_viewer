@@ -167,14 +167,9 @@ public:
 
     void register_process(peelf::ProcessInfo info, SessionFactory factory = {}) {
         const peelf::ProcessId pid = info.pid;
-        processes_.push_back(std::move(info));
         if (factory) {
             factories_[pid] = std::move(factory);
         }
-    }
-
-    [[nodiscard]] peelf::Result<std::vector<peelf::ProcessInfo>> list_processes() override {
-        return processes_;
     }
 
     [[nodiscard]] peelf::Result<std::unique_ptr<peelf::IProcessSession>> open_process(
@@ -187,7 +182,6 @@ public:
     }
 
 private:
-    std::vector<peelf::ProcessInfo> processes_;
     std::map<peelf::ProcessId, SessionFactory> factories_;
 };
 
@@ -564,11 +558,6 @@ TEST(BinaryModelLiveProcess, EnforcesReadOnlyPolicyResolvesCommandLineAndPopulat
     viewer::BinaryModel model;
     model.set_process_backend(backend);
 
-    auto listed = model.list_processes();
-    ASSERT_TRUE(listed.has_value());
-    ASSERT_EQ(listed->size(), 1u);
-    EXPECT_EQ((*listed)[0].pid, 5150u);
-
     ASSERT_TRUE(model.attach_process(5150).has_value());
     ASSERT_TRUE(model.is_live_process());
     EXPECT_TRUE(model.is_read_only());
@@ -746,10 +735,10 @@ TEST(LiveProcessMemMap, OverflowSafeVaContainmentAndTolerantReadNearUint64Max) {
 }
 
 TEST(ProcessInventoryViewModel, WindowsFakeProviderEdgeCasesFilterAndTreeHierarchy) {
-    auto backend = std::make_shared<FakeProcessBackend>();
+    std::vector<peelf::ProcessInventoryRow> listed;
 
     // PID 0 System Idle Process (root, ppid 0, AccessDenied, no executable path)
-    backend->register_process(peelf::ProcessInfo{
+    listed.push_back(peelf::ProcessInventoryRow{
         .pid = 0u,
         .parent_pid = 0u,
         .name = "[System Idle Process]",
@@ -765,7 +754,7 @@ TEST(ProcessInventoryViewModel, WindowsFakeProviderEdgeCasesFilterAndTreeHierarc
     });
 
     // PID 4 System (ppid 0 must NOT attach under PID 0!)
-    backend->register_process(peelf::ProcessInfo{
+    listed.push_back(peelf::ProcessInventoryRow{
         .pid = 4u,
         .parent_pid = 0u,
         .name = "System",
@@ -781,7 +770,7 @@ TEST(ProcessInventoryViewModel, WindowsFakeProviderEdgeCasesFilterAndTreeHierarc
     });
 
     // Elevated kernel/session chain: 4 -> 512 (smss.exe) -> 880 (svchost.exe)
-    backend->register_process(peelf::ProcessInfo{
+    listed.push_back(peelf::ProcessInventoryRow{
         .pid = 512u,
         .parent_pid = 4u,
         .name = "smss.exe",
@@ -791,7 +780,7 @@ TEST(ProcessInventoryViewModel, WindowsFakeProviderEdgeCasesFilterAndTreeHierarc
         .access = peelf::ProcessAccessStatus::AccessDenied,
         .integrity_level = "System",
     });
-    backend->register_process(peelf::ProcessInfo{
+    listed.push_back(peelf::ProcessInventoryRow{
         .pid = 880u,
         .parent_pid = 512u,
         .name = "svchost.exe",
@@ -804,7 +793,7 @@ TEST(ProcessInventoryViewModel, WindowsFakeProviderEdgeCasesFilterAndTreeHierarc
     });
 
     // Orphan user desktop root (ppid 1900 exited earlier) -> WoW64 32-bit child -> Low-IL renderer + Exited child
-    backend->register_process(peelf::ProcessInfo{
+    listed.push_back(peelf::ProcessInventoryRow{
         .pid = 2048u,
         .parent_pid = 1900u,
         .name = "explorer.exe",
@@ -820,7 +809,7 @@ TEST(ProcessInventoryViewModel, WindowsFakeProviderEdgeCasesFilterAndTreeHierarc
         .cpu_percent = 3.5,
         .integrity_level = "Medium",
     });
-    backend->register_process(peelf::ProcessInfo{
+    listed.push_back(peelf::ProcessInventoryRow{
         .pid = 3100u,
         .parent_pid = 2048u,
         .name = "legacy_wow64.exe",
@@ -836,7 +825,7 @@ TEST(ProcessInventoryViewModel, WindowsFakeProviderEdgeCasesFilterAndTreeHierarc
         .cpu_percent = 12.25,
         .integrity_level = "Medium",
     });
-    backend->register_process(peelf::ProcessInfo{
+    listed.push_back(peelf::ProcessInventoryRow{
         .pid = 3200u,
         .parent_pid = 3100u,
         .name = "sandbox_worker.exe",
@@ -852,7 +841,7 @@ TEST(ProcessInventoryViewModel, WindowsFakeProviderEdgeCasesFilterAndTreeHierarc
         .cpu_percent = 0.4,
         .integrity_level = "Low",
     });
-    backend->register_process(peelf::ProcessInfo{
+    listed.push_back(peelf::ProcessInventoryRow{
         .pid = 9999u,
         .parent_pid = 2048u,
         .name = "transient_helper.exe",
@@ -861,15 +850,11 @@ TEST(ProcessInventoryViewModel, WindowsFakeProviderEdgeCasesFilterAndTreeHierarc
         .access = peelf::ProcessAccessStatus::Exited,
     });
 
-    viewer::BinaryModel model;
-    model.set_process_backend(backend);
-    const auto listed = model.list_processes();
-    ASSERT_TRUE(listed.has_value()) << listed.error().message;
-    ASSERT_EQ(listed->size(), 8u);
+    ASSERT_EQ(listed.size(), 8u);
 
     // Full tree hierarchy sorted by PID ascending:
     const auto tree_all = viewer::build_process_inventory_view(
-        *listed, "", false, viewer::ProcessSortColumn::Pid, true, true);
+        listed, "", false, viewer::ProcessSortColumn::Pid, true, true);
     ASSERT_EQ(tree_all.size(), 8u);
 
     // Expected pre-order:
@@ -911,7 +896,7 @@ TEST(ProcessInventoryViewModel, WindowsFakeProviderEdgeCasesFilterAndTreeHierarc
     // Accessible-only filters out AccessDenied (0, 4, 512, 880) and Exited (9999),
     // retaining Accessible + ReadOnly (2048 -> 3100 -> 3200).
     const auto accessible_tree = viewer::build_process_inventory_view(
-        *listed, "", true, viewer::ProcessSortColumn::Pid, true, true);
+        listed, "", true, viewer::ProcessSortColumn::Pid, true, true);
     ASSERT_EQ(accessible_tree.size(), 3u);
     EXPECT_EQ(accessible_tree[0].info->pid, 2048u);
     EXPECT_EQ(accessible_tree[0].tree_depth, 0u);
@@ -922,15 +907,15 @@ TEST(ProcessInventoryViewModel, WindowsFakeProviderEdgeCasesFilterAndTreeHierarc
     EXPECT_EQ(accessible_tree[2].tree_depth, 2u);
 
     // Case-insensitive filtering across integrity, architecture, command line, and user:
-    const auto low_il = viewer::build_process_inventory_view(*listed, "low", false);
+    const auto low_il = viewer::build_process_inventory_view(listed, "low", false);
     ASSERT_EQ(low_il.size(), 1u);
     EXPECT_EQ(low_il[0].info->pid, 3200u);
 
-    const auto cmd_match = viewer::build_process_inventory_view(*listed, "DCOMLAUNCH", false);
+    const auto cmd_match = viewer::build_process_inventory_view(listed, "DCOMLAUNCH", false);
     ASSERT_EQ(cmd_match.size(), 1u);
     EXPECT_EQ(cmd_match[0].info->pid, 880u);
 
-    const auto wow64_match = viewer::build_process_inventory_view(*listed, "program files (x86)", false);
+    const auto wow64_match = viewer::build_process_inventory_view(listed, "program files (x86)", false);
     ASSERT_EQ(wow64_match.size(), 1u);
     EXPECT_EQ(wow64_match[0].info->pid, 3100u);
 }
@@ -939,14 +924,14 @@ TEST(ProcessInventoryViewModel, CyclicAndSelfParentPpidResilienceNeverLoopsOrDro
     // 2-cycle: 100 <-> 200 with tail child 300 -> 200
     // Self-parent: 400 -> 400
     // 3-cycle: 500 -> 700 -> 600 -> 500
-    const std::vector<peelf::ProcessInfo> cyclic{
-        peelf::ProcessInfo{.pid = 200u, .parent_pid = 100u, .name = "cycle_b"},
-        peelf::ProcessInfo{.pid = 100u, .parent_pid = 200u, .name = "cycle_a"},
-        peelf::ProcessInfo{.pid = 300u, .parent_pid = 200u, .name = "cycle_tail"},
-        peelf::ProcessInfo{.pid = 400u, .parent_pid = 400u, .name = "self_parent"},
-        peelf::ProcessInfo{.pid = 700u, .parent_pid = 600u, .name = "tri_c"},
-        peelf::ProcessInfo{.pid = 500u, .parent_pid = 700u, .name = "tri_a"},
-        peelf::ProcessInfo{.pid = 600u, .parent_pid = 500u, .name = "tri_b"},
+    const std::vector<peelf::ProcessInventoryRow> cyclic{
+        peelf::ProcessInventoryRow{.pid = 200u, .parent_pid = 100u, .name = "cycle_b"},
+        peelf::ProcessInventoryRow{.pid = 100u, .parent_pid = 200u, .name = "cycle_a"},
+        peelf::ProcessInventoryRow{.pid = 300u, .parent_pid = 200u, .name = "cycle_tail"},
+        peelf::ProcessInventoryRow{.pid = 400u, .parent_pid = 400u, .name = "self_parent"},
+        peelf::ProcessInventoryRow{.pid = 700u, .parent_pid = 600u, .name = "tri_c"},
+        peelf::ProcessInventoryRow{.pid = 500u, .parent_pid = 700u, .name = "tri_a"},
+        peelf::ProcessInventoryRow{.pid = 600u, .parent_pid = 500u, .name = "tri_b"},
     };
 
     const auto rows = viewer::build_process_inventory_view(
@@ -976,8 +961,8 @@ TEST(ProcessInventoryViewModel, CyclicAndSelfParentPpidResilienceNeverLoopsOrDro
 }
 
 TEST(ProcessInventoryViewModel, SortsAcrossAllColumnsAscendingAndDescendingWithNulloptHandling) {
-    const std::vector<peelf::ProcessInfo> procs{
-        peelf::ProcessInfo{
+    const std::vector<peelf::ProcessInventoryRow> procs{
+        peelf::ProcessInventoryRow{
             .pid = 30u,
             .parent_pid = 10u,
             .name = "zeta",
@@ -991,7 +976,7 @@ TEST(ProcessInventoryViewModel, SortsAcrossAllColumnsAscendingAndDescendingWithN
             .cpu_percent = 45.5,
             .integrity_level = "Medium",
         },
-        peelf::ProcessInfo{
+        peelf::ProcessInventoryRow{
             .pid = 10u,
             .parent_pid = 1u,
             .name = "Alpha",
@@ -1005,7 +990,7 @@ TEST(ProcessInventoryViewModel, SortsAcrossAllColumnsAscendingAndDescendingWithN
             .cpu_percent = 1.25,
             .integrity_level = "High",
         },
-        peelf::ProcessInfo{
+        peelf::ProcessInventoryRow{
             .pid = 20u,
             .parent_pid = 5u,
             .name = "beta",
