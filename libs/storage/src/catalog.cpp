@@ -42,6 +42,9 @@ void ArtifactCatalog::list(const std::string& prefix, const Folder& folder) cons
 #else
     struct Descriptor {
         int value;
+        explicit Descriptor(int fd) noexcept : value(fd) {}
+        Descriptor(const Descriptor&) = delete;
+        Descriptor& operator=(const Descriptor&) = delete;
         ~Descriptor() {
             if (value >= 0)
                 ::close(value);
