@@ -149,6 +149,84 @@ TEST(DebuggerCoreUnit, ShadowFilterMasksArmedSoftwareTrapsCleanly) {
     EXPECT_EQ(partial[1], 0x20u);
 }
 
+TEST(DebuggerCoreUnit, DebugBankUsesTargetWidthAndExcludesReservedRegisters) {
+    const X86DebugRegisters bank{{0xABCDEF0112345678ULL, 1, 2, 3}, 0xFFFFFFFFFFFFFFFFULL, 0x401};
+    for (bool wide : {false, true}) {
+        ThreadContext ctx;
+        ctx.layout = TargetLayout::from_arch(wide ? Architecture::X86_64 : Architecture::X86, wide);
+        ctx.status = SubsystemStatus::available("test");
+        append_x86_debug_registers(ctx, bank);
+        ASSERT_EQ(ctx.registers.size(), 6u);
+        constexpr std::array names{"dr0", "dr1", "dr2", "dr3", "dr6", "dr7"};
+        for (std::size_t i = 0; i < names.size(); ++i) {
+            const auto& reg = ctx.registers[i];
+            EXPECT_EQ(reg.name, names[i]);
+            EXPECT_EQ(reg.category, RegisterCategory::Debug);
+            EXPECT_EQ(reg.bit_width, wide ? 64u : 32u);
+            EXPECT_EQ(reg.raw_bytes.size(), wide ? 8u : 4u);
+        }
+        EXPECT_EQ(ctx.registers[0].value_u64, wide ? bank.addresses[0] : 0x12345678ULL);
+        EXPECT_EQ(ctx.registers[0].raw_bytes.at(0), 0x78u);
+        EXPECT_EQ(ctx.registers[0].formatted, wide ? "0xABCDEF0112345678" : "0x12345678");
+        EXPECT_EQ(ctx.registers[4].value_u64, wide ? bank.status : 0xFFFFFFFFULL);
+        EXPECT_EQ(ctx.registers[5].value_u64, bank.control);
+    }
+}
+
+TEST(DebuggerCoreUnit, MissingDebugBankPreservesTheGeneralContext) {
+    ThreadContext ctx;
+    ctx.layout = TargetLayout::from_arch(Architecture::X86_64, true);
+    ctx.status = SubsystemStatus::available("general", "captured");
+    ctx.registers.emplace_back().name = "rsp";
+    append_x86_debug_registers(ctx, make_error("denied"));
+    ASSERT_EQ(ctx.registers.size(), 1u);
+    EXPECT_EQ(ctx.registers.front().name, "rsp");
+    EXPECT_EQ(ctx.status.availability, Availability::Partial);
+    EXPECT_EQ(ctx.status.source, "general");
+    EXPECT_NE(ctx.status.detail.find("denied"), std::string::npos);
+
+    ctx.status = SubsystemStatus::unavailable("general", "missing");
+    append_x86_debug_registers(ctx, X86DebugRegisters{});
+    EXPECT_EQ(ctx.registers.size(), 1u);
+    ctx.layout = TargetLayout::from_arch(Architecture::ARM64, true);
+    ctx.status = SubsystemStatus::available("general");
+    append_x86_debug_registers(ctx, X86DebugRegisters{});
+    EXPECT_EQ(ctx.registers.size(), 1u);
+}
+
+#if (defined(__linux__) && defined(__x86_64__)) || (defined(_WIN32) && defined(_M_X64))
+void check_stopped_debug_bank(IDebugSession& dbg) {
+    const auto stop = dbg.stop_status();
+    ASSERT_EQ(stop.state, DebugSessionState::Paused);
+    ASSERT_NE(stop.instruction_pointer, 0u);
+    const auto initial = dbg.session().thread_context(stop.active_tid);
+    ASSERT_EQ(initial.instruction_pointer, stop.instruction_pointer) << initial.status.detail;
+    EXPECT_NE(initial.stack_pointer, 0u);
+    const auto lookup = [](const ThreadContext& context, std::string_view name)
+        -> std::optional<std::uint64_t> {
+        for (const auto& reg : context.registers) {
+            if (reg.category == RegisterCategory::Debug && reg.name == name) return reg.value_u64;
+        }
+        return std::nullopt;
+    };
+    for (const auto* name : {"dr0", "dr1", "dr2", "dr3", "dr6", "dr7"}) {
+        ASSERT_TRUE(lookup(initial, name)) << name << " " << initial.status.detail;
+    }
+    // Exercise the existing breakpoint API without running any instructions while armed.
+    const auto bp = dbg.add_hardware_breakpoint(stop.instruction_pointer);
+    ASSERT_TRUE(bp.has_value()) << bp.status.detail;
+    const auto armed_revision = dbg.stop_status().stop_revision;
+    EXPECT_GT(armed_revision, stop.stop_revision);
+    const auto armed = dbg.session().thread_context(stop.active_tid);
+    EXPECT_EQ(lookup(armed, "dr0"), stop.instruction_pointer);
+    EXPECT_EQ(lookup(armed, "dr7").value_or(0u) & 1u, 1u);
+    ASSERT_TRUE(dbg.remove_breakpoint(bp.value->id).has_value());
+    EXPECT_GT(dbg.stop_status().stop_revision, armed_revision);
+    const auto cleared = dbg.session().thread_context(stop.active_tid);
+    EXPECT_EQ(lookup(cleared, "dr7").value_or(1u) & 1u, 0u);
+}
+#endif
+
 TEST(DebuggerCoreUnit, X86DebugRegisterDr7EncodingAndSlotLimits) {
     BreakpointDescriptor exec_bp{
         .id = 10,
@@ -905,6 +983,24 @@ TEST(DebuggerLinuxLiveTest, SignalsRaisedTogetherAreAllReportedAndDelivered) {
     EXPECT_EQ(stops, kThreads * kIterations);
 }
 
+TEST(DebuggerLinuxLiveTest, DebugRegistersFollowPausedContextOnly) {
+    ForkedDebuggee target([](int go_fd) {
+        wait_for_go(go_fd);
+        return 0;
+    });
+    ASSERT_TRUE(target.ready());
+    auto attached = create_native_debug_backend()->attach(target.pid());
+    ASSERT_TRUE(attached.has_value()) << attached.error().message;
+    IDebugSession& dbg = **attached;
+    check_stopped_debug_bank(dbg);
+    const ThreadId tid = dbg.stop_status().active_tid;
+    ASSERT_TRUE(dbg.continue_execution(false).has_value());
+    EXPECT_FALSE(dbg.session().thread_context(tid).status.has_data());
+    ASSERT_TRUE(dbg.detach().has_value());
+    target.release();
+    EXPECT_EQ(target.wait_exit(std::chrono::seconds(10)), std::optional<int>{0});
+}
+
 TEST(DebuggerLinuxLiveTest, RepeatedAttachAndDetachLeavesBusyThreadsRunning) {
     ForkedDebuggee target([](int go_fd) {
         std::atomic<bool> stop{false};
@@ -1047,6 +1143,18 @@ TEST(DebuggerLinuxLiveTest, StepOutWithoutFramePointerReturnsToCallerAndLeavesDa
 #endif  // defined(__linux__) && defined(__x86_64__)
 
 #if defined(_WIN32) && defined(_M_X64)
+
+TEST(DebuggerWin32LiveTest, DebugRegistersFollowPausedContextOnly) {
+    const std::vector<std::string> args{"spin"};
+    auto launched = create_native_debug_backend()->launch(PEELF_BACKEND_FIXTURE, args);
+    ASSERT_TRUE(launched.has_value()) << launched.error().message;
+    IDebugSession& dbg = **launched;
+    check_stopped_debug_bank(dbg);
+    const ThreadId tid = dbg.stop_status().active_tid;
+    ASSERT_TRUE(dbg.continue_execution(false).has_value());
+    EXPECT_FALSE(dbg.session().thread_context(tid).status.has_data());
+    EXPECT_TRUE(dbg.terminate().has_value());
+}
 
 TEST(DebuggerWin32LiveTest, SteppingAnotherThreadKeepsTheTargetUnderControl) {
     const std::vector<std::string> args{"spin"};

@@ -140,6 +140,7 @@ enum class RegisterCategory : std::uint8_t {
     FloatingPoint,
     Vector,
     System,
+    Debug,
 };
 
 [[nodiscard]] constexpr std::string_view to_string(RegisterCategory cat) noexcept {
@@ -153,6 +154,7 @@ enum class RegisterCategory : std::uint8_t {
         case RegisterCategory::FloatingPoint:      return "FPU";
         case RegisterCategory::Vector:             return "SIMD";
         case RegisterCategory::System:             return "System";
+        case RegisterCategory::Debug:              return "Debug";
     }
     return "GPR";
 }

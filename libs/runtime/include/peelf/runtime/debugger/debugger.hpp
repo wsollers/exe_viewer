@@ -175,7 +175,7 @@ struct DebugStopStatus {
     ThreadId active_tid{0};
     std::uint64_t instruction_pointer{0};
     std::optional<DebugEvent> last_event{};
-    std::uint64_t stop_revision{0};  ///< Increments each time target transitions into `Paused`/`Exited`/`Detached`
+    std::uint64_t stop_revision{0};  ///< Changes on stop, paused register updates, exit or detach.
 };
 
 struct DebugLaunchOptions {
@@ -271,6 +271,18 @@ public:
 /// Creates the host platform's native opt-in debugger backend (`ptrace` tracer thread on Linux,
 /// Win32 debug-event loop thread on Windows).
 [[nodiscard]] std::shared_ptr<IDebugBackend> create_native_debug_backend();
+
+/// One coherent x86 debug bank as observed at a native debugger stop.
+/// DR4/DR5 are reserved. DR6 reflects the bank after any event acknowledgement.
+struct X86DebugRegisters {
+    std::array<std::uint64_t, 4> addresses{};
+    std::uint64_t status{};
+    std::uint64_t control{};
+};
+
+/// Add target-width registers to a freshly decoded general context. On a failed
+/// bank read, retain the general registers and report partial availability.
+void append_x86_debug_registers(ThreadContext& context, const Result<X86DebugRegisters>& bank);
 
 /// Decodes a Linux `NT_PRSTATUS` general-purpose register payload for the given target layout.
 /// Returns `SubsystemStatus::available` only when the target ABI register layout is decoded;
