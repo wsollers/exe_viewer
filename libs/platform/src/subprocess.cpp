@@ -11,7 +11,6 @@
 #include <limits>
 #include <memory>
 #include <optional>
-#include <ratio>
 #include <stop_token>
 #include <string>
 #include <string_view>
@@ -98,41 +97,39 @@ template <typename CharT>
     return out;
 }
 
-[[nodiscard]] std::chrono::steady_clock::time_point compute_bounded_deadline(
-    std::chrono::steady_clock::time_point now,
-    std::chrono::milliseconds timeout) noexcept {
-    using Clock = std::chrono::steady_clock;
-    using ClockDur = Clock::duration;
-    static_assert(std::ratio_less_equal_v<Clock::period, std::milli>);
+// The native bound protects real OS resources even if a supplied clock stalls.
+// With no injected clock, the kernel can wait until the original deadline.
+class SubprocessDeadline {
+    using Milliseconds = std::chrono::milliseconds;
+    using Deadline = platform::MonotonicDeadline;
 
-    // Cap at ~10 years so conversion to steady_clock::duration (nanoseconds) and
-    // standard-library condition_variable::wait_until conversions to system_clock
-    // never overflow signed 64-bit representations.
-    constexpr std::chrono::milliseconds kMaxSafeTimeout{
-        10LL * 365 * 24 * 60 * 60 * 1000};
-
-    const auto effective_ms =
-        timeout > std::chrono::milliseconds::zero()
-            ? std::min(timeout, kMaxSafeTimeout)
-            : std::chrono::milliseconds{1};
-
-    const ClockDur max_headroom =
-        now.time_since_epoch() >= ClockDur::zero()
-            ? (Clock::time_point::max() - now)
-            : ClockDur::max();
-    if (max_headroom <= ClockDur::zero()) {
-        return Clock::time_point::max();
+  public:
+    explicit SubprocessDeadline(const SubprocessOptions& options) noexcept
+        : clock_(options.clock ? &options.clock->get() : nullptr),
+          native_(host_.monotonic_now(), bounded(options.timeout)) {
+        if (clock_) injected_.emplace(clock_->monotonic_now(), bounded(options.timeout));
     }
 
-    const auto max_headroom_ms =
-        std::chrono::duration_cast<std::chrono::milliseconds>(max_headroom);
-    if (effective_ms >= max_headroom_ms) {
-        return now.time_since_epoch() >= ClockDur::zero()
-                   ? Clock::time_point::max()
-                   : (now + max_headroom);
+    [[nodiscard]] Milliseconds next_wait() const noexcept {
+        // poll accepts a signed int, and Win32 reserves the largest DWORD for INFINITE.
+        constexpr Milliseconds max_native_wait{std::numeric_limits<int>::max()};
+        constexpr Milliseconds resample{20};
+        auto wait = max_native_wait;
+        if (injected_) wait = std::min(resample, injected_->remaining(clock_->monotonic_now()));
+        return std::min(wait, native_.remaining(host_.monotonic_now()));
     }
-    return now + std::chrono::duration_cast<ClockDur>(effective_ms);
-}
+
+  private:
+    static constexpr Milliseconds bounded(Milliseconds timeout) noexcept {
+        // Preserve the subprocess API's one-millisecond minimum and ten-year cap.
+        return std::clamp(timeout, Milliseconds{1}, Milliseconds{10LL * 365 * 24 * 60 * 60 * 1000});
+    }
+
+    const platform::IHostClock* clock_;
+    platform::NativeHostClock host_;
+    Deadline native_;
+    std::optional<Deadline> injected_;
+};
 
 #if !defined(_WIN32)
 [[nodiscard]] bool is_regular_executable(const std::filesystem::path& p) {
@@ -642,8 +639,7 @@ SubprocessResult run_subprocess_bounded(
         return res;
     }
 
-    const auto deadline =
-        compute_bounded_deadline(std::chrono::steady_clock::now(), options.timeout);
+    const SubprocessDeadline deadline(options);
 
 #if defined(_WIN32)
     SECURITY_ATTRIBUTES sa{};
@@ -911,15 +907,12 @@ SubprocessResult run_subprocess_bounded(
         if (io_worker_failed.load(std::memory_order_acquire)) {
             break;
         }
-        const auto now = std::chrono::steady_clock::now();
-        if (now >= deadline) {
+        const auto wait = deadline.next_wait();
+        if (wait == std::chrono::milliseconds::zero()) {
             res.timed_out = true;
             break;
         }
-        const auto rem_ms =
-            std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count();
-        const DWORD wait_slice = static_cast<DWORD>(std::clamp<long long>(
-            rem_ms, 1LL, static_cast<long long>(std::numeric_limits<DWORD>::max() - 1u)));
+        const auto wait_slice = static_cast<DWORD>(wait.count());
         const DWORD wait_rc = ::WaitForMultipleObjects(
             static_cast<DWORD>(wait_handles.size()), wait_handles.data(), FALSE, wait_slice);
         if (wait_rc == WAIT_OBJECT_0) {
@@ -945,19 +938,23 @@ SubprocessResult run_subprocess_bounded(
 
         // Bound pipe drainer completion by the same deadline + stop_token in case a spawned
         // grandchild is still alive holding inherited stdout/stderr handles open.
-        std::unique_lock<std::mutex> lk(io_mu);
-        const bool drained = io_cv.wait_until(lk, deadline, [&]() {
-            return active_io_threads == 0 ||
-                   cancel_requested ||
-                   options.stop_token.stop_requested() ||
-                   io_worker_failed.load(std::memory_order_acquire);
-        });
-        if (active_io_threads > 0 && !io_worker_failed.load(std::memory_order_acquire)) {
+        for (;;) {
+            // Never call a supplied clock while holding the stop callback's mutex.
+            const auto wait = deadline.next_wait();
+            std::unique_lock<std::mutex> lk(io_mu);
+            if (active_io_threads == 0 || io_worker_failed.load(std::memory_order_acquire)) break;
             if (cancel_requested || options.stop_token.stop_requested()) {
                 res.cancelled = true;
-            } else if (!drained) {
-                res.timed_out = true;
+                break;
             }
+            if (wait == std::chrono::milliseconds::zero()) {
+                res.timed_out = true;
+                break;
+            }
+            io_cv.wait_for(lk, wait, [&]() {
+                return active_io_threads == 0 || cancel_requested ||
+                       io_worker_failed.load(std::memory_order_acquire);
+            });
         }
     }
 
@@ -1091,16 +1088,13 @@ SubprocessResult run_subprocess_bounded(
             res.cancelled = true;
             break;
         }
-        const auto now = std::chrono::steady_clock::now();
-        if (now >= deadline) {
+        const auto wait = deadline.next_wait();
+        if (wait == std::chrono::milliseconds::zero()) {
             res.timed_out = true;
             break;
         }
 
-        const auto rem_ms =
-            std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count();
-        const int poll_ms = static_cast<int>(std::clamp<long long>(
-            rem_ms, 1LL, static_cast<long long>(std::numeric_limits<int>::max())));
+        const int poll_ms = static_cast<int>(wait.count());
 
         std::array<pollfd, 2> exec_pfds{{
             pollfd{.fd = exec_rd.get(), .events = POLLIN, .revents = 0},
@@ -1233,16 +1227,13 @@ SubprocessResult run_subprocess_bounded(
             res.cancelled = true;
             break;
         }
-        const auto now = std::chrono::steady_clock::now();
-        if (now >= deadline) {
+        const auto wait = deadline.next_wait();
+        if (wait == std::chrono::milliseconds::zero()) {
             res.timed_out = true;
             break;
         }
 
-        const auto rem_ms =
-            std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count();
-        const int poll_ms = static_cast<int>(std::clamp<long long>(
-            rem_ms, 1LL, static_cast<long long>(std::numeric_limits<int>::max())));
+        const int poll_ms = static_cast<int>(wait.count());
 
         std::array<pollfd, 4> pfds{{
             pollfd{.fd = in_wr.get(), .events = POLLOUT, .revents = 0},
@@ -1349,15 +1340,14 @@ SubprocessResult run_subprocess_bounded(
             res.exit_code = -1;
             return res;
         }
-        const auto now = std::chrono::steady_clock::now();
-        if (now >= deadline) {
+        const auto wait = deadline.next_wait();
+        if (wait == std::chrono::milliseconds::zero()) {
             res.timed_out = true;
             child.terminate_and_reap(status);
             res.exit_code = -1;
             return res;
         }
-        const auto rem = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now);
-        std::this_thread::sleep_for(std::min(rem, std::chrono::milliseconds{2}));
+        std::this_thread::sleep_for(std::min(wait, std::chrono::milliseconds{2}));
     }
 
     if (WIFEXITED(status)) {

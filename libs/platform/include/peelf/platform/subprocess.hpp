@@ -1,8 +1,12 @@
 #pragma once
 
+#include <peelf/platform/host_clock.hpp>
+
 #include <chrono>
 #include <cstddef>
 #include <filesystem>
+#include <functional>
+#include <optional>
 #include <span>
 #include <stop_token>
 #include <string>
@@ -26,6 +30,9 @@ struct SubprocessOptions {
     std::stop_token stop_token{};
     bool search_path{false};
     std::size_t max_output_bytes{64u * 1024u * 1024u};
+    // Borrowed for the synchronous call. A supplied monotonic clock may expire
+    // the timeout earlier. Native elapsed time always bounds the child lifetime.
+    std::optional<std::reference_wrapper<const platform::IHostClock>> clock{};
 };
 
 /// Quotes a single command-line argument using exact Win32 `CommandLineToArgvW` / MSVC CRT rules:

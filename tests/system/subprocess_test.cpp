@@ -4,6 +4,7 @@
 
 #include <peelf/runtime/debugger/debugger.hpp>
 #include <peelf/runtime/contracts/process.hpp>
+#include <peelf/platform/host_clock.hpp>
 #include <peelf/platform/subprocess.hpp>
 
 #include <array>
@@ -150,6 +151,126 @@ TEST(SubprocessQuoteTest, SpacesEmbeddedQuotesUncAndTrailingBackslashesFollowCom
     for (std::size_t i = 0; i < vectors.size(); ++i) {
         EXPECT_EQ(parsed[i], vectors[i]) << "Mismatch at index " << i;
     }
+}
+
+class ScriptedHostClock final : public peelf::platform::IHostClock {
+  public:
+    using Steady = std::chrono::steady_clock;
+
+    explicit ScriptedHostClock(Steady::duration step) : step_(step) {}
+
+    Steady::time_point monotonic_now() const noexcept override {
+        // An epoch independent of the machine's uptime.
+        constexpr auto start = Steady::time_point{} - std::chrono::hours{24};
+        return reads.fetch_add(1, std::memory_order_relaxed) < 20u ? start : start + step_;
+    }
+
+    std::chrono::system_clock::time_point wall_now() const noexcept override {
+        wall_reads.fetch_add(1, std::memory_order_relaxed);
+        return std::chrono::system_clock::time_point::max();
+    }
+
+    mutable std::atomic<unsigned> reads{};
+    mutable std::atomic<unsigned> wall_reads{};
+
+  private:
+    Steady::duration step_;
+};
+
+TEST(HostClockTest, DeadlineClampsRollbacksAndRoundsPositiveFractionsUp) {
+    using namespace std::chrono_literals;
+    using peelf::platform::MonotonicDeadline;
+    using Point = std::chrono::steady_clock::time_point;
+    const auto start = Point{} - 1s;
+    const MonotonicDeadline deadline(start, 2ms);
+    EXPECT_EQ(deadline.remaining(Point::min()), 2ms);
+    EXPECT_EQ(deadline.remaining(start + 1500us), 1ms);
+    EXPECT_EQ(deadline.remaining(start + 2ms), 0ms);
+    EXPECT_EQ(deadline.remaining(Point::max()), 0ms);
+    EXPECT_EQ(MonotonicDeadline(start, -1ms).remaining(start), 0ms);
+    EXPECT_EQ(MonotonicDeadline(start, 0ms).remaining(start), 0ms);
+}
+
+TEST(HostClockTest, DeadlineSaturatesAtClockLimitsWithoutOverflow) {
+    using namespace std::chrono_literals;
+    using peelf::platform::MonotonicDeadline;
+    using Point = std::chrono::steady_clock::time_point;
+    constexpr auto longest = std::chrono::milliseconds::max();
+    const auto start = Point::max() - 500us;
+    const MonotonicDeadline high(start, longest);
+    EXPECT_EQ(high.remaining(Point::min()), 1ms);
+    EXPECT_EQ(high.remaining(Point::max()), 0ms);
+    const MonotonicDeadline low(Point::min(), longest);
+    EXPECT_GT(low.remaining(Point::min()), 0ms);
+    EXPECT_EQ(low.remaining(Point::max()), 0ms);
+}
+
+TEST(HostClockTest, AdvancedClockExpiresChildAndDescendantPipeWaits) {
+    using namespace std::chrono_literals;
+    const std::filesystem::path fixture(PEELF_BACKEND_FIXTURE);
+    for (const auto* mode : {"sleep", "spawn-grandchild-hold", "hang-after-close"}) {
+        SCOPED_TRACE(mode);
+        const ScriptedHostClock clock(11s);
+        peelf::SubprocessOptions options;
+        options.clock.emplace(clock);
+        options.timeout = 10s;
+        const std::array<std::string, 1> args{mode};
+        const auto start = std::chrono::steady_clock::now();
+        const auto result = peelf::run_subprocess_bounded(fixture, args, options);
+        EXPECT_LT(std::chrono::steady_clock::now() - start, 4s);
+        EXPECT_TRUE(result.launched) << result.launch_error;
+        EXPECT_TRUE(result.timed_out);
+        EXPECT_FALSE(result.cancelled);
+        EXPECT_EQ(result.exit_code, -1);
+        EXPECT_EQ(clock.wall_reads.load(), 0u);
+        if (args.front() == "spawn-grandchild-hold") {
+            EXPECT_EQ(result.stdout_text, "parent-done");
+            EXPECT_EQ(result.stderr_text, "parent-err");
+        } else if (args.front() == "hang-after-close") {
+            EXPECT_EQ(result.stdout_text, "partial-out");
+        }
+    }
+}
+
+TEST(HostClockTest, FrozenClockCannotExtendNativeTimeout) {
+    using namespace std::chrono_literals;
+    const ScriptedHostClock clock(0s);
+    peelf::SubprocessOptions options;
+    options.clock.emplace(clock);
+    options.timeout = 250ms;
+    const std::array<std::string, 1> args{"sleep"};
+    const auto start = std::chrono::steady_clock::now();
+    const auto result = peelf::run_subprocess_bounded(PEELF_BACKEND_FIXTURE, args, options);
+    EXPECT_LT(std::chrono::steady_clock::now() - start, 4s);
+    EXPECT_TRUE(result.launched) << result.launch_error;
+    EXPECT_TRUE(result.timed_out);
+    EXPECT_FALSE(result.cancelled);
+    EXPECT_GT(clock.reads.load(), 1u);
+    EXPECT_EQ(clock.wall_reads.load(), 0u);
+}
+
+TEST(HostClockTest, PreCancelledCallSkipsClockAndNextCallRunsNormally) {
+    using namespace std::chrono_literals;
+    const ScriptedHostClock clock(-1h);
+    std::stop_source stop;
+    stop.request_stop();
+    peelf::SubprocessOptions options;
+    options.clock.emplace(clock);
+    options.stop_token = stop.get_token();
+    options.timeout = std::chrono::milliseconds::max();
+    options.stdin_payload = "hello";
+    const std::array<std::string, 1> args{"echo-stdio"};
+    const auto cancelled = peelf::run_subprocess_bounded(PEELF_BACKEND_FIXTURE, args, options);
+    EXPECT_TRUE(cancelled.cancelled);
+    EXPECT_FALSE(cancelled.launched);
+    EXPECT_EQ(clock.reads.load(), 0u);
+
+    options.stop_token = {};
+    const auto result = peelf::run_subprocess_bounded(PEELF_BACKEND_FIXTURE, args, options);
+    EXPECT_EQ(result.exit_code, 0) << result.launch_error;
+    EXPECT_EQ(result.stdout_text, "OUT:hello");
+    EXPECT_GT(clock.reads.load(), 1u);
+    EXPECT_EQ(clock.wall_reads.load(), 0u);
 }
 
 TEST(SubprocessRunnerTest, GrandchildHoldingPipesRespectsDeadlineWithoutHanging) {
