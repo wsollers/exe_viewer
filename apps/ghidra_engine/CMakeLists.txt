@@ -12,7 +12,9 @@ target_compile_definitions(peelf_ghidra_engine PRIVATE PEELF_GHIDRA_VERSION="${P
 # Ghidra's library is not instrumented, and ASan reports false container overflows when
 # instrumented and plain code share vectors. So the engine takes the warnings only.
 peelf_apply_warning_options(peelf_ghidra_engine)
-target_link_libraries(peelf_ghidra_engine PRIVATE ghidra_decompiler)
+# Parts of the library only register themselves, such as the C printer. A linker leaves
+# those out of the program unless it takes the whole library.
+target_link_libraries(peelf_ghidra_engine PRIVATE $<LINK_LIBRARY:WHOLE_ARCHIVE,ghidra_decompiler>)
 if(MSVC)
   target_sources(peelf_ghidra_engine PRIVATE src/utf8.manifest)
   target_link_options(peelf_ghidra_engine PRIVATE /STACK:16777216)
