@@ -29,6 +29,7 @@ peelf_module(peelf_application
     src/operations/patch_session.cpp
     src/operations/project_session.cpp
     src/operations/structure_source.cpp
+    src/operations/symbol_download.cpp
     src/sessions/binary_model.cpp
     src/sessions/binary_model_live.cpp
     src/sessions/session_patches.cpp

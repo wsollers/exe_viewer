@@ -2,6 +2,7 @@
 #include <peelf/foundation/format_hex.hpp>
 #include <peelf/storage/paths.hpp>
 #include <peelf/symbols/discovery/debug_symbols.hpp>
+#include <peelf/symbols/demangle/demangle.hpp>
 #include <peelf/symbols/dwarf/dwarf.hpp>
 
 #include <algorithm>
@@ -379,6 +380,10 @@ namespace viewer {
             }
         }
 
+        if (const auto match = find_module_symbol(module_symbols_, virtual_address)) {
+            return match->label(demangle_symbols_);
+        }
+
         if (is_live_process()) {
             for (const peelf::ModuleInfo& mod : modules_) {
                 if (virtual_address >= mod.base_address &&
@@ -566,6 +571,29 @@ namespace viewer {
             return out;
         }
 
+        if (const auto match = find_module_symbol(module_symbols_, virtual_address)) {
+            peelf::Observed<ResolvedSymbolInfo> out;
+            out.value = ResolvedSymbolInfo{
+                .display_label = match->label(demangle_symbols_),
+                .symbol_name = demangle_symbols_ ? peelf::demangle_or_raw(match->symbol->name)
+                                                 : match->symbol->name,
+                .module_name = match->module->name,
+                .source = SymbolSource::DebugSymbol,
+                .symbol_va = match->symbol->virtual_address,
+                .offset = match->offset,
+            };
+            out.provenance = peelf::ProvenanceTag::DebugSymbols;
+            out.availability = base_stamp.availability;
+            out.stamp = base_stamp;
+            out.evidence = {peelf::Evidence{
+                .tag = peelf::ProvenanceTag::DebugSymbols,
+                .source = "symbol_server",
+                .detail = "Resolved from a debug file whose identity matches this module",
+                .virtual_address = match->symbol->virtual_address,
+            }};
+            return out;
+        }
+
         if (is_live_process()) {
             for (const peelf::ModuleInfo& mod : modules_) {
                 if (virtual_address >= mod.base_address &&
@@ -632,6 +660,98 @@ namespace viewer {
             store_debug_symbol_result_for_key(key, result);
         }
         rebuild_symbol_index();
+    }
+
+    std::vector<ModuleSymbolTarget> BinaryModel::symbol_download_targets(SymbolScope scope) {
+        if (is_live_process()) {
+            auto targets = symbol_targets(*session_, modules_, regions_, threads_, scope);
+            // The module on screen is always wanted, also when no thread is running in it.
+            const auto* shown = active_module();
+            if (shown != nullptr && !std::ranges::contains(targets, shown->base_address,
+                                                           &ModuleSymbolTarget::base_address)) {
+                targets.push_back(
+                    {.name = shown->name,
+                     .identity = peelf::captured_module_identity(*session_, *shown, regions_),
+                     .base_address = shown->base_address,
+                     .size = shown->size});
+            }
+            return targets;
+        }
+        if (!image_) {
+            return {};
+        }
+        std::uint64_t size = 0;
+        for (const peelf::Section& section : image_->sections()) {
+            if (section.virtual_address >= image_->image_base()) {
+                size = std::max(size, section.virtual_address - image_->image_base() +
+                                          section.virtual_size);
+            }
+        }
+        return {{.name = peelf::storage::path_label(
+                             peelf::storage::selected_path(file_info_.path).filename())
+                             .text,
+                 .identity = peelf::extract_image_identity(*image_),
+                 .base_address = image_->image_base(),
+                 .size = size}};
+    }
+
+    void BinaryModel::apply_module_symbols(std::vector<ModuleSymbols> found) {
+        // The user may have opened something else since the download began, and another program
+        // is often loaded at the same address.
+        const auto is_current = [this](const ModuleSymbols& module) {
+            if (!is_live_process()) {
+                return image_ != nullptr && module.base_address == image_->image_base() &&
+                       module.identity == peelf::extract_image_identity(*image_);
+            }
+            const auto known = std::ranges::find_if(modules_, [&](const peelf::ModuleInfo& m) {
+                return m.base_address == module.base_address && m.name == module.name;
+            });
+            return known != modules_.end() &&
+                   module.identity ==
+                       peelf::captured_module_identity(*session_, *known, regions_);
+        };
+        for (ModuleSymbols& module : found) {
+            if (!module.fetch.available() || !is_current(module)) {
+                continue;
+            }
+            std::erase_if(module_symbols_, [&](const ModuleSymbols& known) {
+                return known.base_address == module.base_address;
+            });
+            module_symbols_.push_back(std::move(module));
+        }
+        load_fetched_symbols_for_current_image();
+        rebuild_symbol_index();
+        if (selected_tid_) {
+            refresh_selected_thread_inspection();
+        }
+    }
+
+    void BinaryModel::load_fetched_symbols_for_current_image() {
+        if (!image_) {
+            return;
+        }
+        const std::uint64_t base =
+            is_live_process() && active_module() != nullptr ? active_module()->base_address
+                                                            : image_->image_base();
+        const auto module =
+            std::ranges::find(module_symbols_, base, &ModuleSymbols::base_address);
+        const std::string key = current_debug_symbol_key();
+        if (module == module_symbols_.end() || !fetched_debug_keys_.insert(key).second) {
+            return;
+        }
+        store_debug_symbol_result_for_key(key,
+                                          load_debug_symbols_file(module->fetch.path, *image_));
+    }
+
+    void BinaryModel::forget_symbols_of_unloaded_modules() {
+        if (!is_live_process()) {
+            return;
+        }
+        std::erase_if(module_symbols_, [this](const ModuleSymbols& known) {
+            return std::ranges::none_of(modules_, [&](const peelf::ModuleInfo& module) {
+                return module.base_address == known.base_address && module.name == known.name;
+            });
+        });
     }
 
     const SourceLineMapping* BinaryModel::find_source_line(std::uint64_t virtual_address,

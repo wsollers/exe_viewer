@@ -190,6 +190,7 @@ enum class PaletteCommandId : std::uint8_t {
     ConnectGdbRemote,
     OpenCrashDump,
     OpenDebugSymbols,
+    DownloadSymbols,
     SaveProject,
     SavePatchedAs,
     DecompileCurrentFunction,

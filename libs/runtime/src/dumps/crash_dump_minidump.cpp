@@ -932,8 +932,12 @@ Result<std::unique_ptr<ICrashDumpSession>> open_minidump_bytes(
                     recorded.codeview_guid_hex += std::format("{:02x}", bytes[cv + 4 + j]);
                 if (recorded.codeview_guid_hex.find_first_not_of('0') == std::string::npos)
                     recorded.codeview_guid_hex.clear();
-                else
+                else {
                     recorded.codeview_age = rd.read_u32(cv + 20).value_or(0);
+                    const auto path = std::span(bytes).subspan(cv + 24, cv_size - 24);
+                    recorded.codeview_pdb_name = recorded_pdb_name(
+                        std::string(path.begin(), std::ranges::find(path, std::uint8_t{0})));
+                }
             }
             modules.push_back(ModuleInfo{
                 .name = std::move(mod_name),

@@ -595,6 +595,7 @@ TEST(CommandPaletteCatalogTest, PrefixModesFilterPanelsPresetsCommandsSymbolsStr
         EXPECT_TRUE(seen_cmd_ids.contains(PaletteCommandId::ConnectGdbRemote));
         EXPECT_TRUE(seen_cmd_ids.contains(PaletteCommandId::OpenCrashDump));
         EXPECT_TRUE(seen_cmd_ids.contains(PaletteCommandId::OpenDebugSymbols));
+        EXPECT_TRUE(seen_cmd_ids.contains(PaletteCommandId::DownloadSymbols));
         EXPECT_TRUE(seen_cmd_ids.contains(PaletteCommandId::SaveProject));
         EXPECT_TRUE(seen_cmd_ids.contains(PaletteCommandId::SavePatchedAs));
         EXPECT_TRUE(seen_cmd_ids.contains(PaletteCommandId::DecompileCurrentFunction));

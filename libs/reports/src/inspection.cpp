@@ -41,6 +41,17 @@ namespace {
     return std::ranges::find(kDangerousApis, std::string_view(low)) != kDangerousApis.end();
 }
 
+[[nodiscard]] std::string symbol_download_detail(const viewer::ModuleSymbols& module) {
+    return module.problem.empty() ? module.fetch.detail : module.problem;
+}
+
+/// Names come from the examined file, so control characters must not reach a terminal.
+[[nodiscard]] std::string printable(std::string text) {
+    std::ranges::replace_if(
+        text, [](char c) { return static_cast<unsigned char>(c) < 0x20u || c == '\x7f'; }, '?');
+    return text;
+}
+
 } // namespace
 
 std::string format_headless_report_json(const HeadlessAnalysisReport& report) {
@@ -876,6 +887,38 @@ std::string format_headless_report_json(const HeadlessAnalysisReport& report) {
         out += std::format("\n    ],\n    \"hydrated_symbol_count\": {},\n    \"line_entry_count\": {}\n  }}",
                            report.hydrated_debug_symbols.size(),
                            report.debug_line_count);
+    }
+
+    if (!report.module_symbols.empty()) {
+        out += ",\n  \"symbol_downloads\": [";
+        for (std::size_t i = 0; i < report.module_symbols.size(); ++i) {
+            const viewer::ModuleSymbols& module = report.module_symbols[i];
+            out += (i == 0u) ? "\n    { " : ",\n    { ";
+            key("module"); target_text(module.name);
+            out += std::format(", \"base_address\": {}, ", module.base_address);
+            key("status"); append_json_escaped(out, to_string(module.fetch.status)); out += ", ";
+            key("file"); append_json_escaped(out, storage::path_label(module.fetch.path).text); out += ", ";
+            key("source"); append_json_escaped(out, module.fetch.source); out += ", ";
+            key("detail"); append_json_escaped(out, symbol_download_detail(module));
+            out += std::format(", \"symbol_count\": {} }}", module.symbols.size());
+        }
+        out += "\n  ]";
+    }
+    if (!report.call_stacks.empty()) {
+        out += ",\n  \"call_stacks\": [";
+        for (std::size_t i = 0; i < report.call_stacks.size(); ++i) {
+            const viewer::NamedCallStack& stack = report.call_stacks[i];
+            out += (i == 0u) ? "\n    " : ",\n    ";
+            out += std::format("{{ \"thread_id\": {}, \"frames\": [", stack.thread_id);
+            for (std::size_t f = 0; f < stack.frames.size(); ++f) {
+                out += (f == 0u) ? "\n      " : ",\n      ";
+                out += std::format("{{ \"address\": {}, ", stack.frames[f].address);
+                key("label"); target_text(stack.frames[f].label);
+                out += " }";
+            }
+            out += "] }";
+        }
+        out += "\n  ]";
     }
 
     out += "\n}\n";
@@ -2012,6 +2055,22 @@ std::string format_headless_report_text(const HeadlessAnalysisReport& report) {
                            report.debug_files_loaded.size(),
                            report.hydrated_debug_symbols.size(),
                            report.debug_line_count);
+    }
+
+    if (!report.module_symbols.empty()) {
+        out += "\n[Symbol Downloads]\n";
+        for (const viewer::ModuleSymbols& module : report.module_symbols) {
+            const auto detail = symbol_download_detail(module);
+            out += std::format("  {}: {}{}{}\n", printable(module.name),
+                               to_string(module.fetch.status), detail.empty() ? "" : " - ",
+                               printable(detail));
+        }
+    }
+    for (const viewer::NamedCallStack& stack : report.call_stacks) {
+        out += std::format("\n[Call Stack of Thread {}]\n", stack.thread_id);
+        for (const viewer::NamedFrame& frame : stack.frames) {
+            out += std::format("  0x{:016X} {}\n", frame.address, printable(frame.label));
+        }
     }
 
     return out;

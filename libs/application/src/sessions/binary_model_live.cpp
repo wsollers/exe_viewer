@@ -683,6 +683,7 @@ private:
 
         regions_ = std::move(*regs);
         modules_ = std::move(*mods);
+        forget_symbols_of_unloaded_modules();
         memory_summary_ = session_->memory_summary(regions_);
         address_space_clusters_ = peelf::build_address_space_clusters(regions_);
 
@@ -852,6 +853,7 @@ private:
             if (backing_identity_status_.verified()) {
                 (void)auto_load_debug_info_for_current_image(debug_probe_path);
             }
+            load_fetched_symbols_for_current_image();
             rebuild_symbol_index();
             if (selected_tid_) {
                 refresh_selected_thread_inspection();

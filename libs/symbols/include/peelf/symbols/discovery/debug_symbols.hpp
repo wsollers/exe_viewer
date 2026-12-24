@@ -2,6 +2,7 @@
 
 #include <cstdint>
 #include <filesystem>
+#include <memory>
 #include <optional>
 #include <span>
 #include <string>
@@ -12,6 +13,10 @@
 
 #include <peelf/symbols/index/symbol_index.hpp>
 #include <peelf/symbols/index/data_types.hpp>
+
+namespace peelf {
+struct DwarfSectionViews;
+}
 
 namespace viewer {
 
@@ -92,7 +97,13 @@ load_pdb_debug_symbols(const std::filesystem::path& pdb_path, const peelf::IBina
     const peelf::IBinaryImage& dwarf_source_image,
     std::span<const std::uint8_t> dwarf_source_bytes,
     const peelf::IBinaryImage& target_image,
-    std::string_view diagnostic_label = {});
+    std::string_view diagnostic_label = {},
+    std::shared_ptr<const peelf::DwarfSectionViews> supplementary = {});
+
+/// Functions and variables in the ELF symbol table of a debug file. Stripping a program moves the
+/// table there, and it names functions that have no DWARF, such as those written in assembly.
+/// Relative addresses start at the file's own image base.
+[[nodiscard]] std::vector<DebugSymbol> symbol_table_names(const peelf::IBinaryImage& debug_image);
 
 [[nodiscard]] DebugSymbolLoadResult load_dwarf_debug_symbols(const std::filesystem::path& debug_path,
                                                              const peelf::IBinaryImage& target_image);

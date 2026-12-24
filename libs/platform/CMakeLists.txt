@@ -1,5 +1,7 @@
 peelf_module(peelf_platform
   SOURCES
+    src/environment.cpp
+    src/http_client.cpp
     src/llvm_mc.cpp
     src/runtime_paths.cpp
     src/subprocess.cpp

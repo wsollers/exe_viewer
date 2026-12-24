@@ -1,5 +1,6 @@
 #include <peelf/storage/catalog.hpp>
 #include <peelf/symbols/dwarf/dwarf.hpp>
+#include "section_bytes.hpp"
 
 #include <peelf/foundation/endian_reader.hpp>
 
@@ -113,6 +114,12 @@ constexpr std::uint64_t kDW_FORM_addrx1         = 0x29;
 constexpr std::uint64_t kDW_FORM_addrx2         = 0x2a;
 constexpr std::uint64_t kDW_FORM_addrx3         = 0x2b;
 constexpr std::uint64_t kDW_FORM_addrx4         = 0x2c;
+// Written by dwz, which moves records shared by several programs into one supplementary file.
+constexpr std::uint64_t kDW_FORM_GNU_ref_alt    = 0x1f20;
+constexpr std::uint64_t kDW_FORM_GNU_strp_alt   = 0x1f21;
+
+// Added to the offsets of supplementary entries, which start again from zero.
+constexpr std::uint64_t kSupplementaryBase      = 1ULL << 62u;
 
 // DWARF v5 unit types
 constexpr std::uint8_t kDW_UT_type          = 0x02;
@@ -311,23 +318,15 @@ constexpr std::array<std::string_view, 3> kDebugAddrSectionNames{{
     const IBinaryImage& image,
     std::span<const std::uint8_t> file_bytes,
     std::span<const std::string_view> target_names) {
-    constexpr std::uint64_t kMaxDwarfSectionBytes = 128ULL * 1024ULL * 1024ULL;
+    constexpr std::size_t kMaxDwarfSectionBytes = 128u * 1024u * 1024u;
     for (const auto& sec : image.sections()) {
-        if (!matches_any_section_name(sec.name, target_names) || sec.file_size == 0) {
+        if (!matches_any_section_name(sec.name, target_names)) {
             continue;
         }
-        if (sec.file_offset > file_bytes.size()) {
-            continue;
+        auto bytes = dwarf::section_bytes(image, sec, file_bytes, kMaxDwarfSectionBytes);
+        if (!bytes.empty()) {
+            return bytes;
         }
-        const std::uint64_t avail = static_cast<std::uint64_t>(file_bytes.size()) - sec.file_offset;
-        const std::size_t to_read = static_cast<std::size_t>(
-            std::min<std::uint64_t>({sec.file_size, avail, kMaxDwarfSectionBytes}));
-        if (to_read == 0) {
-            continue;
-        }
-        const auto start = static_cast<std::size_t>(sec.file_offset);
-        return {file_bytes.begin() + static_cast<std::ptrdiff_t>(start),
-                file_bytes.begin() + static_cast<std::ptrdiff_t>(start + to_read)};
     }
     return {};
 }
@@ -434,8 +433,14 @@ struct CompileUnitContext {
     std::uint8_t address_size = 8;
     std::uint64_t str_offsets_base = 0;
     std::uint64_t addr_base = 0;
+    std::uint64_t key_base = 0; ///< Keeps entries of the supplementary file apart.
     std::string comp_unit_name{};
 };
+
+/// Identifies an entry across both files. Invalid offsets never match one.
+[[nodiscard]] constexpr std::uint64_t entry_key(std::uint64_t offset, std::uint64_t base) noexcept {
+    return offset < kSupplementaryBase ? offset + base : std::numeric_limits<std::uint64_t>::max();
+}
 
 struct AttrValue {
     enum class Kind : std::uint8_t {
@@ -641,12 +646,21 @@ struct AttrValue {
         val.str = std::move(*s);
         return val;
     }
-    case kDW_FORM_strp:
-    case kDW_FORM_strp_sup: {
+    case kDW_FORM_strp: {
         const auto off = read_sized_uint(info_reader, cursor, cu.offset_size);
         if (!off || cursor > limit) return std::nullopt;
         val.kind = AttrValue::Kind::String;
         val.str = read_str_table(views.debug_str, *off);
+        return val;
+    }
+    case kDW_FORM_strp_sup:
+    case kDW_FORM_GNU_strp_alt: {
+        const auto off = read_sized_uint(info_reader, cursor, cu.offset_size);
+        if (!off || cursor > limit) return std::nullopt;
+        val.kind = AttrValue::Kind::String;
+        if (views.supplementary) {
+            val.str = read_str_table(views.supplementary->debug_str, *off);
+        }
         return val;
     }
     case kDW_FORM_line_strp: {
@@ -705,7 +719,7 @@ struct AttrValue {
         const auto off = read_sized_uint(info_reader, cursor, ref_sz);
         if (!off || cursor > limit) return std::nullopt;
         val.kind = AttrValue::Kind::DieRef;
-        val.uval = *off;
+        val.uval = entry_key(*off, cu.key_base);
         return val;
     }
     case kDW_FORM_ref1:
@@ -723,22 +737,20 @@ struct AttrValue {
         const auto abs_ref = checked_add_u64(static_cast<std::uint64_t>(cu.cu_start), *rel);
         val.kind = AttrValue::Kind::DieRef;
         val.uval = (abs_ref.has_value() && *abs_ref < static_cast<std::uint64_t>(cu.cu_end))
-                       ? *abs_ref
+                       ? entry_key(*abs_ref, cu.key_base)
                        : std::numeric_limits<std::uint64_t>::max();
         return val;
     }
-    case kDW_FORM_ref_sup4: {
-        const auto off = read_sized_uint(info_reader, cursor, 4);
+    case kDW_FORM_ref_sup4:
+    case kDW_FORM_ref_sup8:
+    case kDW_FORM_GNU_ref_alt: {
+        const std::uint8_t ref_size = form == kDW_FORM_ref_sup4   ? std::uint8_t{4}
+                                      : form == kDW_FORM_ref_sup8 ? std::uint8_t{8}
+                                                                  : cu.offset_size;
+        const auto off = read_sized_uint(info_reader, cursor, ref_size);
         if (!off || cursor > limit) return std::nullopt;
-        val.kind = AttrValue::Kind::Uint;
-        val.uval = *off;
-        return val;
-    }
-    case kDW_FORM_ref_sup8: {
-        const auto off = read_sized_uint(info_reader, cursor, 8);
-        if (!off || cursor > limit) return std::nullopt;
-        val.kind = AttrValue::Kind::Uint;
-        val.uval = *off;
+        val.kind = AttrValue::Kind::DieRef;
+        val.uval = entry_key(*off, kSupplementaryBase);
         return val;
     }
     case kDW_FORM_block1:
@@ -1118,8 +1130,8 @@ struct UnitHeader {
     });
 }
 
-void parse_debug_info_units(const DwarfSectionViews& views, DwarfDebugData& out) {
-    if (views.debug_info.empty() || views.debug_abbrev.empty()) {
+void parse_debug_info_units(const DwarfSectionViews& main_views, DwarfDebugData& out) {
+    if (main_views.debug_info.empty() || main_views.debug_abbrev.empty()) {
         return;
     }
 
@@ -1201,8 +1213,8 @@ void parse_debug_info_units(const DwarfSectionViews& views, DwarfDebugData& out)
                 ? resolve_cached_type(eff_ret_type, d.address_size).name
                 : std::string("void");
             fn.low_pc = *d.low_pc;
-            fn.relative_address = (*d.low_pc >= views.static_image_base)
-                ? (*d.low_pc - views.static_image_base)
+            fn.relative_address = (*d.low_pc >= main_views.static_image_base)
+                ? (*d.low_pc - main_views.static_image_base)
                 : *d.low_pc;
             fn.byte_size = fn_size;
             fn.decl_line = decl_line;
@@ -1293,13 +1305,23 @@ void parse_debug_info_units(const DwarfSectionViews& views, DwarfDebugData& out)
     };
 
 
-    const std::vector<UnitHeader> units = read_unit_headers(views);
+    std::vector<UnitHeader> units = read_unit_headers(main_views);
     // A unit may name an entry in any other unit, before or after it. When such references exist,
     // every entry has to stay available until all units are read.
-    const bool references_cross_units = uses_cross_unit_references(views.debug_abbrev, units);
+    const bool references_cross_units =
+        main_views.supplementary != nullptr ||
+        uses_cross_unit_references(main_views.debug_abbrev, units);
+    if (main_views.supplementary) {
+        for (UnitHeader& unit : read_unit_headers(*main_views.supplementary)) {
+            unit.context.key_base = kSupplementaryBase;
+            units.push_back(std::move(unit));
+        }
+    }
 
     for (const UnitHeader& unit : units) {
         CompileUnitContext cu = unit.context;
+        const DwarfSectionViews& views =
+            cu.key_base == 0 ? main_views : *main_views.supplementary;
         const std::size_t cu_end = cu.cu_end;
         const std::span<const std::uint8_t> cu_bytes =
             std::span<const std::uint8_t>(views.debug_info).first(cu_end);
@@ -1311,7 +1333,7 @@ void parse_debug_info_units(const DwarfSectionViews& views, DwarfDebugData& out)
         bool is_root_die = true;
 
         while (cursor < cu_end) {
-            const std::uint64_t die_offset = static_cast<std::uint64_t>(cursor);
+            const std::uint64_t die_offset = entry_key(cursor, cu.key_base);
             const auto abbrev_code = read_uleb128(cu_bytes, cursor);
             if (!abbrev_code || cursor > cu_end) {
                 break;
@@ -2141,8 +2163,8 @@ Result<DwarfDebugData> parse_dwarf_sections(const DwarfSectionViews& views) {
     return data;
 }
 
-Result<DwarfDebugData> parse_dwarf_image(const IBinaryImage& image,
-                                         std::span<const std::uint8_t> file_bytes) {
+DwarfSectionViews read_dwarf_sections(const IBinaryImage& image,
+                                      std::span<const std::uint8_t> file_bytes) {
     DwarfSectionViews views;
     views.endian = image.endianness();
     views.default_address_size = image.is_64bit() ? 8 : 4;
@@ -2154,8 +2176,58 @@ Result<DwarfDebugData> parse_dwarf_image(const IBinaryImage& image,
     views.debug_line_str = read_section_bytes(image, file_bytes, kDebugLineStrSectionNames);
     views.debug_str_offsets = read_section_bytes(image, file_bytes, kDebugStrOffsetsSectionNames);
     views.debug_addr = read_section_bytes(image, file_bytes, kDebugAddrSectionNames);
+    return views;
+}
 
+Result<DwarfDebugData> parse_dwarf_image(const IBinaryImage& image,
+                                         std::span<const std::uint8_t> file_bytes,
+                                         std::shared_ptr<const DwarfSectionViews> supplementary) {
+    auto views = read_dwarf_sections(image, file_bytes);
+    views.supplementary = std::move(supplementary);
     return parse_dwarf_sections(views);
+}
+
+std::string supplementary_build_id(const IBinaryImage& debug_image,
+                                   std::span<const std::uint8_t> debug_file_bytes) {
+    constexpr std::array<std::string_view, 1> kAltLinkSection{{".gnu_debugaltlink"}};
+    // The recorded file name, a NUL, then the build ID. The name is ignored: only the ID is proof.
+    const auto link = read_section_bytes(debug_image, debug_file_bytes, kAltLinkSection);
+    const auto name_end = std::ranges::find(link, std::uint8_t{0});
+    if (name_end == link.end()) {
+        return {};
+    }
+    const auto id = std::span(link).subspan(
+        static_cast<std::size_t>(name_end - link.begin()) + 1u);
+    constexpr std::size_t kLongestBuildId = 64;
+    return id.empty() || id.size() > kLongestBuildId ? std::string{} : bytes_to_lower_hex(id);
+}
+
+std::shared_ptr<const DwarfSectionViews>
+load_supplementary_debug_file(const std::filesystem::path& debug_path, std::string_view build_id) {
+    constexpr std::size_t kShortestBuildId = 4;
+    if (build_id.size() < kShortestBuildId) {
+        return nullptr;
+    }
+    const auto folder = debug_path.parent_path().parent_path();
+    const std::array candidates{
+        // <root>/<build ID>/debuginfo, as debuginfod names them.
+        folder / build_id / "debuginfo",
+        // <root>/.build-id/ab/cdef.debug, as distributions install them.
+        folder / build_id.substr(0, 2) / (std::string(build_id.substr(2)) + ".debug"),
+    };
+    constexpr storage::ReadPolicy kLimit{512ULL << 20u};
+    for (const auto& candidate : candidates) {
+        const auto file = storage::load_file(candidate, kLimit);
+        if (!file) {
+            continue;
+        }
+        const auto image = parse_image(file->bytes());
+        if (image && extract_elf_debug_link_info(**image).build_id_hex == build_id) {
+            return std::make_shared<const DwarfSectionViews>(
+                read_dwarf_sections(**image, file->bytes()));
+        }
+    }
+    return nullptr;
 }
 
 } // namespace peelf

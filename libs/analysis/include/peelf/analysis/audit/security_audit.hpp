@@ -4,6 +4,7 @@
 #include <peelf/images/common/binary_image.hpp>
 #include <peelf/runtime/contracts/capability_matrix.hpp>
 #include <peelf/analysis/languages/clr_metadata.hpp>
+#include <peelf/analysis/debuginfo/process_symbols.hpp>
 #include <peelf/runtime/dumps/crash_dump.hpp>
 #include <peelf/images/dependencies/dependency_tree.hpp>
 #include <peelf/foundation/error.hpp>
@@ -157,6 +158,11 @@ struct HeadlessExtractedString {
     std::size_t byte_length{0};
 };
 
+struct SymbolDownloadOptions {
+    SymbolServerSettings settings{};
+    viewer::SymbolScope scope{viewer::SymbolScope::CallStacks};
+};
+
 struct HeadlessCliOptions {
     std::filesystem::path binary_path{};
     std::optional<std::filesystem::path> compare_path{};
@@ -171,6 +177,8 @@ struct HeadlessCliOptions {
     std::vector<std::string> target_ld_paths{};
     std::vector<std::filesystem::path> rule_paths{};
     std::vector<std::filesystem::path> debug_file_paths{};
+    /// Nothing is ever downloaded without this.
+    std::optional<SymbolDownloadOptions> symbol_download{};
     HeadlessExportFormat format{HeadlessExportFormat::Json};
     HeadlessFailPolicy fail_on{HeadlessFailPolicy::None};
     bool include_builtin_rules{true};
@@ -213,6 +221,8 @@ struct HeadlessAnalysisReport {
     std::vector<std::string> debug_files_loaded{};
     std::vector<std::string> debug_file_warnings{};
     std::vector<Symbol> hydrated_debug_symbols{};
+    std::vector<viewer::ModuleSymbols> module_symbols{}; ///< Only when a download or folder was given.
+    std::vector<viewer::NamedCallStack> call_stacks{};   ///< Only for a dump, with the same.
     std::size_t debug_line_count{0};
     std::optional<BinaryDiffReport> comparison{};
 };

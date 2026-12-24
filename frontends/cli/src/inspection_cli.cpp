@@ -1,5 +1,7 @@
 #include <peelf/cli/inspection_cli.hpp>
 
+#include "symbol_download_arguments.hpp"
+
 #include <peelf/analysis/audit/security_audit.hpp>
 #include <peelf/images/common/file_summary.hpp>
 #include <peelf/reports/inspection.hpp>
@@ -62,6 +64,7 @@ std::optional<int> try_run_headless_or_help_cli(
             << "  --pdb-provider <native|dia>  Portable reader by default, DIA on request\n"
             << "  --module-root <dir>          Verified dump module copies (repeatable)\n"
             << "  --symbol-root <dir>          Verified PDB or DWARF files (repeatable)\n"
+            << cli::SymbolDownloadArguments::kHelp
             << "  --sysroot <dir>              Map a supplied folder as target / or C:/\n"
             << "  --loader-profile glibc       Search target glibc default folders\n"
             << "  --system-folder <target>     PE system directory in target view\n"
@@ -97,6 +100,7 @@ std::optional<int> try_run_headless_or_help_cli(
     }
 
     HeadlessCliOptions opts;
+    cli::SymbolDownloadArguments downloads;
     bool has_positional_binary = false;
 
     for (std::size_t i = 0; i < args.size(); ++i) {
@@ -173,6 +177,9 @@ std::optional<int> try_run_headless_or_help_cli(
                 return 1;
             (a == "--module-root" ? opts.module_roots : opts.symbol_roots)
                 .push_back(peelf::storage::argument_path(*val));
+        } else if (cli::SymbolDownloadArguments::owns(a)) {
+            if (!downloads.accept(a, inline_val, require_next, stderr_stream))
+                return 1;
         } else if (a == "--sysroot" || a == "--target-cwd" || a == "--target-ld-path" ||
                    a == "--loader-profile" || a == "--system-folder") {
             auto val = require_next(a);
@@ -268,6 +275,11 @@ std::optional<int> try_run_headless_or_help_cli(
             return 1;
         }
     }
+
+    if (!downloads.finish(stderr_stream)) {
+        return 1;
+    }
+    opts.symbol_download = downloads.options();
 
     // Bare `peelf_viewer --headless` (no input binary) exits 0 cleanly for smoke tests!
     if (!has_positional_binary) {

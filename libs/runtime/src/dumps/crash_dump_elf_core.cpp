@@ -10,7 +10,9 @@
 #include <cstdint>
 #include <format>
 #include <limits>
+#include <span>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 
 namespace peelf {
@@ -643,6 +645,46 @@ private:
     SubsystemStatus threads_status_{SubsystemStatus::available("elf_core")};
 };
 
+/// A core file can leave out the unchanged pages of a program file and then only names the mapping,
+/// without its protection. The program headers, which are nearly always kept, say what is code.
+void mark_code_in_omitted_mappings(IProcessSession& session, std::span<const ModuleInfo> modules,
+                                   const std::unordered_set<std::uint64_t>& without_protection,
+                                   std::span<MemoryRegion> regions) {
+    constexpr std::size_t kHeaderBytes = 4096;
+    for (const ModuleInfo& module : modules) {
+        // Sorted by address, so that a dump with very many modules and mappings stays quick.
+        const auto first =
+            std::ranges::lower_bound(regions, module.base_address, {}, &MemoryRegion::start_address);
+        const auto last = std::ranges::lower_bound(regions, module.end_address(), {},
+                                                   &MemoryRegion::start_address);
+        const std::span own(first, last);
+        const auto affected = [&](const MemoryRegion& region) {
+            return without_protection.contains(region.start_address);
+        };
+        if (std::ranges::none_of(own, affected)) {
+            continue;
+        }
+        std::vector<std::uint8_t> header(kHeaderBytes);
+        const auto count = session.read_memory(module.base_address, header);
+        if (!count) {
+            continue;
+        }
+        const auto image =
+            parse_mapped_image(std::span(header).first(*count), module.base_address);
+        if (!image) {
+            continue;
+        }
+        for (MemoryRegion& region : own) {
+            region.protection.executable |=
+                affected(region) &&
+                std::ranges::any_of((*image)->segments(), [&](const Segment& segment) {
+                    return segment.executable && segment.virtual_address < region.end_address &&
+                           region.start_address < segment.virtual_address + segment.virtual_size;
+                });
+        }
+    }
+}
+
 }  // namespace
 
 std::string_view posix_signal_name(std::int32_t signo) noexcept {
@@ -1044,6 +1086,7 @@ Result<std::unique_ptr<ICrashDumpSession>> open_elf_core_bytes(
         regions.push_back(std::move(reg));
     }
 
+    std::unordered_set<std::uint64_t> regions_without_protection;
     // Synthesize `MemoryRegion` entries for `NT_FILE` mappings omitted from `PT_LOAD` by Linux
     // `coredump_filter` (e.g. unmodified shared-library `.text`/`.rodata` pages) so VMMap and
     // `derive_modules_from_regions` surface every mapped shared object!
@@ -1074,6 +1117,7 @@ Result<std::unique_ptr<ICrashDumpSession>> open_elf_core_bytes(
             synth.protection = MemoryProtection{.readable = true};
             synth.usage.committed_bytes = mf.end_va - mf.start_va;
             synth.usage.rss_bytes = 0u;
+            regions_without_protection.insert(synth.start_address);
             regions.push_back(std::move(synth));
         }
     }
@@ -1234,6 +1278,8 @@ Result<std::unique_ptr<ICrashDumpSession>> open_elf_core_bytes(
     // Derive `ModuleInfo` entries from `NT_FILE`-annotated regions and probe ELF headers in dump memory!
     std::vector<ModuleInfo> modules = derive_modules_from_regions(
         regions, main_exe_path.string(), session.get());
+    session->set_modules_and_regions(regions, modules);
+    mark_code_in_omitted_mappings(*session, modules, regions_without_protection, regions);
     session->set_modules_and_regions(std::move(regions), std::move(modules));
     return session;
 }

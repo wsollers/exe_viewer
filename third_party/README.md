@@ -16,6 +16,8 @@ subdirectories to populate, and no vendoring step to run.
 | Dear ImGui | `docking` @ `2af6dd96` (pinned) | Built here as a static `imgui` target with the GLFW + Vulkan backends; links `glfw` and `Vulkan::Vulkan`. |
 | nativefiledialog-extended (NFD) | `v1.2.1` | Native open/save file dialogs (`nfd` target). |
 | Capstone | `5.0.6` | Disassembler. Static only; X86, ARM, ARM64, MIPS, PowerPC, and RISC-V enabled. |
+| zlib | `1.3.1` | Expands compressed debug sections. Only the sources that inflate are built, statically (`debug_compression.cmake`). |
+| Zstandard | `1.5.6` | Same purpose. Only the decompressor is built, statically (`debug_compression.cmake`). BSD licence. |
 | AsmJit | `0bd5787b` | Optional assembly-to-bytes dependency when `PEELF_ENABLE_ASMTK=ON`; built static with tests/install disabled. |
 | AsmTK | `1261a46f` | Optional assembly parser frontend when `PEELF_ENABLE_ASMTK=ON`; built by the project from its small source list because upstream currently requires newer CMake than this project. |
 | Graphviz | `13.0.0` | Optional. Enable with `PEELF_ENABLE_GRAPHVIZ=ON` to fetch upstream Graphviz source for future DOT rendering hooks; default builds still emit DOT without requiring Graphviz. |
