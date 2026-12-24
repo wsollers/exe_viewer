@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <array>
 #include <cctype>
+#include <charconv>
 #include <chrono>
 #include <cstdlib>
 #include <cstring>
@@ -504,6 +505,47 @@ namespace {
     return std::nullopt;
 }
 
+// True when an llvm-mc output line without an encoding places nothing in the output. Everything else
+// (data, padding, another section, raw `.inst` words) has bytes that llvm-mc does not show.
+[[nodiscard]] bool llvm_mc_line_emits_no_bytes(std::string_view line, std::uint64_t address) {
+    const auto skip_space = [&line] {
+        while (!line.empty() && std::isspace(static_cast<unsigned char>(line.front()))) {
+            line.remove_prefix(1);
+        }
+    };
+    const auto at_end = [&line] {
+        return line.empty() || line.front() == '#' || line.front() == '@' || line.front() == ';' ||
+               line.starts_with("//");
+    };
+    skip_space();
+    if (at_end()) {
+        return true;
+    }
+    const auto word_end = std::ranges::find_if(
+        line, [](unsigned char ch) { return std::isspace(ch) != 0; });
+    const std::string_view word(line.begin(), word_end);
+    line.remove_prefix(word.size());
+    skip_space();
+    if (word.ends_with(':')) {
+        return at_end();
+    }
+    if (word == ".p2align") {
+        unsigned int exponent = 0;
+        const auto [_, error] = std::from_chars(line.data(), line.data() + line.size(), exponent);
+        return error == std::errc{} && exponent < 64u &&
+               (address & ((std::uint64_t{1} << exponent) - 1u)) == 0u;
+    }
+    constexpr std::array<std::string_view, 34> kByteless{
+        ".text", ".set", ".globl", ".global", ".local", ".weak", ".hidden", ".protected", ".internal",
+        ".type", ".size", ".ident", ".file", ".loc", ".intel_syntax", ".att_syntax", ".code16",
+        ".code32", ".code64", ".code", ".arm", ".thumb", ".thumb_func", ".syntax", ".arch",
+        ".arch_extension", ".cpu", ".fpu", ".eabi_attribute", ".option", ".attribute", ".module",
+        ".machine", ".abiversion"};
+    return word.starts_with(".cfi_") || std::ranges::contains(kByteless, word) ||
+           // MIPS marks the next label with a bare `.insn`; RISC-V's form has operands and an encoding.
+           (word == ".insn" && at_end());
+}
+
 } // namespace
 
 std::optional<std::string> llvm_mc_triple_for_target(
@@ -563,8 +605,16 @@ Result<AssembleOutput> parse_llvm_mc_show_encoding_output(
                 fixup_desc));
         }
 
+        // Text inside a quoted operand, such as `.ascii "encoding:"`, is not an encoding comment.
         const std::size_t enc_pos = line.find("encoding:");
-        if (enc_pos != std::string_view::npos) {
+        const bool has_encoding =
+            enc_pos != std::string_view::npos && !line.substr(0, enc_pos).contains('"');
+        if (!has_encoding && !llvm_mc_line_emits_no_bytes(line, base_address + out.bytes.size())) {
+            return make_error(std::format(
+                "llvm-mc reported no encoded bytes for '{}'; use instructions only, and enter data as hex bytes",
+                trim_ascii(line)));
+        }
+        if (has_encoding) {
             const std::size_t lb = line.find('[', enc_pos);
             const std::size_t rb = (lb != std::string_view::npos) ? line.find(']', lb + 1u)
                                                                   : std::string_view::npos;
