@@ -1,0 +1,53 @@
+{
+  "rank": [
+    "b",
+    "old",
+    "d",
+    "c",
+    "e"
+  ],
+  "ascending": [
+    "d",
+    "b",
+    "old",
+    "c",
+    "e"
+  ],
+  "filtered": [
+    "b"
+  ],
+  "groups": {
+    "art": [
+      20,
+      2,
+      2
+    ],
+    "ops": [
+      0,
+      1,
+      2
+    ],
+    "guest": [
+      null,
+      0,
+      1
+    ]
+  },
+  "retained": [
+    2,
+    4
+  ],
+  "lost": [
+    3
+  ],
+  "slow": [
+    4,
+    3
+  ],
+  "pinned": [
+    "old",
+    "old",
+    null
+  ],
+  "reads": 3
+}

@@ -1,0 +1,91 @@
+{
+  "version": 1,
+  "source": "synthetic",
+  "scope": "demo",
+  "generation": 3,
+  "privacy": "public",
+  "interval_ms": 1000,
+  "frames": [
+    {
+      "seq": 1,
+      "at_ms": 1000,
+      "rows": [
+        {
+          "instance": "old",
+          "pid": 7,
+          "user": "art",
+          "rss_bytes": 10,
+          "quality": "measured"
+        },
+        {
+          "instance": "b",
+          "pid": 8,
+          "user": "art",
+          "rss_bytes": 10,
+          "quality": "measured"
+        },
+        {
+          "instance": "c",
+          "pid": 9,
+          "user": "ops",
+          "rss_bytes": null,
+          "quality": "denied"
+        },
+        {
+          "instance": "d",
+          "pid": 10,
+          "user": "ops",
+          "rss_bytes": 0,
+          "quality": "measured"
+        },
+        {
+          "instance": "e",
+          "pid": 11,
+          "user": "guest",
+          "rss_bytes": null,
+          "quality": "unsupported"
+        }
+      ]
+    },
+    {
+      "seq": 2,
+      "at_ms": 2000,
+      "rows": [
+        {
+          "instance": "old",
+          "pid": 7,
+          "user": "art",
+          "rss_bytes": 18,
+          "quality": "measured"
+        },
+        {
+          "instance": "b",
+          "pid": 8,
+          "user": "art",
+          "rss_bytes": 0,
+          "quality": "measured"
+        }
+      ]
+    },
+    {
+      "seq": 4,
+      "at_ms": 4000,
+      "rows": [
+        {
+          "instance": "new",
+          "pid": 7,
+          "user": "art",
+          "rss_bytes": 1,
+          "quality": "measured"
+        },
+        {
+          "instance": "b",
+          "pid": 8,
+          "user": "art",
+          "rss_bytes": null,
+          "quality": "stale"
+        }
+      ]
+    }
+  ]
+}

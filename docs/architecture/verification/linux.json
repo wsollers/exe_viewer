@@ -1,0 +1,131 @@
+{
+  "version": 1,
+  "revision": "a785a6e2ca725af39410fc6052df3756067043c5",
+  "build": "Clang 18 libc++ Ninja Debug WSL Ubuntu 24.04 headless shared domains",
+  "platform": "Linux-6.18.58.1-microsoft-standard-WSL2-x86_64-with-glibc2.39",
+  "machine": "x86_64",
+  "logical_cpus_visible": 24,
+  "launcher_sha256": "0bf79e7eab2343cfbeb075121df492d46867089d5014b9356dad645dc9ce0a38",
+  "launcher_version": "peelf_viewer 1.0.0",
+  "version_probe": {
+    "first_ms": 4.086,
+    "repeat_ms": [
+      3.469,
+      3.124,
+      3.004,
+      3.051,
+      2.869
+    ],
+    "median_ms": 3.051
+  },
+  "corpus_sha256": "e9c7fe41edbe9f1b9165eb4263b5ab1c094474d10b17edd56f63f843307a8108",
+  "cache": "fresh process per trial, OS cache uncontrolled, first excluded",
+  "mode": "stock CLI, sequential invocations, internal parallelism unspecified",
+  "cases": [
+    {
+      "id": "inspect-symbols",
+      "first_ms": 161.79,
+      "repeat_ms": [
+        159.482,
+        160.549,
+        166.696,
+        169.535,
+        160.721
+      ],
+      "median_ms": 160.721,
+      "normalized_sha256": "78fe121470c6cbd7af6f90b49ad45599f52182875180cae7343e9ff4c1e73869",
+      "section_sha256": {
+        "capabilities": "3898682e7669d8733c150534b8507d53b289287ca16dd3348c3510b38cc38d08",
+        "dependencies": "7d94cda59a4ea6120f5c4b582c6d7fd804cfb6168de8239b7d1e62da75a1b872",
+        "remaining_fields": "127ce88a614d4604e1fd8d96d137e763f2c06a9bd47211fea1dc135ea09d4949"
+      }
+    },
+    {
+      "id": "graph-entry",
+      "first_ms": 7.174,
+      "repeat_ms": [
+        6.468,
+        6.508,
+        7.33,
+        7.206,
+        6.804
+      ],
+      "median_ms": 6.804,
+      "normalized_sha256": "ac5b3e60a36d2f6ef684f3f6645acef22cec43edae6fea0bad9a991cb5578b0a"
+    },
+    {
+      "id": "graph-cfg",
+      "first_ms": 6.606,
+      "repeat_ms": [
+        6.666,
+        7.548,
+        7.168,
+        6.165,
+        6.843
+      ],
+      "median_ms": 6.843,
+      "normalized_sha256": "d0830cbfd3fe32c539339113e39f04e4c2257ced503c06bdc7f718ec1b1e8288"
+    },
+    {
+      "id": "dissection",
+      "first_ms": 7.547,
+      "repeat_ms": [
+        8.03,
+        7.838,
+        7.648,
+        7.374,
+        8.243
+      ],
+      "median_ms": 7.838,
+      "normalized_sha256": "f651ec218086053d5cc96cf745713627bc4634b444b9528814021c485e4451ba"
+    },
+    {
+      "id": "xrefs",
+      "first_ms": 7.587,
+      "repeat_ms": [
+        6.989,
+        7.039,
+        6.874,
+        7.836,
+        7.511
+      ],
+      "median_ms": 7.039,
+      "normalized_sha256": "1d1faa78cc22a401261acd2f27a52dfb36e04a99dbeb4088876bc78c20b2340a"
+    },
+    {
+      "id": "decompile-batch",
+      "first_ms": 7.34,
+      "repeat_ms": [
+        6.671,
+        7.986,
+        7.241,
+        6.986,
+        6.783
+      ],
+      "median_ms": 6.986,
+      "normalized_sha256": "f5b87ec2a82518d31552fbdd78c16f2244e4921ea5a24864c71dd0f3f8727ba9",
+      "providers": [
+        "Built-in Structured Pseudo-C",
+        "Built-in Structured Pseudo-C"
+      ]
+    },
+    {
+      "id": "compare",
+      "first_ms": 162.795,
+      "repeat_ms": [
+        167.012,
+        162.702,
+        161.993,
+        162.523,
+        163.347
+      ],
+      "median_ms": 162.702,
+      "normalized_sha256": "4867c96639dccd83fa34a12a4b0da7e801c61d3d3d679d49b0d311a254404f2d",
+      "section_sha256": {
+        "capabilities": "3898682e7669d8733c150534b8507d53b289287ca16dd3348c3510b38cc38d08",
+        "dependencies": "7d94cda59a4ea6120f5c4b582c6d7fd804cfb6168de8239b7d1e62da75a1b872",
+        "remaining_fields": "ce012155be1303286744f5c47879fa310bc84112dd725a8019e9eb3a3243d515"
+      }
+    }
+  ]
+}

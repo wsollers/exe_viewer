@@ -1,0 +1,98 @@
+[
+  {
+    "id": "cpu",
+    "version": 1,
+    "scope": "host",
+    "query": "busy_host",
+    "unit": "basis points",
+    "dimension": "core",
+    "requires": "read.host.busy_host",
+    "display": "trend",
+    "fallback": "table",
+    "detail": "cores"
+  },
+  {
+    "id": "memory",
+    "version": 1,
+    "scope": "host",
+    "query": "available",
+    "unit": "bytes",
+    "dimension": "host",
+    "requires": "read.host.available",
+    "display": "trend",
+    "fallback": "table",
+    "detail": "pressure"
+  },
+  {
+    "id": "storage",
+    "version": 1,
+    "scope": "device",
+    "query": "read_rate",
+    "unit": "bytes/s",
+    "dimension": "device",
+    "requires": "read.device.read_rate",
+    "display": "trend",
+    "fallback": "table",
+    "detail": "device_detail"
+  },
+  {
+    "id": "network",
+    "version": 1,
+    "scope": "interface",
+    "query": "receive_rate",
+    "unit": "bytes/s",
+    "dimension": "interface",
+    "requires": "read.interface.receive_rate",
+    "display": "trend",
+    "fallback": "table",
+    "detail": "interface_detail"
+  },
+  {
+    "id": "processes",
+    "version": 1,
+    "scope": "process",
+    "query": "rss_bytes",
+    "unit": "bytes",
+    "dimension": "instance",
+    "requires": "read.process.rss_bytes",
+    "display": "rank",
+    "fallback": "table",
+    "detail": "process_detail"
+  },
+  {
+    "id": "threads",
+    "version": 1,
+    "scope": "thread",
+    "query": "run_time",
+    "unit": "ns",
+    "dimension": "thread_instance",
+    "requires": "read.thread.run_time",
+    "display": "rank",
+    "fallback": "table",
+    "detail": "thread_detail"
+  },
+  {
+    "id": "growth",
+    "version": 1,
+    "scope": "process",
+    "query": "private_change",
+    "unit": "signed bytes",
+    "dimension": "instance",
+    "requires": "read.process.private_change",
+    "display": "trend",
+    "fallback": "table",
+    "detail": "compare_instances"
+  },
+  {
+    "id": "resources",
+    "version": 1,
+    "scope": "process",
+    "query": "open_objects",
+    "unit": "count",
+    "dimension": "object_kind",
+    "requires": "read.process.open_objects",
+    "display": "trend",
+    "fallback": "table",
+    "detail": "object_inventory"
+  }
+]
