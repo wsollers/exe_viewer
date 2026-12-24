@@ -1,7 +1,9 @@
 #include <peelf/gui/workspace/ui_app.hpp>
 #include "ui_app_internal.hpp"
+#include "call_neighborhood_view.hpp"
 
 #include <peelf/analysis/graphs/call_graph.hpp>
+#include <peelf/analysis/graphs/call_neighborhood.hpp>
 #include <peelf/gui/rendering/call_graph_galaxy.hpp>
 #include <peelf/gui/rendering/layout_edit.hpp>
 #include <peelf/gui/workspace/logger.hpp>
@@ -412,34 +414,143 @@ void UiApp::render_call_graph_panel() {
     if (!current_call_graph_) ImGui::TextWrapped("Select a function in Functions & Names to explore its calls, or build the loaded-image graph.");
 
     ImGui::InputTextWithHint("Find node", "Any part of a function name...", graph_search_, sizeof(graph_search_));
-    if (current_call_graph_ && current_call_graph_->id != "function_cfg" &&
-        ImGui::CollapsingHeader("Callers / Callees (current graph)")) {
-        ImGui::BeginChild("CallRelations", ImVec2(0, 160), true);
-        for (const auto& root : current_call_graph_->nodes) {
-            if (graph_search_[0] && !symbol_name_matches(root.label, graph_search_)) continue;
-            ImGui::PushID(root.id.c_str());
-            if (ImGui::TreeNode(root.label.c_str())) {
-                for (const bool callers : {true, false}) {
-                    if (ImGui::TreeNode(callers ? "Callers" : "Callees")) {
-                        const auto ids = call_neighbors(*current_call_graph_, root.id, callers);
-                        if (ids.empty()) ImGui::TextDisabled("No known calls in this graph");
-                        for (const auto& id : ids) {
-                            const auto node = std::ranges::find_if(current_call_graph_->nodes,
-                                [&](const auto& candidate) { return candidate.id == id; });
-                            if (node == current_call_graph_->nodes.end()) continue;
-                            ImGui::PushID(id.c_str());
-                            const auto label = node->label + (id == root.id ? " (recursive)" : "");
-                            if (ImGui::Selectable(label.c_str())) activate_call_graph_node(*node);
+    if (model_.image() && ImGui::CollapsingHeader("Call neighborhood", ImGuiTreeNodeFlags_DefaultOpen)) {
+        const auto* debugger = model_.debug_session();
+        const bool stopped = !debugger || debugger->state() == peelf::debugger::DebugSessionState::Paused;
+        const auto& stack = model_.selected_thread_stack();
+        const auto& context = model_.selected_thread_context();
+        std::vector<std::uint64_t> pcs;
+        if (stopped && context.has_value() && stack.tid == context.value->tid && stack.status.has_data()) {
+            for (const auto& frame : stack.frames) {
+                pcs.push_back(frame.instruction_pointer);
+                if (pcs.size() == 257u) break;
+            }
+        }
+        const auto address = current_selection_.virtual_address.value_or(
+            active_graph_root_ && active_graph_root_->virtual_address ? *active_graph_root_->virtual_address :
+            !pcs.empty() ? pcs.front() : model_.image()->entry_point());
+        if (reference_index_.is_scanning() || reference_scanner_.is_scanning()) {
+            ImGui::TextDisabled("Indexing calls in executable regions...");
+        } else {
+            const auto graph = call_neighborhood(
+                {model_.function_index().entries(), reference_index_, &model_.symbol_index(),
+                 model_.source_lines(), model_.handlers_report().entries, pcs}, address);
+            const auto& center = graph.nodes.at(graph.center);
+            ImGui::PushID(std::format("calls-{:X}", graph.center).c_str());
+            const auto go = [&](const CallNode& node, bool slot) {
+                const auto* annotation = annotations_.find(node.address);
+                const auto& name = annotation && !annotation->name.empty() ? annotation->name : node.label;
+                const auto label = std::format("{}  0x{:X}", name, node.address);
+                const auto color = node.on_stack ? ImVec4(0.4f, 0.95f, 0.65f, 1.0f)
+                    : node.handler ? ImVec4(1.0f, 0.77f, 0.4f, 1.0f) : ImVec4(0.50f, 0.80f, 1.0f, 1.0f);
+                ImGui::PushStyleColor(ImGuiCol_Text, color);
+                if (ImGui::SmallButton(label.c_str()))
+                    enqueue_navigation(node.address, slot ? PreferredView::Hex : PreferredView::Disassembly);
+                ImGui::PopStyleColor();
+                if (ImGui::IsItemHovered()) {
+                    ImGui::SetTooltip("%s\n%s%s%s\n%s\nRight-click for navigation", label.c_str(), node.origin.c_str(),
+                        node.on_stack ? "  |  stack frame" : "", node.handler ? "  |  handler" : "", node.source.c_str());
+                }
+                if (ImGui::BeginPopupContextItem("node-actions")) {
+                    if (ImGui::MenuItem("Hex")) enqueue_navigation(node.address, PreferredView::Hex);
+                    if (!slot) {
+                        if (ImGui::MenuItem("Disassembly")) enqueue_navigation(node.address);
+                        if (ImGui::MenuItem("Decompile")) enqueue_navigation(node.address, PreferredView::Disassembly, 0, true);
+                        if (ImGui::MenuItem("Center graph")) enqueue_navigation(node.address, PreferredView::Graph);
+                        if (!node.source.empty() && ImGui::MenuItem("Show source line")) {
+                            disasm_show_source_lines_ = true;
+                            enqueue_navigation(node.address);
+                        }
+                    }
+                    if (ImGui::MenuItem("Copy symbol")) ImGui::SetClipboardText(name.c_str());
+                    ImGui::EndPopup();
+                }
+            };
+            go(center, false);
+            ImGui::SameLine();
+            ImGui::TextDisabled("%s%s%s", center.origin.c_str(), graph.incomplete_scan ? "  |  Partial scan" : "",
+                                graph.truncated ? "  |  Limited results" : "");
+            if (!pcs.empty()) {
+                ImGui::SameLine();
+                if (ImGui::SmallButton("Stack PC")) enqueue_navigation(pcs.front());
+            }
+            if (stopped && context.has_value() && context.status.has_data()) {
+                const auto& registers = *context.value;
+                ImGui::TextDisabled("TID %u  |  PC 0x%llX  |  SP 0x%llX",
+                    static_cast<unsigned>(registers.tid),
+                    static_cast<unsigned long long>(registers.instruction_pointer),
+                    static_cast<unsigned long long>(registers.stack_pointer));
+                if (registers.frame_pointer) {
+                    ImGui::SameLine();
+                    ImGui::TextDisabled("  |  FP register 0x%llX",
+                        static_cast<unsigned long long>(registers.frame_pointer));
+                }
+            }
+            ImGui::TextDisabled("Click to follow. Green marks stack frames. Gold marks handlers.");
+            detail::draw_call_neighborhood(graph, [&](std::uint64_t va) {
+                const bool slot = std::ranges::any_of(graph.links, [va](const CallLink& link) {
+                    return link.to == va && link.evidence == CallEvidence::PointerSlot;
+                });
+                enqueue_navigation(va, slot ? PreferredView::Hex : PreferredView::Disassembly);
+            });
+            if (ImGui::TreeNode("Call sites and evidence")) {
+                if (ImGui::BeginChild("CallRelations", ImVec2(0, 224), true, ImGuiWindowFlags_HorizontalScrollbar)) {
+                    const auto row = [&](const CallLink& link) {
+                        const auto other = link.incoming ? std::optional{link.from} : link.to;
+                        if (other) go(graph.nodes.at(*other), link.evidence == CallEvidence::PointerSlot);
+                        else ImGui::TextDisabled("Unknown destination");
+                        ImGui::SameLine();
+                        const auto kind = call_evidence_name(link.evidence);
+                        ImGui::TextDisabled("%.*s%s", static_cast<int>(kind.size()), kind.data(),
+                                            link.cycle ? " (recursive)" : "");
+                        if (!link.detail.empty() && ImGui::IsItemHovered()) ImGui::SetTooltip("%s", link.detail.c_str());
+                        if (link.site) {
+                            ImGui::SameLine();
+                            if (ImGui::SmallButton(std::format("Site 0x{:X}", *link.site).c_str()))
+                                enqueue_navigation(*link.site);
+                        }
+                        if (link.target && link.to != link.target) {
+                            ImGui::SameLine();
+                            if (ImGui::SmallButton(std::format("Target 0x{:X}", *link.target).c_str()))
+                                enqueue_navigation(*link.target);
+                        }
+                    };
+                    for (bool incoming : {true, false}) {
+                        ImGui::SeparatorText(incoming ? "Callers and incoming evidence" : "Callees and outgoing evidence");
+                        bool any = false;
+                        for (const auto& link : graph.links) {
+                            if (link.depth != 1 || link.incoming != incoming) continue;
+                            any = true;
+                            const auto next = incoming ? std::optional{link.from} : link.to;
+                            const auto belongs = [&](const CallLink& item) {
+                                return next && item.depth == 2 && item.incoming == incoming &&
+                                       (incoming ? item.to == next : item.from == *next);
+                            };
+                            ImGui::PushID(static_cast<int>(&link - graph.links.data()));
+                            const bool expandable = std::ranges::any_of(graph.links, belongs);
+                            const bool open = expandable && ImGui::TreeNodeEx("##more", ImGuiTreeNodeFlags_OpenOnArrow);
+                            if (!expandable) ImGui::Dummy(ImVec2(ImGui::GetTreeNodeToLabelSpacing(), 1));
+                            ImGui::SameLine();
+                            row(link);
+                            if (open) {
+                                for (const auto& item : graph.links) {
+                                    if (!belongs(item)) continue;
+                                    ImGui::PushID(static_cast<int>(&item - graph.links.data()));
+                                    row(item);
+                                    ImGui::PopID();
+                                }
+                                ImGui::TreePop();
+                            }
                             ImGui::PopID();
                         }
-                        ImGui::TreePop();
+                        if (!any) ImGui::TextDisabled("No matching evidence in this scan");
                     }
                 }
+                ImGui::EndChild();
                 ImGui::TreePop();
             }
             ImGui::PopID();
         }
-        ImGui::EndChild();
     }
     if (current_call_graph_ && graph_search_[0] != '\0') {
         ImGui::BeginChild("GraphSearchResults", ImVec2(0, 100), true);
