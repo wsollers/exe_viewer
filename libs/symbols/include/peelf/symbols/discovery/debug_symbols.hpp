@@ -66,6 +66,8 @@ struct DebugSymbolLoadResult {
     peelf::IdentityVerdict identity{peelf::IdentityVerdict::Unproven};
     std::string provider{};
     unsigned provider_version{1};
+    // Digest of the input consumed by the portable parser, never a later path read.
+    std::string source_sha256{};
 };
 
 [[nodiscard]] std::optional<std::filesystem::path>

@@ -3,6 +3,7 @@
 #include <peelf/symbols/pdb/pdb.hpp>
 
 #include <peelf/foundation/parse_budget.hpp>
+#include <peelf/foundation/sha256.hpp>
 
 #include <algorithm>
 #include <array>
@@ -2587,6 +2588,7 @@ Result<PdbDebugData> parse_pdb_bytes(std::span<const std::uint8_t> bytes,
     }
 
     PdbDebugData result{};
+    result.source_sha256 = sha256_hex(bytes);
     result.identity = pdb_info->identity;
     detail::ParseBudget output(pdb_output_limit(bytes.size()));
     const auto note_if_truncated = [&] {

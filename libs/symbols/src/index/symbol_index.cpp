@@ -155,6 +155,16 @@ void SymbolIndex::push_record(SymbolRecord record) {
     spans_dirty_ = true;
 }
 
+SymbolIndex SymbolIndex::copy_prefix(std::size_t count) const {
+    SymbolIndex result;
+    for (const auto& record : records().first(std::min(count, size()))) {
+        const auto i = result.records_.size();
+        result.records_.push_back(record);
+        if (record.virtual_address) result.first_by_exact_va_.try_emplace(*record.virtual_address, i);
+    }
+    return result;
+}
+
 void SymbolIndex::ensure_address_spans() const {
     if (!spans_dirty_) {
         return;

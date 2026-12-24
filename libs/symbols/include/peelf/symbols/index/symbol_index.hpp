@@ -63,6 +63,10 @@ public:
     [[nodiscard]] static SymbolIndex build(const peelf::IBinaryImage& image);
     void add_debug_symbols(const peelf::IBinaryImage& image, std::span<const DebugSymbol> symbols);
     void add_discovered_symbol(SymbolRecord record);
+    // Call after the last insertion, before sharing the index with concurrent readers.
+    void prepare_for_readers() { ensure_address_spans(); }
+    // Rebuild from the accepted inputs, excluding any later derived entries.
+    [[nodiscard]] SymbolIndex copy_prefix(std::size_t count) const;
 
     [[nodiscard]] std::span<const SymbolRecord> records() const noexcept { return records_; }
     [[nodiscard]] bool empty() const noexcept { return records_.empty(); }

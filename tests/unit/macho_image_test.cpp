@@ -1,3 +1,4 @@
+#include <peelf/analysis/operations/snapshot.hpp>
 // Unit tests for WU-26a: IBinaryImage safe format defaults, cross-endian
 // 32/64-bit Mach-O & Universal FAT container parser, Java .class disambiguation,
 // container-consistent slice offsets, and adversarial malformed inputs.
@@ -1162,6 +1163,18 @@ TEST(MachOImageTest, Universal32And64SliceSelectionAndContainerConsistentOffsets
     // Explicit slice 1 selection: container-absolute offset discipline!
     peelf::BinaryOpenOptions opt_slice1{};
     opt_slice1.selected_slice_index = 1u;
+    auto frozen = peelf::operations::AnalysisSnapshot::from_bytes(
+        peelf::storage::ByteLease::adopt(fat32.bytes()));
+    ASSERT_TRUE(frozen) << frozen.error().message;
+    auto switched = (*frozen)->select_slice(opt_slice1);
+    ASSERT_TRUE(switched) << switched.error().message;
+    EXPECT_EQ((*frozen)->id().slice_index, 0u);
+    EXPECT_EQ((*switched)->id().slice_index, 1u);
+    EXPECT_EQ((*frozen)->id().image_sha256, (*switched)->id().image_sha256);
+    EXPECT_EQ((*frozen)->raw_bytes().data(), (*switched)->raw_bytes().data());
+    EXPECT_EQ((*switched)->image().architecture(), peelf::Architecture::ARM64);
+    EXPECT_EQ((*frozen)->image().architecture(), peelf::Architecture::X86_64);
+
     const auto arm_img = peelf::open_binary_image(fat32.bytes(), opt_slice1);
     ASSERT_TRUE(arm_img.has_value()) << arm_img.error().message;
     EXPECT_TRUE((*arm_img)->is_universal_slice());

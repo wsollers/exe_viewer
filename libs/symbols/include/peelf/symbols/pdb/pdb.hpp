@@ -102,6 +102,7 @@ struct PdbLineEntry {
 
 struct PdbDebugData {
     PdbIdentity identity{};
+    std::string source_sha256{};
     std::uint16_t machine = 0;
     std::vector<PdbSymbol> symbols{};
     std::vector<PdbAggregateType> types{};

@@ -1,5 +1,6 @@
 #include <peelf/platform/runtime_paths.hpp>
 #include <peelf/storage/catalog.hpp>
+#include <peelf/foundation/sha256.hpp>
 #include <peelf/symbols/discovery/debug_symbols.hpp>
 #include <set>
 
@@ -679,6 +680,7 @@ void add_dia_types(IDiaSymbol& global, std::vector<DataTypeRecord>& out) {
 
     DebugSymbolLoadResult result{};
     result.provider = "symbols.pdb.native";
+    result.source_sha256 = std::move(parsed->source_sha256);
     result.identity = peelf::compare_pdb_identity(parsed->identity, image);
     if (result.identity == peelf::IdentityVerdict::Mismatched) {
         result.status = DebugSymbolLoadStatus::IdentityMismatch;
@@ -1190,8 +1192,10 @@ DebugSymbolLoadResult load_dwarf_debug_symbols(const std::filesystem::path& debu
         };
     }
 
-    return load_dwarf_debug_symbols_from_image(
+    auto result = load_dwarf_debug_symbols_from_image(
         **parsed_image, bytes, target_image, peelf::storage::path_label(effective_path).text);
+    if (result.status == DebugSymbolLoadStatus::Loaded) result.source_sha256 = peelf::sha256_hex(bytes);
+    return result;
 }
 
 DebugSymbolLoadResult load_debug_symbols_file(const std::filesystem::path& debug_path,

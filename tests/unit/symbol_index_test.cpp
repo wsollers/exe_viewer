@@ -1,3 +1,9 @@
+#include <peelf/analysis/dissection/binary_dissection.hpp>
+#include <peelf/analysis/operations/snapshot.hpp>
+#include <peelf/foundation/sha256.hpp>
+#include <atomic>
+#include <thread>
+#include <type_traits>
 #include <peelf/images/pe/image_delay_load_descriptor.hpp>
 #include <peelf/images/pe/pe_characteristics.hpp>
 #include <peelf/images/pe/pe_machine_types.hpp>
@@ -508,3 +514,172 @@ TEST(DebugSymbols, RebaseChecksImageBasePlusRvaOverflow) {
     EXPECT_EQ(rebased_lines[0].file_name, "ok.c");
     EXPECT_EQ(rebased_lines[0].virtual_address, kHighBase + 0x40u);
 }
+
+namespace {
+
+using peelf::operations::AnalysisSnapshot;
+using peelf::operations::Snapshot;
+using peelf::operations::SnapshotAnnotations;
+using peelf::storage::ByteLease;
+
+static_assert(std::is_const_v<Snapshot::element_type>);
+
+class CountingImageReader final : public peelf::storage::IByteReader {
+  public:
+    mutable unsigned opens{};
+    peelf::storage::StorageResult<std::unique_ptr<peelf::storage::IByteSource>>
+    open(const peelf::storage::SourceRef& source, peelf::storage::ReadPolicy policy,
+         std::stop_token stop) const override {
+        ++opens;
+        return peelf::storage::NativeByteReader{}.open(source, policy, stop);
+    }
+};
+
+TEST(AnalysisSnapshotTest, OpensOnceAndOwnsTheBytesAfterReplacementAndSessionClose) {
+    const peelf_test::ScopedTempDir temp("snapshot_lifetime");
+    const auto path = temp.path() / "image.elf";
+    const auto fixture = std::filesystem::path(PEELF_TEST_FIXTURES_DIR) / "hello.elf";
+    std::filesystem::copy_file(fixture, path);
+    auto source = peelf::storage::NativeSource::local(path);
+    ASSERT_TRUE(source);
+    CountingImageReader reader;
+    auto opened = AnalysisSnapshot::open(reader, *source);
+    ASSERT_TRUE(opened) << opened.error().message;
+    ASSERT_EQ(reader.opens, 1u);
+    Snapshot retained;
+    {
+        auto session = viewer::BinaryDissectionSession::open(path);
+        ASSERT_TRUE(session) << session.error().message;
+        retained = session->snapshot();
+        EXPECT_EQ(session->raw_bytes().data(), retained->raw_bytes().data());
+        EXPECT_EQ(&session->symbol_index(), &retained->symbol_index());
+    }
+    std::filesystem::copy_file(fixture.parent_path() / "known-win-x64.exe", path,
+                               std::filesystem::copy_options::overwrite_existing);
+    const auto original = read_fixture("hello.elf");
+    for (const auto& snapshot : {*opened, retained}) {
+        EXPECT_TRUE(std::ranges::equal(snapshot->raw_bytes(), original));
+        EXPECT_EQ(snapshot->id().image_sha256, peelf::sha256_hex(original));
+        EXPECT_NE(snapshot->symbol_index().find_by_name("main"), nullptr);
+        EXPECT_NE(snapshot->function_index().find_exact(0x1161), nullptr);
+        EXPECT_EQ(snapshot->image().entry_point(), 0x1060u);
+    }
+    auto replacement = AnalysisSnapshot::open(reader, *source);
+    ASSERT_TRUE(replacement);
+    EXPECT_NE((*replacement)->id(), retained->id());
+    EXPECT_EQ(reader.opens, 2u);
+}
+
+TEST(AnalysisSnapshotTest, ConcurrentFirstLookupsMatchIndependentSerialRun) {
+    const auto make_snapshot = [] {
+        return AnalysisSnapshot::from_bytes(ByteLease::adopt(read_fixture("hello.elf")));
+    };
+    auto reference = make_snapshot();
+    auto fresh = make_snapshot();
+    ASSERT_TRUE(reference && fresh);
+    const auto lookup = [](const AnalysisSnapshot& snapshot) {
+        std::vector<std::string> result;
+        const auto& symbols = snapshot.symbol_index();
+        for (const auto& symbol : symbols.records()) {
+            if (!symbol.virtual_address) continue;
+            const auto va = *symbol.virtual_address;
+            for (const auto* match : {symbols.find_containing_address(va),
+                                      symbols.find_nearest_preceding_address(va + 1, 32),
+                                      symbols.find_exact_address(va),
+                                      symbols.find_by_name(symbol.name)}) {
+                result.emplace_back(match ? match->name : "");
+            }
+            const auto* entry = snapshot.function_index().find_containing(va);
+            result.emplace_back(entry ? entry->name : "");
+        }
+        return result;
+    };
+    const auto expected = lookup(**reference);
+    ASSERT_FALSE(expected.empty());
+    std::array<std::vector<std::string>, 8> results;
+    std::atomic<unsigned> ready{};
+    std::vector<std::jthread> readers;
+    for (auto& result : results) {
+        readers.emplace_back([&, snapshot = *fresh](std::stop_token stop) {
+            ++ready;
+            while (ready.load() < results.size()) {
+                if (stop.stop_requested()) return;
+                std::this_thread::yield();
+            }
+            result = lookup(*snapshot);
+        });
+    }
+    for (auto& reader : readers) reader.join();
+    for (const auto& result : results) EXPECT_EQ(result, expected);
+}
+
+TEST(AnalysisSnapshotTest, OrderedSymbolInputsRebuildIndexesWithoutChangingEarlierVersions) {
+    const auto base = std::filesystem::path(PEELF_BIN_MATRIX_DIR);
+    const auto path = base / "elf-linux-x86_64-64-le-callgraph.elf";
+    const auto source = peelf::storage::NativeSource::local(path);
+    ASSERT_TRUE(source);
+    auto original = AnalysisSnapshot::open(peelf::storage::NativeByteReader{}, *source);
+    ASSERT_TRUE(original) << original.error().message;
+    const auto id = (*original)->id();
+    const auto count = (*original)->symbol_index().size();
+    const std::array good{base / "elf-linux-x86_64-64-le-callgraph.debug"};
+    const std::array bad{good[0], base / "elf-linux-x86-32-le-callgraph.debug"};
+    EXPECT_FALSE((*original)->with_symbols(bad));
+    auto loaded = (*original)->with_symbols(good);
+    ASSERT_TRUE(loaded) << loaded.error().message;
+    auto discovered = (*original)->discover_symbols(path);
+    ASSERT_TRUE(discovered);
+    ASSERT_EQ((*loaded)->loaded_debug_files().size(), 1u);
+    EXPECT_EQ((*loaded)->id(), (*discovered)->id());
+    EXPECT_NE((*loaded)->id().symbols_sha256, id.symbols_sha256);
+    EXPECT_EQ((*loaded)->id().image_sha256, id.image_sha256);
+    EXPECT_EQ((*loaded)->raw_bytes().data(), (*original)->raw_bytes().data());
+    EXPECT_FALSE((*loaded)->source_lines().empty());
+    EXPECT_TRUE(std::ranges::is_sorted((*loaded)->source_lines(), {}, &viewer::SourceLineMapping::virtual_address));
+    EXPECT_TRUE(std::ranges::any_of((*loaded)->symbol_index().records(), [](const auto& symbol) {
+        return symbol.source == viewer::SymbolSource::DebugSymbol && symbol.name.find("leaf") != std::string::npos;
+    }));
+    EXPECT_EQ((*original)->id(), id);
+    EXPECT_TRUE((*original)->loaded_debug_files().empty());
+    EXPECT_EQ((*original)->symbol_index().size(), count);
+    const std::array repeated{good[0], good[0]};
+    auto together = (*original)->with_symbols(repeated);
+    auto incremental = (*loaded)->with_symbols(good);
+    ASSERT_TRUE(together && incremental);
+    EXPECT_EQ((*together)->id(), (*incremental)->id());
+    EXPECT_NE((*loaded)->id(), (*incremental)->id());
+    EXPECT_EQ((*together)->symbol_index().size(), (*incremental)->symbol_index().size());
+    EXPECT_EQ((*together)->function_index().size(), (*incremental)->function_index().size());
+}
+
+TEST(AnalysisSnapshotTest, IndependentRevisionAndAnnotationIdentityAndCancellation) {
+    const auto bytes = ByteLease::adopt(read_fixture("hello.elf"));
+    SnapshotAnnotations changes;
+    changes.names.emplace(0x1161, "main");
+    changes.types.push_back(viewer::DataTypeRecord{.name = "Header", .size = 8});
+    auto baseline = AnalysisSnapshot::from_bytes(bytes, {}, 3, changes);
+    auto edited = AnalysisSnapshot::from_bytes(bytes, {}, 4, changes);
+    ASSERT_TRUE(baseline && edited);
+    EXPECT_NE((*baseline)->id(), (*edited)->id());
+    EXPECT_EQ((*baseline)->id().annotations_sha256, (*edited)->id().annotations_sha256);
+    changes.types.front().size = 16;
+    auto resized = AnalysisSnapshot::from_bytes(bytes, {}, 3, changes);
+    ASSERT_TRUE(resized);
+    EXPECT_NE((*baseline)->id().annotations_sha256, (*resized)->id().annotations_sha256);
+    EXPECT_EQ((*baseline)->annotations().types.front().size, 8u);
+    changes.overrides[0x1161].return_type = "unsigned";
+    auto renamed = AnalysisSnapshot::from_bytes(bytes, {}, 3, changes);
+    ASSERT_TRUE(renamed);
+    EXPECT_NE((*resized)->id(), (*renamed)->id());
+    std::stop_source stop;
+    stop.request_stop();
+    CountingImageReader reader;
+    const auto source = peelf::storage::NativeSource::local("absent");
+    ASSERT_TRUE(source);
+    EXPECT_FALSE(AnalysisSnapshot::open(reader, *source, {}, stop.get_token()));
+    EXPECT_EQ(reader.opens, 0u);
+    EXPECT_FALSE((*baseline)->select_slice({}, stop.get_token()));
+    EXPECT_FALSE(AnalysisSnapshot::from_bytes(ByteLease::adopt({0, 1, 2})));
+}
+
+} // namespace

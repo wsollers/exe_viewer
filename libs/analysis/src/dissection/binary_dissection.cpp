@@ -4,7 +4,6 @@
 #include <peelf/analysis/decompile/structured_decompiler.hpp>
 
 #include <peelf/symbols/demangle/demangle.hpp>
-#include <peelf/symbols/dwarf/dwarf.hpp>
 #include <peelf/foundation/sha256.hpp>
 
 #include <algorithm>
@@ -310,140 +309,11 @@ peelf::Result<BinaryDissectionSession> BinaryDissectionSession::open(
     std::span<const std::filesystem::path> explicit_debug_files) {
     if (binary_path.empty()) return peelf::make_error("No input binary path specified");
 
-    auto file = peelf::storage::load_file(binary_path, peelf::storage::image_limit);
-    if (!file) return std::unexpected(file.error());
-    BinaryDissectionSession session{};
-    session.binary_path_ = binary_path;
-    session.raw_bytes_ = std::move(*file);
-    auto open_opts = parse_slice_opts(slice_selector);
-    if (!open_opts.has_value()) return std::unexpected(open_opts.error());
-    auto parsed_img = peelf::open_binary_image(session.raw_bytes_, *open_opts);
-    if (!parsed_img.has_value()) {
-        return peelf::make_error(std::format(
-            "Failed to parse '{}': {}", peelf::storage::path_label(binary_path).text, parsed_img.error().message));
-    }
-    session.image_ = std::move(*parsed_img);
-    session.symbol_index_ = SymbolIndex::build(*session.image_);
-
-    auto absorb_debug_result = [&](DebugSymbolLoadResult dbg,
-                                   std::optional<std::filesystem::path> src_path) {
-        if (dbg.status != DebugSymbolLoadStatus::Loaded) return;
-        if (!dbg.symbols.empty()) {
-            session.symbol_index_.add_debug_symbols(*session.image_, dbg.symbols);
-        }
-        for (DataTypeRecord& dt : dbg.types) {
-            const bool exists = std::ranges::any_of(session.debug_types_, [&](const DataTypeRecord& e) {
-                return e.name == dt.name;
-            });
-            if (!exists) session.debug_types_.push_back(std::move(dt));
-        }
-        for (SourceLineMapping& ln : dbg.lines) session.source_lines_.push_back(std::move(ln));
-        for (DebugFunctionVariableSet& fv : dbg.function_variables) {
-            session.debug_function_vars_.push_back(std::move(fv));
-        }
-        if (src_path.has_value()) session.loaded_debug_files_.push_back(std::move(*src_path));
-    };
-
-    bool loaded_embedded = false;
-    if (peelf::has_embedded_dwarf(*session.image_)) {
-        DebugSymbolLoadResult embedded = load_dwarf_debug_symbols_from_image(
-            *session.image_, session.raw_bytes_, *session.image_, peelf::storage::path_label(binary_path).text);
-        if (embedded.status == DebugSymbolLoadStatus::Loaded) {
-            loaded_embedded = true;
-            absorb_debug_result(std::move(embedded), std::nullopt);
-        }
-    }
-
-    if (!explicit_debug_files.empty()) {
-        for (const std::filesystem::path& dbg_path : explicit_debug_files) {
-            DebugSymbolLoadResult explicit_res = load_debug_symbols_file(dbg_path, *session.image_);
-            if (explicit_res.status != DebugSymbolLoadStatus::Loaded) {
-                return peelf::make_error(std::format(
-                    "Failed to load --debug-file '{}': {} ({})",
-                    peelf::storage::path_label(dbg_path).text,
-                    to_string(explicit_res.status),
-                    explicit_res.diagnostic));
-            }
-            absorb_debug_result(std::move(explicit_res), dbg_path);
-        }
-    } else if (!loaded_embedded) {
-        if (const auto auto_dbg = find_local_debug_symbols_file(*session.image_, binary_path)) {
-            DebugSymbolLoadResult auto_res = load_debug_symbols_file(*auto_dbg, *session.image_);
-            if (auto_res.status == DebugSymbolLoadStatus::Loaded) {
-                absorb_debug_result(std::move(auto_res), *auto_dbg);
-            }
-        } else if (session.image_->format() == peelf::Format::MachO) {
-            std::filesystem::path dsym_cand = binary_path;
-            dsym_cand += ".dSYM";
-            std::error_code ec{};
-            if (std::filesystem::exists(dsym_cand, ec) && !ec) {
-                DebugSymbolLoadResult dsym_res = load_debug_symbols_file(dsym_cand, *session.image_);
-                if (dsym_res.status == DebugSymbolLoadStatus::Loaded) {
-                    absorb_debug_result(std::move(dsym_res), dsym_cand);
-                }
-            }
-        }
-    }
-
-    std::ranges::sort(session.source_lines_, [](const SourceLineMapping& a, const SourceLineMapping& b) {
-        if (a.virtual_address != b.virtual_address) return a.virtual_address < b.virtual_address;
-        return a.line < b.line;
-    });
-    const auto dup_lines = std::ranges::unique(
-        session.source_lines_, [](const SourceLineMapping& a, const SourceLineMapping& b) {
-            return a.virtual_address == b.virtual_address && a.line == b.line &&
-                   a.file_path == b.file_path;
-        });
-    session.source_lines_.erase(dup_lines.begin(), dup_lines.end());
-
-    session.rtti_report_ = peelf::recover_rtti_and_vtables(*session.image_);
-    const std::uint32_t ptr_size = session.image_->is_64bit() ? 8u : 4u;
-    for (peelf::RecoveredClassRecord& cls : session.rtti_report_.classes) {
-        for (std::size_t vi = 0u; vi < cls.vtables.size(); ++vi) {
-            peelf::RecoveredVtable& vt = cls.vtables[vi];
-            const std::string vt_name =
-                (vi == 0u && vt.subobject_offset == 0)
-                    ? std::format("{}::vftable", cls.demangled_name)
-                    : std::format("{}::vftable_{}", cls.demangled_name, vi);
-            if (vt.vtable_va != 0u) {
-                session.symbol_index_.add_discovered_symbol(SymbolRecord{
-                    .name = vt_name,
-                    .raw_name = vt_name,
-                    .demangled_name = vt_name,
-                    .source = SymbolSource::DebugSymbol,
-                    .virtual_address = vt.vtable_va,
-                    .file_offset = vt.vtable_file_offset,
-                    .size = static_cast<std::uint64_t>(vt.slots.size()) * ptr_size,
-                    .heuristic_discovered = true,
-                    .function = false,
-                });
-            }
-            for (peelf::VtableMethodSlot& slot : vt.slots) {
-                if (slot.is_pure_virtual || slot.target_va == 0u) continue;
-                if (slot.resolved_symbol_name.empty()) {
-                    if (const SymbolRecord* exact = session.symbol_index_.find_exact_address(slot.target_va)) {
-                        slot.resolved_symbol_name = exact->display_name(true);
-                    }
-                }
-                if (slot.resolved_symbol_name.empty() && !slot.synthesized_name.empty()) {
-                    session.symbol_index_.add_discovered_symbol(SymbolRecord{
-                        .name = slot.synthesized_name,
-                        .raw_name = slot.synthesized_name,
-                        .demangled_name = slot.synthesized_name,
-                        .source = SymbolSource::DebugSymbol,
-                        .virtual_address = slot.target_va,
-                        .file_offset = session.image_->virtual_address_to_file_offset(slot.target_va),
-                        .heuristic_discovered = true,
-                        .function = true,
-                    });
-                }
-            }
-        }
-    }
-
-    session.function_index_ = FunctionIndex::discover(
-        *session.image_, session.symbol_index_, session.raw_bytes_, false);
-    return session;
+    auto options = parse_slice_opts(slice_selector);
+    if (!options) return std::unexpected(options.error());
+    auto snapshot = peelf::operations::AnalysisSnapshot::open_local(binary_path, *options, explicit_debug_files);
+    if (!snapshot) return std::unexpected(snapshot.error());
+    return BinaryDissectionSession(binary_path, std::move(*snapshot));
 }
 
 peelf::Result<SymbolRecord> BinaryDissectionSession::resolve_symbol(
@@ -461,16 +331,16 @@ peelf::Result<SymbolRecord> BinaryDissectionSession::resolve_symbol(
             return peelf::make_error(std::format("Invalid hex address '{}'", query));
         }
         std::vector<const SymbolRecord*> exact_va{};
-        for (const SymbolRecord& rec : symbol_index_.records()) {
+        for (const SymbolRecord& rec : symbol_index().records()) {
             if (rec.virtual_address.has_value() && *rec.virtual_address == va) {
                 exact_va.push_back(&rec);
             }
         }
         if (!exact_va.empty()) {
-            auto dedup = dedup_syms_by_va(*image_, exact_va);
-            if (!require_code || symbol_has_code(*image_, dedup.front())) return dedup.front();
+            auto dedup = dedup_syms_by_va(image(), exact_va);
+            if (!require_code || symbol_has_code(image(), dedup.front())) return dedup.front();
         }
-        if (const FunctionEntry* fn = function_index_.find_exact(va)) {
+        if (const FunctionEntry* fn = function_index().find_exact(va)) {
             return SymbolRecord{
                 .name = fn->display_name(true),
                 .raw_name = !fn->raw_name.empty() ? fn->raw_name : fn->name,
@@ -482,8 +352,8 @@ peelf::Result<SymbolRecord> BinaryDissectionSession::resolve_symbol(
                 .function = true,
             };
         }
-        if (const auto mapped = image_->virtual_address_to_file_offset(va);
-            mapped.has_value() && offset_in_exec_region(*image_, *mapped)) {
+        if (const auto mapped = image().virtual_address_to_file_offset(va);
+            mapped.has_value() && offset_in_exec_region(image(), *mapped)) {
             const std::string synth = std::format("sub_{:X}", va);
             return SymbolRecord{
                 .name = synth, .raw_name = synth, .source = SymbolSource::ImageSymbol,
@@ -491,7 +361,7 @@ peelf::Result<SymbolRecord> BinaryDissectionSession::resolve_symbol(
             };
         }
         if (!require_code) {
-            if (const auto mapped = image_->virtual_address_to_file_offset(va); mapped.has_value()) {
+            if (const auto mapped = image().virtual_address_to_file_offset(va); mapped.has_value()) {
                 const std::string synth = std::format("addr_{:X}", va);
                 return SymbolRecord{
                     .name = synth, .raw_name = synth, .source = SymbolSource::ImageSymbol,
@@ -499,8 +369,8 @@ peelf::Result<SymbolRecord> BinaryDissectionSession::resolve_symbol(
                 };
             }
         }
-        if (const SymbolRecord* containing = symbol_index_.find_containing_address(va)) {
-            if (!require_code || symbol_has_code(*image_, *containing)) {
+        if (const SymbolRecord* containing = symbol_index().find_containing_address(va)) {
+            if (!require_code || symbol_has_code(image(), *containing)) {
                 return enrich_sym_display(*containing);
             }
         }
@@ -512,11 +382,11 @@ peelf::Result<SymbolRecord> BinaryDissectionSession::resolve_symbol(
     const auto filter_pref = [&](const std::vector<const SymbolRecord*>& raw) {
         std::vector<const SymbolRecord*> code_only{};
         for (const SymbolRecord* r : raw) {
-            if (r != nullptr && symbol_has_code(*image_, *r)) code_only.push_back(r);
+            if (r != nullptr && symbol_has_code(image(), *r)) code_only.push_back(r);
         }
-        if (!code_only.empty()) return dedup_syms_by_va(*image_, code_only);
+        if (!code_only.empty()) return dedup_syms_by_va(image(), code_only);
         if (require_code) return std::vector<SymbolRecord>{};
-        return dedup_syms_by_va(*image_, raw);
+        return dedup_syms_by_va(image(), raw);
     };
 
     auto format_ambiguous = [&](const std::vector<SymbolRecord>& cands) {
@@ -536,7 +406,7 @@ peelf::Result<SymbolRecord> BinaryDissectionSession::resolve_symbol(
 
     {
         std::vector<const SymbolRecord*> exact{};
-        for (const SymbolRecord& rec : symbol_index_.records()) {
+        for (const SymbolRecord& rec : symbol_index().records()) {
             const std::string_view raw = !rec.raw_name.empty() ? std::string_view{rec.raw_name}
                                                                : std::string_view{rec.name};
             const std::string dem = !rec.demangled_name.empty()
@@ -553,7 +423,7 @@ peelf::Result<SymbolRecord> BinaryDissectionSession::resolve_symbol(
         if (pref.size() == 1u) return pref.front();
         if (pref.size() > 1u) {
             std::ranges::sort(pref, [&](const SymbolRecord& a, const SymbolRecord& b) {
-                return score_sym_record(*image_, a) > score_sym_record(*image_, b);
+                return score_sym_record(image(), a) > score_sym_record(image(), b);
             });
             return pref.front();
         }
@@ -566,7 +436,7 @@ peelf::Result<SymbolRecord> BinaryDissectionSession::resolve_symbol(
 
     {
         std::vector<const SymbolRecord*> base_matches{};
-        for (const SymbolRecord& rec : symbol_index_.records()) {
+        for (const SymbolRecord& rec : symbol_index().records()) {
             const std::string_view raw = !rec.raw_name.empty() ? std::string_view{rec.raw_name}
                                                                : std::string_view{rec.name};
             const std::string dem = !rec.demangled_name.empty()
@@ -583,7 +453,7 @@ peelf::Result<SymbolRecord> BinaryDissectionSession::resolve_symbol(
 
     {
         std::vector<const SymbolRecord*> sub_matches{};
-        for (const SymbolRecord& rec : symbol_index_.records()) {
+        for (const SymbolRecord& rec : symbol_index().records()) {
             const std::string_view raw = !rec.raw_name.empty() ? std::string_view{rec.raw_name}
                                                                : std::string_view{rec.name};
             const std::string dem = !rec.demangled_name.empty()
@@ -607,7 +477,7 @@ peelf::Result<SymbolRecord> BinaryDissectionSession::resolve_symbol(
 ResolvedSourceSpan BinaryDissectionSession::resolve_function_source_span(
     std::uint64_t fn_va,
     std::uint64_t fn_size) const noexcept {
-    if (source_lines_.empty() || fn_va == 0u) return {};
+    if (source_lines().empty() || fn_va == 0u) return {};
     const std::uint64_t probe_len = std::max<std::uint64_t>(fn_size, 32u);
     const std::uint64_t fn_end =
         (fn_va <= std::numeric_limits<std::uint64_t>::max() - probe_len)
@@ -615,8 +485,8 @@ ResolvedSourceSpan BinaryDissectionSession::resolve_function_source_span(
             : std::numeric_limits<std::uint64_t>::max();
 
     auto it = std::ranges::lower_bound(
-        source_lines_, fn_va, {}, &SourceLineMapping::virtual_address);
-    if (it != source_lines_.end() && it->virtual_address < fn_end && it->line > 0u) {
+        source_lines(), fn_va, {}, &SourceLineMapping::virtual_address);
+    if (it != source_lines().end() && it->virtual_address < fn_end && it->line > 0u) {
         ResolvedSourceSpan span{
             .source_file = pick_source_path_display(*it),
             .line_start = it->line,
@@ -626,7 +496,7 @@ ResolvedSourceSpan BinaryDissectionSession::resolve_function_source_span(
             (fn_size > 0u && fn_va <= std::numeric_limits<std::uint64_t>::max() - fn_size)
                 ? (fn_va + fn_size)
                 : (fn_va + 1u);
-        for (auto cur = it; cur != source_lines_.end() && cur->virtual_address < strict_end; ++cur) {
+        for (auto cur = it; cur != source_lines().end() && cur->virtual_address < strict_end; ++cur) {
             if (cur->line > 0u && pick_source_path_display(*cur) == span.source_file) {
                 span.line_start = std::min(span.line_start, cur->line);
                 span.line_end = std::max(span.line_end, cur->line);
@@ -635,10 +505,10 @@ ResolvedSourceSpan BinaryDissectionSession::resolve_function_source_span(
         return span;
     }
 
-    if (it != source_lines_.begin()) {
+    if (it != source_lines().begin()) {
         const SourceLineMapping& prev = *std::prev(it);
         if (fn_va - prev.virtual_address <= 16u && prev.line > 0u) {
-            const FunctionEntry* prev_fn = function_index_.find_containing(prev.virtual_address);
+            const FunctionEntry* prev_fn = function_index().find_containing(prev.virtual_address);
             if (prev_fn == nullptr || prev_fn->virtual_address == fn_va) {
                 return ResolvedSourceSpan{
                     .source_file = pick_source_path_display(prev),
@@ -655,15 +525,15 @@ const SourceLineMapping* BinaryDissectionSession::resolve_instruction_source_lin
     std::uint64_t insn_va,
     std::uint64_t fn_start_va,
     std::uint64_t max_delta) const noexcept {
-    if (source_lines_.empty() || insn_va == 0u) return nullptr;
+    if (source_lines().empty() || insn_va == 0u) return nullptr;
     const auto upper = std::upper_bound(
-        source_lines_.begin(),
-        source_lines_.end(),
+        source_lines().begin(),
+        source_lines().end(),
         insn_va,
         [](std::uint64_t addr, const SourceLineMapping& entry) {
             return addr < entry.virtual_address;
         });
-    if (upper != source_lines_.begin()) {
+    if (upper != source_lines().begin()) {
         const SourceLineMapping& cand = *std::prev(upper);
         if (cand.line > 0u && cand.virtual_address >= fn_start_va &&
             (insn_va - cand.virtual_address) <= max_delta) {
@@ -671,7 +541,7 @@ const SourceLineMapping* BinaryDissectionSession::resolve_instruction_source_lin
         }
     }
     if (fn_start_va != 0u && insn_va >= fn_start_va && (insn_va - fn_start_va) < 32u &&
-        upper != source_lines_.end() && (upper->virtual_address - insn_va) <= 24u &&
+        upper != source_lines().end() && (upper->virtual_address - insn_va) <= 24u &&
         upper->line > 0u) {
         return &*upper;
     }
@@ -679,7 +549,7 @@ const SourceLineMapping* BinaryDissectionSession::resolve_instruction_source_lin
 }
 
 void BinaryDissectionSession::hydrate_call_graph_source_lines(CallGraph& graph) const {
-    if (source_lines_.empty()) return;
+    if (source_lines().empty()) return;
     std::uint64_t cfg_fn_start = 0u;
     for (const CallGraphNode& n : graph.nodes) {
         if (n.kind == CallGraphNodeKind::BasicBlock && n.bytes.start.virtual_address.has_value()) {
@@ -728,27 +598,27 @@ void BinaryDissectionSession::ensure_xrefs_and_strings() {
 
     constexpr std::size_t kHeadlessXrefByteBudget = 16u * 1024u * 1024u;
     reference_index_ = ReferenceIndex::build(
-        *image_, raw_bytes_, false, kHeadlessXrefByteBudget, &symbol_index_);
+        image(), raw_bytes(), false, kHeadlessXrefByteBudget, &symbol_index());
 
     StringScanOptions str_opts{};
     str_opts.min_length = 4u;
     str_opts.byte_budget = 16u * 1024u * 1024u;
-    strings_index_ = StringsIndex::extract(*image_, raw_bytes_, str_opts);
-    (void)strings_index_.refresh_xrefs(reference_index_, &function_index_, &symbol_index_, 1u);
+    strings_index_ = StringsIndex::extract(image(), raw_bytes(), str_opts);
+    (void)strings_index_.refresh_xrefs(reference_index_, &function_index(), &symbol_index(), 1u);
 
     // Map PLT / IAT / jump-stub thunks to their underlying SymbolSource::Import slots
     std::unordered_set<std::uint64_t> import_slot_vas{};
-    for (const SymbolRecord& rec : symbol_index_.records()) {
+    for (const SymbolRecord& rec : symbol_index().records()) {
         if (rec.source == SymbolSource::Import && rec.virtual_address.has_value() &&
             *rec.virtual_address != 0u) {
             import_slot_vas.insert(*rec.virtual_address);
         }
     }
-    for (const peelf::ImportEntry& imp : image_->imports()) {
+    for (const peelf::ImportEntry& imp : image().imports()) {
         if (imp.address != 0u) import_slot_vas.insert(imp.address);
     }
 
-    for (const FunctionEntry& fn : function_index_.entries()) {
+    for (const FunctionEntry& fn : function_index().entries()) {
         if (!fn.is_thunk && fn.size > 32u) continue;
         const std::uint64_t span_sz = std::max<std::uint64_t>(fn.size, 16u);
         for (const Reference* ref : reference_index_.outgoing(fn.virtual_address, span_sz)) {
@@ -760,12 +630,12 @@ void BinaryDissectionSession::ensure_xrefs_and_strings() {
             }
         }
     }
-    // Also detect PLT instructions directly referencing import_slot_vas even if not in function_index_
+    // Also detect PLT instructions directly referencing import_slot_vas even if not in function_index()
     for (const Reference& ref : reference_index_.records()) {
         if (ref.kind == ReferenceKind::Branch &&
             ref.confidence == ReferenceConfidence::IndirectPointerSlot &&
             import_slot_vas.contains(ref.target)) {
-            const FunctionEntry* owner = function_index_.find_containing(ref.source);
+            const FunctionEntry* owner = function_index().find_containing(ref.source);
             const std::uint64_t stub_va =
                 (owner != nullptr && (owner->is_thunk || owner->size <= 32u))
                     ? owner->virtual_address
@@ -787,38 +657,38 @@ const CallGraph& BinaryDissectionSession::cached_function_cfg(const SymbolRecord
 
     CallGraph empty{};
     const auto extent =
-        discover_function_extent(*image_, symbol_index_, sym, raw_bytes_.size(), 65536u);
-    if (!extent.has_value() || extent->size == 0u || extent->file_offset >= raw_bytes_.size()) {
+        discover_function_extent(image(), symbol_index(), sym, raw_bytes().size(), 65536u);
+    if (!extent.has_value() || extent->size == 0u || extent->file_offset >= raw_bytes().size()) {
         return cfg_cache_.emplace(key_va, std::move(empty)).first->second;
     }
 
     const std::size_t slice_len = std::min<std::size_t>(
         static_cast<std::size_t>(extent->size),
-        raw_bytes_.size() - static_cast<std::size_t>(extent->file_offset));
+        raw_bytes().size() - static_cast<std::size_t>(extent->file_offset));
     const std::span<const std::uint8_t> fn_bytes(
-        raw_bytes_.data() + static_cast<std::ptrdiff_t>(extent->file_offset), slice_len);
+        raw_bytes().data() + static_cast<std::ptrdiff_t>(extent->file_offset), slice_len);
 
     const GraphByteReader va_reader = [this](std::uint64_t va, std::size_t size) {
-        const auto off = image_->virtual_address_to_file_offset(va);
-        if (!off.has_value() || *off >= raw_bytes_.size() || size == 0u) {
+        const auto off = image().virtual_address_to_file_offset(va);
+        if (!off.has_value() || *off >= raw_bytes().size() || size == 0u) {
             return std::vector<std::uint8_t>{};
         }
         const std::size_t avail = std::min<std::size_t>(
-            size, raw_bytes_.size() - static_cast<std::size_t>(*off));
+            size, raw_bytes().size() - static_cast<std::size_t>(*off));
         return std::vector<std::uint8_t>(
-            raw_bytes_.begin() + static_cast<std::ptrdiff_t>(*off),
-            raw_bytes_.begin() + static_cast<std::ptrdiff_t>(*off + avail));
+            raw_bytes().begin() + static_cast<std::ptrdiff_t>(*off),
+            raw_bytes().begin() + static_cast<std::ptrdiff_t>(*off + avail));
     };
 
-    const bool thumb = image_->architecture() == peelf::Architecture::ARM &&
+    const bool thumb = image().architecture() == peelf::Architecture::ARM &&
                        sym.virtual_address.has_value() &&
                        ((*sym.virtual_address & 1ULL) != 0ULL);
 
     CallGraph cfg = build_function_cfg_call_graph(
         fn_bytes,
         extent->virtual_address,
-        image_->architecture(),
-        image_->endianness(),
+        image().architecture(),
+        image().endianness(),
         extent->file_offset,
         sym.display_name(true),
         thumb,
@@ -928,8 +798,8 @@ peelf::Result<DecompiledFunctionItem> BinaryDissectionSession::decompile_functio
     const SymbolRecord& sym = *sym_res;
 
     const auto extent =
-        discover_function_extent(*image_, symbol_index_, sym, raw_bytes_.size(), 65536u);
-    if (!extent.has_value() || extent->size == 0u || extent->file_offset >= raw_bytes_.size()) {
+        discover_function_extent(image(), symbol_index(), sym, raw_bytes().size(), 65536u);
+    if (!extent.has_value() || extent->size == 0u || extent->file_offset >= raw_bytes().size()) {
         return peelf::make_error(std::format(
             "Unable to discover executable bytes for '{}' in '{}'",
             sym.display_name(true),
@@ -938,31 +808,31 @@ peelf::Result<DecompiledFunctionItem> BinaryDissectionSession::decompile_functio
 
     const std::size_t slice_len = std::min<std::size_t>(
         static_cast<std::size_t>(extent->size),
-        raw_bytes_.size() - static_cast<std::size_t>(extent->file_offset));
+        raw_bytes().size() - static_cast<std::size_t>(extent->file_offset));
     const std::span<const std::uint8_t> fn_bytes(
-        raw_bytes_.data() + static_cast<std::ptrdiff_t>(extent->file_offset), slice_len);
+        raw_bytes().data() + static_cast<std::ptrdiff_t>(extent->file_offset), slice_len);
 
     const GraphByteReader va_reader = [this](std::uint64_t va, std::size_t size) {
-        const auto off = image_->virtual_address_to_file_offset(va);
-        if (!off.has_value() || *off >= raw_bytes_.size() || size == 0u) {
+        const auto off = image().virtual_address_to_file_offset(va);
+        if (!off.has_value() || *off >= raw_bytes().size() || size == 0u) {
             return std::vector<std::uint8_t>{};
         }
         const std::size_t avail = std::min<std::size_t>(
-            size, raw_bytes_.size() - static_cast<std::size_t>(*off));
+            size, raw_bytes().size() - static_cast<std::size_t>(*off));
         return std::vector<std::uint8_t>(
-            raw_bytes_.begin() + static_cast<std::ptrdiff_t>(*off),
-            raw_bytes_.begin() + static_cast<std::ptrdiff_t>(*off + avail));
+            raw_bytes().begin() + static_cast<std::ptrdiff_t>(*off),
+            raw_bytes().begin() + static_cast<std::ptrdiff_t>(*off + avail));
     };
 
-    const bool thumb = image_->architecture() == peelf::Architecture::ARM &&
+    const bool thumb = image().architecture() == peelf::Architecture::ARM &&
                        sym.virtual_address.has_value() &&
                        ((*sym.virtual_address & 1ULL) != 0ULL);
 
     CallGraph cfg = build_function_cfg_call_graph(
         fn_bytes,
         extent->virtual_address,
-        image_->architecture(),
-        image_->endianness(),
+        image().architecture(),
+        image().endianness(),
         extent->file_offset,
         sym.display_name(true),
         thumb,
@@ -971,13 +841,13 @@ peelf::Result<DecompiledFunctionItem> BinaryDissectionSession::decompile_functio
 
     // Enrich symbol records with PLT/import targets resolved along CFG call instructions
     std::vector<SymbolRecord> decomp_syms(
-        symbol_index_.records().begin(), symbol_index_.records().end());
+        symbol_index().records().begin(), symbol_index().records().end());
     for (const CallGraphNode& bb : cfg.nodes) {
         if (bb.kind != CallGraphNodeKind::BasicBlock) continue;
         for (const GraphInstruction& ins : bb.instructions) {
             if (!ins.branch_target.has_value()) continue;
             if (const SymbolRecord* target_sym = resolve_call_target_for_address(
-                    *image_, raw_bytes_, symbol_index_, *ins.branch_target)) {
+                    image(), raw_bytes(), symbol_index(), *ins.branch_target)) {
                 SymbolRecord alias = enrich_sym_display(*target_sym);
                 alias.virtual_address = *ins.branch_target;
                 alias.function = true;
@@ -988,15 +858,15 @@ peelf::Result<DecompiledFunctionItem> BinaryDissectionSession::decompile_functio
 
     DecompileRequest req{};
     req.address = extent->virtual_address;
-    req.architecture = image_->architecture();
-    req.endianness = image_->endianness();
+    req.architecture = image().architecture();
+    req.endianness = image().endianness();
     req.thumb = thumb;
     req.function_size = extent->size;
     req.fallback_graph = std::move(cfg);
     req.symbols = std::move(decomp_syms);
-    req.types = debug_types_;
+    req.types = snapshot_->debug_types();
     req.function_override = build_debug_decompiler_override(
-        extent->virtual_address, debug_function_vars_);
+        extent->virtual_address, snapshot_->function_variables());
 
     StructuredPseudoCDecompiler decompiler{};
     const DecompiledUnit unit = decompiler.decompile(req);
@@ -1351,7 +1221,7 @@ peelf::Result<XrefsTargetResult> BinaryDissectionSession::harvest_xrefs(
         res.symbol = sym->display_name(true);
         if (sym->source == SymbolSource::Import || sym->external) {
             res.target_kind = "import";
-        } else if (symbol_has_code(*image_, *sym)) {
+        } else if (symbol_has_code(image(), *sym)) {
             res.target_kind = "function";
         } else if (res.symbol.find("vftable") != std::string::npos) {
             res.target_kind = "vtable";
@@ -1374,7 +1244,7 @@ peelf::Result<XrefsTargetResult> BinaryDissectionSession::harvest_xrefs(
         const std::string_view bare = strip_lib_and_version(
             !sym->raw_name.empty() ? std::string_view{sym->raw_name} : std::string_view{sym->name});
         if (!bare.empty() && res.target_kind == "import") {
-            for (const SymbolRecord& other : symbol_index_.records()) {
+            for (const SymbolRecord& other : symbol_index().records()) {
                 if (!other.virtual_address.has_value() || *other.virtual_address == va) continue;
                 const std::string_view ob = strip_lib_and_version(
                     !other.raw_name.empty() ? std::string_view{other.raw_name}
@@ -1430,7 +1300,7 @@ peelf::Result<XrefsTargetResult> BinaryDissectionSession::harvest_xrefs(
     for (const auto& [r_va, r_sz] : target_ranges) {
         for (const Reference* ref : reference_index_.incoming(r_va, r_sz)) {
             if (ref == nullptr) continue;
-            const FunctionEntry* caller_fn = function_index_.find_containing(ref->source);
+            const FunctionEntry* caller_fn = function_index().find_containing(ref->source);
             if (caller_fn != nullptr && suppressed_thunk_sources.contains(caller_fn->virtual_address) &&
                 ref->kind == ReferenceKind::Branch) {
                 continue;
@@ -1452,7 +1322,7 @@ peelf::Result<XrefsTargetResult> BinaryDissectionSession::harvest_xrefs(
                 item.caller_symbol = caller_fn->display_name(true);
                 item.caller_va = caller_fn->virtual_address;
                 caller_bound = caller_fn->virtual_address;
-            } else if (const SymbolRecord* csym = symbol_index_.find_containing_address(ref->source)) {
+            } else if (const SymbolRecord* csym = symbol_index().find_containing_address(ref->source)) {
                 item.caller_symbol = csym->display_name(true);
                 item.caller_va = csym->virtual_address;
                 caller_bound = csym->virtual_address.value_or(0u);
@@ -1484,11 +1354,11 @@ peelf::Result<XrefsTargetResult> BinaryDissectionSession::harvest_xrefs(
                 }
             }
         };
-        for (const peelf::RecoveredClassRecord& cls : rtti_report_.classes) {
+        for (const peelf::RecoveredClassRecord& cls : rtti_report().classes) {
             const std::string vt_lbl = cls.demangled_name + "::vftable";
             for (const peelf::RecoveredVtable& vt : cls.vtables) check_vt(vt_lbl, vt);
         }
-        for (const peelf::RecoveredVtable& vt : rtti_report_.orphan_vtables) {
+        for (const peelf::RecoveredVtable& vt : rtti_report().orphan_vtables) {
             check_vt(std::format("Orphan_0x{:X}::vftable", vt.vtable_va), vt);
         }
     }
@@ -1505,9 +1375,9 @@ peelf::Result<XrefsTargetResult> BinaryDissectionSession::harvest_xrefs(
     res.xrefs_to = std::move(all_incoming);
 
     // Outgoing xrefs_from when target is a code function
-    if (resolved_sym.has_value() && symbol_has_code(*image_, *resolved_sym)) {
+    if (resolved_sym.has_value() && symbol_has_code(image(), *resolved_sym)) {
         const auto extent =
-            discover_function_extent(*image_, symbol_index_, *resolved_sym, raw_bytes_.size(), 65536u);
+            discover_function_extent(image(), symbol_index(), *resolved_sym, raw_bytes().size(), 65536u);
         if (extent.has_value() && extent->size > 0u) {
             res.size = extent->size;
             res.has_xrefs_from = true;
@@ -1539,9 +1409,9 @@ peelf::Result<XrefsTargetResult> BinaryDissectionSession::harvest_xrefs(
                         eff_target = tit->second;
                     }
                     const SymbolRecord* tsym = resolve_call_target_for_address(
-                        *image_, raw_bytes_, symbol_index_, eff_target);
+                        image(), raw_bytes(), symbol_index(), eff_target);
                     if (tsym == nullptr) {
-                        tsym = symbol_index_.find_exact_address(eff_target);
+                        tsym = symbol_index().find_exact_address(eff_target);
                     }
                     const bool is_imp =
                         (tsym != nullptr && (tsym->source == SymbolSource::Import || tsym->external));
@@ -1580,8 +1450,8 @@ peelf::Result<XrefsTargetResult> BinaryDissectionSession::harvest_xrefs(
                 }
 
                 if (res.xrefs_from.globals.size() < max_xrefs) {
-                    const SymbolRecord* gsym = symbol_index_.find_exact_address(ref->target);
-                    if (gsym == nullptr) gsym = symbol_index_.find_containing_address(ref->target);
+                    const SymbolRecord* gsym = symbol_index().find_exact_address(ref->target);
+                    if (gsym == nullptr) gsym = symbol_index().find_containing_address(ref->target);
                     std::string gname =
                         gsym != nullptr ? enrich_sym_display(*gsym).display_name(true)
                                         : std::format("dat_{:X}", ref->target);
@@ -1595,7 +1465,7 @@ peelf::Result<XrefsTargetResult> BinaryDissectionSession::harvest_xrefs(
                         .site_va = ref->source,
                         .target_va = ref->target,
                         .symbol = std::move(gname),
-                        .section = find_section_name_for_va(*image_, ref->target),
+                        .section = find_section_name_for_va(image(), ref->target),
                         .kind = std::move(gkind),
                         .instruction = ref->instruction,
                         .source_file = std::move(sfile),
@@ -1840,7 +1710,7 @@ HeadlessTraceReport BinaryDissectionSession::trace_to_sinks(
 
     HeadlessTraceReport report{};
     report.binary_path = binary_path_;
-    report.architecture = image_->architecture();
+    report.architecture = image().architecture();
     report.max_depth = max_depth;
 
     // Build canonical node table across functions and imports
@@ -1851,7 +1721,7 @@ HeadlessTraceReport BinaryDissectionSession::trace_to_sinks(
         std::optional<SymbolRecord> sym{};
     };
     std::map<std::uint64_t, CallNodeMeta> node_meta{};
-    for (const FunctionEntry& fn : function_index_.entries()) {
+    for (const FunctionEntry& fn : function_index().entries()) {
         if (thunk_to_import_va_.contains(fn.virtual_address)) continue;
         node_meta.try_emplace(fn.virtual_address, CallNodeMeta{
             .va = fn.virtual_address,
@@ -1869,7 +1739,7 @@ HeadlessTraceReport BinaryDissectionSession::trace_to_sinks(
             },
         });
     }
-    for (const SymbolRecord& sr : symbol_index_.records()) {
+    for (const SymbolRecord& sr : symbol_index().records()) {
         if (!sr.virtual_address.has_value() || *sr.virtual_address == 0u) continue;
         const std::uint64_t va = *sr.virtual_address;
         if (thunk_to_import_va_.contains(va)) continue;
@@ -1896,7 +1766,7 @@ HeadlessTraceReport BinaryDissectionSession::trace_to_sinks(
 
     for (const Reference& ref : reference_index_.records()) {
         if (ref.kind != ReferenceKind::Call && ref.kind != ReferenceKind::Branch) continue;
-        const FunctionEntry* caller_fn = function_index_.find_containing(ref.source);
+        const FunctionEntry* caller_fn = function_index().find_containing(ref.source);
         if (caller_fn == nullptr) continue;
         const std::uint64_t caller_va = caller_fn->virtual_address;
         if (thunk_to_import_va_.contains(caller_va)) continue;
@@ -1909,7 +1779,7 @@ HeadlessTraceReport BinaryDissectionSession::trace_to_sinks(
             }
             const bool target_is_fn_or_thunk =
                 thunk_to_import_va_.contains(ref.target) ||
-                function_index_.find_exact(ref.target) != nullptr ||
+                function_index().find_exact(ref.target) != nullptr ||
                 node_meta.contains(ref.target);
             if (!target_is_fn_or_thunk) continue;
         }
@@ -1918,14 +1788,14 @@ HeadlessTraceReport BinaryDissectionSession::trace_to_sinks(
         if (const auto tit = thunk_to_import_va_.find(callee_va); tit != thunk_to_import_va_.end()) {
             callee_va = tit->second;
         } else if (const SymbolRecord* csym =
-                       resolve_call_target_for_address(*image_, raw_bytes_, symbol_index_, callee_va);
+                       resolve_call_target_for_address(image(), raw_bytes(), symbol_index(), callee_va);
                    csym != nullptr && csym->virtual_address.has_value() && *csym->virtual_address != 0u) {
             callee_va = *csym->virtual_address;
         }
         if (callee_va == caller_va) continue;
 
         if (!node_meta.contains(callee_va)) {
-            const SymbolRecord* s = symbol_index_.find_exact_address(callee_va);
+            const SymbolRecord* s = symbol_index().find_exact_address(callee_va);
             const std::string lbl =
                 s != nullptr ? enrich_sym_display(*s).display_name(true)
                              : std::format("sub_{:X}", callee_va);
@@ -1987,18 +1857,18 @@ HeadlessTraceReport BinaryDissectionSession::trace_to_sinks(
                 push_root(*m->virtual_address);
             }
         }
-        const CallGraph entry_cg = build_entry_call_graph(*image_, symbol_index_);
+        const CallGraph entry_cg = build_entry_call_graph(image(), symbol_index());
         for (const CallGraphNode& n : entry_cg.nodes) {
             if ((n.id == "user_entry" || n.id == "entry_symbol") &&
                 n.bytes.start.virtual_address.has_value()) {
                 push_root(*n.bytes.start.virtual_address);
             }
         }
-        if (image_->entry_point() != 0u) {
-            push_root(image_->entry_point());
+        if (image().entry_point() != 0u) {
+            push_root(image().entry_point());
         }
         // 2. Exported functions & Init/Fini/TLS callbacks
-        for (const FunctionEntry& fn : function_index_.entries()) {
+        for (const FunctionEntry& fn : function_index().entries()) {
             if (fn.origin == FunctionOrigin::ExportedEntry ||
                 fn.origin == FunctionOrigin::InitFiniOrTlsCallback ||
                 fn.origin == FunctionOrigin::EntryPoint) {
@@ -2006,7 +1876,7 @@ HeadlessTraceReport BinaryDissectionSession::trace_to_sinks(
             }
         }
         // 3. C++ RTTI / vtable virtual method entry points
-        for (const peelf::RecoveredClassRecord& cls : rtti_report_.classes) {
+        for (const peelf::RecoveredClassRecord& cls : rtti_report().classes) {
             for (const peelf::RecoveredVtable& vt : cls.vtables) {
                 for (const peelf::VtableMethodSlot& sl : vt.slots) {
                     if (!sl.is_pure_virtual && sl.target_va != 0u) push_root(sl.target_va);
@@ -2056,7 +1926,7 @@ HeadlessTraceReport BinaryDissectionSession::trace_to_sinks(
                 !sink_sym->raw_name.empty() ? std::string_view{sink_sym->raw_name}
                                             : std::string_view{sink_sym->name});
             if (!bare.empty()) {
-                for (const SymbolRecord& sr : symbol_index_.records()) {
+                for (const SymbolRecord& sr : symbol_index().records()) {
                     if (!sr.virtual_address.has_value()) continue;
                     const std::string_view ob = strip_lib_and_version(
                         !sr.raw_name.empty() ? std::string_view{sr.raw_name}
@@ -2206,8 +2076,8 @@ peelf::Result<FunctionDissectionRecord> BinaryDissectionSession::dissect_functio
     const SymbolRecord& sym = *sym_res;
 
     const auto extent =
-        discover_function_extent(*image_, symbol_index_, sym, raw_bytes_.size(), 65536u);
-    if (!extent.has_value() || extent->size == 0u || extent->file_offset >= raw_bytes_.size()) {
+        discover_function_extent(image(), symbol_index(), sym, raw_bytes().size(), 65536u);
+    if (!extent.has_value() || extent->size == 0u || extent->file_offset >= raw_bytes().size()) {
         return peelf::make_error(std::format(
             "Unable to discover executable bytes for '{}' in '{}'",
             sym.display_name(true),
@@ -2247,9 +2117,9 @@ peelf::Result<FunctionDissectionRecord> BinaryDissectionSession::dissect_functio
 
     inspect_function_posture_and_stack(
         cfg,
-        image_->architecture(),
+        image().architecture(),
         extent->virtual_address,
-        debug_function_vars_,
+        snapshot_->function_variables(),
         rec.xrefs_from,
         rec.posture,
         rec.parameters,

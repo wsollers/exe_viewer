@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause
 #pragma once
-#include <peelf/storage/bytes.hpp>
+#include <peelf/analysis/operations/snapshot.hpp>
+#include <utility>
 
 #include <peelf/analysis/functions/function_index.hpp>
 #include <peelf/analysis/references/reference_index.hpp>
@@ -261,15 +262,16 @@ public:
         std::span<const std::filesystem::path> explicit_debug_files = {});
 
     [[nodiscard]] const std::filesystem::path& binary_path() const noexcept { return binary_path_; }
-    [[nodiscard]] std::span<const std::uint8_t> raw_bytes() const noexcept { return raw_bytes_; }
-    [[nodiscard]] const peelf::IBinaryImage& image() const noexcept { return *image_; }
-    [[nodiscard]] const SymbolIndex& symbol_index() const noexcept { return symbol_index_; }
-    [[nodiscard]] const FunctionIndex& function_index() const noexcept { return function_index_; }
-    [[nodiscard]] const peelf::RttiReport& rtti_report() const noexcept { return rtti_report_; }
-    [[nodiscard]] std::span<const SourceLineMapping> source_lines() const noexcept { return source_lines_; }
-    [[nodiscard]] std::span<const DataTypeRecord> debug_types() const noexcept { return debug_types_; }
+    [[nodiscard]] peelf::operations::Snapshot snapshot() const noexcept { return snapshot_; }
+    [[nodiscard]] std::span<const std::uint8_t> raw_bytes() const noexcept { return snapshot_->raw_bytes(); }
+    [[nodiscard]] const peelf::IBinaryImage& image() const noexcept { return snapshot_->image(); }
+    [[nodiscard]] const SymbolIndex& symbol_index() const noexcept { return snapshot_->symbol_index(); }
+    [[nodiscard]] const FunctionIndex& function_index() const noexcept { return snapshot_->function_index(); }
+    [[nodiscard]] const peelf::RttiReport& rtti_report() const noexcept { return snapshot_->rtti_report(); }
+    [[nodiscard]] std::span<const SourceLineMapping> source_lines() const noexcept { return snapshot_->source_lines(); }
+    [[nodiscard]] std::span<const DataTypeRecord> debug_types() const noexcept { return snapshot_->debug_types(); }
     [[nodiscard]] std::span<const std::filesystem::path> loaded_debug_files() const noexcept {
-        return loaded_debug_files_;
+        return snapshot_->loaded_debug_files();
     }
 
     [[nodiscard]] peelf::Result<SymbolRecord> resolve_symbol(
@@ -309,16 +311,11 @@ private:
     void ensure_xrefs_and_strings();
     [[nodiscard]] const CallGraph& cached_function_cfg(const SymbolRecord& sym);
 
+    BinaryDissectionSession(std::filesystem::path path, peelf::operations::Snapshot snapshot)
+        : binary_path_(std::move(path)), snapshot_(std::move(snapshot)) {}
+
     std::filesystem::path binary_path_{};
-    peelf::storage::ByteLease raw_bytes_{};
-    std::unique_ptr<peelf::IBinaryImage> image_{};
-    SymbolIndex symbol_index_{};
-    FunctionIndex function_index_{};
-    peelf::RttiReport rtti_report_{};
-    std::vector<SourceLineMapping> source_lines_{};
-    std::vector<DataTypeRecord> debug_types_{};
-    std::vector<DebugFunctionVariableSet> debug_function_vars_{};
-    std::vector<std::filesystem::path> loaded_debug_files_{};
+    peelf::operations::Snapshot snapshot_;
 
     bool indices_built_ = false;
     ReferenceIndex reference_index_{};
