@@ -106,15 +106,39 @@ struct OptionInfo {
     bool has_value;
 };
 constexpr auto kOptions = std::to_array<OptionInfo>({
-    {"--fields", true},  {"--where", true},      {"--sort", true},     {"--group", true},
-    {"--limit", true},   {"--tree", false},      {"--scope", true},    {"--format", true},
-    {"--interval", true}, {"--count", true},     {"--duration", true}, {"--from", true},
-    {"--to", true},      {"--replay", true},     {"--connect", true},  {"--tui", false},
-    {"--layout", true},  {"--record", true},     {"--stream", false},  {"--summary", true},
-    {"--details", true}, {"--pid", true},        {"--script", true},   {"--overwrite", false},
-    {"--include-owners", false}, {"--file", true}, {"--port", true},   {"--remote-port", true},
-    {"--text", true},    {"--kind", true},       {"--listening", false},
-    {"--third-party", false}, {"--no-signatures", false},
+    {"--fields", true},
+    {"--where", true},
+    {"--sort", true},
+    {"--group", true},
+    {"--limit", true},
+    {"--tree", false},
+    {"--scope", true},
+    {"--format", true},
+    {"--interval", true},
+    {"--count", true},
+    {"--duration", true},
+    {"--from", true},
+    {"--to", true},
+    {"--replay", true},
+    {"--connect", true},
+    {"--tui", false},
+    {"--layout", true},
+    {"--record", true},
+    {"--stream", false},
+    {"--summary", true},
+    {"--details", true},
+    {"--pid", true},
+    {"--script", true},
+    {"--overwrite", false},
+    {"--include-owners", false},
+    {"--file", true},
+    {"--port", true},
+    {"--remote-port", true},
+    {"--text", true},
+    {"--kind", true},
+    {"--listening", false},
+    {"--third-party", false},
+    {"--no-signatures", false},
 });
 
 using Names = std::vector<std::string_view>;
@@ -583,8 +607,8 @@ struct Command {
 
 [[nodiscard]] Result<Command> parse_autostart(std::optional<std::string_view> text,
                                               const Arguments& args) {
-    if (const auto allowed = args.only({{"--text", "--kind", "--third-party", "--no-signatures",
-                                         "--limit", "--format"}});
+    if (const auto allowed = args.only(
+            {{"--text", "--kind", "--third-party", "--no-signatures", "--limit", "--format"}});
         !allowed) {
         return std::unexpected(allowed.error());
     }

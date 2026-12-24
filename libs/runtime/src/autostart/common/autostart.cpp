@@ -14,29 +14,42 @@ namespace {
     return !std::ranges::search(text, part, {}, lower, lower).empty();
 }
 
-}  // namespace
+} // namespace
 
 std::string_view to_string(AutostartKind kind) noexcept {
     switch (kind) {
-    case AutostartKind::Startup: return "startup";
-    case AutostartKind::Service: return "service";
-    case AutostartKind::Driver:  return "driver";
-    case AutostartKind::Task:    return "task";
-    case AutostartKind::Library: return "library";
-    case AutostartKind::System:  return "system";
+    case AutostartKind::Startup:
+        return "startup";
+    case AutostartKind::Service:
+        return "service";
+    case AutostartKind::Driver:
+        return "driver";
+    case AutostartKind::Task:
+        return "task";
+    case AutostartKind::Library:
+        return "library";
+    case AutostartKind::System:
+        return "system";
     }
     return "unknown";
 }
 
 std::string_view to_string(ProgramTrust trust) noexcept {
     switch (trust) {
-    case ProgramTrust::NotChecked: return "not checked";
-    case ProgramTrust::Signed:     return "signed";
-    case ProgramTrust::Untrusted:  return "untrusted";
-    case ProgramTrust::Invalid:    return "invalid";
-    case ProgramTrust::Unsigned:   return "unsigned";
-    case ProgramTrust::Packaged:   return "package";
-    case ProgramTrust::Unpackaged: return "no package";
+    case ProgramTrust::NotChecked:
+        return "not checked";
+    case ProgramTrust::Signed:
+        return "signed";
+    case ProgramTrust::Untrusted:
+        return "untrusted";
+    case ProgramTrust::Invalid:
+        return "invalid";
+    case ProgramTrust::Unsigned:
+        return "unsigned";
+    case ProgramTrust::Packaged:
+        return "package";
+    case ProgramTrust::Unpackaged:
+        return "no package";
     }
     return "unknown";
 }
@@ -98,4 +111,4 @@ void autostart::collect_native(Autostarts& out, const AutostartQuery&, const Lim
 }
 #endif
 
-}  // namespace peelf
+} // namespace peelf

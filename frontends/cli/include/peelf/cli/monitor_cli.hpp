@@ -8,8 +8,9 @@
 
 namespace viewer {
 
-/// Runs `ps`, `top`, `monitor`, `who` or `autostart`. Returns nothing when the first argument is another command.
-/// Results go to `out`, messages to `diagnostics`, and the exit code is a `monitor::Outcome`.
+/// Runs `ps`, `top`, `monitor`, `who` or `autostart`. Returns nothing when the first argument is
+/// another command. Results go to `out`, messages to `diagnostics`, and the exit code is a
+/// `monitor::Outcome`.
 [[nodiscard]] std::optional<int> try_run_monitor_cli(std::span<const std::string_view> args,
                                                      std::ostream& out, std::ostream& diagnostics,
                                                      std::stop_token stop);

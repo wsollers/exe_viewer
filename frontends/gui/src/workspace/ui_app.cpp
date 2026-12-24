@@ -30,23 +30,14 @@ using detail::clamp_to_size_t;
 } // namespace
 
 UiApp::UiApp(BinaryModel& model, VulkanManager& vulkan)
-    : model_(model)
-    , vulkan_(vulkan)
-    , file_panel_(model)
-    , memory_map_panel_(model, current_selection_)
-    , memory_heatmap_panel_(
-          model,
-          vulkan,
-          current_selection_,
-          pending_navigations_,
-          [this](ContextActionKind kind, const InspectableEntity& entity) {
-              dispatch_entity_context_action(kind, entity);
-          })
-    , byte_viz_panel_(
-          model,
-          vulkan,
-          current_selection_,
-          pending_navigations_,
+    : model_(model), vulkan_(vulkan), file_panel_(model),
+      memory_map_panel_(model, current_selection_),
+      memory_heatmap_panel_(model, vulkan, current_selection_, pending_navigations_,
+                            [this](ContextActionKind kind, const InspectableEntity& entity) {
+                                dispatch_entity_context_action(kind, entity);
+                            }),
+      byte_viz_panel_(
+          model, vulkan, current_selection_, pending_navigations_,
           [this](ContextActionKind kind, const InspectableEntity& entity) {
               dispatch_entity_context_action(kind, entity);
           },
@@ -63,50 +54,36 @@ UiApp::UiApp(BinaryModel& model, VulkanManager& vulkan)
                   overlay.ranges = peelf::extract_byte_viz_diff_ranges(*static_report, true);
               }
               return overlay;
-          })
-    , structure_panel_(
-          structure_tree_,
-          current_selection_,
-          &model,
-          &pending_navigations_,
-          [this](ContextActionKind kind, const InspectableEntity& entity) {
-              dispatch_entity_context_action(kind, entity);
-          })
-    , details_panel_(current_selection_, &model)
-    , sections_panel_(model)
-    , hex_panel_(model)
-    , patch_set_panel_(model, current_selection_)
-    , shellcode_panel_(model, current_selection_)
-    , imports_panel_(model)
-    , exports_panel_(model)
-    , symbols_panel_(symbol_index_, current_selection_, model)
-    , functions_panel_(model, current_selection_)
-    , threads_panel_(model)
-    , thread_locals_panel_(model)
-    , memory_search_panel_(model)
-    , runtime_flags_panel_(model)
-    , handlers_panel_(model)
-    , references_panel_(reference_index_, annotations_, symbol_index_, current_selection_)
-    , strings_panel_(model, strings_index_, reference_index_, annotations_, current_selection_)
-    , signatures_panel_(
-          model,
-          reference_index_,
-          current_selection_,
+          }),
+      structure_panel_(structure_tree_, current_selection_, &model, &pending_navigations_,
+                       [this](ContextActionKind kind, const InspectableEntity& entity) {
+                           dispatch_entity_context_action(kind, entity);
+                       }),
+      details_panel_(current_selection_, &model), sections_panel_(model), hex_panel_(model),
+      patch_set_panel_(model, current_selection_), shellcode_panel_(model, current_selection_),
+      imports_panel_(model), exports_panel_(model),
+      symbols_panel_(symbol_index_, current_selection_, model),
+      functions_panel_(model, current_selection_), threads_panel_(model),
+      thread_locals_panel_(model), memory_search_panel_(model), runtime_flags_panel_(model),
+      handlers_panel_(model),
+      references_panel_(reference_index_, annotations_, symbol_index_, current_selection_),
+      strings_panel_(model, strings_index_, reference_index_, annotations_, current_selection_),
+      signatures_panel_(
+          model, reference_index_, current_selection_,
           [this](std::uint64_t address, PreferredView view) { enqueue_navigation(address, view); },
           [this](std::uint64_t file_offset, std::size_t byte_length) {
               pending_navigations_.enqueue_offset(file_offset, std::max<std::size_t>(byte_length, 1u));
-          })
-    , struct_view_panel_(model, current_selection_)
-    , process_internals_panel_(model)
-    , dependencies_panel_(model, symbol_index_, reference_index_, current_selection_)
-    , binary_diff_panel_(
-          model,
-          current_selection_,
+          }),
+      struct_view_panel_(model, current_selection_), process_internals_panel_(model),
+      dependencies_panel_(model, symbol_index_, reference_index_, current_selection_),
+      binary_diff_panel_(
+          model, current_selection_,
           [this](std::uint64_t address, PreferredView view) { enqueue_navigation(address, view); },
           [this]() {
-              if (on_analysis_file_) on_analysis_file_(3);
-          })
-    , debugger_panel_(
+              if (on_analysis_file_)
+                  on_analysis_file_(3);
+          }),
+      debugger_panel_(
           model,
           [this](std::uint64_t address, PreferredView view) { enqueue_navigation(address, view); },
           [this]() {
@@ -116,14 +93,13 @@ UiApp::UiApp(BinaryModel& model, VulkanManager& vulkan)
                   on_file_loaded();
               }
           },
-          [this]() { open_attach_process_modal(); })
-    , capabilities_panel_(model)
-    , executable_settings_panel_(
+          [this]() { open_attach_process_modal(); }),
+      capabilities_panel_(model),
+      executable_settings_panel_(
           model,
-          [this](std::uint64_t address, PreferredView view) { enqueue_navigation(address, view); })
-    , timeline_panel_(
-          model,
-          vulkan,
+          [this](std::uint64_t address, PreferredView view) { enqueue_navigation(address, view); }),
+      timeline_panel_(
+          model, vulkan,
           [this](const peelf::TimelineNavigationTarget& target) {
               const peelf::TimelineNavigationTarget nav = target;
               pending_navigations_.enqueue_custom([this, nav]() {
@@ -171,36 +147,31 @@ UiApp::UiApp(BinaryModel& model, VulkanManager& vulkan)
                           break;
                   }
               });
-          })
-    , monitor_panel_(
+          }),
+      monitor_panel_(
           model.process_source(),
           [this](const peelf::ProcessInstanceKey& process, MonitorDestination destination) {
               // Attaching replaces what other panels show, so wait until none is being drawn.
               pending_navigations_.enqueue_custom([this, process, destination]() {
                   open_monitored_process(process, destination);
               });
-          })
-    , autostart_panel_(
-          model.process_source(),
-          [this](const std::string& path) {
-              pending_navigations_.enqueue_custom([this, path]() { open_autostart_program(path); });
-          })
-    , scripting_panel_(model, annotations_, pending_navigations_)
-    , log_panel_()
-    , pe_headers_panel_(model)
-    , pe_imports_panel_(model)
-    , pe_exports_panel_(model)
-    , clr_panel_(
-          model,
-          current_selection_,
-          [this](std::uint64_t file_offset, std::size_t byte_length) {
-              pending_navigations_.enqueue_offset(file_offset, std::max<std::size_t>(byte_length, 1u));
-              hex_panel_.set_visible(true);
-              activate_panel(hex_panel_.name().c_str());
-          })
-    , rtti_panel_(
-          model,
-          current_selection_,
+          }),
+      autostart_panel_(model.process_source(),
+                       [this](const std::string& path) {
+                           pending_navigations_.enqueue_custom(
+                               [this, path]() { open_autostart_program(path); });
+                       }),
+      scripting_panel_(model, annotations_, pending_navigations_), log_panel_(),
+      pe_headers_panel_(model), pe_imports_panel_(model), pe_exports_panel_(model),
+      clr_panel_(model, current_selection_,
+                 [this](std::uint64_t file_offset, std::size_t byte_length) {
+                     pending_navigations_.enqueue_offset(file_offset,
+                                                         std::max<std::size_t>(byte_length, 1u));
+                     hex_panel_.set_visible(true);
+                     activate_panel(hex_panel_.name().c_str());
+                 }),
+      rtti_panel_(
+          model, current_selection_,
           [this](std::uint64_t virtual_address, bool decompile) {
               enqueue_navigation(virtual_address, PreferredView::Disassembly, 1u, decompile);
               if (decompile) {
@@ -212,8 +183,7 @@ UiApp::UiApp(BinaryModel& model, VulkanManager& vulkan)
               }
           },
           [this](std::optional<std::uint64_t> file_offset,
-                 std::optional<std::uint64_t> virtual_address,
-                 std::size_t byte_length) {
+                 std::optional<std::uint64_t> virtual_address, std::size_t byte_length) {
               const std::size_t hl = std::max<std::size_t>(byte_length, 1u);
               if (model_.is_live_process() && virtual_address.has_value()) {
                   pending_navigations_.enqueue_address(*virtual_address, PreferredView::Hex, hl);
@@ -229,8 +199,7 @@ UiApp::UiApp(BinaryModel& model, VulkanManager& vulkan)
               struct_view_panel_.apply_structure_at(type_name, virtual_address, false, 1u);
               struct_view_panel_.set_visible(true);
               focus_struct_view_ = true;
-          })
-{
+          }) {
     clr_panel_.set_visible(false);
     rtti_panel_.set_visible(false);
     references_panel_.set_visible(false);

@@ -16,6 +16,7 @@ A cross-platform executable, shared-library, crash-dump, and live-process analys
 - **[Repository structure and module ownership](docs/architecture/REPOSITORY_STRUCTURE.md)** — Direct source cutover, family responsibilities, dependency direction and [source map](docs/architecture/SOURCE_MAP.tsv)
 - **[Roadmap & C++23 Conformance Design (`docs/ROADMAP_DESIGN.md`)](docs/ROADMAP_DESIGN.md)** — Validated specification for the C++23 / CppCoreGuidelines upgrade (`WU-19a..WU-19d`) and Next-Gen Roadmap (`WU-21..WU-28`)
 - **[Development Tracker (`ToDo.md`)](ToDo.md)** — Historical phase checklist and active execution queue
+- **[Expected code guidelines](docs/CODE_GUIDELINES.md)** — C++23 checklist and required review before every commit
 
 ## Screenshots
 

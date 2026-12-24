@@ -817,7 +817,7 @@ peelf_viewer autostart updater --format json     # part of a name, program or pu
 |---|---|---|
 | `startup` | Run and RunOnce keys, startup folders, Active Setup, logon scripts, store apps | Desktop autostart files |
 | `service` | Services that start at boot or on a trigger. The program is the library of a shared host. | What systemd starts at boot, at logon, on a connection or a changed file, start scripts and `rc.local` |
-| `driver` | Drivers | Modules from `modules-load.d` and `/etc/modules` |
+| `driver` | Drivers that start at boot or on a trigger. One that Windows switched to manual start for this computer is left out. | Modules from `modules-load.d` and `/etc/modules` |
 | `task` | Scheduled tasks with a trigger | systemd timers and cron |
 | `library` | AppInit, AppCert, security, print and network provider libraries | `/etc/ld.so.preload` |
 | `system` | Winlogon, boot commands, command prompt AutoRun, and debuggers put in front of a program | |

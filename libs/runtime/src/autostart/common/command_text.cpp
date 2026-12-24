@@ -21,6 +21,14 @@ constexpr std::string_view kBlank = " \t\r\n";
     return text.substr(std::min(text.find_first_not_of(kBlank), text.size()));
 }
 
+/// Without the switches in front, such as `/s` or `-n`.
+[[nodiscard]] std::string_view skip_switches(std::string_view text) {
+    while (text.starts_with('/') || text.starts_with('-')) {
+        text = trim_left(text.substr(std::min(text.find_first_of(kBlank), text.size())));
+    }
+    return text;
+}
+
 [[nodiscard]] std::string base_name(std::string_view path) {
     const auto slash = path.find_last_of("/\\");
     return lower(slash == std::string_view::npos ? path : path.substr(slash + 1));
@@ -29,11 +37,13 @@ constexpr std::string_view kBlank = " \t\r\n";
 /// Programs that run whatever their arguments say, so their own origin proves little.
 [[nodiscard]] bool runs_others(std::string_view path) {
     constexpr auto kNames = std::to_array<std::string_view>(
-        {"ash", "bash", "busybox", "cmd", "conhost", "cscript", "csh", "dash", "dllhost", "env",
-         "fish", "flock", "forfiles", "ionice", "java", "javaw", "ksh", "lua", "msbuild", "mshta",
-         "msiexec", "nice", "node", "nohup", "pcalua", "perl", "php", "powershell", "pwsh",
-         "python", "pythonw", "regsvr32", "ruby", "rundll32", "run-parts", "sh", "su", "sudo",
-         "svchost", "systemd-run", "tcsh", "wscript", "wsl", "xargs", "zsh"});
+        {"ash",  "bash",    "busybox", "cmd",      "conhost",     "cscript",  "csh",
+         "dash", "dllhost", "env",     "fish",     "flock",       "forfiles", "ionice",
+         "java", "javaw",   "ksh",     "lua",      "msbuild",     "mshta",    "msiexec",
+         "nice", "node",    "nohup",   "pcalua",   "perl",        "php",      "powershell",
+         "pwsh", "python",  "pythonw", "regsvr32", "ruby",        "rundll32", "run-parts",
+         "sh",   "su",      "sudo",    "svchost",  "systemd-run", "tcsh",     "wscript",
+         "wsl",  "xargs",   "zsh"});
     auto name = base_name(path);
     if (name.ends_with(".exe")) {
         name.resize(name.size() - 4);
@@ -41,7 +51,7 @@ constexpr std::string_view kBlank = " \t\r\n";
     if (std::ranges::contains(kNames, name)) {
         return true;
     }
-    name.resize(name.find_last_not_of(".0123456789") + 1);  // `python3.12` is `python`.
+    name.resize(name.find_last_not_of(".0123456789") + 1); // `python3.12` is `python`.
     return std::ranges::contains(kNames, name);
 }
 
@@ -56,7 +66,8 @@ struct Head {
     if (command.starts_with('"')) {
         const auto end = command.find('"', 1);
         const auto name = command.substr(1, end == std::string_view::npos ? end : end - 1);
-        const auto rest = end == std::string_view::npos ? std::string_view{} : command.substr(end + 1);
+        const auto rest =
+            end == std::string_view::npos ? std::string_view{} : command.substr(end + 1);
         auto path = find(name);
         const bool found = path.has_value();
         return {found ? *std::move(path) : std::string{name}, rest, found};
@@ -64,8 +75,8 @@ struct Head {
     for (auto end = command.find_first_of(" \t");; end = command.find_first_of(" \t", end + 1)) {
         const auto name = command.substr(0, end);
         if (auto path = find(name)) {
-            return {*std::move(path), end == std::string_view::npos ? std::string_view{}
-                                                                    : command.substr(end), true};
+            return {*std::move(path),
+                    end == std::string_view::npos ? std::string_view{} : command.substr(end), true};
         }
         if (end == std::string_view::npos) {
             break;
@@ -77,8 +88,7 @@ struct Head {
     for (const std::string_view type : {".exe", ".sys", ".dll", ".com", ".bat", ".cmd", ".scr"}) {
         const auto at = text.find(type);
         const auto after = at == std::string::npos ? at : at + type.size();
-        if (after != std::string::npos &&
-            (after == text.size() || kBlank.contains(text[after]))) {
+        if (after != std::string::npos && (after == text.size() || kBlank.contains(text[after]))) {
             end = after;
             break;
         }
@@ -87,7 +97,7 @@ struct Head {
             end >= command.size() ? std::string_view{} : command.substr(end), false};
 }
 
-}  // namespace
+} // namespace
 
 std::vector<std::string> split_words(std::string_view text) {
     std::vector<std::string> out;
@@ -127,19 +137,17 @@ ProgramOfCommand windows_program(std::string_view command, const FindFile& find)
     out.launcher = !rest.empty() && runs_others(name);
     if (name == "rundll32.exe" || name == "rundll32") {
         // `rundll32 "C:\a b\x.dll",Entry` and `rundll32 x.dll,Entry argument`
-        const bool quoted = rest.starts_with('"');
-        const auto library = quoted ? rest.substr(1, rest.find('"', 1) - 1)
-                                    : rest.substr(0, rest.find(','));
+        const auto target = skip_switches(rest);
+        const bool quoted = target.starts_with('"');
+        const auto library =
+            quoted ? target.substr(1, target.find('"', 1) - 1) : target.substr(0, target.find(','));
         if (auto path = library.empty() ? std::nullopt : find(library)) {
             return {.path = *std::move(path), .found = true};
         }
     } else if (name == "regsvr32.exe" || name == "regsvr32") {
         // The library is the last argument. `/i:address` can run a script from anywhere.
         const auto text = lower(rest);
-        auto library = rest;
-        while (library.starts_with('/') || library.starts_with('-')) {
-            library = trim_left(library.substr(std::min(library.find_first_of(kBlank), library.size())));
-        }
+        const auto library = skip_switches(rest);
         if (!text.contains("/i:") && !text.contains("-i:") && !library.empty()) {
             auto dll = windows_head(library, find);
             if (dll.found) {
@@ -163,11 +171,10 @@ ProgramOfCommand linux_program(std::string_view command, bool shell, const FindF
         return {};
     }
     constexpr auto kInside = std::to_array<std::string_view>(
-        {"!", ".", "[", "[[", "case", "cd", "command", "eval", "exec", "export", "for", "if",
-         "set", "source", "test", "umask", "until", "while", "{"});
-    const bool by_shell =
-        shell && (std::ranges::contains(kInside, words.front()) || 
-                  words.front().find_first_of("(`$") != std::string::npos);
+        {"!", ".", "[", "[[", "case", "cd", "command", "eval", "exec", "export", "for", "if", "set",
+         "source", "test", "umask", "until", "while", "{"});
+    const bool by_shell = shell && (std::ranges::contains(kInside, words.front()) ||
+                                    words.front().find_first_of("(`$") != std::string::npos);
     if (by_shell) {
         return {.path = find("/bin/sh").value_or("/bin/sh"), .found = true, .launcher = true};
     }
@@ -178,4 +185,4 @@ ProgramOfCommand linux_program(std::string_view command, bool shell, const FindF
     return out;
 }
 
-}  // namespace peelf::autostart
+} // namespace peelf::autostart

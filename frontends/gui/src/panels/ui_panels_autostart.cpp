@@ -14,10 +14,10 @@ namespace {
 
 using peelf::monitoring::printable;
 
-constexpr ImGuiTableFlags kTableFlags =
-    ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg | ImGuiTableFlags_Resizable |
-    ImGuiTableFlags_ScrollY | ImGuiTableFlags_ScrollX | ImGuiTableFlags_Hideable |
-    ImGuiTableFlags_Reorderable | ImGuiTableFlags_Sortable;
+constexpr ImGuiTableFlags kTableFlags = ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg |
+                                        ImGuiTableFlags_Resizable | ImGuiTableFlags_ScrollY |
+                                        ImGuiTableFlags_ScrollX | ImGuiTableFlags_Hideable |
+                                        ImGuiTableFlags_Reorderable | ImGuiTableFlags_Sortable;
 // Readable on the light and the dark theme.
 constexpr ImVec4 kWarning{0.80F, 0.45F, 0.05F, 1.0F};
 
@@ -80,7 +80,8 @@ void AutostartPanel::draw_controls() {
     ImGui::SameLine();
     ImGui::SetNextItemWidth(260.0F);
     changed = ImGui::InputTextWithHint("##text", "Name, program, publisher or location",
-                                       text_.data(), text_.size()) || changed;
+                                       text_.data(), text_.size()) ||
+              changed;
     ImGui::SameLine();
     changed = ImGui::Checkbox("Hide system entries", &filter_.third_party) || changed;
     if (ImGui::IsItemHovered()) {
@@ -126,7 +127,8 @@ void AutostartPanel::draw_table() {
             if (marked) {
                 ImGui::PushStyleColor(ImGuiCol_Text, kWarning);
             } else if (!entry.enabled) {
-                ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
+                ImGui::PushStyleColor(ImGuiCol_Text,
+                                      ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
             }
             for (std::size_t i = 0; i < table_.columns.size(); ++i) {
                 ImGui::TableNextColumn();
@@ -156,7 +158,8 @@ void AutostartPanel::draw_table() {
 
 void AutostartPanel::draw_selection() {
     if (!selected_ || *selected_ >= rows_.size()) {
-        ImGui::TextDisabled("Select an entry for its command. Double-click to take its program apart.");
+        ImGui::TextDisabled(
+            "Select an entry for its command. Double-click to take its program apart.");
         return;
     }
     const auto& entry = rows_[*selected_];

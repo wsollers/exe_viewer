@@ -11,8 +11,7 @@ namespace {
 
 constexpr std::size_t kLargestList = std::size_t{256} << 20u;
 
-template <class Use>
-void each_line(std::string_view text, Use use) {
+template <class Use> void each_line(std::string_view text, Use use) {
     for (const auto part : text | std::views::split('\n')) {
         use(std::string_view{part.begin(), part.end()});
     }
@@ -26,7 +25,7 @@ void each_line(std::string_view text, Use use) {
     return "/usr" + path;
 }
 
-}  // namespace
+} // namespace
 
 PackageOwners::PackageOwners(const fs::path& root, const std::vector<std::string>& paths,
                              const Limits& limits) {
@@ -118,5 +117,5 @@ bool PackageOwners::read_apk(const fs::path& root) {
     return true;
 }
 
-}  // namespace peelf::autostart
+} // namespace peelf::autostart
 #endif

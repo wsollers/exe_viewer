@@ -81,14 +81,14 @@ python -B docs/architecture/system-monitor/validate.py --self-test
 
 Each row has a single editor. Paths follow the [module plan](../REPOSITORY_STRUCTURE.md).
 
-| Files | Tests | Consumer reviewer |
-|---|---|---|
-| Host readers, `libs/runtime/src/processes/{common/linux_host,linux/host_linux,win32/host_win32}.cpp` | `linux_host_test`, `process_sample_test` | Sampling |
-| Sampler and publisher, `libs/monitoring/src/{process_sampler.cpp,publisher.hpp}` | `process_sampler_test` | Runtime |
-| Query and history, `libs/monitoring/src/{query,history}/` | `monitoring_query_test`, `monitoring_history_test` | Application |
-| Recording, replay and stream, `libs/monitoring/src/{recording.cpp,sources/}` | `monitoring_recording_test` | Storage |
-| Catalog, session and runner, `libs/application/src/operations/monitor/` | `monitor_operations_test` | Frontends |
-| Adapters, `frontends/{cli,tui,gui,lua}/` | `monitor_interfaces_test` reads one recording through each of them | Verification |
+| Files | Tests | Consumer reviewer | Final step |
+|---|---|---|---|
+| Host readers, `libs/runtime/src/processes/{common/linux_host,linux/host_linux,win32/host_win32}.cpp` | `linux_host_test`, `process_sample_test` | Sampling | [Re-scan changed code](../../CODE_GUIDELINES.md#final-review) |
+| Sampler and publisher, `libs/monitoring/src/{process_sampler.cpp,publisher.hpp}` | `process_sampler_test` | Runtime | [Re-scan changed code](../../CODE_GUIDELINES.md#final-review) |
+| Query and history, `libs/monitoring/src/{query,history}/` | `monitoring_query_test`, `monitoring_history_test` | Application | [Re-scan changed code](../../CODE_GUIDELINES.md#final-review) |
+| Recording, replay and stream, `libs/monitoring/src/{recording.cpp,sources/}` | `monitoring_recording_test` | Storage | [Re-scan changed code](../../CODE_GUIDELINES.md#final-review) |
+| Catalog, session and runner, `libs/application/src/operations/monitor/` | `monitor_operations_test` | Frontends | [Re-scan changed code](../../CODE_GUIDELINES.md#final-review) |
+| Adapters, `frontends/{cli,tui,gui,lua}/` | `monitor_interfaces_test` reads one recording through each of them | Verification | [Re-scan changed code](../../CODE_GUIDELINES.md#final-review) |
 
 ## Not built
 

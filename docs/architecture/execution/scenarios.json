@@ -1,0 +1,180 @@
+{
+  "capacity": [
+    {
+      "name": "Mixed work uses eight slots and 470 MiB",
+      "jobs": 8, "workers": 2, "memory_mib": 512,
+      "snapshot_mib": 128, "queued": 0, "pending": 0,
+      "local": [1, 1, 1, 1], "managed": [2, 2], "external": [],
+      "expect": "fits", "expected_mib": 470
+    },
+    {
+      "name": "A nested provider would consume a ninth slot",
+      "jobs": 8, "workers": 2, "memory_mib": 1024,
+      "snapshot_mib": 96, "queued": 0, "pending": 0,
+      "local": [1, 1, 1, 1], "managed": [2, 2], "external": [1],
+      "expect": "cpu"
+    },
+    {
+      "name": "Serial reference permits one required external tool",
+      "jobs": 1, "workers": 0, "memory_mib": 128,
+      "snapshot_mib": 32, "queued": 0, "pending": 0,
+      "local": [], "managed": [], "external": [1],
+      "expect": "fits"
+    },
+    {
+      "name": "Managed worker disabled even with spare CPU",
+      "jobs": 2, "workers": 0, "memory_mib": 128,
+      "snapshot_mib": 32, "queued": 0, "pending": 0,
+      "local": [], "managed": [1], "external": [],
+      "expect": "workers"
+    },
+    {
+      "name": "Queued work and undelivered results still reserve memory",
+      "jobs": 2, "workers": 1, "memory_mib": 74,
+      "snapshot_mib": 32, "queued": 1, "pending": 1,
+      "local": [1], "managed": [], "external": [],
+      "expect": "memory", "expected_mib": 75
+    }
+  ],
+  "traces": [
+    {
+      "name": "Serial reference with a duplicate and provider failure",
+      "requests": ["a", "b", "a"],
+      "events": [
+        ["start", "a", 1], ["chunk", "a", 1, 0, "A"],
+        ["end", "a", 1, "succeeded"], ["clean", "a"], ["deliver", 0],
+        ["start", "b", 1], ["end", "b", 1, "failed"], ["clean", "b"],
+        ["deliver", 1], ["deliver", 2]
+      ],
+      "expect": [["succeeded", "A"], ["failed", ""], ["succeeded", "A"]]
+    },
+    {
+      "name": "Out-of-order completion preserves serial output",
+      "requests": ["a", "b", "a"],
+      "events": [
+        ["start", "a", 1], ["start", "b", 1],
+        ["chunk", "b", 1, 0, "discard"], ["end", "b", 1, "failed"], ["clean", "b"],
+        ["chunk", "a", 1, 0, "A"], ["end", "a", 1, "succeeded"], ["clean", "a"],
+        ["deliver", 0], ["deliver", 1], ["deliver", 2]
+      ],
+      "expect": [["succeeded", "A"], ["failed", ""], ["succeeded", "A"]]
+    },
+    {
+      "name": "One subscriber cancels and the other receives the result",
+      "requests": ["a", "a"],
+      "events": [
+        ["start", "a", 1], ["cancel", 0], ["deliver", 0],
+        ["chunk", "a", 1, 0, "A"], ["end", "a", 1, "succeeded"],
+        ["clean", "a"], ["deliver", 1]
+      ],
+      "expect": [["cancelled", ""], ["succeeded", "A"]]
+    },
+    {
+      "name": "Last subscriber leaves while a worker is running",
+      "requests": ["a"],
+      "events": [
+        ["start", "a", 1], ["cancel", 0], ["end", "a", 1, "succeeded"],
+        ["clean", "a"], ["deliver", 0]
+      ],
+      "expect": [["cancelled", ""]]
+    },
+    {
+      "name": "Reload between cleanup and publication",
+      "requests": ["a"],
+      "events": [
+        ["start", "a", 1], ["chunk", "a", 1, 0, "old"],
+        ["end", "a", 1, "succeeded"], ["clean", "a"], ["invalidate"], ["deliver", 0]
+      ],
+      "expect": [["stale", ""]]
+    },
+    {
+      "name": "A replay-safe read retries once after a lost worker",
+      "requests": ["a"], "replay_safe": ["a"],
+      "events": [
+        ["start", "a", 1], ["chunk", "a", 1, 0, "discard"],
+        ["end", "a", 1, "worker_lost"], ["clean", "a"],
+        ["start", "a", 2], ["chunk", "a", 2, 0, "new"],
+        ["end", "a", 2, "succeeded"], ["clean", "a"], ["deliver", 0]
+      ],
+      "expect": [["succeeded", "new"]]
+    },
+    {
+      "name": "Deadline discards incomplete data",
+      "requests": ["a"], "replay_safe": ["a"],
+      "events": [
+        ["start", "a", 1], ["chunk", "a", 1, 0, "incomplete"],
+        ["end", "a", 1, "timed_out"], ["clean", "a"], ["deliver", 0]
+      ],
+      "expect": [["timed_out", ""]]
+    },
+    {
+      "name": "The last queued subscriber cancels without launching",
+      "requests": ["a"],
+      "events": [["cancel", 0], ["deliver", 0]],
+      "expect": [["cancelled", ""]]
+    },
+    {
+      "name": "A second worker loss exhausts the retry allowance",
+      "requests": ["a"], "replay_safe": ["a"],
+      "events": [
+        ["start", "a", 1], ["end", "a", 1, "worker_lost"], ["clean", "a"],
+        ["start", "a", 2], ["end", "a", 2, "worker_lost"], ["clean", "a"],
+        ["deliver", 0]
+      ],
+      "expect": [["failed", ""]]
+    },
+    {
+      "name": "An expired attempt cannot retry",
+      "requests": ["a"], "replay_safe": ["a"],
+      "events": [
+        ["start", "a", 1], ["end", "a", 1, "timed_out"], ["clean", "a"],
+        ["start", "a", 2]
+      ],
+      "reject": "invalid start"
+    },
+    {
+      "name": "A later ordinal cannot jump the queue",
+      "requests": ["a", "b"],
+      "events": [
+        ["start", "b", 1], ["end", "b", 1, "succeeded"], ["clean", "b"], ["deliver", 1]
+      ],
+      "reject": "out of order"
+    },
+    {
+      "name": "Never replay a non-repeatable action",
+      "requests": ["a"],
+      "events": [
+        ["start", "a", 1], ["end", "a", 1, "worker_lost"], ["clean", "a"],
+        ["start", "a", 2]
+      ],
+      "reject": "invalid start"
+    },
+    {
+      "name": "A sequence gap cannot enter the accepted stream",
+      "requests": ["a"],
+      "events": [["start", "a", 1], ["chunk", "a", 1, 1, "gap"]],
+      "reject": "invalid sequence"
+    },
+    {
+      "name": "A second terminal message is invalid",
+      "requests": ["a"],
+      "events": [["start", "a", 1], ["end", "a", 1, "failed"], ["end", "a", 1, "succeeded"]],
+      "reject": "invalid end"
+    },
+    {
+      "name": "A result is private until cleanup",
+      "requests": ["a"],
+      "events": [["start", "a", 1], ["end", "a", 1, "succeeded"], ["deliver", 0]],
+      "reject": "premature delivery"
+    },
+    {
+      "name": "Delayed data from the first attempt cannot join the retry",
+      "requests": ["a"], "replay_safe": ["a"],
+      "events": [
+        ["start", "a", 1], ["end", "a", 1, "worker_lost"], ["clean", "a"],
+        ["start", "a", 2], ["chunk", "a", 1, 0, "old"]
+      ],
+      "reject": "invalid attempt"
+    }
+  ]
+}

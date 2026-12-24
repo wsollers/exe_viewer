@@ -264,7 +264,7 @@ namespace viewer {
         ExecutableSettingsPanel executable_settings_panel_;
         ExecutionTimelinePanel timeline_panel_;
         MonitorPanel    monitor_panel_;
-        AutostartPanel  autostart_panel_;
+        AutostartPanel autostart_panel_;
         ScriptingPanel  scripting_panel_;
         LogPanel        log_panel_;
         PeHeadersPanel  pe_headers_panel_;

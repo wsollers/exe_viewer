@@ -231,7 +231,8 @@ std::string_view workspace_panel_window_name(WorkspacePanelId panel) noexcept {
         case WorkspacePanelId::FlowGraph:          return "Flow Graph";
         case WorkspacePanelId::Log:                return "Log";
         case WorkspacePanelId::SystemMonitor:      return "System Monitor";
-        case WorkspacePanelId::Autostart:          return "Autostart";
+        case WorkspacePanelId::Autostart:
+            return "Autostart";
     }
     return "Disassembly";
 }

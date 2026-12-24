@@ -38,19 +38,19 @@ namespace viewer::monitor {
 /// One search at a time beside a dashboard. Destruction cancels it.
 class BackgroundSearch {
 public:
-    explicit BackgroundSearch(std::shared_ptr<peelf::IFrameSource> source);
+  explicit BackgroundSearch(std::shared_ptr<peelf::IFrameSource> source);
 
-    /// Starts over, usually with a parsed text. A mistake in it is reported as the result.
-    void start(peelf::Result<peelf::ResourceQuery> query);
-    void clear() { task_.clear(); }
-    /// Returns whether a result arrived.
-    bool poll() { return task_.poll(); }
-    [[nodiscard]] bool running() const noexcept { return task_.running(); }
-    [[nodiscard]] const std::optional<peelf::Result<peelf::ResourceUses>>& result() const noexcept {
-        return task_.result();
+  /// Starts over, usually with a parsed text. A mistake in it is reported as the result.
+  void start(peelf::Result<peelf::ResourceQuery> query);
+  void clear() { task_.clear(); }
+  /// Returns whether a result arrived.
+  bool poll() { return task_.poll(); }
+  [[nodiscard]] bool running() const noexcept { return task_.running(); }
+  [[nodiscard]] const std::optional<peelf::Result<peelf::ResourceUses>>& result() const noexcept {
+      return task_.result();
     }
 
-private:
+  private:
     std::shared_ptr<peelf::IFrameSource> source_;
     BackgroundTask<peelf::ResourceUses> task_{};
 };

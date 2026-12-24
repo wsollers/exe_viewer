@@ -15,7 +15,7 @@ namespace viewer {
 
 /// Lists what this machine starts by itself, and opens the programs for analysis.
 class AutostartPanel : public UiPanel {
-public:
+  public:
     using SourceRef = std::shared_ptr<peelf::IFrameSource>;
     /// Takes the path of a program. It loads later, when no panel is being drawn.
     using Open = std::function<void(const std::string&)>;
@@ -25,10 +25,10 @@ public:
     /// Tells why a program did not open. Empty when it did.
     void report(std::string problem) { problem_ = std::move(problem); }
 
-protected:
+  protected:
     void draw_contents() override;
 
-private:
+  private:
     void read();
     void draw_controls();
     void draw_table();
@@ -40,7 +40,7 @@ private:
     monitor::BackgroundTask<peelf::Autostarts> list_{};
     peelf::AutostartQuery filter_{};
     std::array<char, 256> text_{};
-    int kind_{};  ///< 0 for all, otherwise one more than the kind.
+    int kind_{}; ///< 0 for all, otherwise one more than the kind.
     std::vector<peelf::AutostartEntry> rows_{};
     monitor::DetailTable table_{};
     std::size_t sort_column_{};

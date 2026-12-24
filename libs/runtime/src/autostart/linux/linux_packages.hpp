@@ -12,7 +12,7 @@ namespace peelf::autostart {
 
 /// Which installed package owns a file, for the package managers that keep plain lists.
 class PackageOwners {
-public:
+  public:
     /// `paths` begin with a slash and are looked for in all lists at once.
     PackageOwners(const std::filesystem::path& root, const std::vector<std::string>& paths,
                   const Limits& limits);
@@ -21,7 +21,7 @@ public:
     /// Empty when no package owns it.
     [[nodiscard]] std::string owner(const std::string& path) const;
 
-private:
+  private:
     void claim(const std::string& path, std::string_view package);
     [[nodiscard]] bool read_dpkg(const std::filesystem::path& root, const Limits& limits);
     [[nodiscard]] bool read_pacman(const std::filesystem::path& root, const Limits& limits);
@@ -31,5 +31,5 @@ private:
     bool available_{};
 };
 
-}  // namespace peelf::autostart
+} // namespace peelf::autostart
 #endif

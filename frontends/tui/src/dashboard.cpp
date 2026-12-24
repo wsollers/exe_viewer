@@ -25,8 +25,8 @@ constexpr std::array kDetailKinds{
     peelf::DetailKind::Descriptor, peelf::DetailKind::Threads,   peelf::DetailKind::MemoryTotals,
     peelf::DetailKind::Regions,    peelf::DetailKind::Objects,   peelf::DetailKind::Endpoints,
     peelf::DetailKind::Modules};
-constexpr std::string_view kHelp =
-    "/ filter  f who uses a file or port  a autostart  Enter inspect  Tab view  : command  ? keys  q quit";
+constexpr std::string_view kHelp = "/ filter  f who uses a file or port  a autostart  Enter "
+                                   "inspect  Tab view  : command  ? keys  q quit";
 constexpr std::string_view kAutostartHelp =
     "/ filter  s hide what comes with the system  r read again  Esc close  q quit";
 constexpr std::string_view kCommands =
@@ -534,16 +534,34 @@ bool Dashboard::handle_autostarts(const KeyPress& press) {
     const auto last = autostart_rows_.empty() ? 0 : autostart_rows_.size() - 1;
     auto& row = autostart_row_;
     switch (press.key) {
-    case Key::Up:       row -= std::min<std::size_t>(row, 1); return true;
-    case Key::Down:     row = std::min(row + 1, last); return true;
-    case Key::PageUp:   row -= std::min(row, page_); return true;
-    case Key::PageDown: row = std::min(row + page_, last); return true;
-    case Key::Home:     row = 0; return true;
-    case Key::End:      row = last; return true;
-    case Key::Escape:   showing_autostarts_ = false; return true;
-    case Key::Tab:      showing_autostarts_ = false; return false;
-    case Key::Text:     break;
-    default:            return true;
+    case Key::Up:
+        row -= std::min<std::size_t>(row, 1);
+        return true;
+    case Key::Down:
+        row = std::min(row + 1, last);
+        return true;
+    case Key::PageUp:
+        row -= std::min(row, page_);
+        return true;
+    case Key::PageDown:
+        row = std::min(row + page_, last);
+        return true;
+    case Key::Home:
+        row = 0;
+        return true;
+    case Key::End:
+        row = last;
+        return true;
+    case Key::Escape:
+        showing_autostarts_ = false;
+        return true;
+    case Key::Tab:
+        showing_autostarts_ = false;
+        return false;
+    case Key::Text:
+        break;
+    default:
+        return true;
     }
     if (press.text == "/") {
         prompt_ = Prompt::AutostartFilter;
@@ -579,13 +597,13 @@ std::vector<std::string> Dashboard::autostart_lines(std::size_t height,
         return out;
     }
     constexpr std::size_t kDetails = 3;
-    const auto used = out.size() + 1;  // With the column names.
+    const auto used = out.size() + 1; // With the column names.
     page_ = height > used + kDetails ? height - used - kDetails : 1;
     const auto first = autostart_row_ >= page_ ? autostart_row_ - page_ + 1 : 0;
     const auto rows = std::span{autostart_rows_}.subspan(first);
     auto table = monitor::make_autostart_table(rows.first(std::min(rows.size(), page_)), true);
     for (auto& row : table.rows) {
-        for (const std::size_t column : {1U, 2U, 5U}) {  // Leaves room for the program.
+        for (const std::size_t column : {1U, 2U, 5U}) { // Leaves room for the program.
             shorten(row[column]);
         }
     }
@@ -796,8 +814,8 @@ Screen Dashboard::render(Size size) {
     if (showing_autostarts_) {
         heading = "Starts by itself";
         heading += autostart_filter_.third_party ? "  without what comes with the system" : "";
-        heading += autostart_filter_.text.empty() ? ""
-                                                  : "  filter " + printable(autostart_filter_.text);
+        heading +=
+            autostart_filter_.text.empty() ? "" : "  filter " + printable(autostart_filter_.text);
     }
     lines.push_back(std::move(heading));
 

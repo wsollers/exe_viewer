@@ -60,3 +60,5 @@ The [tests](../../tests/system/subprocess_test.cpp) exercise arithmetic at clock
 limits, rollback, a frozen clock, cancellation before launch, a normal exchange
 and early expiration while a child is running, after pipe closure and while a
 descendant holds inherited pipes.
+
+[Re-scan changed code](../CODE_GUIDELINES.md#final-review) before committing any follow-up.

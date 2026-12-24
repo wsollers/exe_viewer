@@ -5,9 +5,11 @@
 
 #include "../../processes/win32/handle_table.hpp"
 
-#include <bcrypt.h>
 #include <wincrypt.h>
 #include <wintrust.h>
+
+// These need the types of the two above.
+#include <bcrypt.h>
 #include <mscat.h>
 #include <softpub.h>
 
@@ -21,7 +23,7 @@ using win32::ScopedHandle;
 
 /// One question to the system, which keeps its evidence until it is closed.
 class Verification {
-public:
+  public:
     explicit Verification(WINTRUST_FILE_INFO& file) {
         data_.dwUnionChoice = WTD_CHOICE_FILE;
         data_.pFile = &file;
@@ -44,7 +46,7 @@ public:
     [[nodiscard]] LONG status() const noexcept { return status_; }
     void describe(FileSignature& out) const;
 
-private:
+  private:
     void run() {
         data_.cbStruct = sizeof(data_);
         data_.dwUIChoice = WTD_UI_NONE;
@@ -78,8 +80,8 @@ private:
 
 void Verification::describe(FileSignature& out) const {
     auto* provider = ::WTHelperProvDataFromStateData(data_.hWVTStateData);
-    auto* signer = provider == nullptr ? nullptr
-                                       : ::WTHelperGetProvSignerFromChain(provider, 0, FALSE, 0);
+    auto* signer =
+        provider == nullptr ? nullptr : ::WTHelperGetProvSignerFromChain(provider, 0, FALSE, 0);
     if (signer == nullptr || signer->csCertChain == 0 || signer->pasCertChain[0].pCert == nullptr) {
         return;
     }
@@ -101,17 +103,21 @@ void Verification::describe(FileSignature& out) const {
 
 [[nodiscard]] ProgramTrust trust_of(LONG status) {
     switch (static_cast<DWORD>(status)) {
-    case static_cast<DWORD>(ERROR_SUCCESS): return ProgramTrust::Signed;
+    case static_cast<DWORD>(ERROR_SUCCESS):
+        return ProgramTrust::Signed;
     case static_cast<DWORD>(TRUST_E_NOSIGNATURE):
     case static_cast<DWORD>(TRUST_E_SUBJECT_FORM_UNKNOWN):
-    case static_cast<DWORD>(TRUST_E_PROVIDER_UNKNOWN): return ProgramTrust::Unsigned;
+    case static_cast<DWORD>(TRUST_E_PROVIDER_UNKNOWN):
+        return ProgramTrust::Unsigned;
     case static_cast<DWORD>(CERT_E_UNTRUSTEDROOT):
     case static_cast<DWORD>(CERT_E_CHAINING):
     case static_cast<DWORD>(CERT_E_EXPIRED):
     case static_cast<DWORD>(CERT_E_REVOKED):
     case static_cast<DWORD>(TRUST_E_EXPLICIT_DISTRUST):
-    case static_cast<DWORD>(TRUST_E_SUBJECT_NOT_TRUSTED): return ProgramTrust::Untrusted;
-    default: return ProgramTrust::Invalid;
+    case static_cast<DWORD>(TRUST_E_SUBJECT_NOT_TRUSTED):
+        return ProgramTrust::Untrusted;
+    default:
+        return ProgramTrust::Invalid;
     }
 }
 
@@ -162,7 +168,7 @@ void Verification::describe(FileSignature& out) const {
     return valid;
 }
 
-}  // namespace
+} // namespace
 
 FileSignature check_signature(const std::string& path) {
     FileSignature out;
@@ -192,5 +198,5 @@ FileSignature check_signature(const std::string& path) {
     return out;
 }
 
-}  // namespace peelf::autostart
+} // namespace peelf::autostart
 #endif

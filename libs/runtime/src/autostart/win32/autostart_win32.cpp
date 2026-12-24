@@ -10,6 +10,7 @@
 
 #include <peelf/runtime/autostart/command_text.hpp>
 
+#include <propsys.h>
 #include <shlobj.h>
 #include <shobjidl.h>
 
@@ -98,8 +99,30 @@ struct FolderFiles {
     return out;
 }
 
-/// The command in a shortcut. It is only read, so Windows does not go and look for the target.
-[[nodiscard]] std::string shortcut_command(const std::string& path) {
+/// The app that a shortcut opens when it leads to a store app and not to a file.
+[[nodiscard]] std::string shortcut_app(IShellLinkW* link) {
+    constexpr PROPERTYKEY kTarget{
+        // System.Link.TargetParsingPath
+        {0xb9b4b3fc, 0x2b51, 0x4a42, {0xb5, 0xd8, 0x32, 0x41, 0x46, 0xaf, 0xcf, 0x25}},
+        2};
+    ComPointer<IPropertyStore> store;
+    PROPVARIANT value{};
+    if (!store.query(link) || FAILED(store->GetValue(kTarget, &value))) {
+        return {};
+    }
+    const std::unique_ptr<PROPVARIANT, decltype(&::PropVariantClear)> owned(&value,
+                                                                            &::PropVariantClear);
+    const bool text = value.vt == VT_LPWSTR && value.pwszVal != nullptr;
+    auto out = text ? utf8(value.pwszVal) : std::string{};
+    return out.contains('!') ? out : std::string{}; // `Package_publisher!App`
+}
+
+struct Shortcut {
+    std::string command{};
+    std::string app{};
+};
+/// What a shortcut opens. It is only read, so Windows does not go and look for the target.
+[[nodiscard]] Shortcut read_shortcut(const std::string& path) {
     ComPointer<IShellLinkW> link;
     ComPointer<IPersistFile> file;
     if (FAILED(::CoCreateInstance(CLSID_ShellLink, nullptr, CLSCTX_INPROC_SERVER,
@@ -110,7 +133,7 @@ struct FolderFiles {
     std::vector<wchar_t> text(32'768);
     if (FAILED(link->GetPath(text.data(), static_cast<int>(text.size()), nullptr, SLGP_RAWPATH)) ||
         text.front() == L'\0') {
-        return {};
+        return {.app = shortcut_app(link.get())};
     }
     auto out = '"' + utf8(text.data()) + '"';
     text.front() = L'\0';
@@ -118,18 +141,18 @@ struct FolderFiles {
         text.front() != L'\0') {
         out += " " + utf8(text.data());
     }
-    return out;
+    return {.command = std::move(out)};
 }
 
 struct Account {
     std::string sid{};
     std::string name{};
     std::string profile{};
-    bool loaded{};  ///< Its registry is there because it is signed in.
+    bool loaded{}; ///< Its registry is there because it is signed in.
 };
 
 class WindowsAutostarts {
-public:
+  public:
     WindowsAutostarts(Autostarts& out, const AutostartQuery& query, const Limits& limits)
         : out_(out), query_(query), limits_(limits), windows_(expand("%SystemRoot%")) {}
 
@@ -137,17 +160,27 @@ public:
         const ComSession com;
         out_.administrator = is_administrator();
         read_accounts();
-        if (query_.wants(AutostartKind::Startup)) { read_startup(); }
-        if (query_.wants(AutostartKind::System)) { read_system(); }
-        if (query_.wants(AutostartKind::Library)) { read_libraries(); }
+        if (query_.wants(AutostartKind::Startup)) {
+            read_startup();
+        }
+        if (query_.wants(AutostartKind::System)) {
+            read_system();
+        }
+        if (query_.wants(AutostartKind::Library)) {
+            read_libraries();
+        }
         if (query_.wants(AutostartKind::Service) || query_.wants(AutostartKind::Driver)) {
             read_services();
         }
-        if (query_.wants(AutostartKind::Task)) { read_tasks(); }
-        if (query_.check_trust) { check_signatures(); }
+        if (query_.wants(AutostartKind::Task)) {
+            read_tasks();
+        }
+        if (query_.check_trust) {
+            check_signatures();
+        }
     }
 
-private:
+  private:
     static constexpr std::array<REGSAM, 2> kViews{KEY_WOW64_64KEY, KEY_WOW64_32KEY};
 
     void gap(std::string text) { out_.gaps.push_back(std::move(text)); }
@@ -175,7 +208,8 @@ private:
             }
         }
         constexpr std::string_view kRoot = R"(\SystemRoot\)";
-        if (name.size() > kRoot.size() && same_text(std::string_view{name}.substr(0, kRoot.size()), kRoot)) {
+        if (name.size() > kRoot.size() &&
+            same_text(std::string_view{name}.substr(0, kRoot.size()), kRoot)) {
             name = windows_ + "\\" + name.substr(kRoot.size());
         }
         if (name.empty()) {
@@ -198,8 +232,8 @@ private:
                 }
             }
         }
-        const bool typed = name.rfind('.') != std::string::npos &&
-                           name.rfind('.') > name.find_last_of('\\') + 1;
+        const bool typed =
+            name.rfind('.') != std::string::npos && name.rfind('.') > name.find_last_of('\\') + 1;
         for (auto& place : places) {
             if (is_remote(place)) {
                 continue;
@@ -244,14 +278,16 @@ private:
 
     void set_program(AutostartEntry& entry, const std::string& command) {
         denied_ = false;
-        auto program = windows_program(command, [this](std::string_view name) {
-            return find_file(name);
-        });
+        auto program =
+            windows_program(command, [this](std::string_view name) { return find_file(name); });
         entry.launcher = program.launcher;
+        // Some entries hold only an argument, such as `/UserInstall`. That is no missing file.
+        const bool names_file = !program.path.starts_with('/') &&
+                                program.path.find_first_of(".\\") != std::string::npos;
         entry.file = program.found             ? File::Found
                      : is_remote(program.path) ? File::Remote
-                     : denied_ || program.path.empty() ? File::Unknown
-                                                       : File::Missing;
+                     : denied_ || !names_file  ? File::Unknown
+                                               : File::Missing;
         entry.program = std::move(program.path);
     }
 
@@ -332,8 +368,7 @@ private:
         }
     }
 
-    template <class Use>
-    void each_account(Use use) {
+    template <class Use> void each_account(Use use) {
         for (const auto& account : accounts_) {
             if (account.loaded) {
                 use(account, account.sid + "\\", "HKU\\" + account.sid + "\\");
@@ -370,8 +405,8 @@ private:
                                  .location = location,
                                  .command = value.text()};
             if (switched) {
-                entry.enabled = approved(root, prefix, view == KEY_WOW64_32KEY ? "Run32" : "Run",
-                                         value.name);
+                entry.enabled =
+                    approved(root, prefix, view == KEY_WOW64_32KEY ? "Run32" : "Run", value.name);
             }
             add(std::move(entry), account);
         }
@@ -389,12 +424,14 @@ private:
             }
             const bool link = name.size() > 4 &&
                               same_text(std::string_view{name}.substr(name.size() - 4), ".lnk");
+            auto target = link ? read_shortcut(path) : Shortcut{.command = '"' + path + '"'};
             add({.kind = AutostartKind::Startup,
                  .name = name,
+                 .title = target.app.empty() ? std::string{} : "Store app " + target.app,
                  .when = "logon",
                  .enabled = approved(root, prefix, "StartupFolder", name),
                  .location = path,
-                 .command = link ? shortcut_command(path) : '"' + path + '"'},
+                 .command = std::move(target.command)},
                 account);
         }
     }
@@ -411,29 +448,35 @@ private:
         add_run_key(HKEY_LOCAL_MACHINE, {}, policy, KEY_WOW64_64KEY,
                     machine_name(policy, KEY_WOW64_64KEY), nullptr);
         add_startup_folder(known_folder(FOLDERID_CommonStartup), HKEY_LOCAL_MACHINE, {}, nullptr);
-        each_account([&](const Account& account, const std::string& prefix,
-                         const std::string& shown) {
-            for (const std::string_view name : {"Run", "RunOnce", R"(Policies\Explorer\Run)"}) {
-                const auto path = join(kCurrent, name);
-                add_run_key(HKEY_USERS, prefix, path, KEY_WOW64_64KEY, shown + path, &account);
-            }
-            const auto windows = join(kNt, "Windows");
-            const RegistryKey old(HKEY_USERS, prefix + windows);
-            for (const std::string name : {"Load", "Run"}) {
-                if (const auto value = old.value(name); value && !value->text().empty()) {
-                    add({.kind = AutostartKind::Startup, .name = name, .when = "logon",
-                         .location = shown + windows, .command = value->text()},
+        each_account(
+            [&](const Account& account, const std::string& prefix, const std::string& shown) {
+                for (const std::string_view name : {"Run", "RunOnce", R"(Policies\Explorer\Run)"}) {
+                    const auto path = join(kCurrent, name);
+                    add_run_key(HKEY_USERS, prefix, path, KEY_WOW64_64KEY, shown + path, &account);
+                }
+                const auto windows = join(kNt, "Windows");
+                const RegistryKey old(HKEY_USERS, prefix + windows);
+                for (const std::string name : {"Load", "Run"}) {
+                    if (const auto value = old.value(name); value && !value->text().empty()) {
+                        add({.kind = AutostartKind::Startup,
+                             .name = name,
+                             .when = "logon",
+                             .location = shown + windows,
+                             .command = value->text()},
+                            &account);
+                    }
+                }
+                const RegistryKey environment(HKEY_USERS, prefix + "Environment");
+                if (const auto value = environment.value("UserInitMprLogonScript")) {
+                    add({.kind = AutostartKind::Startup,
+                         .name = "Logon script",
+                         .when = "logon",
+                         .location = shown + "Environment",
+                         .command = value->text()},
                         &account);
                 }
-            }
-            const RegistryKey environment(HKEY_USERS, prefix + "Environment");
-            if (const auto value = environment.value("UserInitMprLogonScript")) {
-                add({.kind = AutostartKind::Startup, .name = "Logon script", .when = "logon",
-                     .location = shown + "Environment", .command = value->text()},
-                    &account);
-            }
-            read_store_apps(account);
-        });
+                read_store_apps(account);
+            });
         for (const auto& account : accounts_) {
             if (!account.profile.empty()) {
                 add_startup_folder(account.profile + R"(\AppData\Roaming)" +
@@ -445,7 +488,8 @@ private:
 
     /// Commands that run once for each account, at its first logon after an installation.
     void read_active_setup(REGSAM view) {
-        constexpr std::string_view kPath = R"(Software\Microsoft\Active Setup\Installed Components)";
+        constexpr std::string_view kPath =
+            R"(Software\Microsoft\Active Setup\Installed Components)";
         const RegistryKey list(HKEY_LOCAL_MACHINE, std::string{kPath}, view);
         for (const auto& id : list.subkeys()) {
             const auto path = join(kPath, "\\") + id;
@@ -478,8 +522,9 @@ private:
                 const auto location = path + "\\" + package + "\\" + task;
                 const RegistryKey key(HKEY_USERS, location);
                 const auto state = key.value("State");
-                if (!state || !key.value("LastDisabledTime")) {
-                    continue;  // Something else that the app keeps here.
+                if (!state ||
+                    (!key.value("UserEnabledStartupOnce") && !key.value("LastDisabledTime"))) {
+                    continue; // Something else that the app keeps here.
                 }
                 add({.kind = AutostartKind::Startup,
                      .name = task,
@@ -507,8 +552,11 @@ private:
         for (const auto part : text | std::views::split(',')) {
             const std::string command{part.begin(), part.end()};
             if (command.find_first_not_of(' ') != std::string::npos) {
-                add({.kind = AutostartKind::System, .name = name, .when = std::string{when},
-                     .location = location, .command = command},
+                add({.kind = AutostartKind::System,
+                     .name = name,
+                     .when = std::string{when},
+                     .location = location,
+                     .command = command},
                     account);
             }
         }
@@ -525,24 +573,27 @@ private:
             add_value(HKEY_LOCAL_MACHINE, {}, processor, view, "AutoRun", "every command prompt",
                       machine_name(processor, view), nullptr);
         }
-        each_account([&](const Account& account, const std::string& prefix,
-                         const std::string& shown) {
-            add_value(HKEY_USERS, prefix, logon, KEY_WOW64_64KEY, "Shell", "logon", shown + logon,
-                      &account);
-            add_value(HKEY_USERS, prefix, processor, KEY_WOW64_64KEY, "AutoRun",
-                      "every command prompt", shown + processor, &account);
-        });
+        each_account(
+            [&](const Account& account, const std::string& prefix, const std::string& shown) {
+                add_value(HKEY_USERS, prefix, logon, KEY_WOW64_64KEY, "Shell", "logon",
+                          shown + logon, &account);
+                add_value(HKEY_USERS, prefix, processor, KEY_WOW64_64KEY, "AutoRun",
+                          "every command prompt", shown + processor, &account);
+            });
 
         const auto session = join(kControl, "Session Manager");
         const RegistryKey manager(HKEY_LOCAL_MACHINE, session);
         for (const std::string name : {"BootExecute", "SetupExecute", "Execute"}) {
             for (const auto& command : manager.value(name).value_or(RegistryValue{}).texts) {
-                AutostartEntry entry{.kind = AutostartKind::System, .name = name, .when = "boot",
-                                     .location = join(R"(HKLM\)", session), .command = command};
+                AutostartEntry entry{.kind = AutostartKind::System,
+                                     .name = name,
+                                     .when = "boot",
+                                     .location = join(R"(HKLM\)", session),
+                                     .command = command};
                 // `autocheck autochk *`: the first word only names the entry.
                 constexpr std::string_view kLabel = "autocheck ";
-                set_program(entry, command.starts_with(kLabel) ? command.substr(kLabel.size())
-                                                               : command);
+                set_program(entry,
+                            command.starts_with(kLabel) ? command.substr(kLabel.size()) : command);
                 out_.rows.push_back(std::move(entry));
             }
         }
@@ -560,7 +611,9 @@ private:
         for (const auto& program : list.subkeys()) {
             const RegistryKey key(HKEY_LOCAL_MACHINE, path + "\\" + program, view);
             if (const auto value = key.value(value_name); value && !value->text().empty()) {
-                add({.kind = AutostartKind::System, .name = program, .title = value_name,
+                add({.kind = AutostartKind::System,
+                     .name = program,
+                     .title = value_name,
                      .when = join(when, program),
                      .location = machine_name(path + "\\" + program, view),
                      .command = value->text()});
@@ -578,18 +631,22 @@ private:
             auto list = key.value("AppInit_DLLs").value_or(RegistryValue{}).text();
             std::ranges::replace(list, ',', ' ');
             for (const auto& name : words_of(list)) {
-                add_library({.kind = AutostartKind::Library, .name = "AppInit_DLLs",
+                add_library({.kind = AutostartKind::Library,
+                             .name = "AppInit_DLLs",
                              .when = "every program with a window",
                              .enabled = enabled && enabled->number != 0,
-                             .location = machine_name(path, view), .command = name});
+                             .location = machine_name(path, view),
+                             .command = name});
             }
         }
         const auto session = join(kControl, R"(Session Manager\AppCertDlls)");
         for (const auto& value : RegistryKey(HKEY_LOCAL_MACHINE, session).values()) {
             if (!value.text().empty()) {
-                add_library({.kind = AutostartKind::Library, .name = value.name,
+                add_library({.kind = AutostartKind::Library,
+                             .name = value.name,
                              .when = "every program that starts another",
-                             .location = join(R"(HKLM\)", session), .command = value.text()});
+                             .location = join(R"(HKLM\)", session),
+                             .command = value.text()});
             }
         }
         for (const std::string_view part : {"Lsa", R"(Lsa\OSConfig)"}) {
@@ -599,8 +656,11 @@ private:
                  {"Authentication Packages", "Notification Packages", "Security Packages"}) {
                 for (const auto& library : key.value(name).value_or(RegistryValue{}).texts) {
                     if (library != "\"\"") {
-                        add_library({.kind = AutostartKind::Library, .name = name, .when = "boot",
-                                     .account = "SYSTEM", .location = join(R"(HKLM\)", path),
+                        add_library({.kind = AutostartKind::Library,
+                                     .name = name,
+                                     .when = "boot",
+                                     .account = "SYSTEM",
+                                     .location = join(R"(HKLM\)", path),
                                      .command = library});
                     }
                 }
@@ -612,8 +672,10 @@ private:
             for (const auto& name : RegistryKey(HKEY_LOCAL_MACHINE, path).subkeys()) {
                 const RegistryKey key(HKEY_LOCAL_MACHINE, path + "\\" + name);
                 if (const auto value = key.value(value_name); value && !value->text().empty()) {
-                    add_library({.kind = AutostartKind::Library, .name = name,
-                                 .title = "Part of the print service", .when = "print service",
+                    add_library({.kind = AutostartKind::Library,
+                                 .name = name,
+                                 .title = "Part of the print service",
+                                 .when = "print service",
                                  .account = "SYSTEM",
                                  .location = join(R"(HKLM\)", path) + "\\" + name,
                                  .command = value->text()});
@@ -624,12 +686,16 @@ private:
         const auto providers = order.value("ProviderOrder").value_or(RegistryValue{}).text();
         for (const auto part : providers | std::views::split(',')) {
             const std::string name{part.begin(), part.end()};
-            const auto path = R"(SYSTEM\CurrentControlSet\Services\)" + name + R"(\NetworkProvider)";
+            const auto path =
+                R"(SYSTEM\CurrentControlSet\Services\)" + name + R"(\NetworkProvider)";
             if (const auto value = RegistryKey(HKEY_LOCAL_MACHINE, path).value("ProviderPath");
                 value && !value->text().empty()) {
-                add_library({.kind = AutostartKind::Library, .name = name,
-                             .title = "Network provider", .when = "logon",
-                             .location = join(R"(HKLM\)", path), .command = value->text()});
+                add_library({.kind = AutostartKind::Library,
+                             .name = name,
+                             .title = "Network provider",
+                             .when = "logon",
+                             .location = join(R"(HKLM\)", path),
+                             .command = value->text()});
             }
         }
     }
@@ -658,20 +724,21 @@ private:
         const std::unique_ptr<std::remove_pointer_t<SC_HANDLE>, decltype(&::CloseServiceHandle)>
             manager(::OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT), &::CloseServiceHandle);
         std::size_t unreadable = 0;
+        std::size_t hidden_libraries = 0;
         for (const auto& name : list.subkeys()) {
             const auto own = path + "\\" + name;
             const RegistryKey key(HKEY_LOCAL_MACHINE, own);
             unreadable += key.denied() ? 1 : 0;
             const auto type = key.value("Type");
-            const auto start = key.value("Start");
+            const auto start = start_type(key, own);
             if (!type || !start) {
                 continue;
             }
             constexpr std::uint32_t kDriver = 0x0f;
-            constexpr std::uint32_t kInstance = 0x80;  // Copy of a service for one logon.
+            constexpr std::uint32_t kInstance = 0x80; // Copy of a service for one logon.
             const bool driver = (type->number & kDriver) != 0;
             const auto kind = driver ? AutostartKind::Driver : AutostartKind::Service;
-            const auto when = start_text(key, own, start->number);
+            const auto when = start_text(key, own, *start);
             if (!query_.wants(kind) || (type->number & kInstance) != 0 || when.empty()) {
                 continue;
             }
@@ -688,6 +755,7 @@ private:
                                  .location = join(R"(HKLM\)", own),
                                  .command = std::move(command)};
             const RegistryKey parameters(HKEY_LOCAL_MACHINE, own + R"(\Parameters)");
+            hidden_libraries += !driver && parameters.denied() ? 1 : 0;
             auto library = parameters.value("ServiceDll");
             if (!library) {
                 library = key.value("ServiceDll");
@@ -706,6 +774,23 @@ private:
             gap(std::format("{} {} may not be read.{}", unreadable,
                             unreadable == 1 ? "service" : "services", rights_hint()));
         }
+        if (hidden_libraries > 0) {
+            gap(std::format("The settings of {} {} may not be read, so only the program and not a "
+                            "library in it is shown.",
+                            hidden_libraries, hidden_libraries == 1 ? "service" : "services"));
+        }
+    }
+
+    /// Windows switches a driver that this computer does not need to manual start with an override
+    /// and leaves `Start` as it was.
+    [[nodiscard]] static std::optional<std::uint32_t> start_type(const RegistryKey& key,
+                                                                 const std::string& path) {
+        const auto start = key.value("Start");
+        if (!start) {
+            return std::nullopt;
+        }
+        const RegistryKey changed(HKEY_LOCAL_MACHINE, path + R"(\StartOverride)");
+        return changed.value("0").value_or(*start).number;
     }
 
     [[nodiscard]] static std::string display_name(SC_HANDLE manager, const RegistryKey& key,
@@ -724,14 +809,18 @@ private:
     [[nodiscard]] static std::string start_text(const RegistryKey& key, const std::string& path,
                                                 std::uint32_t start) {
         switch (start) {
-        case SERVICE_BOOT_START:   return "boot, before Windows";
-        case SERVICE_SYSTEM_START: return "boot, with Windows";
+        case SERVICE_BOOT_START:
+            return "boot, before Windows";
+        case SERVICE_SYSTEM_START:
+            return "boot, with Windows";
         case SERVICE_AUTO_START: {
             const auto delayed = key.value("DelayedAutostart");
             return delayed && delayed->number != 0 ? "boot, delayed" : "boot";
         }
-        case SERVICE_DEMAND_START: break;
-        default: return {};
+        case SERVICE_DEMAND_START:
+            break;
+        default:
+            return {};
         }
         std::string out;
         const RegistryKey list(HKEY_LOCAL_MACHINE, path + R"(\TriggerInfo)");
@@ -739,7 +828,7 @@ private:
             const RegistryKey trigger(HKEY_LOCAL_MACHINE, path + R"(\TriggerInfo\)" + index);
             const auto type = trigger.value("Type");
             const auto action = trigger.value("Action");
-            if (!type || !action || action->number != 1) {  // 1 starts it, 2 stops it.
+            if (!type || !action || action->number != 1) { // 1 starts it, 2 stops it.
                 continue;
             }
             const auto text = trigger_text(type->number);
@@ -752,14 +841,22 @@ private:
 
     [[nodiscard]] static std::string_view trigger_text(std::uint32_t type) {
         switch (type) {
-        case 1:  return "device arrival";
-        case 2:  return "network address";
-        case 3:  return "domain change";
-        case 4:  return "firewall port";
-        case 5:  return "policy change";
-        case 6:  return "request";
-        case 7:  return "system state";
-        default: return "event";
+        case 1:
+            return "device arrival";
+        case 2:
+            return "network address";
+        case 3:
+            return "domain change";
+        case 4:
+            return "firewall port";
+        case 5:
+            return "policy change";
+        case 6:
+            return "request";
+        case 7:
+            return "system state";
+        default:
+            return "event";
         }
     }
 
@@ -788,7 +885,8 @@ private:
             }
             for (const std::string_view server : {"InprocServer32", "LocalServer32"}) {
                 const auto path = R"(Software\Classes\CLSID\)" + class_id + "\\";
-                const auto found = RegistryKey(HKEY_LOCAL_MACHINE, path + std::string{server}).value("");
+                const auto found =
+                    RegistryKey(HKEY_LOCAL_MACHINE, path + std::string{server}).value("");
                 if (found && !found->text().empty()) {
                     set_program(entry, expand(found->text()));
                     break;
@@ -843,11 +941,11 @@ private:
     bool denied_{};
 };
 
-}  // namespace
+} // namespace
 
 void collect_native(Autostarts& out, const AutostartQuery& query, const Limits& limits) {
     WindowsAutostarts(out, query, limits).run();
 }
 
-}  // namespace peelf::autostart
+} // namespace peelf::autostart
 #endif

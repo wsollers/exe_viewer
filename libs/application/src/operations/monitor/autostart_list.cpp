@@ -19,10 +19,14 @@ using File = AutostartEntry::File;
 
 [[nodiscard]] std::string_view file_text(File file) {
     switch (file) {
-    case File::Found:   return "found";
-    case File::Missing: return "missing";
-    case File::Remote:  return "other machine";
-    case File::Unknown: break;
+    case File::Found:
+        return "found";
+    case File::Missing:
+        return "missing";
+    case File::Remote:
+        return "other machine";
+    case File::Unknown:
+        break;
     }
     return "unknown";
 }
@@ -32,7 +36,7 @@ using File = AutostartEntry::File;
         return entry.command;
     }
     if (entry.launcher) {
-        return entry.command;  // What the shell runs says more than which shell it is.
+        return entry.command; // What the shell runs says more than which shell it is.
     }
     return entry.file == File::Missing ? entry.program + " (missing)" : entry.program;
 }
@@ -66,9 +70,9 @@ DetailTable make_autostart_table(std::span<const AutostartEntry> rows, bool comp
     if (compact) {
         table.columns = {"kind", "name", "when", "state", "origin", "publisher", "program"};
     } else {
-        table.columns = {"kind",    "name",    "title", "when",    "state",    "account",
-                         "origin",  "publisher", "from_system", "program", "file", "launcher",
-                         "command", "location"};
+        table.columns = {"kind",    "name",     "title",     "when",        "state",
+                         "account", "origin",   "publisher", "from_system", "program",
+                         "file",    "launcher", "command",   "location"};
     }
     const auto yes = [](bool value) { return std::string{value ? "yes" : "no"}; };
     for (const auto& row : rows) {
@@ -98,9 +102,11 @@ std::string autostart_summary(std::span<const AutostartEntry> rows) {
     add([](const auto& row) { return !row.enabled; }, "switched off");
     add([](const auto& row) { return row.trust == ProgramTrust::Unsigned; }, "without a signature");
     add([](const auto& row) { return row.trust == ProgramTrust::Unpackaged; }, "from no package");
-    add([](const auto& row) {
-        return row.trust == ProgramTrust::Invalid || row.trust == ProgramTrust::Untrusted;
-    }, "with a bad or untrusted signature");
+    add(
+        [](const auto& row) {
+            return row.trust == ProgramTrust::Invalid || row.trust == ProgramTrust::Untrusted;
+        },
+        "with a bad or untrusted signature");
     add([](const auto& row) { return row.file == File::Missing; }, "with a missing file");
     return out;
 }

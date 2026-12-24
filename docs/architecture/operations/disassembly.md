@@ -62,3 +62,5 @@ The two Debug suites ran from the T5 worktree based on `07a5b4c`. Both builds tr
 | Ubuntu 24.04 on WSL2, Clang 18 and libc++, headless | 772 | 22 | 0 |
 
 The separate Linux ThreadSanitizer build passed all 12 focused tests covering the six new disassembly cases, five resolver cases and universal Mach-O selection. The first Mach-O fixture used undecodable marker bytes. The final run recompiled both test sources with the corrected ARM64 instruction. All eight architecture validators and the module boundary check passed. No manual GUI interaction or full sanitizer suite was run.
+
+[Re-scan changed code](../../CODE_GUIDELINES.md#final-review) before committing any follow-up.

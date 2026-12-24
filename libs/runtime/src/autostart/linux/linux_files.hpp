@@ -12,11 +12,11 @@
 namespace peelf::autostart {
 
 /// A regular file of at most `largest` bytes.
-[[nodiscard]] std::expected<std::string, std::error_code> read_text(
-    const std::filesystem::path& path, std::size_t largest = std::size_t{4} << 20u);
+[[nodiscard]] std::expected<std::string, std::error_code>
+read_text(const std::filesystem::path& path, std::size_t largest = std::size_t{4} << 20u);
 
 struct Listing {
-    std::vector<std::filesystem::path> paths{};  ///< In order of name.
+    std::vector<std::filesystem::path> paths{}; ///< In order of name.
     bool denied{};
 };
 /// The entries of a folder. A missing folder is empty.
@@ -24,7 +24,7 @@ struct Listing {
 
 /// A Linux system below a folder, which is `/` except for tests.
 class Root {
-public:
+  public:
     explicit Root(std::filesystem::path folder) : folder_(std::move(folder)) {}
     [[nodiscard]] const std::filesystem::path& folder() const noexcept { return folder_; }
     /// The real place of a path of that system.
@@ -34,9 +34,9 @@ public:
     /// Follows all links without leaving the root. Empty when nothing is there.
     [[nodiscard]] std::string resolve(std::string_view path) const;
 
-private:
+  private:
     std::filesystem::path folder_;
 };
 
-}  // namespace peelf::autostart
+} // namespace peelf::autostart
 #endif

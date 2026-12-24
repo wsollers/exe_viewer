@@ -12,7 +12,7 @@ namespace peelf::autostart {
 
 struct RegistryValue {
     std::string name{};
-    std::vector<std::string> texts{};  ///< One, or all of a list. Empty for other types.
+    std::vector<std::string> texts{}; ///< One, or all of a list. Empty for other types.
     std::uint32_t number{};
     std::vector<std::uint8_t> bytes{};
 
@@ -21,7 +21,7 @@ struct RegistryValue {
 
 /// A key that is open for reading.
 class RegistryKey {
-public:
+  public:
     /// `view` is KEY_WOW64_64KEY or KEY_WOW64_32KEY.
     RegistryKey(HKEY root, const std::string& path, REGSAM view = KEY_WOW64_64KEY);
     ~RegistryKey();
@@ -36,10 +36,10 @@ public:
     [[nodiscard]] std::vector<std::string> subkeys() const;
     [[nodiscard]] std::optional<RegistryValue> value(const std::string& name) const;
 
-private:
+  private:
     HKEY key_{};
     LSTATUS status_{};
 };
 
-}  // namespace peelf::autostart
+} // namespace peelf::autostart
 #endif

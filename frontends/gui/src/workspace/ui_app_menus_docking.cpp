@@ -215,7 +215,9 @@ void UiApp::set_workspace_panel_visible(WorkspacePanelId panel, bool visible) no
         case WorkspacePanelId::ExecutableSettings: executable_settings_panel_.set_visible(visible); break;
         case WorkspacePanelId::ExecutionTimeline:  timeline_panel_.set_visible(visible); break;
         case WorkspacePanelId::SystemMonitor:      monitor_panel_.set_visible(visible); break;
-        case WorkspacePanelId::Autostart:          autostart_panel_.set_visible(visible); break;
+        case WorkspacePanelId::Autostart:
+            autostart_panel_.set_visible(visible);
+            break;
         case WorkspacePanelId::Decompiler:         show_decompiler_ = visible; break;
         case WorkspacePanelId::PeHeaders:          pe_headers_panel_.set_visible(visible); break;
         case WorkspacePanelId::PeImports:          pe_imports_panel_.set_visible(visible); break;
@@ -263,7 +265,8 @@ bool UiApp::is_workspace_panel_visible(WorkspacePanelId panel) const noexcept {
         case WorkspacePanelId::ExecutableSettings: return executable_settings_panel_.visible();
         case WorkspacePanelId::ExecutionTimeline:  return timeline_panel_.visible();
         case WorkspacePanelId::SystemMonitor:      return monitor_panel_.visible();
-        case WorkspacePanelId::Autostart:          return autostart_panel_.visible();
+        case WorkspacePanelId::Autostart:
+            return autostart_panel_.visible();
         case WorkspacePanelId::Decompiler:         return show_decompiler_;
         case WorkspacePanelId::PeHeaders:          return pe_headers_panel_.visible();
         case WorkspacePanelId::PeImports:          return pe_imports_panel_.visible();
@@ -914,7 +917,8 @@ void UiApp::apply_workspace_preset(
                 const std::string title(workspace_panel_window_name(panel));
                 // These tables need the width of the main area, not of a side bar.
                 const bool wide = (panel == WorkspacePanelId::SystemMonitor ||
-                                   panel == WorkspacePanelId::Autostart) && code_leaf_id != 0;
+                                   panel == WorkspacePanelId::Autostart) &&
+                                  code_leaf_id != 0;
                 ImGui::DockBuilderDockWindow(title.c_str(), wide ? code_leaf_id : fallback_leaf_id);
             }
         }

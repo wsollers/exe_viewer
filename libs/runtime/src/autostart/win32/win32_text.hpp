@@ -38,5 +38,5 @@ namespace peelf::autostart {
     return std::ranges::equal(a, b, {}, lower, lower);
 }
 
-}  // namespace peelf::autostart
+} // namespace peelf::autostart
 #endif

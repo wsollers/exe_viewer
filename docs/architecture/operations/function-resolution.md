@@ -45,3 +45,5 @@ Both full Debug suites completed on the T4 worktree based on `63f1ab2`. The Wind
 | Ubuntu 24.04 on WSL2, Clang 18 and libc++ | 766 | 22 | 0 |
 
 The five `FunctionResolve` tests and the universal Mach-O selection test passed on both hosts. All eight architecture validators and the module boundary check passed.
+
+[Re-scan changed code](../../CODE_GUIDELINES.md#final-review) before committing any follow-up.

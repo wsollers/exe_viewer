@@ -82,3 +82,5 @@ The [contract tests](../../../tests/unit/operation_contract_test.cpp) exercise
 the inventory, file and provider binding, mixed serial and threaded batches,
 rollback, cancellation, and exact exported bytes. Run
 `ctest --test-dir BUILD -R "OfflineDispatch|DispatchFixture|OperationExport" --output-on-failure`.
+
+[Re-scan changed code](../../CODE_GUIDELINES.md#final-review) before committing any follow-up.

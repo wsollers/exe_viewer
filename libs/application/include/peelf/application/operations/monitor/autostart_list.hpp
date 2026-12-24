@@ -27,8 +27,7 @@ namespace viewer::monitor {
 /// Whether the viewer can be asked to open the program of an entry.
 [[nodiscard]] bool can_open(const peelf::AutostartEntry& entry) noexcept;
 
-[[nodiscard]] Outcome run_autostart(peelf::IFrameSource& source,
-                                    const peelf::AutostartQuery& query,
+[[nodiscard]] Outcome run_autostart(peelf::IFrameSource& source, const peelf::AutostartQuery& query,
                                     peelf::monitoring::OutputFormat format, std::ostream& out,
                                     std::ostream& diagnostics, std::stop_token stop);
 

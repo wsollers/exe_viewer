@@ -13,6 +13,16 @@
 
 #include <gtest/gtest.h>
 
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#endif
+
 #include <algorithm>
 #include <chrono>
 #include <filesystem>
@@ -49,7 +59,7 @@ using File = AutostartEntry::File;
 
 /// Answers every request with the same entries.
 class FixedSource final : public IFrameSource {
-public:
+  public:
     Result<Subscription> subscribe(SampleRequest request, std::size_t capacity) override {
         return replay_.subscribe(std::move(request), capacity);
     }
@@ -60,14 +70,24 @@ public:
         ++calls;
         last = query;
         Autostarts out;
-        out.rows = {{.kind = AutostartKind::Service, .name = "system-service", .when = "boot",
-                     .location = "/usr/lib/unit", .command = "/usr/bin/one --all",
-                     .program = "/usr/bin/one", .file = File::Found,
-                     .trust = ProgramTrust::Signed, .publisher = "Microsoft Windows",
+        out.rows = {{.kind = AutostartKind::Service,
+                     .name = "system-service",
+                     .when = "boot",
+                     .location = "/usr/lib/unit",
+                     .command = "/usr/bin/one --all",
+                     .program = "/usr/bin/one",
+                     .file = File::Found,
+                     .trust = ProgramTrust::Signed,
+                     .publisher = "Microsoft Windows",
                      .from_system = true},
-                    {.kind = AutostartKind::Startup, .name = "bad\x1b[2Jname", .when = "logon",
-                     .enabled = false, .location = "HKCU\\Run", .command = "C:\\gone.exe /x",
-                     .program = "C:\\gone.exe", .file = File::Missing}};
+                    {.kind = AutostartKind::Startup,
+                     .name = "bad\x1b[2Jname",
+                     .when = "logon",
+                     .enabled = false,
+                     .location = "HKCU\\Run",
+                     .command = "C:\\gone.exe /x",
+                     .program = "C:\\gone.exe",
+                     .file = File::Missing}};
         std::erase_if(out.rows, [&](const auto& row) { return !matches(row, query); });
         out.gaps = {"2 tasks may not be read."};
         return out;
@@ -77,7 +97,7 @@ public:
     AutostartQuery last{};
     int calls{};
 
-private:
+  private:
     static ProcessRecording recording() {
         ProcessRecording out{1s};
         auto frame = monitoring_test::counters(monitoring_test::kSecond);
@@ -88,12 +108,13 @@ private:
     monitoring::ReplaySource replay_{recording(), "lab", monitoring::ReplaySource::Pace::Immediate};
 };
 
-}  // namespace
+} // namespace
 
 TEST(AutostartTextTest, FindsTheProgramOfAWindowsCommand) {
-    const auto find = files({R"(C:\Program Files\App\app.exe)", R"(C:\Windows\System32\cmd.exe)",
-                             R"(C:\Windows\System32\rundll32.exe)", R"(C:\Windows\System32\regsvr32.exe)",
-                             R"(C:\a b\lib.dll)", R"(C:\Windows\System32\shell32.dll)"});
+    const auto find =
+        files({R"(C:\Program Files\App\app.exe)", R"(C:\Windows\System32\cmd.exe)",
+               R"(C:\Windows\System32\rundll32.exe)", R"(C:\Windows\System32\regsvr32.exe)",
+               R"(C:\a b\lib.dll)", R"(C:\Windows\System32\shell32.dll)"});
     const auto path = [&](std::string_view command) {
         return autostart::windows_program(command, find).path;
     };
@@ -104,11 +125,15 @@ TEST(AutostartTextTest, FindsTheProgramOfAWindowsCommand) {
     EXPECT_EQ(path(quoted), R"(C:\Program Files\App\app.exe)");
     EXPECT_EQ(path(R"(C:\Program Files\App\app.exe /start)"), R"(C:\Program Files\App\app.exe)");
     EXPECT_EQ(path(R"(C:\Program Files\App\app /start)"), R"(C:\Program Files\App\app.exe)");
-    EXPECT_EQ(path(R"(rundll32.exe shell32.dll,Entry argument)"), R"(C:\Windows\System32\shell32.dll)");
+    EXPECT_EQ(path(R"(rundll32.exe shell32.dll,Entry argument)"),
+              R"(C:\Windows\System32\shell32.dll)");
     EXPECT_EQ(path(library), R"(C:\a b\lib.dll)");
+    EXPECT_EQ(path("rundll32.exe /d shell32.dll,Entry"), R"(C:\Windows\System32\shell32.dll)");
+    EXPECT_EQ(path("rundll32.exe /d"), R"(C:\Windows\System32\rundll32.exe)");
     EXPECT_EQ(path(R"(regsvr32.exe /s /n C:\a b\lib.dll)"), R"(C:\a b\lib.dll)");
     EXPECT_EQ(path(R"(regsvr32.exe /s /i:http://x C:\a b\lib.dll)"),
-              R"(C:\Windows\System32\regsvr32.exe)") << "The address says what runs";
+              R"(C:\Windows\System32\regsvr32.exe)")
+        << "The address says what runs";
 
     const auto missing = autostart::windows_program(R"(C:\Old Things\gone.exe -q)", find);
     EXPECT_FALSE(missing.found);
@@ -152,20 +177,21 @@ TEST(AutostartTextTest, FindsTheProgramOfALinuxCommand) {
 TEST(AutostartTextTest, SplitsWords) {
     using Words = std::vector<std::string>;
     constexpr std::string_view mixed = R"(a "b c" 'd "e' f\ g "" )";
-    EXPECT_EQ(autostart::split_words(mixed),
-              (Words{"a", "b c", "d \"e", "f g", ""}));
+    EXPECT_EQ(autostart::split_words(mixed), (Words{"a", "b c", "d \"e", "f g", ""}));
     EXPECT_EQ(autostart::split_words("  "), Words{});
     EXPECT_EQ(autostart::split_words("\"open"), Words{"open"});
     EXPECT_EQ(autostart::split_words("end\\"), Words{"end\\"});
 }
 
 TEST(AutostartTextTest, ReadsUnitsAndCrontabs) {
-    const auto settings = autostart::parse_settings(
-        "# note\n[Service]\r\nExecStart = /bin/a \\\n  --long\n; note\n[Install]\nWantedBy=x\nbroken\n");
+    const auto settings =
+        autostart::parse_settings("# note\n[Service]\r\nExecStart = /bin/a \\\n  --long\n; "
+                                  "note\n[Install]\nWantedBy=x\nbroken\n");
     ASSERT_EQ(settings.size(), 2u);
     EXPECT_EQ(settings[0].section, "Service");
     EXPECT_EQ(settings[0].key, "ExecStart");
-    EXPECT_EQ(autostart::split_words(settings[0].value), (std::vector<std::string>{"/bin/a", "--long"}));
+    EXPECT_EQ(autostart::split_words(settings[0].value),
+              (std::vector<std::string>{"/bin/a", "--long"}));
     EXPECT_EQ(settings[1].section, "Install");
 
     const auto jobs = autostart::parse_crontab(
@@ -191,8 +217,10 @@ TEST(AutostartQueryTest, ChecksAndFilters) {
     EXPECT_FALSE(validate_autostart(AutostartQuery{.max_rows = 0}));
     EXPECT_FALSE(validate_autostart(AutostartQuery{.time_limit = 0ms}));
 
-    const AutostartEntry entry{.kind = AutostartKind::Task, .name = "Updater",
-                               .publisher = "Example Corp", .from_system = true};
+    const AutostartEntry entry{.kind = AutostartKind::Task,
+                               .name = "Updater",
+                               .publisher = "Example Corp",
+                               .from_system = true};
     EXPECT_TRUE(matches(entry, {.text = "example"}));
     EXPECT_FALSE(matches(entry, {.text = "other"}));
     EXPECT_FALSE(matches(entry, {.third_party = true}));
@@ -207,7 +235,7 @@ TEST(AutostartQueryTest, ChecksAndFilters) {
 namespace {
 
 class LinuxRoot {
-public:
+  public:
     void file(const std::string& path, std::string_view text, bool program = false) const {
         const auto real = root.path() / path;
         fs::create_directories(real.parent_path());
@@ -233,39 +261,48 @@ public:
     return found == list.rows.end() ? nullptr : &*found;
 }
 
-}  // namespace
+} // namespace
 
 TEST(AutostartLinuxTest, FollowsWhatSystemdStarts) {
     LinuxRoot linux_root;
     const std::string lib = "usr/lib/systemd/system/";
     const std::string etc = "etc/systemd/system/";
-    linux_root.file("etc/passwd", "root:x:0:0::/root:/bin/sh\nann:x:1000:1000::/home/ann:/bin/sh\n");
+    linux_root.file("etc/passwd",
+                    "root:x:0:0::/root:/bin/sh\nann:x:1000:1000::/home/ann:/bin/sh\n");
     linux_root.file("usr/bin/tool", "", true);
     linux_root.file("usr/bin/evil", "", true);
     linux_root.link("bin", "usr/bin");
     linux_root.link(etc + "default.target", "/usr/lib/systemd/system/multi-user.target");
-    linux_root.file(lib + "multi-user.target", "[Unit]\nRequires=basic.target\nWants=alias.service\n");
+    linux_root.file(lib + "multi-user.target",
+                    "[Unit]\nRequires=basic.target\nWants=alias.service\n");
     linux_root.file(lib + "basic.target", "[Unit]\nWants=sockets.target timers.target\n");
     linux_root.link(etc + "alias.service", "/usr/lib/systemd/system/real.service");
-    linux_root.file(lib + "real.service", "[Unit]\nDescription=Real\n[Service]\nUser=web\nExecStart=-/bin/tool one\n");
+    linux_root.file(lib + "real.service",
+                    "[Unit]\nDescription=Real\n[Service]\nUser=web\nExecStart=-/bin/tool one\n");
     linux_root.file(lib + "idle.service", "[Service]\nExecStart=/bin/tool idle\n");
     linux_root.file(lib + "masked.service", "[Service]\nExecStart=/bin/tool masked\n");
     linux_root.link(etc + "masked.service", "/dev/null");
-    linux_root.link(etc + "multi-user.target.wants/masked.service", "/usr/lib/systemd/system/masked.service");
+    linux_root.link(etc + "multi-user.target.wants/masked.service",
+                    "/usr/lib/systemd/system/masked.service");
     linux_root.file(lib + "tty@.service", "[Service]\nExecStart=/bin/tool %i\n");
-    linux_root.link(etc + "multi-user.target.wants/tty@one.service", "/usr/lib/systemd/system/tty@.service");
+    linux_root.link(etc + "multi-user.target.wants/tty@one.service",
+                    "/usr/lib/systemd/system/tty@.service");
     linux_root.link(etc + "timers.target.wants/clean.timer", "/usr/lib/systemd/system/clean.timer");
     linux_root.file(lib + "clean.timer", "[Timer]\nOnCalendar=daily\nOnBootSec=5min\n");
     linux_root.file(lib + "clean.service", "[Service]\nExecStart=/bin/tool clean\n");
     linux_root.link(etc + "sockets.target.wants/net.socket", "/usr/lib/systemd/system/net.socket");
     linux_root.file(lib + "net.socket", "[Socket]\nListenStream=1\n");
     linux_root.file(lib + "net.service", "[Service]\nExecStart=/bin/gone\n");
-    linux_root.link(etc + "sleep.target.wants/lock.service", "/usr/lib/systemd/system/lock.service");
+    linux_root.link(etc + "sleep.target.wants/lock.service",
+                    "/usr/lib/systemd/system/lock.service");
     linux_root.file(lib + "lock.service", "[Service]\nExecStart=/bin/tool lock\n");
-    linux_root.link(etc + "multi-user.target.wants/changed.service", "/usr/lib/systemd/system/changed.service");
+    linux_root.link(etc + "multi-user.target.wants/changed.service",
+                    "/usr/lib/systemd/system/changed.service");
     linux_root.file(lib + "changed.service", "[Service]\nExecStart=/bin/tool\n");
-    linux_root.file(etc + "changed.service.d/x.conf", "[Service]\nExecStart=\nExecStart=/bin/evil\n");
-    linux_root.link("home/ann/.config/systemd/user/default.target.wants/own.service", "../own.service");
+    linux_root.file(etc + "changed.service.d/x.conf",
+                    "[Service]\nExecStart=\nExecStart=/bin/evil\n");
+    linux_root.link("home/ann/.config/systemd/user/default.target.wants/own.service",
+                    "../own.service");
     linux_root.file("home/ann/.config/systemd/user/own.service", "[Service]\nExecStart=%h/run\n");
     linux_root.file("home/ann/run", "", true);
     std::string list = "/usr/bin/tool\n/usr/lib/systemd/system/changed.service\n/usr/bin/evil\n";
@@ -319,7 +356,8 @@ TEST(AutostartLinuxTest, FollowsWhatSystemdStarts) {
 
 TEST(AutostartLinuxTest, ReadsTheOtherPlaces) {
     LinuxRoot linux_root;
-    linux_root.file("etc/passwd", "root:x:0:0::/root:/bin/sh\nann:x:1000:1000::/home/ann:/bin/sh\n");
+    linux_root.file("etc/passwd",
+                    "root:x:0:0::/root:/bin/sh\nann:x:1000:1000::/home/ann:/bin/sh\n");
     linux_root.file("etc/debian_version", "12\n");
     linux_root.file("usr/bin/tool", "", true);
     linux_root.file("etc/crontab", "17 * * * * root tool hourly\n");
@@ -424,6 +462,21 @@ TEST(AutostartNativeTest, ReadsThisMachine) {
         << rpc->program;
     EXPECT_EQ(rpc->trust, ProgramTrust::Signed);
     EXPECT_TRUE(rpc->from_system) << rpc->publisher;
+    for (const auto& row : list->rows) {
+        if (row.kind != AutostartKind::Driver) {
+            continue;
+        }
+        // Windows switches drivers that this computer does not need to manual start this way.
+        const auto key = "SYSTEM\\CurrentControlSet\\Services\\" + row.name + "\\StartOverride";
+        DWORD start = SERVICE_BOOT_START;
+        DWORD size = sizeof(start);
+        const auto status = ::RegGetValueA(HKEY_LOCAL_MACHINE, key.c_str(), "0", RRF_RT_REG_DWORD,
+                                           nullptr, &start, &size);
+        EXPECT_FALSE(status == ERROR_SUCCESS && start == SERVICE_DISABLED) << row.name;
+        if (status == ERROR_SUCCESS && start == SERVICE_DEMAND_START) {
+            EXPECT_FALSE(row.when.starts_with("boot")) << row.name;
+        }
+    }
     const auto shell = std::ranges::find(list->rows, "Userinit", &AutostartEntry::name);
     ASSERT_NE(shell, list->rows.end());
     EXPECT_EQ(shell->file, File::Found);
@@ -462,8 +515,12 @@ TEST(AutostartInterfaceTest, ReportsEntriesAndGaps) {
 
 TEST(AutostartInterfaceTest, NeverAnswersForARecording) {
     class Recorded final : public IFrameSource {
-        Result<Subscription> subscribe(SampleRequest, std::size_t) override { return make_error("x"); }
-        Result<ProcessDetail> detail(DetailRequest, std::stop_token) override { return make_error("x"); }
+        Result<Subscription> subscribe(SampleRequest, std::size_t) override {
+            return make_error("x");
+        }
+        Result<ProcessDetail> detail(DetailRequest, std::stop_token) override {
+            return make_error("x");
+        }
         SourceStatus status() const override { return {}; }
     } source;
     std::ostringstream out, errors;
@@ -513,7 +570,9 @@ TEST(AutostartInterfaceTest, TheTerminalShowsAndFiltersTheList) {
     };
     const auto screen = [&] {
         std::string out;
-        for (const auto& line : dashboard.render({30, 200}).lines) { out += line + '\n'; }
+        for (const auto& line : dashboard.render({30, 200}).lines) {
+            out += line + '\n';
+        }
         return out;
     };
     const auto wait = [&](std::string_view text) {

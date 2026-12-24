@@ -90,7 +90,7 @@ namespace {
     return "change of a file";
 }
 
-}  // namespace
+} // namespace
 
 SystemdUnits::SystemdUnits(const Root& root, const std::vector<std::string>& folders)
     : root_(root) {
@@ -194,7 +194,7 @@ std::vector<StartedUnit> SystemdUnits::started(const std::vector<std::string>& t
     struct Step {
         std::string name;
         std::string when;
-        std::string timer;  ///< The timer that starts it.
+        std::string timer; ///< The timer that starts it.
     };
     std::deque<Step> steps;
     std::set<std::string> seen;
@@ -241,9 +241,11 @@ std::vector<StartedUnit> SystemdUnits::started(const std::vector<std::string>& t
                 steps.push_back({target("Path", "Unit"), path_text(unit.settings), {}});
             } else if (name.ends_with(".socket")) {
                 const auto accept = value_of(unit.settings, "Socket", "Accept");
-                const bool each = accept == "yes" || accept == "true" || accept == "on" || accept == "1";
+                const bool each =
+                    accept == "yes" || accept == "true" || accept == "on" || accept == "1";
                 steps.push_back({each ? with_type(name, "@.service") : target("Socket", "Service"),
-                                 "connection", {}});
+                                 "connection",
+                                 {}});
             } else if (name.ends_with(".service")) {
                 StartedUnit row{.name = step.timer.empty() ? name : step.timer,
                                 .description = value_of(unit.settings, "Unit", "Description"),
@@ -273,7 +275,7 @@ std::vector<StartedUnit> SystemdUnits::started(const std::vector<std::string>& t
     // Units that belong to another moment, such as going to sleep.
     for (const auto& [owner, wanted] : wants_) {
         if (owner.starts_with("initrd")) {
-            continue;  // Only in the start image, never in the running system.
+            continue; // Only in the start image, never in the running system.
         }
         for (const auto& name : wanted) {
             if (!seen.contains("\n" + real_name(name))) {
@@ -285,5 +287,5 @@ std::vector<StartedUnit> SystemdUnits::started(const std::vector<std::string>& t
     return out;
 }
 
-}  // namespace peelf::autostart
+} // namespace peelf::autostart
 #endif

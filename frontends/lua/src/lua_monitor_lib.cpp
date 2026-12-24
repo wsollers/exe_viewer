@@ -942,9 +942,10 @@ struct LuaMonitor::Impl {
         if (!found) {
             return std::unexpected(found.error());
         }
-        result = Table{{"complete", found->complete()},
-                       {"note", viewer::monitor::autostart_gaps(*found)},
-                       {"rows", rows_of(viewer::monitor::make_autostart_table(found->rows, false))}};
+        result =
+            Table{{"complete", found->complete()},
+                  {"note", viewer::monitor::autostart_gaps(*found)},
+                  {"rows", rows_of(viewer::monitor::make_autostart_table(found->rows, false))}};
         autostart_list.clear();
         return {};
     }

@@ -104,35 +104,35 @@ The pattern `Decompiler` does not match the `DecompileController` tests. Those r
 
 Owners are the roles in the [migration plan](../../MODULAR_ARCHITECTURE.md#ownership-and-integration). No person has been assigned. Paths marked new do not exist yet. Every task also runs the module boundary check and its module's tests.
 
-| Task | Owner | Reviewer | File scope | Needs | Acceptance test |
-|---|---|---|---|---|---|
-| **T1** Verify debug file identity | Images and symbols | Disassembly and indexing | `libs/symbols/{include,src}` under `discovery/` and `dwarf/`. The second debug file loader in `security_audit.cpp`. Identity tests. | D1 | Wrong architecture, CRC and build ID are each rejected for explicit and discovered ELF files. A matching file still loads. PDB and dSYM report the same mismatch status. |
-| **T2** Publish operation value types and error codes | Architecture and integration | Execution runtime, Lua maintainer | New `libs/analysis/include/peelf/analysis/operations/` | D2 | A test builds every request and result without a session, GUI or Lua. Round trips through the example JSON. |
-| **T3** Build frozen snapshots | Images and symbols | Execution runtime | `libs/symbols/**/index/`. New `libs/analysis/src/operations/snapshot.cpp`. | T1, T2 | Eight threads look up symbols in one new snapshot under the thread sanitizer. Results equal the serial run. |
-| **T4** Replace all function resolvers | Disassembly and indexing | CLI maintainer | Resolver code in `binary_dissection.cpp`, `batch.cpp`, `decompiler_symbols.cpp`. New resolver file. | T3 | Duplicate exact names return candidates. Entry and containing rules match the contract. Only one resolver remains. |
-| **T5** Return function and range disassembly | Disassembly and indexing | Decompilation and types | New files under `libs/analysis/*/operations/` | T4 | Instructions with bytes for PE, ELF and Thumb fixtures. Limits report `Partial`. |
-| **T6** Decompile one frozen item | Decompilation and types | Execution runtime | New decompile operation file. `decompile_function` in `binary_dissection.cpp`. | T4 | Structured output equals today's CLI for the example functions. Status and line addresses are kept. Unsupported and unavailable stay distinct. |
-| **T7** Add the serial executor, thread pool and batch collector | Execution runtime | Decompilation and types | New `libs/execution/**/scheduler/` | T2 | Fake tasks cover duplicates, failure, reversed completion, full buffers, deadline, cancellation and stale results. Bytes equal the serial run. |
-| **T8** Add supervised worker processes | Execution runtime | Foundation, storage and host services | New `apps/worker/` and worker protocol files | T7, protocol review | Crash, truncated message, wrong version and wrong hash each end once with an error. No process remains. |
-| **T9** Serialize and export results | Projects and reports | CLI maintainer | New operation serializers under `libs/reports/` | T2 | Existing schemas stay byte-identical. Failed or cancelled export keeps the old file. Overwrite is explicit. |
-| **T10** Add the operation catalog and dispatch | Architecture and integration | CLI and Lua maintainers | New dispatch files under `libs/application/**/operations/` | T5, T6, T7, T9 | The whole workflow runs from a test with no frontend. IDs and versions match the inventory. |
-| **T11** Bind the CLI | CLI maintainer | Architecture and integration | `frontends/cli/` | T10 | Existing flags, schemas and exit codes are unchanged. New options reach every contract field. |
-| **T12** Bind Lua | Lua maintainer | Execution runtime | `frontends/lua/` | T10, D2 | A script completes the workflow with no GUI state. Stopping the script cancels its jobs. |
-| **T13** Bind the GUI | GUI maintainer | Execution runtime | `frontends/gui/`. Remove `DecompileController` when its last caller moves. | T10 | Selection resolves before dispatch. Reload discards late results. Batch and export are reachable. |
-| **T14** Create the TUI route | TUI maintainer | CLI maintainer | New `frontends/tui/` | T10 | The workflow runs by keyboard in a build without GUI dependencies. |
-| **T15** Prove parity and measure scaling | Quality and performance | Architecture and integration | New parity tests and benchmark | T8, T11 to T14 | All four interfaces return the same normalized records. The benchmark plan in the contracts is recorded. |
+| Task | Owner | Reviewer | File scope | Needs | Acceptance test | Final step |
+|---|---|---|---|---|---|---|
+| **T1** Verify debug file identity | Images and symbols | Disassembly and indexing | `libs/symbols/{include,src}` under `discovery/` and `dwarf/`. The second debug file loader in `security_audit.cpp`. Identity tests. | D1 | Wrong architecture, CRC and build ID are each rejected for explicit and discovered ELF files. A matching file still loads. PDB and dSYM report the same mismatch status. | [Re-scan changed code](../../CODE_GUIDELINES.md#final-review) |
+| **T2** Publish operation value types and error codes | Architecture and integration | Execution runtime, Lua maintainer | New `libs/analysis/include/peelf/analysis/operations/` | D2 | A test builds every request and result without a session, GUI or Lua. Round trips through the example JSON. | [Re-scan changed code](../../CODE_GUIDELINES.md#final-review) |
+| **T3** Build frozen snapshots | Images and symbols | Execution runtime | `libs/symbols/**/index/`. New `libs/analysis/src/operations/snapshot.cpp`. | T1, T2 | Eight threads look up symbols in one new snapshot under the thread sanitizer. Results equal the serial run. | [Re-scan changed code](../../CODE_GUIDELINES.md#final-review) |
+| **T4** Replace all function resolvers | Disassembly and indexing | CLI maintainer | Resolver code in `binary_dissection.cpp`, `batch.cpp`, `decompiler_symbols.cpp`. New resolver file. | T3 | Duplicate exact names return candidates. Entry and containing rules match the contract. Only one resolver remains. | [Re-scan changed code](../../CODE_GUIDELINES.md#final-review) |
+| **T5** Return function and range disassembly | Disassembly and indexing | Decompilation and types | New files under `libs/analysis/*/operations/` | T4 | Instructions with bytes for PE, ELF and Thumb fixtures. Limits report `Partial`. | [Re-scan changed code](../../CODE_GUIDELINES.md#final-review) |
+| **T6** Decompile one frozen item | Decompilation and types | Execution runtime | New decompile operation file. `decompile_function` in `binary_dissection.cpp`. | T4 | Structured output equals today's CLI for the example functions. Status and line addresses are kept. Unsupported and unavailable stay distinct. | [Re-scan changed code](../../CODE_GUIDELINES.md#final-review) |
+| **T7** Add the serial executor, thread pool and batch collector | Execution runtime | Decompilation and types | New `libs/execution/**/scheduler/` | T2 | Fake tasks cover duplicates, failure, reversed completion, full buffers, deadline, cancellation and stale results. Bytes equal the serial run. | [Re-scan changed code](../../CODE_GUIDELINES.md#final-review) |
+| **T8** Add supervised worker processes | Execution runtime | Foundation, storage and host services | New `apps/worker/` and worker protocol files | T7, protocol review | Crash, truncated message, wrong version and wrong hash each end once with an error. No process remains. | [Re-scan changed code](../../CODE_GUIDELINES.md#final-review) |
+| **T9** Serialize and export results | Projects and reports | CLI maintainer | New operation serializers under `libs/reports/` | T2 | Existing schemas stay byte-identical. Failed or cancelled export keeps the old file. Overwrite is explicit. | [Re-scan changed code](../../CODE_GUIDELINES.md#final-review) |
+| **T10** Add the operation catalog and dispatch | Architecture and integration | CLI and Lua maintainers | New dispatch files under `libs/application/**/operations/` | T5, T6, T7, T9 | The whole workflow runs from a test with no frontend. IDs and versions match the inventory. | [Re-scan changed code](../../CODE_GUIDELINES.md#final-review) |
+| **T11** Bind the CLI | CLI maintainer | Architecture and integration | `frontends/cli/` | T10 | Existing flags, schemas and exit codes are unchanged. New options reach every contract field. | [Re-scan changed code](../../CODE_GUIDELINES.md#final-review) |
+| **T12** Bind Lua | Lua maintainer | Execution runtime | `frontends/lua/` | T10, D2 | A script completes the workflow with no GUI state. Stopping the script cancels its jobs. | [Re-scan changed code](../../CODE_GUIDELINES.md#final-review) |
+| **T13** Bind the GUI | GUI maintainer | Execution runtime | `frontends/gui/`. Remove `DecompileController` when its last caller moves. | T10 | Selection resolves before dispatch. Reload discards late results. Batch and export are reachable. | [Re-scan changed code](../../CODE_GUIDELINES.md#final-review) |
+| **T14** Create the TUI route | TUI maintainer | CLI maintainer | New `frontends/tui/` | T10 | The workflow runs by keyboard in a build without GUI dependencies. | [Re-scan changed code](../../CODE_GUIDELINES.md#final-review) |
+| **T15** Prove parity and measure scaling | Quality and performance | Architecture and integration | New parity tests and benchmark | T8, T11 to T14 | All four interfaces return the same normalized records. The benchmark plan in the contracts is recorded. | [Re-scan changed code](../../CODE_GUIDELINES.md#final-review) |
 
 ### What can run in parallel
 
-| Wave | Tasks | Boundary |
-|---|---|---|
-| 1 | T1, T2 | Symbol loading and new headers. No shared file. |
-| 2 | T3, T7, T9 | Snapshot, fake-task scheduling and formatting meet only at T2's types. T3 also waits for T1. |
-| 3 | T4 | Alone in the resolver files |
-| 4 | T5, T6 | Separate new files. T6 alone edits `binary_dissection.cpp`. |
-| 5 | T10 | Integration |
-| 6 | T8, T11, T12, T13, T14 | One frontend directory each, and the worker |
-| 7 | T15 | After every binding |
+| Wave | Tasks | Boundary | Final step |
+|---|---|---|---|
+| 1 | T1, T2 | Symbol loading and new headers. No shared file. | [Re-scan changed code](../../CODE_GUIDELINES.md#final-review) |
+| 2 | T3, T7, T9 | Snapshot, fake-task scheduling and formatting meet only at T2's types. T3 also waits for T1. | [Re-scan changed code](../../CODE_GUIDELINES.md#final-review) |
+| 3 | T4 | Alone in the resolver files | [Re-scan changed code](../../CODE_GUIDELINES.md#final-review) |
+| 4 | T5, T6 | Separate new files. T6 alone edits `binary_dissection.cpp`. | [Re-scan changed code](../../CODE_GUIDELINES.md#final-review) |
+| 5 | T10 | Integration | [Re-scan changed code](../../CODE_GUIDELINES.md#final-review) |
+| 6 | T8, T11, T12, T13, T14 | One frontend directory each, and the worker | [Re-scan changed code](../../CODE_GUIDELINES.md#final-review) |
+| 7 | T15 | After every binding | [Re-scan changed code](../../CODE_GUIDELINES.md#final-review) |
 
 T8 can start as soon as T7 lands if a separate engineer is available.
 

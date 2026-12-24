@@ -78,6 +78,8 @@ flowchart TD
 - **Verification**:
   - Multi-megabyte `llvm-mc` stdin/stdout stress test, hung-child deadline kill/reap test, over-aligned `FileMapping<Aligned64>` unmap leak test under `clang18-asan-ubsan`, read-only `writable_span()` rejection test, 64-bit wrap-around `DW_FORM_strx`/`DW_FORM_addrx` malformed DWARF tests, and truncated ELF dynamic/symbol diagnostic tests.
 
+[Re-scan changed code](CODE_GUIDELINES.md#final-review) before committing any follow-up.
+
 ---
 
 ### `WU-19b` — GUI / Vulkan Staged RAII & Lifecycle Controllers (`peelf_gui`)
@@ -102,6 +104,8 @@ flowchart TD
 - **Verification**:
   - Unit tests for `DecompileController` (rapid burst of 10 requests cancels intermediates and delivers the final request deterministically; shutdown while busy joins cleanly without deadlock), `Architecture` round-trip tests, and full `ctest` + ASan/UBSan suite.
 
+[Re-scan changed code](CODE_GUIDELINES.md#final-review) before committing any follow-up.
+
 ---
 
 ### `WU-19c` — Core Parser Modularization (`libs/peelf_core/src/`)
@@ -123,6 +127,8 @@ flowchart TD
 - **Verification**:
   - Zero behavior change; 100% pass across all parser, bin-matrix, live-hydration, security-audit, and malformed-input tests under Clang 18, ASan/UBSan, and MSVC.
 
+[Re-scan changed code](CODE_GUIDELINES.md#final-review) before committing any follow-up.
+
 ---
 
 ### `WU-19d` — Viewer & Model Modularization (`apps/viewer/src/`)
@@ -140,6 +146,8 @@ flowchart TD
   - `apps/viewer/CMakeLists.txt`
 - **Verification**:
   - Clean incremental compile times, zero duplicate symbols or ODR violations under both static (`PEELF_BUILD_SHARED=OFF` on MSVC) and shared (`PEELF_BUILD_SHARED=ON` on Linux) configurations, and all `326+` CTests green.
+
+[Re-scan changed code](CODE_GUIDELINES.md#final-review) before committing any follow-up.
 
 ---
 
@@ -166,6 +174,8 @@ flowchart TD
 - **Verification**:
   - Exhaustive matrix unit tests asserting unvalidated architecture/mode combinations default to `SupportLevel::Unsupported`, `CaptureAvailability <-> Availability` round-trips, and `TargetInstanceId` uniqueness across simulated PID reuse.
 
+[Re-scan changed code](CODE_GUIDELINES.md#final-review) before committing any follow-up.
+
 ---
 
 ### `WU-22` — Unified Executable & Settings Overview (Static Declared Metadata)
@@ -185,6 +195,8 @@ flowchart TD
      - Render in a clean **Executable & Settings Overview** panel/tab in `peelf_gui` and emit a versioned `"overview": { "schema_version": 1, ... }` object in `peelf_viewer --headless --format json`.
 - **Verification**:
   - Synthetic PE fixtures (UTF-8 & UTF-16 manifests, multi-locale `VS_VERSIONINFO`, truncated/cyclic resource trees, CLR `BSJB` header) and ELF fixtures (`.note.ABI-tag`, `.note.gnu.build-id`, `DT_RUNPATH` + `DF_1_*`) tested under `clang18-asan-ubsan` + headless JSON golden assertions.
+
+[Re-scan changed code](CODE_GUIDELINES.md#final-review) before committing any follow-up.
 
 ---
 
@@ -212,6 +224,8 @@ flowchart TD
 - **Verification**:
   - Deterministic unit tests covering region split/merge/`mprotect` transitions, FD-reuse detection, partial-snapshot uncertainty propagation, PID-reuse `TargetInstanceId` mismatch rejection, and default secret redaction patterns.
 
+[Re-scan changed code](CODE_GUIDELINES.md#final-review) before committing any follow-up.
+
 ---
 
 ### `WU-24` — Multi-Thread Execution & Event Timeline
@@ -232,6 +246,8 @@ flowchart TD
      - Clicking an event selects its `ThreadId`, navigates `Disassembly` / `Hex View` to the event PC or target address, and activates the corresponding `ProcessStateSnapshot` or `SnapshotDiff` view when linked.
 - **Verification**:
   - Unit tests verifying monotonic ordering across interleaved `IDebugSession` + `SnapshotDiff` events, automatic `SamplingGap` insertion, ring-buffer `DroppedEvents` accounting, and selection payload generation on event click.
+
+[Re-scan changed code](CODE_GUIDELINES.md#final-review) before committing any follow-up.
 
 ---
 
@@ -254,6 +270,8 @@ flowchart TD
        - Streams stop-reply packets (`T<sig>...thread:...;watch:...;`) directly into `WU-24` `ITimelineSource`.
 - **Verification**:
   - Deterministic in-process loopback mock GDB stub in `tests/gdb_rsp_test.cpp` (no external QEMU binary required in CI) exercising checksum/escaping edge cases, `QStartNoAckMode`, `target.xml` annex includes, memory-map/SVR4 XML parsing, read-only mutation rejection, `Z0`/`Z2` breakpoints/watchpoints, `vCont` stepping, multiprocess thread IDs, and timeout disconnect recovery under ASan/UBSan.
+
+[Re-scan changed code](CODE_GUIDELINES.md#final-review) before committing any follow-up.
 
 ---
 
@@ -285,6 +303,8 @@ flowchart TD
 - **Verification**:
   - Deterministic synthetic Thin & Fat32/Fat64 Mach-O fixtures (`x86_64` + `arm64` universal binary, `arm64e` chained fixups, export trie, `LC_CODE_SIGNATURE`, plus malformed/overlapping fat slices and cyclic export tries in `malformed_inputs_matrix_test.cpp`) verified under `clang18-asan-ubsan`.
 
+[Re-scan changed code](CODE_GUIDELINES.md#final-review) before committing any follow-up.
+
 ---
 
 ### `WU-27` — Pure `DockNodeSpec` Workspace Layout Presets & Universal Context Actions
@@ -315,6 +335,8 @@ flowchart TD
 - **Verification**:
   - Headless unit tests in `tests/workspace_layouts_test.cpp` verifying every preset's split ratios sum cleanly, all panel window names are unique and accounted for, schema migration handles legacy layout strings, and `build_context_actions` disables mutation/breakpoint actions on read-only targets.
 
+[Re-scan changed code](CODE_GUIDELINES.md#final-review) before committing any follow-up.
+
 ---
 
 ### `WU-28` — Embedded MIT Lua 5.4 Transactional Scripting Host (`FG-SCRIPTING`)
@@ -344,6 +366,8 @@ flowchart TD
      - Extend `peelf_viewer --headless <binary> --script <file.lua> [--save-patched <output_binary>] [--format json]` so automated analysis and reproducible binary patching pipelines run in CI without Vulkan/GUI dependencies (`--save-patched` writes atomically only after a committed transaction; original `<binary>` is never overwritten in place).
 - **Verification**:
   - Comprehensive `tests/scripting_lua_test.cpp` under `clang18-asan-ubsan` and MSVC covering: RAII destructor execution across Lua runtime errors, `io`/`os`/`package`/`debug`/`dofile` sandbox absence, infinite-loop instruction/timeout termination, `max_memory_bytes` OOM handling (`local s = "x"; while true do s = s .. s end`), read-your-writes visibility, uncommitted exit rollback, error-after-write rollback, committed `PatchTransaction` + undo/redo integration, read-only live-session write rejection, and `--headless --script` CLI round-trips.
+
+[Re-scan changed code](CODE_GUIDELINES.md#final-review) before committing any follow-up.
 
 ---
 
@@ -381,6 +405,7 @@ Both units follow the [operation contract](MODULAR_ARCHITECTURE.md#2-define-the-
   - The CLI and Lua return the same normalized result as the GUI for the same input, with the GUI disabled in the build.
   - Every supported architecture returns either effects or an explicit "not available", without crashing on undecodable bytes.
 - **Done when**: with a stripped PE and a stripped ELF open, clicking any covered header field, or any instruction in the tested x86-64 set, shows a correct explanation without network access.
+- [ ] Before committing, [re-scan changed code](CODE_GUIDELINES.md#final-review) and record the results.
 
 ---
 
@@ -415,3 +440,4 @@ Both units follow the [operation contract](MODULAR_ARCHITECTURE.md#2-define-the-
   - Revision tests: a header patch changes the decoded value, and a stale build is discarded.
   - A lookup benchmark on a large generated map, plus a manual contrast check with the shipped light theme.
 - **Done when**: opening a PE or ELF shows its headers and tables tinted, hovering any covered header byte names its field and value, and patch editing behaves as it did before.
+- [ ] Before committing, [re-scan changed code](CODE_GUIDELINES.md#final-review) and record the results.

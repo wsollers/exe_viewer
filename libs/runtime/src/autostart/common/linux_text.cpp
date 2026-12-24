@@ -29,12 +29,12 @@ constexpr std::string_view kBlank = " \t\r";
     return word;
 }
 
-}  // namespace
+} // namespace
 
 std::vector<Setting> parse_settings(std::string_view text) {
     std::vector<Setting> out;
     std::string section;
-    std::string pending;  // A line that ends with a backslash goes on in the next one.
+    std::string pending; // A line that ends with a backslash goes on in the next one.
     while (!text.empty()) {
         const auto line = trim(next_line(text));
         if (line.starts_with('#') || line.starts_with(';')) {
@@ -108,21 +108,34 @@ std::string expand_unit_text(std::string_view text, std::string_view unit) {
             continue;
         }
         switch (text[++i]) {
-        case 'i': out += instance; break;
+        case 'i':
+            out += instance;
+            break;
         case 'I': {
             auto plain = std::string{instance};
             std::ranges::replace(plain, '-', '/');
             out += plain;
             break;
         }
-        case 'n': out += unit; break;
-        case 'N': out += name; break;
-        case 'p': case 'P': out += prefix; break;
-        case '%': out += '%'; break;
-        default: out += '%'; out += text[i];
+        case 'n':
+            out += unit;
+            break;
+        case 'N':
+            out += name;
+            break;
+        case 'p':
+        case 'P':
+            out += prefix;
+            break;
+        case '%':
+            out += '%';
+            break;
+        default:
+            out += '%';
+            out += text[i];
         }
     }
     return out;
 }
 
-}  // namespace peelf::autostart
+} // namespace peelf::autostart

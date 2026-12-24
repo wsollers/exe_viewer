@@ -40,11 +40,11 @@ void replace_all(std::string& text, std::string_view from, std::string_view to) 
 struct Found {
     AutostartEntry entry{};
     std::vector<std::string> files{};
-    bool own_text{};  ///< The command is in a file that people edit, whoever installed it.
+    bool own_text{}; ///< The command is in a file that people edit, whoever installed it.
 };
 
 class LinuxAutostarts {
-public:
+  public:
     LinuxAutostarts(const fs::path& root, const AutostartQuery& query, const Limits& limits)
         : root_(root), query_(query), limits_(limits), debian_(exists("/etc/debian_version")) {}
 
@@ -74,7 +74,7 @@ public:
         return std::move(out_);
     }
 
-private:
+  private:
     void gap(std::string text) { out_.gaps.push_back(std::move(text)); }
     [[nodiscard]] bool exists(std::string_view path) const { return !root_.resolve(path).empty(); }
 
@@ -141,9 +141,9 @@ private:
                 return find_program(name, search.empty() ? kSearchPath : search);
             });
             entry.launcher = program.launcher;
-            entry.file = program.found                      ? AutostartEntry::File::Found
-                         : program.path.starts_with('/')    ? AutostartEntry::File::Missing
-                                                            : AutostartEntry::File::Unknown;
+            entry.file = program.found                   ? AutostartEntry::File::Found
+                         : program.path.starts_with('/') ? AutostartEntry::File::Missing
+                                                         : AutostartEntry::File::Unknown;
             entry.program = std::move(program.path);
         }
         found_.push_back({std::move(entry), std::move(files), own_text});
@@ -230,10 +230,11 @@ private:
         if (!query_.wants(AutostartKind::Service) && !query_.wants(AutostartKind::Task)) {
             return;
         }
-        const SystemdUnits system(
-            root_, {"/run/systemd/generator.early", "/etc/systemd/system", "/run/systemd/system",
-                    "/run/systemd/generator", "/usr/local/lib/systemd/system",
-                    "/usr/lib/systemd/system", "/lib/systemd/system", "/run/systemd/generator.late"});
+        const SystemdUnits system(root_,
+                                  {"/run/systemd/generator.early", "/etc/systemd/system",
+                                   "/run/systemd/system", "/run/systemd/generator",
+                                   "/usr/local/lib/systemd/system", "/usr/lib/systemd/system",
+                                   "/lib/systemd/system", "/run/systemd/generator.late"});
         const auto system_units = system.started({"default.target"}, "boot");
         for (const auto& unit : system_units) {
             units_.insert(unit.name);
@@ -243,9 +244,12 @@ private:
             gap("Some systemd folders may not be read.");
         }
 
-        const std::vector<std::string> shared{
-            "/etc/systemd/user", "/run/systemd/user", "/usr/local/lib/systemd/user",
-            "/usr/lib/systemd/user", "/usr/local/share/systemd/user", "/usr/share/systemd/user"};
+        const std::vector<std::string> shared{"/etc/systemd/user",
+                                              "/run/systemd/user",
+                                              "/usr/local/lib/systemd/user",
+                                              "/usr/lib/systemd/user",
+                                              "/usr/local/share/systemd/user",
+                                              "/usr/share/systemd/user"};
         const std::vector<std::string> targets{"default.target", "graphical-session.target"};
         const auto for_all = SystemdUnits(root_, shared).started(targets, "logon");
         add_units(for_all, {}, {});
@@ -380,7 +384,7 @@ private:
         if (!query_.wants(AutostartKind::Startup)) {
             return;
         }
-        std::map<std::string, std::string> commands;  // Of the shared entries.
+        std::map<std::string, std::string> commands; // Of the shared entries.
         const auto read = [&](const std::string& folder, const std::string& account) {
             for (const auto& path : list(folder)) {
                 if (!path.ends_with(".desktop")) {
@@ -452,9 +456,10 @@ private:
                 files.emplace(plain(std::string{file.substr(0, file.find(".ko"))}), path);
             }
         }
-        std::map<std::string, std::string> lists;  // Name to path. The first folder wins.
-        for (const std::string from : {"/etc/modules-load.d", "/run/modules-load.d",
-                                       "/usr/local/lib/modules-load.d", "/usr/lib/modules-load.d"}) {
+        std::map<std::string, std::string> lists; // Name to path. The first folder wins.
+        for (const std::string from :
+             {"/etc/modules-load.d", "/run/modules-load.d", "/usr/local/lib/modules-load.d",
+              "/usr/lib/modules-load.d"}) {
             for (const auto& path : list(from)) {
                 if (path.ends_with(".conf")) {
                     lists.try_emplace(fs::path{path}.filename().string(), path);
@@ -485,7 +490,7 @@ private:
                 if (const auto file = files.find(plain(words[0])); file != files.end()) {
                     found.entry.program = folder + file->second;
                     found.entry.file = !exists(found.entry.program) ? AutostartEntry::File::Missing
-                                                                   : AutostartEntry::File::Found;
+                                                                    : AutostartEntry::File::Found;
                 } else if (indexed) {
                     found.entry.title = "Kernel module, built in or not installed";
                 }
@@ -537,7 +542,8 @@ private:
                 continue;
             }
             entry.publisher = packages.owner(root_.resolve(entry.program));
-            entry.trust = entry.publisher.empty() ? ProgramTrust::Unpackaged : ProgramTrust::Packaged;
+            entry.trust =
+                entry.publisher.empty() ? ProgramTrust::Unpackaged : ProgramTrust::Packaged;
             entry.from_system = !entry.publisher.empty() && !found.own_text &&
                                 std::ranges::none_of(found.files, [&](const std::string& path) {
                                     return packages.owner(path).empty();
@@ -557,7 +563,7 @@ private:
     std::size_t remote_homes_{};
 };
 
-}  // namespace
+} // namespace
 
 Autostarts collect_linux(const fs::path& root, const AutostartQuery& query, std::stop_token stop) {
     const Limits limits{.stop = std::move(stop),
@@ -570,5 +576,5 @@ void collect_native(Autostarts& out, const AutostartQuery& query, const Limits& 
     out.administrator = ::geteuid() == 0;
 }
 
-}  // namespace peelf::autostart
+} // namespace peelf::autostart
 #endif

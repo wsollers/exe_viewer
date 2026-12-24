@@ -12,7 +12,7 @@ namespace peelf::autostart {
 
 /// COM for the current thread while it lives.
 class ComSession {
-public:
+  public:
     ComSession() noexcept : status_(::CoInitializeEx(nullptr, COINIT_MULTITHREADED)) {}
     ~ComSession() {
         if (SUCCEEDED(status_)) {
@@ -24,13 +24,12 @@ public:
     ComSession(ComSession&&) = delete;
     ComSession& operator=(ComSession&&) = delete;
 
-private:
+  private:
     HRESULT status_;
 };
 
-template <class T>
-class ComPointer {
-public:
+template <class T> class ComPointer {
+  public:
     ComPointer() noexcept = default;
     ~ComPointer() { reset(); }
     ComPointer(const ComPointer&) = delete;
@@ -43,15 +42,14 @@ public:
         reset();
         return &object_;
     }
-    template <class U>
-    [[nodiscard]] bool query(U* from) noexcept {
+    template <class U> [[nodiscard]] bool query(U* from) noexcept {
         return SUCCEEDED(from->QueryInterface(__uuidof(T), reinterpret_cast<void**>(put())));
     }
     [[nodiscard]] T* get() const noexcept { return object_; }
     T* operator->() const noexcept { return object_; }
     [[nodiscard]] explicit operator bool() const noexcept { return object_ != nullptr; }
 
-private:
+  private:
     void reset() noexcept {
         if (object_ != nullptr) {
             object_->Release();
@@ -63,7 +61,7 @@ private:
 
 /// A text of COM.
 class ComText {
-public:
+  public:
     ComText() noexcept = default;
     explicit ComText(const wchar_t* text) : text_(::SysAllocString(text)) {}
     ~ComText() { ::SysFreeString(text_); }
@@ -82,9 +80,9 @@ public:
         return text_ == nullptr ? std::string{} : utf8({text_, ::SysStringLen(text_)});
     }
 
-private:
+  private:
     BSTR text_{};
 };
 
-}  // namespace peelf::autostart
+} // namespace peelf::autostart
 #endif

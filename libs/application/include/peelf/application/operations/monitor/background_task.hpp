@@ -12,9 +12,8 @@ namespace viewer::monitor {
 
 /// One question at a time beside an interface that keeps drawing. Destruction cancels it and
 /// waits, so `ask` may use what outlives this object.
-template <class T>
-class BackgroundTask {
-public:
+template <class T> class BackgroundTask {
+  public:
     BackgroundTask() = default;
     ~BackgroundTask() { cancel(); }
     BackgroundTask(const BackgroundTask&) = delete;
@@ -23,8 +22,7 @@ public:
     BackgroundTask& operator=(BackgroundTask&&) = delete;
 
     /// Starts over. `ask` takes a stop token and returns a `Result<T>`.
-    template <class Ask>
-    void start(Ask ask) {
+    template <class Ask> void start(Ask ask) {
         clear();
         stop_ = {};
         pending_ = std::async(std::launch::async, std::move(ask), stop_.get_token());
@@ -49,7 +47,7 @@ public:
     [[nodiscard]] bool running() const noexcept { return pending_.valid(); }
     [[nodiscard]] const std::optional<peelf::Result<T>>& result() const noexcept { return result_; }
 
-private:
+  private:
     void cancel() {
         stop_.request_stop();
         if (pending_.valid()) {

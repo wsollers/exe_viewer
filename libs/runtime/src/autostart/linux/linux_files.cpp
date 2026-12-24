@@ -30,7 +30,7 @@ std::expected<std::string, std::error_code> read_text(const fs::path& path, std:
         int fd;
     };
     const Closer closer(file);
-    struct stat info{};
+    struct stat info {};
     if (::fstat(file, &info) != 0) {
         return failed(errno);
     }
@@ -118,5 +118,5 @@ std::string Root::resolve(std::string_view path) const {
     return done.string();
 }
 
-}  // namespace peelf::autostart
+} // namespace peelf::autostart
 #endif

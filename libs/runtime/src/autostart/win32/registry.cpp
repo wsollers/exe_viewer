@@ -32,7 +32,7 @@ constexpr std::size_t kLongestName = 16'384;
     return out;
 }
 
-}  // namespace
+} // namespace
 
 RegistryKey::RegistryKey(HKEY root, const std::string& path, REGSAM view)
     : status_(::RegOpenKeyExW(root, wide(path).c_str(), 0, KEY_READ | view, &key_)) {
@@ -93,8 +93,8 @@ std::optional<RegistryValue> RegistryKey::value(const std::string& name) const {
     for (;;) {
         auto size = static_cast<DWORD>(data.size());
         DWORD type = 0;
-        const auto status = ::RegQueryValueExW(key_, wide(name).c_str(), nullptr, &type,
-                                               data.data(), &size);
+        const auto status =
+            ::RegQueryValueExW(key_, wide(name).c_str(), nullptr, &type, data.data(), &size);
         if (status == ERROR_MORE_DATA && size > data.size()) {
             data.resize(size);
             continue;
@@ -107,5 +107,5 @@ std::optional<RegistryValue> RegistryKey::value(const std::string& name) const {
     }
 }
 
-}  // namespace peelf::autostart
+} // namespace peelf::autostart
 #endif

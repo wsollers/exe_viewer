@@ -19,4 +19,4 @@ struct Limits {
 /// Fills `out` with entries of the wanted kinds. The caller filters, sorts and caps them.
 void collect_native(Autostarts& out, const AutostartQuery& query, const Limits& limits);
 
-}  // namespace peelf::autostart
+} // namespace peelf::autostart

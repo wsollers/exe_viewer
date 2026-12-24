@@ -123,7 +123,8 @@ public:
     [[nodiscard]] Result<ProcessDetail> detail(DetailRequest request, std::stop_token stop = {}) override;
     /// One at a time. Returns soon after the time limit even when a native call hangs.
     [[nodiscard]] Result<ResourceUses> find_uses(ResourceQuery query, std::stop_token stop = {}) override;
-    [[nodiscard]] Result<Autostarts> autostarts(AutostartQuery query, std::stop_token stop = {}) override;
+    [[nodiscard]] Result<Autostarts> autostarts(AutostartQuery query,
+                                                std::stop_token stop = {}) override;
     [[nodiscard]] SourceStatus status() const override;
 private:
     struct Impl;

@@ -22,7 +22,7 @@ struct CronJob {
     std::string when{};
     std::string account{};
     std::string command{};
-    std::string path{};  ///< PATH as set above the line.
+    std::string path{}; ///< PATH as set above the line.
 };
 /// Reads a crontab. System-wide ones name an account in every line.
 [[nodiscard]] std::vector<CronJob> parse_crontab(std::string_view text, bool with_account);
@@ -36,4 +36,4 @@ struct CronJob {
                                        const AutostartQuery& query, std::stop_token stop);
 #endif
 
-}  // namespace peelf::autostart
+} // namespace peelf::autostart

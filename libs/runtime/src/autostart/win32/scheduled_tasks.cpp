@@ -13,8 +13,7 @@ namespace peelf::autostart {
 namespace {
 
 /// Calls a getter that returns a text. Empty when it fails.
-template <class T, class Getter>
-[[nodiscard]] std::string text_from(T* object, Getter getter) {
+template <class T, class Getter> [[nodiscard]] std::string text_from(T* object, Getter getter) {
     ComText text;
     return SUCCEEDED((object->*getter)(text.put())) ? text.text() : std::string{};
 }
@@ -46,7 +45,9 @@ template <class T, class Getter>
     const auto time = start.size() >= 16 ? " " + start.substr(11, 5) : std::string{};
     std::string out;
     switch (static_cast<int>(type)) {
-    case TASK_TRIGGER_EVENT:        out = "event"; break;
+    case TASK_TRIGGER_EVENT:
+        out = "event";
+        break;
     case TASK_TRIGGER_TIME:
         out = start.size() >= 16 ? "once " + start.substr(0, 10) + time : "once";
         break;
@@ -59,15 +60,31 @@ template <class T, class Getter>
         out = days > 1 ? std::format("every {} days{}", days, time) : "daily" + time;
         break;
     }
-    case TASK_TRIGGER_WEEKLY:       out = "weekly" + time; break;
+    case TASK_TRIGGER_WEEKLY:
+        out = "weekly" + time;
+        break;
     case TASK_TRIGGER_MONTHLY:
-    case TASK_TRIGGER_MONTHLYDOW:   out = "monthly" + time; break;
-    case TASK_TRIGGER_IDLE:         out = "idle"; break;
-    case TASK_TRIGGER_REGISTRATION: out = "when the task is saved"; break;
-    case TASK_TRIGGER_BOOT:         out = "boot"; break;
-    case TASK_TRIGGER_LOGON:        out = "logon"; break;
-    case TASK_TRIGGER_SESSION_STATE_CHANGE: out = "lock or session change"; break;
-    default:                        out = "system event"; break;
+    case TASK_TRIGGER_MONTHLYDOW:
+        out = "monthly" + time;
+        break;
+    case TASK_TRIGGER_IDLE:
+        out = "idle";
+        break;
+    case TASK_TRIGGER_REGISTRATION:
+        out = "when the task is saved";
+        break;
+    case TASK_TRIGGER_BOOT:
+        out = "boot";
+        break;
+    case TASK_TRIGGER_LOGON:
+        out = "logon";
+        break;
+    case TASK_TRIGGER_SESSION_STATE_CHANGE:
+        out = "lock or session change";
+        break;
+    default:
+        out = "system event";
+        break;
     }
     ComPointer<IRepetitionPattern> repetition;
     if (SUCCEEDED(trigger->get_Repetition(repetition.put())) && repetition) {
@@ -80,7 +97,7 @@ template <class T, class Getter>
 }
 
 class TaskReader {
-public:
+  public:
     TaskReader(ScheduledTasks& out, const Limits& limits) : out_(out), limits_(limits) {}
 
     void folder(ITaskFolder* folder, int depth) {
@@ -113,7 +130,7 @@ public:
         }
     }
 
-private:
+  private:
     [[nodiscard]] bool read(IRegisteredTask* task) {
         ComPointer<ITaskDefinition> definition;
         ComPointer<ITriggerCollection> triggers;
@@ -127,12 +144,12 @@ private:
             return false;
         }
         if (trigger_count == 0) {
-            return true;  // Only runs when someone asks for it.
+            return true; // Only runs when someone asks for it.
         }
         AutostartEntry entry{.kind = AutostartKind::Task,
                              .name = text_from(task, &IRegisteredTask::get_Name),
-                             .location = "Task Scheduler " +
-                                         text_from(task, &IRegisteredTask::get_Path)};
+                             .location =
+                                 "Task Scheduler " + text_from(task, &IRegisteredTask::get_Path)};
         VARIANT_BOOL enabled = VARIANT_TRUE;
         static_cast<void>(task->get_Enabled(&enabled));
         for (LONG i = 1; i <= trigger_count; ++i) {
@@ -151,7 +168,7 @@ private:
         if (SUCCEEDED(definition->get_RegistrationInfo(about.put())) && about) {
             entry.title = text_from(about.get(), &IRegistrationInfo::get_Description);
             if (entry.title.starts_with("$(@")) {
-                entry.title.clear();  // Points to a text in some other file.
+                entry.title.clear(); // Points to a text in some other file.
             }
         }
         ComPointer<IPrincipal> principal;
@@ -192,7 +209,7 @@ private:
     const Limits& limits_;
 };
 
-}  // namespace
+} // namespace
 
 ScheduledTasks read_scheduled_tasks(const Limits& limits) {
     ScheduledTasks out;
@@ -212,5 +229,5 @@ ScheduledTasks read_scheduled_tasks(const Limits& limits) {
     return out;
 }
 
-}  // namespace peelf::autostart
+} // namespace peelf::autostart
 #endif

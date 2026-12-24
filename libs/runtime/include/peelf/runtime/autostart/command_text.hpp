@@ -28,4 +28,4 @@ using FindFile = std::function<std::optional<std::string>(std::string_view)>;
 [[nodiscard]] ProgramOfCommand linux_program(std::string_view command, bool shell,
                                              const FindFile& find);
 
-}  // namespace peelf::autostart
+} // namespace peelf::autostart

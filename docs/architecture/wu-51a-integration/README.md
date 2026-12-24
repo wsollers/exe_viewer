@@ -66,15 +66,15 @@ ctest --test-dir <build> --output-on-failure -R "CrashDumpTest|ProcessSampleTest
 
 M tasks are in the [file services handoff](../file-services/handoff.md), R tasks in the [cross-host handoff](../cross-host/handoff.md), S tasks in the [process sampling handoff](../process-sampling/handoff.md) and T tasks in the [operations handoff](../operations/handoff.md). Tasks in one wave can run in parallel. A wave starts when the tasks it depends on have merged.
 
-| Wave | Tasks | Why here |
-|---|---|---|
-| 1 | R1, S1, T2 | No shared file. R1 needs nothing else. |
-| 2 | M1, S2, S3, S5, T7 | M1 follows S1 because both edit `binary_model.cpp` and `binary_diff.cpp`. |
-| 3 | M2, R2 | R2 follows S1 in `provenance.hpp` and M1 in `security_audit.cpp`. |
-| 4 | M3, S4, T3, T9 | S4 follows R2 in the snapshot files. T3 holds a `ByteLease`. T9 exports through `IOutputStore`. |
-| 5 | R3, R4, T4 | R3 follows S4 in `process.hpp`. R4 follows M1 and M3. T4 follows M3 in `batch.cpp`. |
-| 6 | R5, R6, R7, R8, T5, T6 | Separate files for each format. T6 follows M3 in the decompiler files. |
-| 7 | R9, S6, T10 and later | R9 follows R8 in `debug_symbols.cpp`. S6 needs the operation catalog. |
+| Wave | Tasks | Why here | Final step |
+|---|---|---|---|
+| 1 | R1, S1, T2 | No shared file. R1 needs nothing else. | [Re-scan changed code](../../CODE_GUIDELINES.md#final-review) |
+| 2 | M1, S2, S3, S5, T7 | M1 follows S1 because both edit `binary_model.cpp` and `binary_diff.cpp`. | [Re-scan changed code](../../CODE_GUIDELINES.md#final-review) |
+| 3 | M2, R2 | R2 follows S1 in `provenance.hpp` and M1 in `security_audit.cpp`. | [Re-scan changed code](../../CODE_GUIDELINES.md#final-review) |
+| 4 | M3, S4, T3, T9 | S4 follows R2 in the snapshot files. T3 holds a `ByteLease`. T9 exports through `IOutputStore`. | [Re-scan changed code](../../CODE_GUIDELINES.md#final-review) |
+| 5 | R3, R4, T4 | R3 follows S4 in `process.hpp`. R4 follows M1 and M3. T4 follows M3 in `batch.cpp`. | [Re-scan changed code](../../CODE_GUIDELINES.md#final-review) |
+| 6 | R5, R6, R7, R8, T5, T6 | Separate files for each format. T6 follows M3 in the decompiler files. | [Re-scan changed code](../../CODE_GUIDELINES.md#final-review) |
+| 7 | R9, S6, T10 and later | R9 follows R8 in `debug_symbols.cpp`. S6 needs the operation catalog. | [Re-scan changed code](../../CODE_GUIDELINES.md#final-review) |
 
 One editor at a time for these files, in this order:
 

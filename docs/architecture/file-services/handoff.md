@@ -76,6 +76,7 @@ Implemented. The original acceptance criteria follow.
 | Rollback | Reads change no files or formats, so reverting the commit is enough. At run time a failed open leaves the current session and its lease as they were. |
 | Tests | Write these first and see them fail: folder and pipe as input for each function in OBS-02, and a source replaced between open and save (OBS-12). Then empty file, limit, range, cancelled read, lease used by a job after the session reopened, and denied against missing file. Existing: `DependencyTreeTest`, `AnalysisProject`, `PatchBundleTest`, `PagedBinaryImage`, `SecurityHeadlessCliTest`. |
 | Check before merge | Peak memory and open time for a large image, against the baseline |
+| Final step | [Re-scan changed code](../../CODE_GUIDELINES.md#final-review) before committing. |
 
 ### M2 · Staged output
 
@@ -89,6 +90,7 @@ Implemented. The original acceptance criteria follow.
 | Rollback | The old destination stays until the commit step. A failure at any earlier step removes the temporary file. File formats do not change, so reverting the commit is enough. |
 | Tests | Every output case in `cases.json` as a C++ test against the in-memory store. Against real files: symbolic link, long file name, full disk (`RLIMIT_FSIZE`), competing file with `create_new`. Existing: `AnalysisProject.AtomicFileSaveAndReadRoundTrip`, `PagedBinaryImage.RefusesToOverwriteExistingOutputByDefault`, `RecentBinaries.PersistsUtf8PathsAndSeedsOnlyEmptyHistory`. |
 | Needs first | Decision F2. F1 is accepted. |
+| Final step | [Re-scan changed code](../../CODE_GUIDELINES.md#final-review) before committing. |
 
 ### M3 · Private workspace
 
@@ -102,8 +104,9 @@ Implemented. The original acceptance criteria follow.
 | Rollback | A failed or stopped tool leaves the destination untouched. Reverting the commit brings back finding 1, so revert only for a worse fault. |
 | Tests | Write first and see them fail: a stub tool that writes partial output and fails, and an existing `<output>.dot`. Then stop during the tool, output over the limit, removal failure reported. Existing: `HeadlessGraphCli.RendersWithRunnerCleansSidecarAndFailsClearlyWhenDotMissing`. |
 | Needs first | M1 and M2 |
+| Final step | [Re-scan changed code](../../CODE_GUIDELINES.md#final-review) before committing. |
 
-M4, the checked text boundary, follows when a Windows host can run it. It covers all TX rows assigned to M4 and ST-01 to ST-03. The remaining bounded readers move to `IByteReader` one owner at a time after M1.
+M4, the checked text boundary, follows when a Windows host can run it. It covers all TX rows assigned to M4 and ST-01 to ST-03. The remaining bounded readers move to `IByteReader` one owner at a time after M1. [Re-scan changed code](../../CODE_GUIDELINES.md#final-review) before committing M4.
 
 ## Needs from other units
 
