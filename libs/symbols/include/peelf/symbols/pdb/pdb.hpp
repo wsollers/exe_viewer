@@ -103,6 +103,8 @@ struct PdbDebugData {
     std::vector<PdbAggregateType> types{};
     std::vector<PdbEnumType> enums{};
     std::vector<PdbLineEntry> lines{};
+    /// Non-empty when parsing stopped early, so the records above are incomplete.
+    std::vector<std::string> warnings{};
 
     [[nodiscard]] bool empty() const noexcept {
         return symbols.empty() && types.empty() && enums.empty() && lines.empty();

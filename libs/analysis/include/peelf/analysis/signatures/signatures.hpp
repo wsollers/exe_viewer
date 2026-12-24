@@ -80,6 +80,10 @@ struct CryptoSignatureHit {
     std::string section_name{};
 };
 
+/// Most matches reported for one signature id in one scan. When a scan reaches it, the summary
+/// of the last hit with that id says so.
+inline constexpr std::size_t kMaxHitsPerCryptoSignature = 4096u;
+
 /// Scans static binary bytes for symmetric cipher S-boxes/constants, cryptographic hash IVs/tables,
 /// CRC lookup tables, compression headers/tables, packer markers/sections, and high-entropy
 /// packed executable sections. Resolves file offsets to VAs and section names when `image != nullptr`.

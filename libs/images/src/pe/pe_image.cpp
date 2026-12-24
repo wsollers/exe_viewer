@@ -1,4 +1,5 @@
 #include <peelf/images/common/image_layout.hpp>
+#include <peelf/foundation/parse_budget.hpp>
 
 #include <peelf/foundation/endian_reader.hpp>
 
@@ -29,6 +30,29 @@ using detail::rd16;
 using detail::rd32;
 using detail::rd64;
 using detail::read_c_string;
+
+// Reads a NUL-terminated string that other records may also point at. Returns nullopt once `text`
+// is spent; the scan never goes further than the remaining budget allows.
+[[nodiscard]] std::optional<std::string> read_shared_c_string(std::span<const std::uint8_t> b,
+                                                              std::uint64_t offset,
+                                                              std::uint64_t max_len,
+                                                              detail::ParseBudget& text) {
+    if (text.exhausted()) {
+        return std::nullopt;
+    }
+    if (offset >= b.size()) {
+        return std::string{};
+    }
+    const auto field = b.subspan(
+        static_cast<std::size_t>(offset),
+        static_cast<std::size_t>(std::min<std::uint64_t>(max_len, b.size() - offset)));
+    const auto length = static_cast<std::size_t>(
+        std::ranges::find(field, std::uint8_t{0}) - field.begin());
+    if (!text.charge(length)) {
+        return std::nullopt;
+    }
+    return std::string(reinterpret_cast<const char*>(field.data()), length);
+}
 
 class PeImage final : public detail::ImageBase {
 public:
@@ -151,7 +175,9 @@ void parse_pe_debug_directories(std::span<const std::uint8_t> b,
                                 std::uint64_t image_base,
                                 std::uint32_t directory_rva,
                                 std::uint32_t directory_size,
-                                std::vector<PeDebugDirectory>& debug_out) {
+                                std::vector<PeDebugDirectory>& debug_out,
+                                detail::ParseBudget& text,
+                                std::vector<std::string>& warnings_out) {
     if (directory_rva == 0 || directory_size < 0x1C) {
         return;
     }
@@ -164,6 +190,7 @@ void parse_pe_debug_directories(std::span<const std::uint8_t> b,
     constexpr std::uint64_t kDebugDirectorySize = 0x1C;
     const std::uint64_t count = directory_size / kDebugDirectorySize;
     debug_out.reserve(static_cast<std::size_t>(count));
+    bool warned_text = false;
     for (std::uint64_t i = 0; i < count; ++i) {
         const std::uint64_t entry_off = *directory_off + i * kDebugDirectorySize;
         if (!fits_range(entry_off, kDebugDirectorySize, static_cast<std::uint64_t>(b.size()))) {
@@ -193,7 +220,14 @@ void parse_pe_debug_directories(std::span<const std::uint8_t> b,
                     entry.codeview_guid.push_back(b[static_cast<std::size_t>(cv_off64 + 4u + byte_index)]);
                 }
                 entry.codeview_age = rd32(b, cv + 0x14, false);
-                entry.codeview_pdb_path = read_c_string(b, cv_off64 + 0x18, entry.size_of_data - 0x18u);
+                if (auto path = read_shared_c_string(
+                        b, cv_off64 + 0x18u, entry.size_of_data - 0x18u, text)) {
+                    entry.codeview_pdb_path = std::move(*path);
+                } else if (!warned_text) {
+                    warned_text = true;
+                    warnings_out.emplace_back(
+                        "PE debug directory paths exceed the text limit; remaining paths omitted");
+                }
             }
         }
         debug_out.push_back(std::move(entry));
@@ -347,7 +381,9 @@ void parse_pe_bound_imports(std::span<const std::uint8_t> b,
                             std::uint32_t size_of_headers,
                             std::uint32_t directory_rva,
                             std::uint32_t directory_size,
-                            std::vector<PeBoundImport>& bound_imports_out) {
+                            std::vector<PeBoundImport>& bound_imports_out,
+                            detail::ParseBudget& text,
+                            std::vector<std::string>& warnings_out) {
     if (directory_rva == 0 || directory_size < 8) {
         return;
     }
@@ -376,7 +412,13 @@ void parse_pe_bound_imports(std::span<const std::uint8_t> b,
 
         if (entry.offset_module_name < directory_size) {
             const std::uint64_t name_off = *directory_off + entry.offset_module_name;
-            entry.module_name = read_c_string(b, name_off, end - name_off);
+            auto name = read_shared_c_string(b, name_off, end - name_off, text);
+            if (!name) {
+                warnings_out.emplace_back(
+                    "PE bound import names exceed the text limit; remaining entries skipped");
+                break;
+            }
+            entry.module_name = std::move(*name);
         }
         const std::uint64_t forwarder_bytes =
             static_cast<std::uint64_t>(entry.forwarder_ref_count) * 8u;
@@ -1161,6 +1203,11 @@ Result<std::unique_ptr<PeImage>> PeImage::parse(std::span<const std::uint8_t> b)
                                              : 0;
 
     auto img = std::make_unique<PeImage>();
+
+    // Section names, PDB paths and bound-import names can all share one long string.
+    detail::ParseBudget text(detail::scaled_parse_limit(
+        b.size(), 1024u * 1024u, 4u, 256u * 1024u * 1024u));
+    bool warned_section_names = false;
     img->format_ = Format::PE;
     img->endian_ = Endianness::Little;
     img->is_64_  = is64;
@@ -1273,7 +1320,14 @@ Result<std::unique_ptr<PeImage>> PeImage::parse(std::span<const std::uint8_t> b)
                 const auto length = rd32(b, static_cast<std::size_t>(*strings), false);
                 if (name_offset >= 4u && name_offset < length &&
                     fits_range(*strings, length, static_cast<std::uint64_t>(b.size()))) {
-                    sec.name = read_c_string(b, *strings + name_offset, length - name_offset);
+                    if (auto long_name = read_shared_c_string(
+                            b, *strings + name_offset, length - name_offset, text)) {
+                        sec.name = std::move(*long_name);
+                    } else if (!warned_section_names) {
+                        warned_section_names = true;
+                        img->parse_warnings_.emplace_back(
+                            "PE section names exceed the text limit; remaining long names left unresolved");
+                    }
                 }
             }
         }
@@ -1288,7 +1342,7 @@ Result<std::unique_ptr<PeImage>> PeImage::parse(std::span<const std::uint8_t> b)
     parse_pe_base_relocations(b, img->sections_, image_base, base_reloc_dir_rva,
                               base_reloc_dir_size, img->base_relocations_);
     parse_pe_debug_directories(b, img->sections_, image_base, debug_dir_rva,
-                               debug_dir_size, img->debug_directories_);
+                               debug_dir_size, img->debug_directories_, text, img->parse_warnings_);
     parse_pe_tls_directory(b, img->sections_, image_base, is64, tls_dir_rva,
                            tls_dir_size, img->tls_directory_);
     parse_pe_certificates(b, certificate_table_file_offset, certificate_table_size,
@@ -1298,7 +1352,8 @@ Result<std::unique_ptr<PeImage>> PeImage::parse(std::span<const std::uint8_t> b)
     parse_pe_runtime_functions(b, img->sections_, image_base, exception_dir_rva,
                                exception_dir_size, img->runtime_functions_);
     parse_pe_bound_imports(b, img->sections_, image_base, img->pe_header_.size_of_headers,
-                           bound_import_dir_rva, bound_import_dir_size, img->bound_imports_);
+                           bound_import_dir_rva, bound_import_dir_size, img->bound_imports_,
+                           text, img->parse_warnings_);
     parse_pe_resource_directory(b, img->sections_, image_base, resource_dir_rva,
                                 resource_dir_size, img->resource_directory_,
                                 img->resource_data_entries_, img->parse_warnings_);

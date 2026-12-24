@@ -676,51 +676,13 @@ Result<void> RspClient::send_command_no_reply(
     }
 
     selected_hg_thread_.clear();
-    const std::string frame = rsp_encode_frame(payload);
-    const std::span<const std::uint8_t> frame_bytes(
-        reinterpret_cast<const std::uint8_t*>(frame.data()), frame.size());
-
-    if (no_ack_mode_) {
-        return transport_->write_all(frame_bytes, options_.command_timeout, stop_token);
-    }
-
-    const std::size_t max_tx_attempts = options_.max_retries + 1u;
-    for (std::size_t attempt = 0u; attempt < max_tx_attempts; ++attempt) {
-        if (auto w = transport_->write_all(frame_bytes, options_.command_timeout, stop_token); !w) {
-            return std::unexpected(w.error());
-        }
-
-        std::size_t noise = 0u;
-        for (;;) {
-            auto b = read_byte(options_.command_timeout, stop_token);
-            if (!b) {
-                return std::unexpected(b.error());
-            }
-            if (*b == static_cast<std::uint8_t>('+')) {
-                return {};
-            }
-            if (*b == static_cast<std::uint8_t>('-')) {
-                break;
-            }
-            if (*b == static_cast<std::uint8_t>('$')) {
-                // Minimal stub skipped '+' and immediately began emitting the stop-reply frame.
-                if (rx_offset_ > 0u && rx_buffer_[rx_offset_ - 1u] == static_cast<std::uint8_t>('$')) {
-                    --rx_offset_;
-                } else {
-                    rx_buffer_.insert(
-                        rx_buffer_.begin() + static_cast<std::ptrdiff_t>(rx_offset_),
-                        static_cast<std::uint8_t>('$'));
-                }
-                return {};
-            }
-            ++noise;
-            if (noise > 256u) {
-                return make_error("Expected '+' or '-' ACK/NAK from GDB RSP stub");
-            }
+    const Deadline deadline = std::chrono::steady_clock::now() + options_.command_timeout;
+    if (payload != "k") {  // Killing the target must work even when the link is out of step.
+        if (auto sync = resynchronize(deadline, stop_token); !sync) {
+            return sync;
         }
     }
-
-    return make_error("GDB RSP resume command rejected with repeated '-' NAKs from stub");
+    return transmit_command(payload, AckPolicy::MayBeSkipped, deadline, stop_token);
 }
 
 Result<void> RspClient::send_interrupt(std::stop_token stop_token) {
@@ -741,55 +703,12 @@ Result<std::optional<std::string>> RspClient::try_receive_packet(
         return make_error("GDB RSP transport is not connected");
     }
 
-    const auto clamped_timeout = std::max(timeout, std::chrono::milliseconds{0});
-    const auto deadline = std::chrono::steady_clock::now() + clamped_timeout;
-
-    for (;;) {
-        while (rx_offset_ < rx_buffer_.size()) {
-            if (rx_buffer_[rx_offset_] == static_cast<std::uint8_t>('$')) {
-                auto pkt = receive_packet_with_nak_retries(stop_token);
-                if (!pkt) {
-                    return std::unexpected(pkt.error());
-                }
-                return std::optional<std::string>{std::move(*pkt)};
-            }
-            ++rx_offset_;
-        }
-        rx_buffer_.clear();
-        rx_offset_ = 0u;
-
-        const auto now = std::chrono::steady_clock::now();
-        const auto rem =
-            (now < deadline)
-                ? std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now)
-                : std::chrono::milliseconds{0};
-
-        std::array<std::uint8_t, 4096> temp{};
-        auto outcome = transport_->read_some(temp, rem, stop_token);
-        if (!outcome) {
-            return std::unexpected(outcome.error());
-        }
-        if (outcome->status == RspIoStatus::Timeout) {
-            return std::optional<std::string>{std::nullopt};
-        }
-        if (outcome->status == RspIoStatus::Cancelled) {
-            return make_error("GDB RSP stop-reply wait cancelled");
-        }
-        if (outcome->status == RspIoStatus::EndOfStream) {
-            return make_error("GDB RSP transport closed by remote stub");
-        }
-        if (outcome->bytes_read == 0u) {
-            if (std::chrono::steady_clock::now() >= deadline) {
-                return std::optional<std::string>{std::nullopt};
-            }
-            continue;
-        }
-
-        rx_buffer_.insert(
-            rx_buffer_.end(),
-            temp.begin(),
-            temp.begin() + static_cast<std::ptrdiff_t>(outcome->bytes_read));
+    auto packet = receive_packet(
+        std::chrono::steady_clock::now() + std::max(timeout, std::chrono::milliseconds{0}), stop_token);
+    if (packet && !packet->has_value() && stop_token.stop_requested()) {
+        return make_error("GDB RSP stop-reply wait cancelled");
     }
+    return packet;
 }
 
 // ---------------------------------------------------------------------------
@@ -1209,8 +1128,8 @@ public:
         if (!d_reply) {
             return make_error("GDB RSP detach ('D') failed: " + d_reply.error().message);
         }
-        std::string_view trimmed = trim_ascii(*d_reply);
-        if (trimmed.empty() && client_.capabilities().multiprocess &&
+        std::string verdict(trim_ascii(*d_reply));
+        if (verdict.empty() && client_.capabilities().multiprocess &&
             tid_mapper_.primary_pid() != 0u) {
             auto mp_reply =
                 client_.send_command("D;" + format_hex_u64(tid_mapper_.primary_pid()));
@@ -1218,17 +1137,12 @@ public:
                 return make_error("GDB RSP multiprocess detach ('D;pid') failed: " +
                                   mp_reply.error().message);
             }
-            trimmed = trim_ascii(*mp_reply);
-            if (trimmed == "OK") {
-                d_reply = std::move(mp_reply);
-                trimmed = "OK";
-            }
+            verdict = trim_ascii(*mp_reply);
         }
 
-        if (trimmed != "OK") {
+        if (verdict != "OK") {
             // Retain still-attached state when 'D' is rejected or unsupported.
-            return make_error("GDB RSP detach ('D') rejected by stub with '" +
-                              std::string(trimmed) + "'");
+            return make_error("GDB RSP detach ('D') rejected by stub with '" + verdict + "'");
         }
 
         state_.store(debugger::DebugSessionState::Detached, std::memory_order_release);
@@ -2908,6 +2822,8 @@ private:
         for (;;) {
             const auto now = std::chrono::steady_clock::now();
             if (now >= deadline) {
+                // The stop reply is still to come and must not be read as the answer to a later command.
+                client_.note_reply_outstanding();
                 pending_single_step_ = false;
                 state_.store(debugger::DebugSessionState::Paused, std::memory_order_release);
                 stop_status_.state = debugger::DebugSessionState::Paused;
@@ -3101,9 +3017,20 @@ private:
     }
 
     [[nodiscard]] Result<void> poll_stop_if_running_locked(std::chrono::milliseconds slice_timeout) {
+        // Console output already queued is drained along with the wait, but a stub that never stops
+        // sending must not keep the session locked.
+        const auto started = std::chrono::steady_clock::now();
+        const auto wait_deadline = started + slice_timeout;
+        const auto drain_deadline = started + std::max(slice_timeout, std::chrono::milliseconds{10});
         bool first_poll = true;
         while (state_.load(std::memory_order_acquire) == debugger::DebugSessionState::Running) {
-            const auto wait_slice = first_poll ? slice_timeout : std::chrono::milliseconds{0};
+            const auto now = std::chrono::steady_clock::now();
+            if (!first_poll && now >= drain_deadline) {
+                return {};
+            }
+            const auto wait_slice = std::max(
+                std::chrono::duration_cast<std::chrono::milliseconds>(wait_deadline - now),
+                std::chrono::milliseconds{0});
             first_poll = false;
 
             auto pkt_res = client_.try_receive_packet(wait_slice);

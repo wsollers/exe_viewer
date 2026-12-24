@@ -738,6 +738,315 @@ TEST(ScriptingTest, EnforcesMaxOutputBytesCapAcrossPrintAndLog) {
     EXPECT_LE(res.output.size(), limits.max_output_bytes);
 }
 
+TEST(ScriptingTest, RefusesGcFinalizersSoScriptsCannotReenterHostBindings) {
+    std::optional<LoadedStaticFixture> fixture_opt;
+    ASSERT_NO_FATAL_FAILURE(LoadedStaticFixture::load_from_bytes(make_synthetic_x86_64_macho(), fixture_opt));
+    ASSERT_TRUE(fixture_opt.has_value());
+    auto& fixture = *fixture_opt;
+    auto ctx = fixture.make_context();
+
+    // A finalizer used to run while `disassemble`, `strings`, `security_audit`, or
+    // `bookmarks` was still copying the buffers that the nested call replaced.
+    constexpr std::string_view kReentry = R"lua(
+        local entry = peelf.target_info().entry_point
+        local finalized = 0
+        local function reenter()
+            finalized = finalized + 1
+            peelf.disassemble(entry, 1)
+            peelf.strings(1)
+            peelf.security_audit()
+            peelf.add_bookmark(entry + finalized, string.rep("b", 64))
+        end
+        local refused = 0
+        for i = 1, 200 do
+            local ok, err = pcall(setmetatable, {}, { __gc = reenter })
+            if not ok and err:find("__gc", 1, true) then refused = refused + 1 end
+
+            -- Adding the field after setmetatable() never registers a finalizer.
+            local late = {}
+            setmetatable({}, late)
+            late.__gc = reenter
+
+            peelf.disassemble(entry, 2)
+            peelf.strings(8)
+            peelf.security_audit()
+            peelf.bookmarks()
+        end
+        collectgarbage()
+        print(refused, finalized)
+    )lua";
+    peelf::ScriptLimits limits{};
+    limits.wall_clock_timeout = std::chrono::milliseconds{60'000};
+    const auto res = peelf::execute_lua_script(kReentry, ctx, limits);
+    ASSERT_TRUE(res.ok) << res.error_message;
+    EXPECT_EQ(res.output, "200\t0\n");
+
+    constexpr std::string_view kOtherMetatables = R"lua(
+        local t = setmetatable({}, { __index = function(_, k) return k .. "!" end })
+        assert(t.a == "a!")
+        assert(getmetatable(setmetatable(t, nil)) == nil)
+        local locked = setmetatable({}, { __metatable = "locked" })
+        assert(not pcall(setmetatable, locked, {}))
+        assert(not pcall(setmetatable, {}, 1))
+        assert(not pcall(setmetatable, 1, {}))
+    )lua";
+    const auto other = peelf::execute_lua_script(kOtherMetatables, ctx);
+    EXPECT_TRUE(other.ok) << other.error_message;
+}
+
+TEST(ScriptingTest, NestedPrintFromTostringKeepsBothLinesIntact) {
+    std::optional<LoadedStaticFixture> fixture_opt;
+    ASSERT_NO_FATAL_FAILURE(LoadedStaticFixture::load_from_bytes(make_synthetic_x86_64_macho(), fixture_opt));
+    ASSERT_TRUE(fixture_opt.has_value());
+    auto ctx = fixture_opt->make_context();
+
+    const auto res = peelf::execute_lua_script(R"lua(
+        local noisy = setmetatable({}, { __tostring = function()
+            print("inner")
+            return "noisy"
+        end })
+        print("outer", noisy, "end")
+    )lua", ctx);
+    ASSERT_TRUE(res.ok) << res.error_message;
+    EXPECT_EQ(res.output, "inner\nouter\tnoisy\tend\n");
+}
+
+TEST(ScriptingTest, WallClockTimeoutStopsHandlersAndSingleLongCalls) {
+    std::optional<LoadedStaticFixture> fixture_opt;
+    ASSERT_NO_FATAL_FAILURE(LoadedStaticFixture::load_from_bytes(make_synthetic_x86_64_macho(), fixture_opt));
+    ASSERT_TRUE(fixture_opt.has_value());
+    auto ctx = fixture_opt->make_context();
+
+    struct Case {
+        std::string_view name;
+        std::string_view script;
+    };
+    // Each script ran far past its limit, or forever, when only an instruction hook
+    // enforced the limit.
+    constexpr std::array kCases{
+        Case{"xpcall handler loop",
+             "xpcall(function() while true do end end, function() while true do end end)"},
+        Case{"nested xpcall handler loop", R"lua(
+            local function spin() while true do end end
+            xpcall(function() xpcall(spin, spin) end, spin))lua"},
+        Case{"close handler loop", R"lua(
+            local x <close> = setmetatable({}, { __close = function() while true do end end })
+            while true do end)lua"},
+        Case{"pattern backtracking in find",
+             R"lua(string.find(string.rep("a", 5000), string.rep(".-", 20) .. "b"))lua"},
+        Case{"pattern backtracking in match",
+             R"lua(string.match(string.rep("a", 5000), string.rep("a*", 20) .. "b"))lua"},
+        Case{"pattern backtracking in gmatch",
+             R"lua(for _ in string.gmatch(string.rep("a", 5000), string.rep("a-", 20) .. "b") do end)lua"},
+        Case{"pattern backtracking in gsub",
+             R"lua((string.rep("a", 5000)):gsub(string.rep("a?", 60) .. "b", ""))lua"},
+        Case{"quadratic plain find", R"lua(
+            local s = string.rep("a", 4000000)
+            while true do s:find(string.rep("a", 2000000) .. "b", 1, true) end)lua"},
+        Case{"unbalanced %b", R"lua(string.find(string.rep("(", 4000000), "%b()"))lua"},
+        Case{"empty string.rep", R"lua(while true do string.rep("", math.maxinteger) end)lua"},
+        Case{"table.move over a huge empty range", "table.move({}, 1, math.maxinteger - 1, 1)"},
+        Case{"table.insert with a huge __len", R"lua(
+            local t = setmetatable({}, { __len = function() return 1 << 60 end })
+            table.insert(t, 1, 0))lua"},
+        Case{"table.remove with a huge __len", R"lua(
+            local t = setmetatable({}, { __len = function() return 1 << 60 end })
+            table.remove(t, 1))lua"},
+        Case{"table.sort on costly comparisons", R"lua(
+            local a, b = string.rep("\0", 3000000) .. "a", string.rep("\0", 3000000) .. "b"
+            local t = {}
+            for i = 1, 50000 do t[i] = (i % 2 == 0) and a or b end
+            table.sort(t))lua"},
+        Case{"slow-to-compile chunk", R"lua(
+            local parts = {}
+            for i = 1, 200000 do parts[i] = "elseif a then " end
+            load("if a then " .. table.concat(parts) .. "end"))lua"},
+        Case{"costly instructions without calls", R"lua(
+            local a, b = string.rep("\0", 3000000) .. "a", string.rep("\0", 3000000) .. "b"
+            local n = 0
+            while true do if a < b then n = n + 1 end end)lua"},
+        Case{"timeout swallowed by pcall",
+             R"lua(while true do pcall(string.find, string.rep("a", 5000), string.rep(".-", 20) .. "b") end)lua"},
+    };
+
+    for (const Case& test_case : kCases) {
+        SCOPED_TRACE(test_case.name);
+        peelf::ScriptLimits limits{};
+        limits.max_instructions = 1'000'000'000'000ULL;
+        limits.wall_clock_timeout = std::chrono::milliseconds{200};
+        const auto res = peelf::execute_lua_script(test_case.script, ctx, limits);
+        EXPECT_FALSE(res.ok);
+        EXPECT_EQ(res.error_kind, peelf::ScriptErrorKind::WallClockTimeout) << res.error_message;
+        // Generous for sanitizer builds on busy machines; the unfixed cases take minutes.
+        EXPECT_LT(res.elapsed, std::chrono::milliseconds{10'000});
+    }
+}
+
+TEST(ScriptingTest, CancellationStopsASingleLongLibraryCall) {
+    std::optional<LoadedStaticFixture> fixture_opt;
+    ASSERT_NO_FATAL_FAILURE(LoadedStaticFixture::load_from_bytes(make_synthetic_x86_64_macho(), fixture_opt));
+    ASSERT_TRUE(fixture_opt.has_value());
+    auto ctx = fixture_opt->make_context();
+
+    std::stop_source stop_src;
+    const std::jthread stopper([&stop_src]() {
+        std::this_thread::sleep_for(std::chrono::milliseconds{50});
+        stop_src.request_stop();
+    });
+    peelf::ScriptLimits limits{};
+    limits.wall_clock_timeout = std::chrono::milliseconds{60'000};
+    const auto res = peelf::execute_lua_script(
+        R"lua(string.find(string.rep("a", 5000), string.rep(".-", 20) .. "b"))lua",
+        ctx,
+        limits,
+        stop_src.get_token());
+    EXPECT_FALSE(res.ok);
+    EXPECT_EQ(res.error_kind, peelf::ScriptErrorKind::Cancelled);
+    EXPECT_LT(res.elapsed, std::chrono::milliseconds{10'000});
+}
+
+TEST(ScriptingTest, InterruptibleLibraryFunctionsBehaveLikeStockLua) {
+    std::optional<LoadedStaticFixture> fixture_opt;
+    ASSERT_NO_FATAL_FAILURE(LoadedStaticFixture::load_from_bytes(make_synthetic_x86_64_macho(), fixture_opt));
+    ASSERT_TRUE(fixture_opt.has_value());
+    auto ctx = fixture_opt->make_context();
+
+    constexpr std::string_view kScript = R"lua(
+        local function eq(expected, ...)
+            local got = table.pack(...)
+            assert(got.n == #expected, "count " .. got.n .. " vs " .. #expected)
+            for i = 1, got.n do
+                assert(got[i] == expected[i], tostring(got[i]) .. " vs " .. tostring(expected[i]))
+            end
+        end
+        local function fails(text, f, ...)
+            local ok, err = pcall(f, ...)
+            assert(not ok and err:find(text, 1, true), tostring(err))
+        end
+
+        -- find and match
+        eq({ 3, 4 }, ("hello"):find("l+"))
+        eq({ 5, 5 }, ("a+b.c"):find("c", -1))
+        eq({ 2, 2 }, ("a+b"):find("+", 1, true))
+        eq({ 1, 0 }, (""):find(""))
+        eq({ 4, 3 }, ("abc"):find("", 4))
+        assert(("abc"):find("", 5) == nil)
+        assert(("abc"):find("abcd", 1, true) == nil)
+        eq({ 2, 4 }, ("a\0b\0"):find("\0b\0"))
+        eq({ "key", "value" }, ("key = value"):match("^(%w+)%s*=%s*(%w+)$"))
+        eq({ 3, 5 }, ("  xx"):match("()xx()"))
+        eq({ "(a(b)c)" }, ("x(a(b)c)y"):match("%b()"))
+        eq({ "THE" }, ("THE (quick) fox"):match("%f[%a]%a+%f[%A]"))
+        eq({ '"', "hi" }, ('say "hi" now'):match("([\"'])(.-)%1"))
+        eq({ "]-x" }, ("a]-x"):match("[]x-]+"))
+        eq({ "abc" }, ("abc123"):match("[^%d]+"))
+        eq({ "f0" }, ("zf0"):match("[a-f]%x?"))
+        eq({ "a$b" }, ("a$b"):match("a$?."))
+        assert(("ab"):match("^b") == nil)
+
+        -- gmatch and gsub
+        local words = {}
+        for w in ("one two  three"):gmatch("%a+") do words[#words + 1] = w end
+        eq({ "one", "two", "three" }, table.unpack(words))
+        local count = 0
+        for _ in ("abc"):gmatch("") do count = count + 1 end
+        assert(count == 4)
+        eq({ "-a-b-c-", 4 }, ("abc"):gsub("", "-"))
+        eq({ "world hello", 1 }, ("hello world"):gsub("(%w+) (%w+)", "%2 %1"))
+        eq({ "<a>%<b>%", 2 }, ("ab"):gsub("%w", "<%0>%%"))
+        eq({ "xbca", 1 }, ("abca"):gsub("^a", "x"))
+        eq({ "xxa", 2 }, ("aaa"):gsub("a", "x", 2))
+        eq({ "1 b", 2 }, ("a b"):gsub("%w", { a = 1 }))
+        eq({ "A b", 2 }, ("a b"):gsub("%w", function(c) return c == "a" and "A" end))
+        eq({ "123", 3 }, ("abc"):gsub("()%w", "%1"))
+
+        fails("malformed pattern (ends with '%')", string.find, "a", "%")
+        fails("malformed pattern (missing ']')", string.find, "a", "[a")
+        fails("missing '['", string.find, "a", "%fa")
+        fails("invalid capture index", string.find, "a", "%1")
+        fails("invalid pattern capture", string.match, "a", "a)")
+        fails("unfinished capture", string.find, "a", "(a")
+        fails("pattern too complex", string.match, ("a"):rep(300), ("a?"):rep(300) .. "b")
+        fails("invalid use of '%'", string.gsub, "a", "a", "%x")
+        fails("invalid replacement value (a table)", string.gsub, "a", "a", function() return {} end)
+        fails("string/function/table", string.gsub, "a", "a")
+
+        -- rep
+        assert(("ab"):rep(3, ",") == "ab,ab,ab")
+        assert((""):rep(3, ",") == ",,")
+        assert(("ab"):rep(0) == "" and (""):rep(5) == "")
+        fails("too large", string.rep, "ab", math.maxinteger)
+
+        -- table functions
+        local t = { 1, 2, 4 }
+        table.insert(t, 5)
+        table.insert(t, 3, 3)
+        assert(table.concat(t, ",") == "1,2,3,4,5")
+        assert(table.remove(t, 1) == 1 and table.remove(t) == 5)
+        assert(table.concat(t, "-", 2, 3) == "3-4" and table.concat({}) == "")
+        assert(table.remove({}) == nil)
+        fails("position out of bounds", table.insert, { 1 }, 5, 0)
+        fails("position out of bounds", table.remove, { 1 }, 5)
+        fails("wrong number of arguments", table.insert, { 1 })
+        fails("invalid value (table) at index 1", table.concat, { {} })
+        assert(table.concat(table.move({ 1, 2, 3 }, 1, 3, 2), ",") == "1,1,2,3")
+        assert(table.concat(table.move({ 1, 2, 3 }, 2, 3, 1), ",") == "2,3,3")
+        assert(table.concat(table.move({ 1, 2 }, 1, 2, 1, {}), ",") == "1,2")
+        eq({ 2, 3 }, table.unpack({ 1, 2, 3 }, 2))
+        eq({}, table.unpack({}))
+        fails("too many results", table.unpack, {}, 1, 1 << 40)
+        local s = { 3, 1, 2 }
+        table.sort(s)
+        assert(table.concat(s) == "123")
+        table.sort(s, function(a, b) return a > b end)
+        assert(table.concat(s) == "321")
+        fails("attempt to compare", table.sort, { 1, "a" })
+        fails("function expected", table.sort, { 2, 1 }, 1)
+
+        -- xpcall still passes ordinary errors through the script's handler.
+        local ok, msg = xpcall(error, function(e) return "handled " .. e end, "boom")
+        assert(not ok and msg == "handled boom")
+        eq({ true, 1, 2 }, xpcall(function(...) return ... end, print, 1, 2))
+
+        -- load accepts source longer than one internal piece, from a string or a function.
+        local long = "return " .. ("1 + "):rep(1000) .. "1"
+        assert(load(long)() == 1001)
+        local sent = 0
+        assert(load(function()
+            sent = sent + 1
+            return sent == 1 and long or (sent == 2 and " + 1" or nil)
+        end)() == 1002)
+        print("LIB_OK")
+    )lua";
+    const auto res = peelf::execute_lua_script(kScript, ctx);
+    ASSERT_TRUE(res.ok) << res.error_message;
+    EXPECT_EQ(res.output, "LIB_OK\n");
+}
+
+TEST(ScriptingTest, OversizedPrintDoesNotBufferPastTheOutputQuota) {
+    std::optional<LoadedStaticFixture> fixture_opt;
+    ASSERT_NO_FATAL_FAILURE(LoadedStaticFixture::load_from_bytes(make_synthetic_x86_64_macho(), fixture_opt));
+    ASSERT_TRUE(fixture_opt.has_value());
+    auto ctx = fixture_opt->make_context();
+
+    peelf::ScriptLimits limits{};
+    limits.max_output_bytes = 64u;
+    // 100,000 references to one 8 MB string would need about 800 GB if fully formatted.
+    const auto res = peelf::execute_lua_script(R"lua(
+        local big, refs = string.rep("x", 8000000), {}
+        for i = 1, 100000 do refs[i] = big end
+        print(table.unpack(refs))
+    )lua", ctx, limits);
+    EXPECT_FALSE(res.ok);
+    EXPECT_EQ(res.error_kind, peelf::ScriptErrorKind::OutputLimitExceeded) << res.error_message;
+    EXPECT_EQ(res.output, std::string(64u, 'x'));
+
+    limits.max_output_bytes = 6u;
+    const auto exact = peelf::execute_lua_script(R"lua(print("ab", "cd"))lua", ctx, limits);
+    EXPECT_TRUE(exact.ok) << exact.error_message;
+    EXPECT_EQ(exact.output, "ab\tcd\n");
+}
+
 TEST(ScriptingTest, TransactionalReadYourWritesDryRunLeavesHostUntouched) {
     std::optional<LoadedStaticFixture> fixture_opt;
     ASSERT_NO_FATAL_FAILURE(LoadedStaticFixture::load_from_bytes(make_synthetic_x86_64_macho(), fixture_opt));
@@ -1782,3 +2091,40 @@ TEST(ScriptingTest, HeadlessCliScriptTransactionalCommitVsDryRunWritesOutputAndP
     }
 }
 #endif
+
+TEST(ScriptingTest, HeadlessRefusesToWriteAProjectWithTooManyAnnotations) {
+    const TempDirGuard tmp{};
+    const std::filesystem::path bin = tmp.write_bytes("many_notes.macho", make_synthetic_x86_64_macho());
+    const std::filesystem::path peproj = tmp.path() / "many_notes.peproj";
+    {
+        viewer::BinaryModel seed;
+        ASSERT_TRUE(seed.load_file(bin.string()));
+        std::map<std::uint64_t, viewer::Annotation> notes;
+        for (std::uint64_t i = 0; i < viewer::kMaxProjectItems; ++i) {
+            notes.emplace(0x200000000ULL + i, viewer::Annotation{"n", ""});
+        }
+        const auto encoded =
+            viewer::encode_project_for_save(viewer::build_analysis_project(seed, peproj, notes));
+        ASSERT_TRUE(encoded.has_value()) << encoded.error().message;
+        ASSERT_TRUE(viewer::write_analysis_file(peproj, encoded->text).has_value());
+    }
+    const auto before = viewer::read_project_file(peproj);
+    ASSERT_TRUE(before.has_value());
+
+    viewer::HeadlessScriptCliOptions opts;
+    opts.binary_path = bin;
+    opts.project_path = peproj;
+    opts.allow_mutations = true;
+    opts.script_path = tmp.write_text("one_more.lua", R"lua(
+        peelf.set_comment(peelf.target_info().entry_point, "one too many")
+        assert(peelf.commit() == true)
+    )lua");
+    const auto report = viewer::run_headless_script(opts, peelf::execute_lua_script);
+    ASSERT_FALSE(report.has_value());
+    EXPECT_NE(report.error().message.find("Project not saved"), std::string::npos)
+        << report.error().message;
+
+    const auto after = viewer::read_project_file(peproj);
+    ASSERT_TRUE(after.has_value());
+    EXPECT_EQ(*after, *before);
+}

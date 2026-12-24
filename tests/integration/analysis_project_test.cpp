@@ -363,3 +363,157 @@ TEST(AnalysisProject, PrefersSha256MatchingCandidateAndSavesNonDestructively) {
     EXPECT_FALSE(viewer::read_project_file(huge_file).has_value());
 }
 
+
+namespace {
+viewer::AnalysisProject project_with_symbols(std::size_t count) {
+    viewer::AnalysisProject p;
+    p.source = "sample.exe";
+    p.source_size = 4096;
+    p.annotations.emplace(0x1000, viewer::Annotation{"kept", "user work"});
+    p.symbols.reserve(count);
+    for (std::size_t i = 0; i < count; ++i) {
+        p.symbols.push_back({"sym" + std::to_string(i), i + 1, 0x140000000 + i + 1, 4, true});
+    }
+    return p;
+}
+} // namespace
+
+TEST(AnalysisProject, SavesAndReopensSelectionLargerInMemoryThanOnDisk) {
+    viewer::AnalysisProject p;
+    p.source = "sample.elf";
+    p.source_size = 4096;
+    p.annotations.emplace(0x1000, viewer::Annotation{"kept", "user work"});
+    p.history = {
+        {.kind = viewer::SelectionKind::Section, .label = ".bss", .file_offset = 4000,
+         .virtual_address = 0x404000, .size = 0x10000},
+        {.kind = viewer::SelectionKind::Segment, .label = "past the end", .file_offset = 5000, .size = 32},
+        {.kind = viewer::SelectionKind::ByteRange, .label = "tail", .file_offset = 4090, .size = 100},
+        {.kind = viewer::SelectionKind::ByteRange, .label = "in range", .file_offset = 4000,
+         .virtual_address = 0x1000, .size = 96},
+    };
+    p.cursor = 2;
+
+    const auto decoded = viewer::decode_project(viewer::encode_project(p));
+    ASSERT_TRUE(decoded) << decoded.error().message;
+    EXPECT_EQ(decoded->annotations.at(0x1000).comment, "user work");
+    ASSERT_EQ(decoded->history.size(), 4u);
+    EXPECT_EQ(decoded->cursor, 2u);
+
+    // The memory view survives: true size and address, but no false claim to bytes on disk.
+    EXPECT_FALSE(decoded->history[0].file_offset.has_value());
+    EXPECT_EQ(decoded->history[0].virtual_address, 0x404000u);
+    EXPECT_EQ(decoded->history[0].size, 0x10000u);
+    EXPECT_EQ(decoded->history[1].file_offset, 4096u);
+    EXPECT_EQ(decoded->history[1].size, 0u);
+    EXPECT_EQ(decoded->history[2].file_offset, 4090u);
+    EXPECT_EQ(decoded->history[2].size, 6u);
+    EXPECT_EQ(decoded->history[3].file_offset, 4000u);
+    EXPECT_EQ(decoded->history[3].size, 96u);
+}
+
+TEST(AnalysisProject, OpensProjectsThatOlderVersionsSavedWithOutOfRangeHistory) {
+    const std::string saved =
+        "PEELF_PROJECT 2\n"
+        "\"sample.elf\" \"\" \"\" 4096 0 0 1\n"
+        "0\n"
+        "1\n"
+        "4096 \"kept\" \"user work\"\n"
+        "0\n0\n0\n"
+        "1 0\n"
+        "3 \".bss\" 1 4000 1 4210688 65536 25 1 0 \n"
+        "\"\"\n";
+    const auto decoded = viewer::decode_project(saved);
+    ASSERT_TRUE(decoded) << decoded.error().message;
+    EXPECT_EQ(decoded->annotations.at(4096).comment, "user work");
+    ASSERT_EQ(decoded->history.size(), 1u);
+    EXPECT_EQ(decoded->history[0].virtual_address, 4210688u);
+}
+
+TEST(AnalysisProject, SavesAndReopensWithMoreDebugSymbolsThanTheLimit) {
+    const auto at_limit = viewer::encode_project_for_save(project_with_symbols(viewer::kMaxProjectItems));
+    ASSERT_TRUE(at_limit) << at_limit.error().message;
+    EXPECT_EQ(at_limit->omitted_symbols, 0u);
+    const auto kept = viewer::decode_project(at_limit->text);
+    ASSERT_TRUE(kept) << kept.error().message;
+    EXPECT_EQ(kept->symbols.size(), viewer::kMaxProjectItems);
+
+    const auto over = project_with_symbols(viewer::kMaxProjectItems + 1);
+    const auto saved = viewer::encode_project_for_save(over);
+    ASSERT_TRUE(saved) << saved.error().message;
+    EXPECT_EQ(saved->omitted_symbols, over.symbols.size());
+    const auto reopened = viewer::decode_project(saved->text);
+    ASSERT_TRUE(reopened) << reopened.error().message;
+    EXPECT_TRUE(reopened->symbols.empty());
+    EXPECT_EQ(reopened->annotations.at(0x1000).comment, "user work");
+
+    // The crash-recovery journal follows the same rule.
+    peelf_test::ScopedTempDir temp_dir("peelf_project_many_symbols");
+    const auto key = temp_dir / "session.peproj";
+    ASSERT_TRUE(viewer::write_recovery_journal(over, key, temp_dir.path()));
+    const auto recovered = viewer::check_newer_recovery_journal(key, 0, temp_dir.path());
+    ASSERT_TRUE(recovered.has_value());
+    EXPECT_EQ(recovered->annotations.at(0x1000).comment, "user work");
+}
+
+TEST(AnalysisProject, OpensProjectsThatOlderVersionsSavedWithTooManySymbols) {
+    const std::size_t count = viewer::kMaxProjectItems + 1;
+    std::string saved = "PEELF_PROJECT 2\n\"sample.exe\" \"\" \"\" 4096 0 0 1\n0\n0\n" +
+                        std::to_string(count) + "\n";
+    for (std::size_t i = 0; i < count; ++i) {
+        saved += "\"s\" 1 1 1 1\n";
+    }
+    saved += "0\n0\n0 0\n\"\"\n";
+    const auto decoded = viewer::decode_project(saved);
+    ASSERT_TRUE(decoded) << decoded.error().message;
+    EXPECT_EQ(decoded->symbols.size(), count);
+}
+
+TEST(AnalysisProject, OmitsSymbolsRatherThanExceedTheFileSizeLimit) {
+    auto p = project_with_symbols(3);
+    for (auto& symbol : p.symbols) {
+        symbol.name.assign(viewer::kMaxProjectFileBytes / 2, 'n');
+    }
+    const auto saved = viewer::encode_project_for_save(p);
+    ASSERT_TRUE(saved) << saved.error().message;
+    EXPECT_EQ(saved->omitted_symbols, 3u);
+    EXPECT_LT(saved->text.size(), 4096u);
+}
+
+TEST(AnalysisProject, RefusesToSaveAProjectThatCouldNotBeReopened) {
+    auto too_many = project_with_symbols(0);
+    for (std::uint64_t i = 0; i <= viewer::kMaxProjectItems; ++i) {
+        too_many.annotations.emplace(0x2000 + i, viewer::Annotation{"n", ""});
+    }
+    const auto refused = viewer::encode_project_for_save(too_many);
+    ASSERT_FALSE(refused);
+    EXPECT_NE(refused.error().message.find("annotations"), std::string::npos) << refused.error().message;
+
+    auto unreadable = project_with_symbols(0);
+    unreadable.patches = {{8192, {0}, {1}}};
+    EXPECT_FALSE(viewer::encode_project_for_save(unreadable));
+}
+
+TEST(AnalysisProject, ReopeningDoesNotAddDebugSymbolsTheBinaryAlreadyLoaded) {
+    viewer::BinaryModel m;
+    ASSERT_NO_FATAL_FAILURE(load_fixture_model(m));
+    const std::uint64_t base = m.image()->image_base();
+    const std::vector<viewer::DebugSymbol> loaded{
+        {"already_there", 0x1000, base + 0x1000, 16, true},
+    };
+    m.add_debug_symbols(loaded);
+
+    viewer::AnalysisProject p;
+    p.symbols = {
+        loaded[0],
+        {"only_in_project", 0x1000, base + 0x1000, 16, true},
+        {"only_in_project", 0x1000, base + 0x1000, 16, true},
+        {"already_there", 0x2000, base + 0x2000, 16, true},
+    };
+    const auto missing = viewer::project_symbols_missing_from_index(p, m.symbol_index());
+    ASSERT_EQ(missing.size(), 2u);
+    EXPECT_EQ(missing[0].name, "only_in_project");
+    EXPECT_EQ(missing[1].virtual_address, base + 0x2000);
+
+    m.add_debug_symbols(missing);
+    EXPECT_TRUE(viewer::project_symbols_missing_from_index(p, m.symbol_index()).empty());
+}

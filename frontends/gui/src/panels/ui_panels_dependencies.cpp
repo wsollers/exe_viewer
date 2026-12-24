@@ -230,7 +230,9 @@ void DependenciesPanel::draw_tree_item(const peelf::DependencyTreeItem& item,
     } else if (item.is_diamond_ref) {
         label += " [shared]";
     }
-    if (item.truncated_by_depth) {
+    if (item.expanded_elsewhere) {
+        label += " [expanded elsewhere]";
+    } else if (item.truncated_by_depth) {
         label += " [max-depth]";
     }
 

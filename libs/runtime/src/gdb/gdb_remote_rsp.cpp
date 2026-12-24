@@ -2164,132 +2164,248 @@ RspClient::RspClient(std::unique_ptr<IRspTransport> transport, RspClientOptions 
     rx_buffer_.reserve(4096u);
 }
 
-Result<std::uint8_t> RspClient::read_byte(
-    std::chrono::milliseconds timeout,
+namespace {
+
+[[nodiscard]] std::chrono::milliseconds time_left(std::chrono::steady_clock::time_point deadline) {
+    return std::max(
+        std::chrono::ceil<std::chrono::milliseconds>(deadline - std::chrono::steady_clock::now()),
+        std::chrono::milliseconds{0});
+}
+
+}  // namespace
+
+std::unexpected<Error> RspClient::abandon_link(std::string message) {
+    close();
+    return make_error(std::move(message) + "; the connection was closed, reconnect to continue");
+}
+
+Result<RspClient::ByteStatus> RspClient::next_byte(
+    std::uint8_t& out,
+    Deadline deadline,
     std::stop_token stop_token) {
-    if (rx_offset_ < rx_buffer_.size()) {
-        const std::uint8_t b = rx_buffer_[rx_offset_++];
-        if (rx_offset_ == rx_buffer_.size()) {
-            rx_buffer_.clear();
-            rx_offset_ = 0u;
-        }
-        return b;
-    }
-
-    if (transport_ == nullptr || !transport_->is_open()) {
-        return make_error("GDB RSP transport is not open");
-    }
-
-    std::array<std::uint8_t, 4096> chunk{};
-    auto res = transport_->read_some(chunk, timeout, stop_token);
-    if (!res) {
-        return std::unexpected(res.error());
-    }
-    switch (res->status) {
-        case RspIoStatus::Ok:
-            break;
-        case RspIoStatus::Timeout:
-            return make_error("Timed out waiting for GDB RSP reply byte");
-        case RspIoStatus::EndOfStream:
-            return make_error("GDB RSP stub closed the connection");
-        case RspIoStatus::Cancelled:
-            return make_error("GDB RSP read cancelled");
-    }
-    if (res->bytes_read == 0u) {
-        return make_error("GDB RSP transport returned zero bytes without EOF/Timeout");
-    }
-
-    rx_buffer_.assign(chunk.begin(), chunk.begin() + static_cast<std::ptrdiff_t>(res->bytes_read));
-    rx_offset_ = 1u;
-    const std::uint8_t first = rx_buffer_[0];
     if (rx_offset_ == rx_buffer_.size()) {
         rx_buffer_.clear();
         rx_offset_ = 0u;
+        if (transport_ == nullptr || !transport_->is_open()) {
+            return make_error("GDB RSP transport is not open");
+        }
+
+        std::array<std::uint8_t, 4096> chunk{};
+        auto res = transport_->read_some(chunk, time_left(deadline), stop_token);
+        if (!res) {
+            return std::unexpected(res.error());
+        }
+        switch (res->status) {
+            case RspIoStatus::Ok:
+                break;
+            case RspIoStatus::Timeout:
+                return ByteStatus::TimedOut;
+            case RspIoStatus::EndOfStream:
+                return make_error("GDB RSP stub closed the connection");
+            case RspIoStatus::Cancelled:
+                return ByteStatus::Cancelled;
+        }
+        if (res->bytes_read == 0u) {
+            return make_error("GDB RSP transport returned zero bytes without EOF/Timeout");
+        }
+        rx_buffer_.assign(chunk.begin(), chunk.begin() + static_cast<std::ptrdiff_t>(res->bytes_read));
     }
-    return first;
+    out = rx_buffer_[rx_offset_++];
+    return ByteStatus::Ok;
 }
 
-Result<std::string> RspClient::receive_packet_with_nak_retries(std::stop_token stop_token) {
-    const std::size_t max_attempts = (no_ack_mode_ ? 0u : options_.max_retries) + 1u;
+Result<std::optional<RspClient::ReceivedFrame>> RspClient::receive_frame(
+    Deadline deadline,
+    std::stop_token stop_token) {
+    constexpr std::size_t kMaxPreambleBytes = 4096u;
     const std::size_t max_wire_bytes =
         std::max(options_.max_packet_size, options_.max_annex_size) * 2u + 64u;
 
-    for (std::size_t attempt = 0; attempt < max_attempts; ++attempt) {
-        std::size_t skipped_preamble = 0;
-        for (;;) {
-            auto b = read_byte(options_.command_timeout, stop_token);
-            if (!b) {
-                return std::unexpected(b.error());
-            }
-            if (*b == static_cast<std::uint8_t>('$')) {
+    bool first_read = true;
+    for (;;) {
+        // A stub that keeps sending must not extend the deadline.
+        const bool needs_read = rx_offset_ == rx_buffer_.size();
+        if (needs_read && !first_read && std::chrono::steady_clock::now() >= deadline) {
+            return std::optional<ReceivedFrame>{std::nullopt};
+        }
+        first_read = first_read && !needs_read;
+
+        std::uint8_t byte = 0u;
+        const auto status = next_byte(byte, deadline, stop_token);
+        if (!status) {
+            return std::unexpected(status.error());
+        }
+        if (*status != ByteStatus::Ok) {
+            return std::optional<ReceivedFrame>{std::nullopt};
+        }
+
+        switch (frame_phase_) {
+            case FramePhase::Preamble:
+                if (byte == static_cast<std::uint8_t>('$')) {
+                    frame_body_.clear();
+                    frame_preamble_bytes_ = 0u;
+                    frame_phase_ = FramePhase::Body;
+                } else if (++frame_preamble_bytes_ > kMaxPreambleBytes) {
+                    return abandon_link("Exceeded maximum preamble scan waiting for '$' in GDB RSP stream");
+                }
                 break;
-            }
-            ++skipped_preamble;
-            if (skipped_preamble > 4096u) {
-                return make_error("Exceeded maximum preamble scan waiting for '$' in GDB RSP stream");
-            }
-        }
-
-        std::string wire_body;
-        for (;;) {
-            auto b = read_byte(options_.command_timeout, stop_token);
-            if (!b) {
-                return std::unexpected(b.error());
-            }
-            if (*b == static_cast<std::uint8_t>('#')) {
+            case FramePhase::Body:
+                if (byte == static_cast<std::uint8_t>('#')) {
+                    frame_phase_ = FramePhase::ChecksumHigh;
+                } else if (byte == static_cast<std::uint8_t>('$')) {
+                    // Unescaped '$' restarts frame synchronization per GDB RSP spec.
+                    frame_body_.clear();
+                } else if (frame_body_.size() >= max_wire_bytes) {
+                    return abandon_link("GDB RSP frame body exceeds maximum wire size bound");
+                } else {
+                    frame_body_.push_back(static_cast<char>(byte));
+                }
                 break;
+            case FramePhase::ChecksumHigh:
+                frame_checksum_high_ = byte;
+                frame_phase_ = FramePhase::ChecksumLow;
+                break;
+            case FramePhase::ChecksumLow: {
+                frame_phase_ = FramePhase::Preamble;
+                const auto hi = hex_nibble(static_cast<char>(frame_checksum_high_));
+                const auto lo = hex_nibble(static_cast<char>(byte));
+                ReceivedFrame frame{};
+                frame.checksum_ok = hi.has_value() && lo.has_value() &&
+                                    static_cast<std::uint8_t>((*hi << 4u) | *lo) ==
+                                        compute_rsp_checksum(frame_body_);
+                frame.body = std::exchange(frame_body_, {});
+                return std::optional<ReceivedFrame>{std::move(frame)};
             }
-            if (*b == static_cast<std::uint8_t>('$')) {
-                // Unescaped '$' restarts frame synchronization per GDB RSP spec.
-                wire_body.clear();
-                continue;
-            }
-            if (wire_body.size() >= max_wire_bytes) {
-                return make_error("GDB RSP frame body exceeds maximum wire size bound");
-            }
-            wire_body.push_back(static_cast<char>(*b));
         }
+    }
+}
 
-        const auto c0 = read_byte(options_.command_timeout, stop_token);
-        if (!c0) {
-            return std::unexpected(c0.error());
-        }
-        const auto c1 = read_byte(options_.command_timeout, stop_token);
-        if (!c1) {
-            return std::unexpected(c1.error());
-        }
+Result<std::optional<std::string>> RspClient::receive_packet(
+    Deadline deadline,
+    std::stop_token stop_token) {
+    const std::size_t max_attempts = (no_ack_mode_ ? 0u : options_.max_retries) + 1u;
+    const auto write_byte = [&](char c) {
+        const std::array<std::uint8_t, 1> byte{static_cast<std::uint8_t>(c)};
+        return transport_->write_all(
+            byte, std::max(time_left(deadline), std::chrono::milliseconds{1}), stop_token);
+    };
 
-        const auto hi = hex_nibble(static_cast<char>(*c0));
-        const auto lo = hex_nibble(static_cast<char>(*c1));
-        const std::uint8_t actual_csum = compute_rsp_checksum(wire_body);
-        const bool valid_csum =
-            hi.has_value() && lo.has_value() &&
-            static_cast<std::uint8_t>((*hi << 4u) | *lo) == actual_csum;
-
-        if (!valid_csum) {
-            if (no_ack_mode_) {
-                return make_error("Corrupt GDB RSP packet checksum in QStartNoAckMode");
-            }
-            if (attempt + 1u >= max_attempts) {
-                return make_error("GDB RSP reply checksum failed after bounded NAK retries");
-            }
-            const std::array<std::uint8_t, 1> nak{static_cast<std::uint8_t>('-')};
-            if (auto w = transport_->write_all(nak, options_.command_timeout, stop_token); !w) {
-                return std::unexpected(w.error());
-            }
-            continue;
+    for (std::size_t attempt = 1u;; ++attempt) {
+        auto frame = receive_frame(deadline, stop_token);
+        if (!frame) {
+            return std::unexpected(frame.error());
         }
-
-        if (!no_ack_mode_) {
-            const std::array<std::uint8_t, 1> ack{static_cast<std::uint8_t>('+')};
-            if (auto w = transport_->write_all(ack, options_.command_timeout, stop_token); !w) {
-                return std::unexpected(w.error());
-            }
+        if (!frame->has_value()) {
+            return std::optional<std::string>{std::nullopt};
         }
-        return rsp_decode_wire_payload(wire_body, options_.max_annex_size);
+        if ((*frame)->checksum_ok) {
+            if (!no_ack_mode_) {
+                if (auto w = write_byte('+'); !w) {
+                    return std::unexpected(w.error());
+                }
+            }
+            auto decoded = rsp_decode_wire_payload((*frame)->body, options_.max_annex_size);
+            if (!decoded) {
+                return std::unexpected(decoded.error());
+            }
+            return std::optional<std::string>{std::move(*decoded)};
+        }
+        if (no_ack_mode_) {
+            return make_error("Corrupt GDB RSP packet checksum in QStartNoAckMode");
+        }
+        if (attempt >= max_attempts) {
+            return make_error("GDB RSP reply checksum failed after bounded NAK retries");
+        }
+        if (auto w = write_byte('-'); !w) {
+            return std::unexpected(w.error());
+        }
+    }
+}
+
+Result<void> RspClient::resynchronize(Deadline deadline, std::stop_token stop_token) {
+    if (!reply_outstanding_) {
+        return {};
+    }
+    constexpr std::size_t kMaxFailedResyncs = 3u;
+
+    auto late_reply = receive_packet(deadline, stop_token);
+    if (!late_reply) {
+        // Either the reply arrived but was unusable, or the transport itself failed.
+        reply_outstanding_ = false;
+        return std::unexpected(late_reply.error());
+    }
+    if (late_reply->has_value()) {
+        reply_outstanding_ = false;
+        failed_resyncs_ = 0u;
+        return {};
+    }
+    if (stop_token.stop_requested()) {
+        return make_error("GDB RSP read cancelled");
+    }
+    if (++failed_resyncs_ >= kMaxFailedResyncs) {
+        return abandon_link("GDB RSP stub never answered an earlier command");
+    }
+    return make_error("Timed out: the GDB RSP stub has not answered an earlier command yet");
+}
+
+Result<void> RspClient::transmit_command(
+    std::string_view payload,
+    AckPolicy ack,
+    Deadline deadline,
+    std::stop_token stop_token) {
+    if (stop_token.stop_requested()) {
+        return make_error("GDB RSP command cancelled");
+    }
+    const std::string frame = rsp_encode_frame(payload);
+    const std::span<const std::uint8_t> frame_bytes(
+        reinterpret_cast<const std::uint8_t*>(frame.data()), frame.size());
+    const auto write_frame = [&]() -> Result<void> {
+        if (auto w = transport_->write_all(
+                frame_bytes, std::max(time_left(deadline), std::chrono::milliseconds{1}), stop_token);
+            !w) {
+            // The stub may have received part of the command, so what it answers is unknown.
+            return abandon_link(w.error().message);
+        }
+        return {};
+    };
+
+    if (no_ack_mode_) {
+        return write_frame();
     }
 
-    return make_error("GDB RSP failed to receive valid packet");
+    for (std::size_t attempt = 0u; attempt <= options_.max_retries; ++attempt) {
+        if (auto w = write_frame(); !w) {
+            return w;
+        }
+        for (std::size_t noise = 0u;;) {
+            std::uint8_t byte = 0u;
+            const auto status = next_byte(byte, deadline, stop_token);
+            if (!status) {
+                return std::unexpected(status.error());
+            }
+            if (*status != ByteStatus::Ok) {
+                note_reply_outstanding();
+                return make_error(*status == ByteStatus::Cancelled
+                                      ? "GDB RSP read cancelled"
+                                      : "Timed out waiting for GDB RSP acknowledgement");
+            }
+            if (byte == static_cast<std::uint8_t>('+')) {
+                return {};
+            }
+            if (byte == static_cast<std::uint8_t>('-')) {
+                break;
+            }
+            if (ack == AckPolicy::MayBeSkipped && byte == static_cast<std::uint8_t>('$')) {
+                // Minimal stub skipped '+' and immediately began emitting the stop-reply frame.
+                --rx_offset_;
+                return {};
+            }
+            if (++noise > 256u) {
+                return abandon_link("Expected '+' or '-' ACK/NAK from GDB RSP stub");
+            }
+        }
+    }
+    return make_error("GDB RSP command rejected with repeated '-' NAKs from stub");
 }
 
 Result<std::string> RspClient::send_command(
@@ -2303,52 +2419,23 @@ Result<std::string> RspClient::send_command(
         return make_error("GDB RSP transport is not connected");
     }
 
-    const std::string frame = rsp_encode_frame(payload);
-    const std::span<const std::uint8_t> frame_bytes(
-        reinterpret_cast<const std::uint8_t*>(frame.data()), frame.size());
-
-    if (no_ack_mode_) {
-        if (auto w = transport_->write_all(frame_bytes, options_.command_timeout, stop_token); !w) {
-            return std::unexpected(w.error());
-        }
-        return receive_packet_with_nak_retries(stop_token);
+    const Deadline deadline = std::chrono::steady_clock::now() + options_.command_timeout;
+    if (auto sync = resynchronize(deadline, stop_token); !sync) {
+        return std::unexpected(sync.error());
     }
-
-    const std::size_t max_tx_attempts = options_.max_retries + 1u;
-    bool got_ack = false;
-    for (std::size_t attempt = 0; attempt < max_tx_attempts; ++attempt) {
-        if (auto w = transport_->write_all(frame_bytes, options_.command_timeout, stop_token); !w) {
-            return std::unexpected(w.error());
-        }
-
-        bool retransmit = false;
-        std::size_t noise = 0;
-        while (!got_ack && !retransmit) {
-            auto b = read_byte(options_.command_timeout, stop_token);
-            if (!b) {
-                return std::unexpected(b.error());
-            }
-            if (*b == static_cast<std::uint8_t>('+')) {
-                got_ack = true;
-            } else if (*b == static_cast<std::uint8_t>('-')) {
-                retransmit = true;
-            } else {
-                ++noise;
-                if (noise > 256u) {
-                    return make_error("Expected '+' or '-' ACK/NAK from GDB RSP stub");
-                }
-            }
-        }
-        if (got_ack) {
-            break;
-        }
+    if (auto tx = transmit_command(payload, AckPolicy::Required, deadline, stop_token); !tx) {
+        return std::unexpected(tx.error());
     }
-
-    if (!got_ack) {
-        return make_error("GDB RSP command rejected with repeated '-' NAKs from stub");
+    auto reply = receive_packet(deadline, stop_token);
+    if (!reply) {
+        return std::unexpected(reply.error());
     }
-
-    return receive_packet_with_nak_retries(stop_token);
+    if (!reply->has_value()) {
+        note_reply_outstanding();
+        return make_error(stop_token.stop_requested() ? "GDB RSP read cancelled"
+                                                      : "Timed out waiting for GDB RSP reply");
+    }
+    return std::move(**reply);
 }
 
 Result<bool> RspClient::enable_no_ack_mode(std::stop_token stop_token) {

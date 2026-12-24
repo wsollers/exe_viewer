@@ -12,14 +12,23 @@
 
 #include <algorithm>
 #include <array>
+#include <cerrno>
+#include <chrono>
 #include <csignal>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <fcntl.h>
+#include <fstream>
 #include <memory>
+#include <optional>
+#include <sched.h>
 #include <string>
+#include <sys/prctl.h>
+#include <sys/syscall.h>
 #include <sys/types.h>
 #include <sys/wait.h>
+#include <thread>
 #include <unistd.h>
 #include <vector>
 
@@ -363,6 +372,130 @@ TEST(LiveChildProcessInspection, AttachesReadOnlyPausesUnwindsStackInspectsTlsSe
     ASSERT_EQ(::waitpid(child, &exit_status, 0), child);
     reaper.pid = -1;
     EXPECT_TRUE(WIFEXITED(exit_status));
+}
+
+namespace {
+
+/// Exit code, `-signal` when killed, or nullopt when the child is still alive after `timeout`.
+std::optional<int> wait_child_exit(pid_t pid, std::chrono::milliseconds timeout) {
+    const auto deadline = std::chrono::steady_clock::now() + timeout;
+    do {
+        int st = 0;
+        if (::waitpid(pid, &st, WNOHANG) == pid) {
+            return WIFEXITED(st) ? WEXITSTATUS(st) : -WTERMSIG(st);
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    } while (std::chrono::steady_clock::now() < deadline);
+    return std::nullopt;
+}
+
+/// Forks a child that spends `blocked` inside vfork(), where the kernel cannot stop it, then exits 0.
+pid_t fork_unstoppable_child(std::chrono::milliseconds blocked) {
+    const pid_t child = ::fork();
+    if (child == 0) {
+#ifdef PR_SET_PTRACER
+        (void)::prctl(PR_SET_PTRACER, PR_SET_PTRACER_ANY, 0, 0, 0);
+#endif
+        const long grandchild = ::syscall(SYS_clone, CLONE_VFORK | SIGCHLD, 0, 0, 0, 0);
+        if (grandchild == 0) {
+            std::this_thread::sleep_for(blocked);
+            ::_exit(0);
+        }
+        ::_exit(grandchild > 0 ? 0 : 2);
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    return child;
+}
+
+}  // namespace
+
+TEST(LiveChildProcessInspection, ReadingRegistersNeverFreezesAThreadThatCannotStopInTime) {
+    const pid_t child = fork_unstoppable_child(std::chrono::milliseconds(1000));
+    ASSERT_GT(child, 0);
+    ScopedChildReaper reaper{child, -1};
+
+    auto opened = peelf::create_native_process_backend()->open_process(static_cast<peelf::ProcessId>(child));
+    ASSERT_TRUE(opened.has_value()) << opened.error().message;
+    const peelf::ThreadContext ctx = (*opened)->thread_context(static_cast<peelf::ThreadId>(child));
+    EXPECT_NE(ctx.status.availability, peelf::Availability::Available);
+
+    const auto exit_code = wait_child_exit(child, std::chrono::seconds(10));
+    ASSERT_EQ(exit_code, std::optional<int>{0}) << "target stayed frozen after a read-only inspection";
+    reaper.pid = -1;
+}
+
+TEST(LiveChildProcessInspection, ResumeReleasesAThreadThatHadNotStoppedYet) {
+    const pid_t child = fork_unstoppable_child(std::chrono::milliseconds(1000));
+    ASSERT_GT(child, 0);
+    ScopedChildReaper reaper{child, -1};
+
+    auto opened = peelf::create_native_process_backend()->open_process(static_cast<peelf::ProcessId>(child));
+    ASSERT_TRUE(opened.has_value()) << opened.error().message;
+    const auto suspended = (*opened)->suspend();
+    ASSERT_TRUE(suspended.has_value()) << suspended.error().message;
+    const auto resumed = (*opened)->resume();
+    ASSERT_TRUE(resumed.has_value()) << resumed.error().message;
+    EXPECT_FALSE((*opened)->is_suspended());
+
+    const auto exit_code = wait_child_exit(child, std::chrono::seconds(10));
+    ASSERT_EQ(exit_code, std::optional<int>{0}) << "target stayed frozen after resume";
+    reaper.pid = -1;
+}
+
+TEST(LiveChildProcessInspection, SuspendHoldsAThreadThatStopsLate) {
+    const pid_t child = fork_unstoppable_child(std::chrono::milliseconds(600));
+    ASSERT_GT(child, 0);
+    ScopedChildReaper reaper{child, -1};
+
+    auto opened = peelf::create_native_process_backend()->open_process(static_cast<peelf::ProcessId>(child));
+    ASSERT_TRUE(opened.has_value()) << opened.error().message;
+    ASSERT_TRUE((*opened)->suspend().has_value());
+    // waitpid() here would steal the tracer's stop notification, so look at the kernel's view instead.
+    std::this_thread::sleep_for(std::chrono::milliseconds(1000));
+    std::ifstream stat("/proc/" + std::to_string(child) + "/stat");
+    std::string line;
+    ASSERT_TRUE(std::getline(stat, line));
+    EXPECT_EQ(line.substr(line.rfind(')') + 2u, 1u), "t") << line;
+    ASSERT_TRUE((*opened)->resume().has_value());
+    ASSERT_EQ(wait_child_exit(child, std::chrono::seconds(10)), std::optional<int>{0});
+    reaper.pid = -1;
+}
+
+TEST(LiveChildProcessInspection, ReadingRegistersDoesNotSwallowTheTargetsSignals) {
+    int raw_hold[2]{-1, -1};
+    ASSERT_EQ(::pipe(raw_hold), 0);
+    ScopedFd hold_r(raw_hold[0]);
+    ScopedFd hold_w(raw_hold[1]);
+    const pid_t child = ::fork();
+    ASSERT_GE(child, 0);
+    if (child == 0) {
+        hold_w.reset();
+#ifdef PR_SET_PTRACER
+        (void)::prctl(PR_SET_PTRACER, PR_SET_PTRACER_ANY, 0, 0, 0);
+#endif
+        static volatile std::sig_atomic_t seen = 0;
+        (void)std::signal(SIGUSR1, [](int) { seen = seen + 1; });
+        (void)::fcntl(hold_r.fd, F_SETFL, O_NONBLOCK);
+        int raised = 0;
+        char byte = 0;
+        while (::read(hold_r.fd, &byte, 1) != 0) {
+            (void)::raise(SIGUSR1);
+            ++raised;
+        }
+        ::_exit(raised > 0 && raised == seen ? 0 : 3);
+    }
+    hold_r.reset();
+    ScopedChildReaper reaper{child, -1};
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+
+    auto opened = peelf::create_native_process_backend()->open_process(static_cast<peelf::ProcessId>(child));
+    ASSERT_TRUE(opened.has_value()) << opened.error().message;
+    for (int i = 0; i < 300; ++i) {
+        (void)(*opened)->thread_context(static_cast<peelf::ThreadId>(child));
+    }
+    hold_w.reset();
+    ASSERT_EQ(wait_child_exit(child, std::chrono::seconds(10)), std::optional<int>{0});
+    reaper.pid = -1;
 }
 
 #endif  // defined(__linux__)

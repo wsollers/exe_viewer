@@ -153,6 +153,8 @@ struct DependencyTreeItem {
     bool is_cycle{false};
     bool is_diamond_ref{false};
     bool truncated_by_depth{false};
+    /// The children of this node are listed at another item with the same `node_id`.
+    bool expanded_elsewhere{false};
     std::vector<DependencyTreeItem> children{};
 };
 
@@ -165,13 +167,15 @@ struct DependencySummary {
     std::size_t system_shared_cache{0};
     std::size_t missing_libraries{0};
     std::size_t architecture_mismatches{0};
-    std::size_t cycle_edges{0};
+    std::size_t cycle_edges{0};  ///< Edges back to an ancestor in a depth-first walk of the graph.
     std::size_t unresolved_symbols{0};
 };
 
 struct DependencyGraph {
     std::vector<DependencyNode> nodes{};
     std::vector<DependencyEdge> edges{};
+    /// One item per edge, plus the root. Each node's children are listed once, at its
+    /// shallowest position, so the tree stays proportional to the graph.
     DependencyTreeItem root_tree{};
     DependencySummary summary{};
 };

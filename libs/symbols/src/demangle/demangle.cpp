@@ -25,6 +25,7 @@ namespace {
 constexpr std::size_t kMaxMangledInputLength = 8192;
 constexpr std::size_t kMaxDemangledOutputLength = 16384;
 constexpr std::size_t kMaxDemangleDepth = 64;
+constexpr std::uint64_t kMaxSystemDemanglerExpansion = 1024u * 1024u;
 
 [[nodiscard]] bool is_ascii_digit(char c) noexcept {
     return c >= '0' && c <= '9';
@@ -2061,6 +2062,131 @@ private:
     }
 };
 
+#if PEELF_HAS_CXXABI_DEMANGLE
+// Estimates how much text `__cxa_demangle` builds for an Itanium name, giving up once it passes
+// `limit`. The system demangler has no output limit, and a name of a few hundred characters can
+// expand to gigabytes because each substitution may contain two copies of an earlier one.
+//
+// The full grammar is not needed. A substitution is recorded only once complete, so `S<n>_` can
+// contain only references to lower-numbered substitutions made before the first use of any index
+// >= n. Adding up those, plus the literal text up to that point, gives the size of each reference.
+[[nodiscard]] std::uint64_t estimate_itanium_expansion(std::string_view s, std::uint64_t limit) {
+    struct Reference {
+        std::size_t position = 0u;
+        std::uint64_t literal_before = 0u;
+        std::uint64_t size = 0u;
+        std::size_t index = 0u;
+        bool is_template_param = false;
+    };
+    // Longest text one code stands for: `y` is "unsigned long long", `Ss` can print in full.
+    constexpr std::uint64_t kLongestCodeText = 20u;
+    constexpr std::uint64_t kLongestStdText = 70u;
+
+    // Position just past a `T_` / `T<n>_` at `at`, or 0 when there is none.
+    const auto template_param_end = [&](std::size_t at) -> std::size_t {
+        if (at >= s.size() || s[at] != 'T') {
+            return 0u;
+        }
+        std::size_t end = at + 1u;
+        while (end < s.size() && is_ascii_digit(s[end])) {
+            ++end;
+        }
+        return end < s.size() && s[end] == '_' ? end + 1u : 0u;
+    };
+
+    std::vector<Reference> refs;
+    std::uint64_t literal = 0u;
+    std::uint64_t pack_factor = 1u;
+    bool has_conversion = false;
+    std::size_t pos = 0u;
+    while (pos < s.size()) {
+        const char ch = s[pos];
+        if (is_ascii_digit(ch)) {
+            std::size_t length = 0u;
+            std::size_t end = pos;
+            while (end < s.size() && is_ascii_digit(s[end]) && length <= s.size()) {
+                length = length * 10u + static_cast<std::size_t>(s[end++] - '0');
+            }
+            const bool is_name = length != 0u && length <= s.size() - end;
+            literal += is_name ? length + 2u : 1u;
+            pos = is_name ? end + length : pos + 1u;
+        } else if (ch == 'S') {
+            std::size_t index = 0u;
+            std::size_t end = pos + 1u;
+            while (end < s.size() && index <= s.size() &&
+                   (is_ascii_digit(s[end]) || (s[end] >= 'A' && s[end] <= 'Z'))) {
+                const int digit = is_ascii_digit(s[end]) ? s[end] - '0' : s[end] - 'A' + 10;
+                index = index * 36u + static_cast<std::size_t>(digit);
+                ++end;
+            }
+            if (end < s.size() && s[end] == '_') {
+                refs.push_back(Reference{
+                    .position = pos,
+                    .literal_before = literal,
+                    .index = end == pos + 1u ? 0u : index + 1u,
+                });
+                pos = end + 1u;
+            } else {
+                literal += kLongestStdText;
+                pos += 2u;
+            }
+        } else if (const std::size_t end = template_param_end(pos); end != 0u) {
+            refs.push_back(Reference{
+                .position = pos, .literal_before = literal, .is_template_param = true});
+            pos = end;
+        } else if ((ch == 'D' || ch == 's') && s.substr(pos + 1u, 1u) == "p") {
+            // A pack expansion repeats its pattern for every element. `DpT_`, with or without
+            // qualifiers, just prints the pack; any other pattern may hold further expansions.
+            std::size_t pattern = pos + 2u;
+            while (pattern < s.size() && std::string_view("RPOK").contains(s[pattern])) {
+                ++pattern;
+            }
+            literal += 3u * s.size();
+            if (template_param_end(pattern) == 0u && pack_factor <= limit) {
+                pack_factor *= s.size();
+            }
+            pos += 2u;
+        } else {
+            has_conversion = has_conversion || s.substr(pos, 2u) == "cv";
+            literal += kLongestCodeText;
+            ++pos;
+        }
+    }
+
+    std::vector<std::size_t> first_use;  // [n] = first reference to any index >= n
+    for (std::size_t i = 0u; i < refs.size(); ++i) {
+        // Real indexes are below the name length; larger ones make the name invalid.
+        if (!refs[i].is_template_param && refs[i].index < s.size() &&
+            refs[i].index >= first_use.size()) {
+            first_use.resize(refs[i].index + 1u, i);
+        }
+    }
+
+    std::uint64_t total = literal;
+    for (std::size_t i = 0u; i < refs.size(); ++i) {
+        Reference& ref = refs[i];
+        if (ref.is_template_param && has_conversion) {
+            // `cv T_` may name template arguments that only follow later in the string.
+            ref.size = total + literal;
+        } else {
+            const std::size_t bound =
+                ref.is_template_param || ref.index >= first_use.size() ? i : first_use[ref.index];
+            ref.size = refs[bound].literal_before;
+            for (std::size_t j = 0u; j < bound; ++j) {
+                if (ref.is_template_param || refs[j].is_template_param || refs[j].index < ref.index) {
+                    ref.size += refs[j].size;
+                }
+            }
+        }
+        total += ref.size;
+        if (total > limit) {
+            return total;
+        }
+    }
+    return total > limit / pack_factor ? limit + 1u : total * pack_factor;
+}
+#endif
+
 } // namespace
 
 DemangleResult demangle_itanium_portable(std::string_view mangled) {
@@ -2142,16 +2268,19 @@ DemangleResult demangle_symbol(std::string_view raw_name) {
     if (core.starts_with("_Z") || core.starts_with("__Z")) {
 #if PEELF_HAS_CXXABI_DEMANGLE
         const std::string_view cxa_in = core.starts_with("__Z") ? core.substr(1) : core;
-        // Reject pathological length-prefix claims before invoking libstdc++/libc++ __cxa_demangle.
-        const std::string null_terminated(cxa_in);
-        int status = -1;
-        std::unique_ptr<char, decltype(&std::free)> buf(
-            abi::__cxa_demangle(null_terminated.c_str(), nullptr, nullptr, &status),
-            &std::free);
-        if (status == 0 && buf != nullptr) {
-            std::string out(buf.get());
-            if (!out.empty() && out != core && out.size() <= kMaxDemangledOutputLength) {
-                return wrap(std::move(out), ManglingScheme::Itanium);
+        // Names that expand too far go only to the bounded in-tree parser below.
+        if (estimate_itanium_expansion(cxa_in, kMaxSystemDemanglerExpansion) <=
+            kMaxSystemDemanglerExpansion) {
+            const std::string null_terminated(cxa_in);
+            int status = -1;
+            std::unique_ptr<char, decltype(&std::free)> buf(
+                abi::__cxa_demangle(null_terminated.c_str(), nullptr, nullptr, &status),
+                &std::free);
+            if (status == 0 && buf != nullptr) {
+                std::string out(buf.get());
+                if (!out.empty() && out != core && out.size() <= kMaxDemangledOutputLength) {
+                    return wrap(std::move(out), ManglingScheme::Itanium);
+                }
             }
         }
 #endif

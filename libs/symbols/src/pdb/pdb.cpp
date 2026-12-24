@@ -2,6 +2,8 @@
 // Clean-room cross-platform MSF 7.00 & CodeView PDB debug symbol/type/line parser.
 #include <peelf/symbols/pdb/pdb.hpp>
 
+#include <peelf/foundation/parse_budget.hpp>
+
 #include <algorithm>
 #include <array>
 #include <cctype>
@@ -35,8 +37,16 @@ constexpr std::size_t kMaxTotalMaterializedBytes = 384u * 1024u * 1024u;
 constexpr std::uint64_t kMaxPdbFileBytes = 1024ull * 1024ull * 1024ull;
 constexpr std::uint32_t kMaxTypeRecords = 1'000'000u;
 constexpr std::size_t kMaxTypeResolveDepth = 16u;
+constexpr std::uint64_t kMaxTypeResolveBytes = 512u * 1024u;
 constexpr std::size_t kMaxFieldListContinuations = 64u;
 constexpr std::uint32_t kMaxNamedStreamBuckets = 65'536u;
+
+// Types share field lists, symbols share module names and lines share file paths, so parsed output
+// can dwarf the file. Line tables expand most in genuine PDBs: 8 bytes each become a few hundred.
+[[nodiscard]] constexpr std::uint64_t pdb_output_limit(std::uint64_t file_bytes) noexcept {
+    return detail::scaled_parse_limit(
+        file_bytes, 64ull * 1024u * 1024u, 64u, 4096ull * 1024u * 1024u);
+}
 
 constexpr std::array<std::uint8_t, 32> kMsf7Magic = {
     'M',  'i',  'c',  'r', 'o', 's', 'o', 'f', 't', ' ', 'C',  '/',  'C',  '+',  '+',  ' ',
@@ -976,18 +986,24 @@ public:
         return table;
     }
 
-    [[nodiscard]] ResolvedTypeDesc resolve_type(std::uint32_t ti) const {
-        std::vector<std::uint32_t> active_stack{};
-        return resolve_type_impl(ti, 0u, active_stack);
+    [[nodiscard]] ResolvedTypeDesc resolve_type(std::uint32_t ti, detail::ParseBudget& output) const {
+        if (output.exhausted()) {
+            return ResolvedTypeDesc{.name = "..."};
+        }
+        ResolveState state{};
+        ResolvedTypeDesc resolved = resolve_type_impl(ti, 0u, state);
+        (void)output.charge(state.work.used());
+        return resolved;
     }
 
     [[nodiscard]] Result<void> populate_layouts(std::vector<PdbAggregateType>& out_types,
-                                                std::vector<PdbEnumType>& out_enums) const {
+                                                std::vector<PdbEnumType>& out_enums,
+                                                detail::ParseBudget& output) const {
         std::map<std::string, std::size_t> emitted_agg_index{};
         std::map<std::string, std::size_t> emitted_enum_index{};
 
         const std::uint32_t count = ti_end_ - ti_begin_;
-        for (std::uint32_t idx = 0; idx < count; ++idx) {
+        for (std::uint32_t idx = 0; idx < count && !output.exhausted(); ++idx) {
             const std::uint32_t ti = ti_begin_ + idx;
 
             if (const auto agg_it = agg_headers_.find(ti); agg_it != agg_headers_.end()) {
@@ -1006,7 +1022,7 @@ public:
 
                 if (hdr.field_list_ti != 0u) {
                     std::vector<std::uint32_t> visited_fl{};
-                    auto fl_res = collect_aggregate_members(hdr.field_list_ti, agg.members, visited_fl);
+                    auto fl_res = collect_aggregate_members(hdr.field_list_ti, agg.members, visited_fl, output);
                     if (!fl_res) {
                         return std::unexpected(fl_res.error());
                     }
@@ -1033,7 +1049,7 @@ public:
                     continue;
                 }
 
-                const ResolvedTypeDesc under = resolve_type(hdr.underlying_ti);
+                const ResolvedTypeDesc under = resolve_type(hdr.underlying_ti, output);
                 PdbEnumType en{};
                 en.name = hdr.name;
                 en.underlying_type_name = under.name;
@@ -1041,7 +1057,7 @@ public:
 
                 if (hdr.field_list_ti != 0u) {
                     std::vector<std::uint32_t> visited_fl{};
-                    auto fl_res = collect_enumerators(hdr.field_list_ti, en.enumerators, visited_fl);
+                    auto fl_res = collect_enumerators(hdr.field_list_ti, en.enumerators, visited_fl, output);
                     if (!fl_res) {
                         return std::unexpected(fl_res.error());
                     }
@@ -1064,6 +1080,13 @@ public:
     }
 
 private:
+    // Tracks one top-level type. Procedure and argument-list records can reference each other so
+    // that the printed name doubles at every level, so the names built along the way are charged.
+    struct ResolveState {
+        std::vector<std::uint32_t> active_stack{};
+        detail::ParseBudget work{kMaxTypeResolveBytes};
+    };
+
     [[nodiscard]] std::span<const std::uint8_t> payload_of(const RawRecord& rec) const noexcept {
         return std::span<const std::uint8_t>(
             stream_data_.data() + rec.payload_offset, rec.payload_size);
@@ -1154,13 +1177,28 @@ private:
     [[nodiscard]] ResolvedTypeDesc resolve_type_impl(
         std::uint32_t ti,
         std::size_t depth,
-        std::vector<std::uint32_t>& active_stack) const {
+        ResolveState& state) const {
+        constexpr std::uint64_t kNodeCost = 32u;
+        if (!state.work.charge(kNodeCost)) {
+            return ResolvedTypeDesc{.name = "..."};
+        }
+        ResolvedTypeDesc described = describe_type(ti, depth, state);
+        if (!state.work.charge(described.name.size())) {
+            described.name = "...";
+        }
+        return described;
+    }
+
+    [[nodiscard]] ResolvedTypeDesc describe_type(
+        std::uint32_t ti,
+        std::size_t depth,
+        ResolveState& state) const {
         if (ti < 0x1000u) {
             return resolve_builtin_cv_type(ti);
         }
 
         if (depth >= kMaxTypeResolveDepth ||
-            std::ranges::find(active_stack, ti) != active_stack.end()) {
+            std::ranges::find(state.active_stack, ti) != state.active_stack.end()) {
             if (const auto agg_it = agg_headers_.find(ti); agg_it != agg_headers_.end()) {
                 return ResolvedTypeDesc{
                     .name = agg_it->second.name.empty() ? "recursive_type" : agg_it->second.name,
@@ -1175,7 +1213,7 @@ private:
             return ResolvedTypeDesc{.name = std::format("type_{:#x}", ti), .byte_size = 0u};
         }
 
-        active_stack.push_back(ti);
+        state.active_stack.push_back(ti);
         struct StackPopGuard {
             std::vector<std::uint32_t>* stack = nullptr;
             explicit StackPopGuard(std::vector<std::uint32_t>* s) noexcept : stack(s) {}
@@ -1188,7 +1226,7 @@ private:
                     stack->pop_back();
                 }
             }
-        } const pop_guard{&active_stack};
+        } const pop_guard{&state.active_stack};
 
         const auto payload = payload_of(*rec);
         switch (rec->kind) {
@@ -1230,7 +1268,7 @@ private:
                     }
                 }
             }
-            const ResolvedTypeDesc under = resolve_type_impl(uti, depth + 1u, active_stack);
+            const ResolvedTypeDesc under = resolve_type_impl(uti, depth + 1u, state);
             return ResolvedTypeDesc{
                 .name = it->second.name.empty() ? under.name : it->second.name,
                 .byte_size = under.byte_size,
@@ -1239,7 +1277,7 @@ private:
         case kLfModifier: {
             const std::uint32_t mod_ti = load_u32_le(payload, 0u);
             const std::uint16_t mods = load_u16_le(payload, 4u);
-            ResolvedTypeDesc inner = resolve_type_impl(mod_ti, depth + 1u, active_stack);
+            ResolvedTypeDesc inner = resolve_type_impl(mod_ti, depth + 1u, state);
             std::string prefix;
             if ((mods & 0x0001u) != 0u) {
                 prefix += "const ";
@@ -1265,7 +1303,7 @@ private:
                     ptr_size = 8u;
                 }
             }
-            const ResolvedTypeDesc inner = resolve_type_impl(ref_ti, depth + 1u, active_stack);
+            const ResolvedTypeDesc inner = resolve_type_impl(ref_ti, depth + 1u, state);
             std::string suffix = "*";
             if (ptr_mode == 1u) {
                 suffix = "&";
@@ -1279,7 +1317,7 @@ private:
             std::size_t cursor = 8u;
             const auto total_sz = read_cv_numeric(payload, cursor);
             const std::uint64_t arr_bytes = total_sz ? total_sz->uval : 0u;
-            const ResolvedTypeDesc elem = resolve_type_impl(elem_ti, depth + 1u, active_stack);
+            const ResolvedTypeDesc elem = resolve_type_impl(elem_ti, depth + 1u, state);
             if (elem.byte_size > 0u) {
                 const std::uint64_t count = arr_bytes / elem.byte_size;
                 return ResolvedTypeDesc{
@@ -1293,7 +1331,7 @@ private:
             const std::uint32_t base_ti = load_u32_le(payload, 0u);
             const std::uint8_t bit_len = payload[4u];
             const std::uint8_t bit_pos = payload[5u];
-            const ResolvedTypeDesc base = resolve_type_impl(base_ti, depth + 1u, active_stack);
+            const ResolvedTypeDesc base = resolve_type_impl(base_ti, depth + 1u, state);
             return ResolvedTypeDesc{
                 .name = std::format("{} : {}", base.name, bit_len),
                 .byte_size = base.byte_size,
@@ -1305,8 +1343,8 @@ private:
         case kLfProcedure: {
             const std::uint32_t ret_ti = load_u32_le(payload, 0u);
             const std::uint32_t arglist_ti = load_u32_le(payload, 8u);
-            const ResolvedTypeDesc ret = resolve_type_impl(ret_ti, depth + 1u, active_stack);
-            const std::string args = format_arglist(arglist_ti, depth + 1u, active_stack);
+            const ResolvedTypeDesc ret = resolve_type_impl(ret_ti, depth + 1u, state);
+            const std::string args = format_arglist(arglist_ti, depth + 1u, state);
             return ResolvedTypeDesc{
                 .name = std::format("{}({})", ret.name, args),
                 .byte_size = 0u,
@@ -1316,9 +1354,9 @@ private:
             const std::uint32_t ret_ti = load_u32_le(payload, 0u);
             const std::uint32_t cls_ti = load_u32_le(payload, 4u);
             const std::uint32_t arglist_ti = load_u32_le(payload, 16u);
-            const ResolvedTypeDesc ret = resolve_type_impl(ret_ti, depth + 1u, active_stack);
-            const ResolvedTypeDesc cls = resolve_type_impl(cls_ti, depth + 1u, active_stack);
-            const std::string args = format_arglist(arglist_ti, depth + 1u, active_stack);
+            const ResolvedTypeDesc ret = resolve_type_impl(ret_ti, depth + 1u, state);
+            const ResolvedTypeDesc cls = resolve_type_impl(cls_ti, depth + 1u, state);
+            const std::string args = format_arglist(arglist_ti, depth + 1u, state);
             return ResolvedTypeDesc{
                 .name = std::format("{}({}::*)({})", ret.name, cls.name, args),
                 .byte_size = 0u,
@@ -1335,7 +1373,7 @@ private:
     [[nodiscard]] std::string format_arglist(
         std::uint32_t arglist_ti,
         std::size_t depth,
-        std::vector<std::uint32_t>& active_stack) const {
+        ResolveState& state) const {
         if (depth >= kMaxTypeResolveDepth) {
             return "...";
         }
@@ -1357,7 +1395,7 @@ private:
                 out += ", ";
             }
             const std::uint32_t param_ti = load_u32_le(payload, 4u + static_cast<std::size_t>(i) * 4u);
-            out += resolve_type_impl(param_ti, depth + 1u, active_stack).name;
+            out += resolve_type_impl(param_ti, depth + 1u, state).name;
         }
         return out;
     }
@@ -1386,7 +1424,8 @@ private:
     [[nodiscard]] Result<void> collect_aggregate_members(
         std::uint32_t fieldlist_ti,
         std::vector<PdbMemberInfo>& out_members,
-        std::vector<std::uint32_t>& visited) const {
+        std::vector<std::uint32_t>& visited,
+        detail::ParseBudget& output) const {
         if (visited.size() >= kMaxFieldListContinuations ||
             std::ranges::find(visited, fieldlist_ti) != visited.end()) {
             return {};
@@ -1397,7 +1436,11 @@ private:
         }
         visited.push_back(fieldlist_ti);
 
+        // Any number of types can share this field list, and each one walks all of it.
         const auto payload = payload_of(*rec);
+        if (!output.charge(payload.size())) {
+            return {};
+        }
         std::size_t cursor = 0u;
         while (cursor < payload.size()) {
             if (auto pad_res = skip_fieldlist_padding(payload, cursor); !pad_res) {
@@ -1428,7 +1471,10 @@ private:
                     return std::unexpected(member_name.error());
                 }
 
-                const ResolvedTypeDesc resolved = resolve_type(*member_ti);
+                const ResolvedTypeDesc resolved = resolve_type(*member_ti, output);
+                if (!output.charge(sizeof(PdbMemberInfo) + member_name->size() + resolved.name.size())) {
+                    return {};
+                }
                 out_members.push_back(PdbMemberInfo{
                     .name = std::move(*member_name),
                     .type_name = resolved.name,
@@ -1451,7 +1497,10 @@ private:
                 if (!offset) {
                     return std::unexpected(offset.error());
                 }
-                const ResolvedTypeDesc base_desc = resolve_type(*base_ti);
+                const ResolvedTypeDesc base_desc = resolve_type(*base_ti, output);
+                if (!output.charge(sizeof(PdbMemberInfo) + 2u * base_desc.name.size())) {
+                    return {};
+                }
                 out_members.push_back(PdbMemberInfo{
                     .name = "base_" + base_desc.name,
                     .type_name = base_desc.name,
@@ -1468,7 +1517,7 @@ private:
                 if (!pad0 || !next_ti) {
                     return make_error("Truncated LF_INDEX continuation subrecord");
                 }
-                auto cont_res = collect_aggregate_members(*next_ti, out_members, visited);
+                auto cont_res = collect_aggregate_members(*next_ti, out_members, visited, output);
                 if (!cont_res) {
                     return cont_res;
                 }
@@ -1538,7 +1587,8 @@ private:
     [[nodiscard]] Result<void> collect_enumerators(
         std::uint32_t fieldlist_ti,
         std::vector<PdbEnumeratorInfo>& out_enums,
-        std::vector<std::uint32_t>& visited) const {
+        std::vector<std::uint32_t>& visited,
+        detail::ParseBudget& output) const {
         if (visited.size() >= kMaxFieldListContinuations ||
             std::ranges::find(visited, fieldlist_ti) != visited.end()) {
             return {};
@@ -1549,7 +1599,11 @@ private:
         }
         visited.push_back(fieldlist_ti);
 
+        // Any number of types can share this field list, and each one walks all of it.
         const auto payload = payload_of(*rec);
+        if (!output.charge(payload.size())) {
+            return {};
+        }
         std::size_t cursor = 0u;
         while (cursor < payload.size()) {
             if (auto pad_res = skip_fieldlist_padding(payload, cursor); !pad_res) {
@@ -1571,6 +1625,9 @@ private:
                 if (!val) return std::unexpected(val.error());
                 auto nm = read_cstr(payload, cursor);
                 if (!nm) return std::unexpected(nm.error());
+                if (!output.charge(sizeof(PdbEnumeratorInfo) + nm->size())) {
+                    return {};
+                }
                 out_enums.push_back(PdbEnumeratorInfo{
                     .name = std::move(*nm),
                     .signed_value = val->sval,
@@ -1583,7 +1640,7 @@ private:
                 if (!pad0 || !next_ti) {
                     return make_error("Truncated LF_INDEX continuation in enum fieldlist");
                 }
-                auto cont_res = collect_enumerators(*next_ti, out_enums, visited);
+                auto cont_res = collect_enumerators(*next_ti, out_enums, visited, output);
                 if (!cont_res) return cont_res;
             } else {
                 break;
@@ -1740,13 +1797,30 @@ private:
     return std::format("[{}+0x{:x}]", base, static_cast<std::uint32_t>(disp));
 }
 
+[[nodiscard]] std::uint64_t output_cost(const PdbVariableInfo& var) noexcept {
+    return sizeof(PdbVariableInfo) + var.name.size() + var.type_name.size() + var.location.size();
+}
+
+[[nodiscard]] std::uint64_t output_cost(std::span<const PdbVariableInfo> vars) noexcept {
+    std::uint64_t total = 0u;
+    for (const PdbVariableInfo& var : vars) {
+        total += output_cost(var);
+    }
+    return total;
+}
+
 [[nodiscard]] Result<void> parse_cv_symbol_stream(
     std::span<const std::uint8_t> sym_bytes,
     const SectionRvaTranslator& rva_translator,
     const TpiTable& tpi,
     std::string_view module_name,
     std::string_view library_name,
-    std::vector<PdbSymbol>& out_symbols) {
+    std::vector<PdbSymbol>& out_symbols,
+    detail::ParseBudget& output) {
+    const auto charge_symbol = [&](std::string_view name, std::string_view signature = {}) {
+        return output.charge(sizeof(PdbSymbol) + name.size() + module_name.size() +
+                             library_name.size() + signature.size());
+    };
     constexpr std::size_t kMaxVarsPerProc = 128u;
     std::optional<std::size_t> active_proc_index{};
     std::size_t nested_scope_depth = 0u;
@@ -1802,6 +1876,7 @@ private:
             if (!rva.has_value() || *rva == 0u) {
                 break;
             }
+            if (!charge_symbol(*name)) return {};
             out_symbols.push_back(PdbSymbol{
                 .name = std::move(*name),
                 .relative_address = *rva,
@@ -1837,8 +1912,9 @@ private:
             if (!rva.has_value() || *rva == 0u) break;
             std::string sig_str{};
             if ((rec_kind == kSGProc32 || rec_kind == kSLProc32) && proc_ti != 0u) {
-                sig_str = tpi.resolve_type(proc_ti).name;
+                sig_str = tpi.resolve_type(proc_ti, output).name;
             }
+            if (!charge_symbol(*name, sig_str)) return {};
             active_proc_index = out_symbols.size();
             out_symbols.push_back(PdbSymbol{
                 .name = std::move(*name),
@@ -1885,7 +1961,7 @@ private:
             std::size_t nc = 8u;
             const auto vname = read_cstr(payload, nc);
             if (!vname.has_value() || vname->empty()) break;
-            const auto rtype = tpi.resolve_type(type_idx);
+            const auto rtype = tpi.resolve_type(type_idx, output);
             const bool is_param = (bp_off >= 8 && nested_scope_depth == 0u);
             PdbVariableInfo vinfo{
                 .name = *vname,
@@ -1896,6 +1972,7 @@ private:
                 .is_parameter = is_param,
                 .is_buffer = rtype.name.find('[') != std::string::npos,
             };
+            if (!output.charge(output_cost(vinfo))) return {};
             if (is_param) proc.parameters.push_back(std::move(vinfo));
             else proc.locals.push_back(std::move(vinfo));
             break;
@@ -1911,7 +1988,7 @@ private:
             std::size_t nc = 10u;
             const auto vname = read_cstr(payload, nc);
             if (!vname.has_value() || vname->empty()) break;
-            const auto rtype = tpi.resolve_type(type_idx);
+            const auto rtype = tpi.resolve_type(type_idx, output);
             const std::string reg_str = format_cv_reg_name(reg_id);
             const bool is_bp = (reg_str == "ebp" || reg_str == "rbp" || reg_str == "fp");
             const bool is_param = nested_scope_depth == 0u && is_bp && reg_off >= 8;
@@ -1924,6 +2001,7 @@ private:
                 .is_parameter = is_param,
                 .is_buffer = rtype.name.find('[') != std::string::npos,
             };
+            if (!output.charge(output_cost(vinfo))) return {};
             if (is_param) proc.parameters.push_back(std::move(vinfo));
             else proc.locals.push_back(std::move(vinfo));
             break;
@@ -1938,7 +2016,7 @@ private:
             std::size_t nc = 6u;
             const auto vname = read_cstr(payload, nc);
             if (!vname.has_value() || vname->empty()) break;
-            const auto rtype = tpi.resolve_type(type_idx);
+            const auto rtype = tpi.resolve_type(type_idx, output);
             const bool is_param = (flags & 0x0001u) != 0u;
             const bool opt_out = (flags & 0x0040u) != 0u;
             PdbVariableInfo vinfo{
@@ -1950,6 +2028,7 @@ private:
                 .is_parameter = is_param,
                 .is_buffer = rtype.name.find('[') != std::string::npos,
             };
+            if (!output.charge(output_cost(vinfo))) return {};
             if (is_param) {
                 proc.parameters.push_back(std::move(vinfo));
                 last_s_local = &proc.parameters.back();
@@ -2007,7 +2086,8 @@ private:
             if (!rva.has_value() || *rva == 0u) {
                 break;
             }
-            const std::uint64_t data_size = tpi.resolve_type(type_idx).byte_size;
+            const std::uint64_t data_size = tpi.resolve_type(type_idx, output).byte_size;
+            if (!charge_symbol(*name)) return {};
             out_symbols.push_back(PdbSymbol{
                 .name = std::move(*name),
                 .relative_address = *rva,
@@ -2028,7 +2108,8 @@ private:
     return {};
 }
 
-void merge_and_deduplicate_pdb_symbols(std::vector<PdbSymbol>& symbols) {
+void merge_and_deduplicate_pdb_symbols(std::vector<PdbSymbol>& symbols,
+                                       detail::ParseBudget& output) {
     struct ProcMetadata {
         std::uint64_t byte_size = 0;
         std::string module_name{};
@@ -2055,6 +2136,13 @@ void merge_and_deduplicate_pdb_symbols(std::vector<PdbSymbol>& symbols) {
             if (const auto it = proc_by_rva.find(sym.relative_address); it != proc_by_rva.end()) {
                 if (sym.byte_size == 0u) sym.byte_size = it->second.byte_size;
                 sym.is_function = true;
+                // Any number of public names can alias one procedure.
+                const ProcMetadata& meta = it->second;
+                if (!output.charge(meta.module_name.size() + meta.library_name.size() +
+                                   meta.signature_type.size() + output_cost(meta.parameters) +
+                                   output_cost(meta.locals))) {
+                    continue;
+                }
                 if (sym.module_name.empty()) sym.module_name = it->second.module_name;
                 if (sym.library_name.empty()) sym.library_name = it->second.library_name;
                 if (sym.signature_type.empty()) sym.signature_type = it->second.signature_type;
@@ -2118,7 +2206,8 @@ void merge_and_deduplicate_pdb_symbols(std::vector<PdbSymbol>& symbols) {
     std::span<const std::uint8_t> c13_bytes,
     const PdbNamesTable* names_table,
     const SectionRvaTranslator& rva_translator,
-    std::vector<PdbLineEntry>& out_lines) {
+    std::vector<PdbLineEntry>& out_lines,
+    detail::ParseBudget& output) {
     struct SubsectionSlice {
         std::uint32_t kind = 0;
         std::span<const std::uint8_t> payload{};
@@ -2181,6 +2270,9 @@ void merge_and_deduplicate_pdb_symbols(std::vector<PdbSymbol>& symbols) {
                     return std::unexpected(resolved_name.error());
                 }
                 file_path = std::move(*resolved_name);
+            }
+            if (!output.charge(file_path.size())) {
+                return {};
             }
             file_by_chksum_offset[entry_offset] = std::move(file_path);
 
@@ -2256,6 +2348,9 @@ void merge_and_deduplicate_pdb_symbols(std::vector<PdbSymbol>& symbols) {
                             sub.payload, cols_off + static_cast<std::size_t>(i) * 4u);
                     }
 
+                    if (!output.charge(sizeof(PdbLineEntry) + file_path.size() + file_name.size())) {
+                        return {};
+                    }
                     out_lines.push_back(PdbLineEntry{
                         .relative_address = *line_rva,
                         .file_path = file_path,
@@ -2438,6 +2533,13 @@ Result<PdbDebugData> parse_pdb_bytes(std::span<const std::uint8_t> bytes,
 
     PdbDebugData result{};
     result.identity = pdb_info->identity;
+    detail::ParseBudget output(pdb_output_limit(bytes.size()));
+    const auto note_if_truncated = [&] {
+        if (output.exhausted()) {
+            result.warnings.emplace_back(
+                "PDB records exceed the output limit; remaining types, symbols and lines skipped");
+        }
+    };
 
     std::optional<PdbNamesTable> names_table{};
     if (pdb_info->names_stream_index.has_value()) {
@@ -2470,13 +2572,14 @@ Result<PdbDebugData> parse_pdb_bytes(std::span<const std::uint8_t> bytes,
             return std::unexpected(parsed_tpi.error());
         }
         tpi = std::move(*parsed_tpi);
-        if (auto layout_res = tpi.populate_layouts(result.types, result.enums); !layout_res) {
+        if (auto layout_res = tpi.populate_layouts(result.types, result.enums, output); !layout_res) {
             return std::unexpected(layout_res.error());
         }
     }
 
     // 3. Stream 3: DBI header, Optional Debug Header (section headers + OMAP), ModInfo, symbols & C13 lines.
     if (!msf->has_stream(3u) || msf->stream_size(3u) == 0u) {
+        note_if_truncated();
         return result;
     }
 
@@ -2585,7 +2688,7 @@ Result<PdbDebugData> parse_pdb_bytes(std::span<const std::uint8_t> bytes,
             return std::unexpected(sym_raw.error());
         }
         if (auto sym_res = parse_cv_symbol_stream(
-                *sym_raw, rva_translator, tpi, {}, {}, result.symbols);
+                *sym_raw, rva_translator, tpi, {}, {}, result.symbols, output);
             !sym_res) {
             return std::unexpected(sym_res.error());
         }
@@ -2595,7 +2698,7 @@ Result<PdbDebugData> parse_pdb_bytes(std::span<const std::uint8_t> bytes,
     const std::span<const std::uint8_t> mod_sub =
         dbi.subspan(mod_info_off, static_cast<std::size_t>(mod_info_size));
     std::size_t mod_cursor = 0u;
-    while (mod_cursor < mod_sub.size()) {
+    while (mod_cursor < mod_sub.size() && !output.exhausted()) {
         if (mod_sub.size() - mod_cursor < 64u) {
             return make_error("Truncated DBI ModInfo record header");
         }
@@ -2645,7 +2748,7 @@ Result<PdbDebugData> parse_pdb_bytes(std::span<const std::uint8_t> bytes,
                 const auto mod_syms = std::span<const std::uint8_t>(*mod_raw).subspan(
                     4u, sym_byte_size - 4u);
                 if (auto sym_res = parse_cv_symbol_stream(
-                        mod_syms, rva_translator, tpi, *mod_name, lib_name, result.symbols);
+                        mod_syms, rva_translator, tpi, *mod_name, lib_name, result.symbols, output);
                     !sym_res) {
                     return std::unexpected(sym_res.error());
                 }
@@ -2659,14 +2762,15 @@ Result<PdbDebugData> parse_pdb_bytes(std::span<const std::uint8_t> bytes,
                 std::span<const std::uint8_t>(*mod_raw).subspan(c13_off, c13_byte_size);
             const PdbNamesTable* names_ptr = names_table.has_value() ? &*names_table : nullptr;
             if (auto line_res = parse_c13_module_lines(
-                    c13_span, names_ptr, rva_translator, result.lines);
+                    c13_span, names_ptr, rva_translator, result.lines, output);
                 !line_res) {
                 return std::unexpected(line_res.error());
             }
         }
     }
 
-    merge_and_deduplicate_pdb_symbols(result.symbols);
+    merge_and_deduplicate_pdb_symbols(result.symbols, output);
+    note_if_truncated();
 
     std::ranges::sort(result.lines, [](const PdbLineEntry& a, const PdbLineEntry& b) {
         if (a.relative_address != b.relative_address) {

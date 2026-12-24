@@ -11,6 +11,7 @@
 #include <fstream>
 #include <limits>
 #include <map>
+#include <span>
 #include <sstream>
 #include <string>
 #include <string_view>
@@ -703,11 +704,11 @@ void add_dia_types(IDiaSymbol& global, std::vector<DataTypeRecord>& out) {
     return out;
 }
 
-// Both DIA and the portable reader use the same CodeView locals and source lines.
-void append_pdb_debug_details(const peelf::PdbDebugData& parsed,
-                              std::uint64_t image_base,
-                              DebugSymbolLoadResult& result) {
-    for (const peelf::PdbSymbol& ps : parsed.symbols) {
+[[nodiscard]] std::vector<DebugFunctionVariableSet> convert_pdb_function_variables(
+    std::span<const peelf::PdbSymbol> symbols,
+    std::uint64_t image_base) {
+    std::vector<DebugFunctionVariableSet> out;
+    for (const peelf::PdbSymbol& ps : symbols) {
         if (!ps.is_function || ps.relative_address == 0u ||
             (ps.parameters.empty() && ps.locals.empty() && ps.signature_type.empty())) {
             continue;
@@ -744,10 +745,9 @@ void append_pdb_debug_details(const peelf::PdbDebugData& parsed,
                 .is_buffer = lv.is_buffer,
             });
         }
-        result.function_variables.push_back(std::move(fset));
+        out.push_back(std::move(fset));
     }
-
-    result.lines = convert_pdb_lines(parsed.lines, image_base);
+    return out;
 }
 
 [[nodiscard]] DebugSymbolLoadResult load_pdb_via_peelf_parser(
@@ -765,6 +765,9 @@ void append_pdb_debug_details(const peelf::PdbDebugData& parsed,
     DebugSymbolLoadResult result{};
     result.status = DebugSymbolLoadStatus::Loaded;
     result.diagnostic = pdb_path.string();
+    for (const std::string& warning : parsed->warnings) {
+        result.diagnostic += " (" + warning + ")";
+    }
 
     result.symbols.reserve(parsed->symbols.size());
     for (const peelf::PdbSymbol& sym : parsed->symbols) {
@@ -815,7 +818,8 @@ void append_pdb_debug_details(const peelf::PdbDebugData& parsed,
     const auto dup_types = std::ranges::unique(result.types, {}, &DataTypeRecord::name);
     result.types.erase(dup_types.begin(), dup_types.end());
 
-    append_pdb_debug_details(*parsed, image_base, result);
+    result.function_variables = convert_pdb_function_variables(parsed->symbols, image_base);
+    result.lines = convert_pdb_lines(parsed->lines, image_base);
     return result;
 }
 
@@ -966,7 +970,9 @@ DebugSymbolLoadResult load_pdb_debug_symbols(const std::filesystem::path& pdb_pa
 
     if (auto native_pdb = peelf::parse_pdb_file(pdb_path, image.sections(), image_base);
         native_pdb.has_value()) {
-        append_pdb_debug_details(*native_pdb, image_base, result);
+        result.lines = convert_pdb_lines(native_pdb->lines, image_base);
+        result.function_variables =
+            convert_pdb_function_variables(native_pdb->symbols, image_base);
     }
 
     result.status = DebugSymbolLoadStatus::Loaded;

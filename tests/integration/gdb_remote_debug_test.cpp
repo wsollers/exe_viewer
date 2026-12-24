@@ -138,6 +138,8 @@ public:
     bool p_write_unsupported{false};
     bool fail_z0_disarm{false};
     bool fail_detach{false};
+    bool detach_needs_pid{false};
+    std::string detach_error{"E05"};
     bool hold_running_until_interrupt{false};
     bool waiting_for_interrupt{false};
 
@@ -474,9 +476,12 @@ public:
             }
             return "OK";
         }
-        if (cmd == "D") {
+        if (cmd == "D" && detach_needs_pid) {
+            return "";
+        }
+        if (cmd.starts_with("D")) {
             if (fail_detach) {
-                return "E05";
+                return detach_error;
             }
             return "OK";
         }
@@ -1140,6 +1145,53 @@ TEST(GdbRemoteDebugTest, TruthfulDetachRetainsStateWhenBreakpointDisarmOrDetachP
     auto ok_detach = dbg.detach();
     ASSERT_TRUE(ok_detach.has_value()) << ok_detach.error().message;
     EXPECT_EQ(dbg.state(), debugger::DebugSessionState::Detached);
+}
+
+TEST(GdbRemoteDebugTest, RefusedMultiprocessDetachReportsTheStubsAnswer) {
+    auto stub = make_x86_64_stub();
+    auto opened = GdbRemoteBackend::open_debug(
+        std::make_unique<FakeDebugRspTransport>(stub),
+        ExplicitDebugConsent{.acknowledged_target_mutation = true});
+    ASSERT_TRUE(opened.has_value()) << opened.error().message;
+    auto& dbg = **opened;
+
+    // Long enough to live on the heap, so a view into the released reply is caught by ASan.
+    stub->detach_needs_pid = true;
+    stub->fail_detach = true;
+    stub->detach_error = "E.the process is still being used by another client";
+    const auto refused = dbg.detach();
+    ASSERT_FALSE(refused.has_value());
+    EXPECT_NE(refused.error().message.find(stub->detach_error), std::string::npos) << refused.error().message;
+    EXPECT_EQ(dbg.state(), debugger::DebugSessionState::Paused);
+
+    stub->fail_detach = false;
+    const auto detached = dbg.detach();
+    ASSERT_TRUE(detached.has_value()) << detached.error().message;
+    EXPECT_EQ(dbg.state(), debugger::DebugSessionState::Detached);
+}
+
+TEST(GdbRemoteDebugTest, EndlessConsoleOutputDoesNotHoldTheSession) {
+    auto stub = make_x86_64_stub();
+    stub->hold_running_until_interrupt = true;
+    auto opened = GdbRemoteBackend::open_debug(
+        std::make_unique<FakeDebugRspTransport>(stub),
+        ExplicitDebugConsent{.acknowledged_target_mutation = true});
+    ASSERT_TRUE(opened.has_value()) << opened.error().message;
+    auto& dbg = **opened;
+    ASSERT_TRUE(dbg.continue_execution(false).has_value());
+
+    std::jthread chatter([&](std::stop_token stop) {
+        while (!stop.stop_requested()) {
+            const std::scoped_lock lock(stub->mutex);
+            if (stub->tx_to_client.size() < 65536u) {
+                stub->enqueue_frame_locked("O48656c6c6f");
+            }
+        }
+    });
+    const auto started = std::chrono::steady_clock::now();
+    EXPECT_EQ(dbg.stop_status().state, debugger::DebugSessionState::Running);
+    EXPECT_FALSE(dbg.wait_for_stop(std::chrono::milliseconds(100)).has_value());
+    EXPECT_LT(std::chrono::steady_clock::now() - started, std::chrono::seconds(2));
 }
 
 TEST(GdbRemoteDebugTest, BinaryModelRemoteAttachAndExecutionTimelineFlow) {

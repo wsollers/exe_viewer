@@ -733,6 +733,13 @@ std::string format_headless_report_json(const HeadlessAnalysisReport& report) {
             out += (i == 0u) ? "\n      " : ",\n      ";
             append_json_escaped(out, report.debug_files_loaded[i]);
         }
+        if (!report.debug_file_warnings.empty()) {
+            out += "\n    ],\n    \"warnings\": [";
+            for (std::size_t i = 0; i < report.debug_file_warnings.size(); ++i) {
+                out += (i == 0u) ? "\n      " : ",\n      ";
+                append_json_escaped(out, report.debug_file_warnings[i]);
+            }
+        }
         out += std::format("\n    ],\n    \"hydrated_symbol_count\": {},\n    \"line_entry_count\": {}\n  }}",
                            report.hydrated_debug_symbols.size(),
                            report.debug_line_count);

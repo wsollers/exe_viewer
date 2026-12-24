@@ -24,14 +24,17 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cstdint>
 #include <cstring>
 #include <deque>
+#include <format>
 #include <functional>
 #include <map>
 #include <memory>
 #include <optional>
 #include <span>
+#include <stop_token>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -1425,6 +1428,167 @@ TEST(GdbRemoteRspTest, UppercaseHexMemoryReadDisambiguatesFromExxErrorsAndClamps
     EXPECT_TRUE(reg0->is_available());
     EXPECT_EQ(reg0->value_u64, 0xdeadbeefULL);
 }
+
+// ---------------------------------------------------------------------------
+// Slow, late and flooding stubs
+// ---------------------------------------------------------------------------
+
+/// Stub that answers `m<addr>,<len>` with bytes equal to the low address byte. Each queued reply
+/// becomes readable at its own time, optionally trickling in one byte at a time.
+class TimedRspTransport final : public IRspTransport {
+public:
+    using Clock = std::chrono::steady_clock;
+
+    std::chrono::milliseconds next_reply_delay{0};
+    std::chrono::milliseconds byte_interval{0};
+    std::size_t commands_received{0};
+
+    [[nodiscard]] Result<void> write_all(
+        std::span<const std::uint8_t> data,
+        std::chrono::milliseconds,
+        std::stop_token) override {
+        const std::string wire(data.begin(), data.end());
+        if (wire.size() < 5u || wire.front() != '$') {
+            return {};
+        }
+        ++commands_received;
+        const std::string cmd = wire.substr(1u, wire.size() - 4u);
+        std::string reply = "OK";
+        if (cmd.front() == 'm') {
+            const std::size_t comma = cmd.find(',');
+            const auto addr = std::stoull(cmd.substr(1u, comma - 1u), nullptr, 16);
+            const auto len = std::stoull(cmd.substr(comma + 1u), nullptr, 16);
+            reply.clear();
+            for (std::size_t i = 0u; i < len; ++i) {
+                reply += std::format("{:02x}", addr & 0xFFu);
+            }
+        }
+        auto at = Clock::now() + std::exchange(next_reply_delay, std::chrono::milliseconds{0});
+        const std::string ack = no_ack_ ? "" : "+";
+        no_ack_ = no_ack_ || cmd == "QStartNoAckMode";
+        for (const char c : ack + rsp_encode_frame(reply)) {
+            rx_.push_back({at, static_cast<std::uint8_t>(c)});
+            at += byte_interval;
+        }
+        return {};
+    }
+
+    [[nodiscard]] Result<RspReadOutcome> read_some(
+        std::span<std::uint8_t> buffer,
+        std::chrono::milliseconds timeout,
+        std::stop_token) override {
+        const auto deadline = Clock::now() + timeout;
+        while (rx_.empty() || rx_.front().first > Clock::now()) {
+            if (Clock::now() >= deadline) {
+                return RspReadOutcome{RspIoStatus::Timeout, 0u};
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        std::size_t n = 0u;
+        while (n < buffer.size() && !rx_.empty() && rx_.front().first <= Clock::now()) {
+            buffer[n++] = rx_.front().second;
+            rx_.pop_front();
+        }
+        return RspReadOutcome{RspIoStatus::Ok, n};
+    }
+
+    void close() noexcept override { open_ = false; }
+    [[nodiscard]] bool is_open() const noexcept override { return open_; }
+    [[nodiscard]] std::string endpoint_description() const override { return "timed-fake"; }
+
+private:
+    std::deque<std::pair<Clock::time_point, std::uint8_t>> rx_{};
+    bool open_{true};
+    bool no_ack_{false};
+};
+
+class SlowStub : public ::testing::TestWithParam<bool> {
+protected:
+    static constexpr std::chrono::milliseconds kTimeout{150};
+
+    void SetUp() override {
+        auto transport = std::make_unique<TimedRspTransport>();
+        stub_ = transport.get();
+        client_.emplace(std::move(transport), RspClientOptions{.command_timeout = kTimeout});
+        if (GetParam()) {
+            const auto enabled = client_->enable_no_ack_mode();
+            ASSERT_TRUE(enabled.has_value() && *enabled);
+        }
+    }
+
+    [[nodiscard]] Result<std::array<std::uint8_t, 4>> read4(std::uint64_t address) {
+        std::array<std::uint8_t, 4> out{};
+        if (auto r = client_->read_memory(address, out); !r) {
+            return std::unexpected(r.error());
+        }
+        return out;
+    }
+
+    TimedRspTransport* stub_{nullptr};
+    std::optional<RspClient> client_{};
+};
+
+constexpr std::array<std::uint8_t, 4> repeated(std::uint8_t b) { return {b, b, b, b}; }
+
+TEST_P(SlowStub, LateReplyIsNeverTakenForTheAnswerToTheNextCommand) {
+    stub_->next_reply_delay = kTimeout + std::chrono::milliseconds(60);
+    EXPECT_FALSE(read4(0x1011u).has_value());
+    EXPECT_TRUE(client_->is_reply_outstanding());
+
+    for (const std::uint8_t low : {std::uint8_t{0x22}, std::uint8_t{0x33}, std::uint8_t{0x44}}) {
+        const auto bytes = read4(0x1000u + low);
+        ASSERT_TRUE(bytes.has_value()) << bytes.error().message;
+        EXPECT_EQ(*bytes, repeated(low));
+    }
+    EXPECT_FALSE(client_->is_reply_outstanding());
+}
+
+TEST_P(SlowStub, ReplyCutOffByTheTimeoutIsDiscardedWhole) {
+    stub_->byte_interval = std::chrono::milliseconds(20);  // "$11111111#88" takes over 240 ms
+    EXPECT_FALSE(read4(0x1011u).has_value());
+    stub_->byte_interval = std::chrono::milliseconds(0);
+
+    const auto bytes = read4(0x1022u);
+    ASSERT_TRUE(bytes.has_value()) << bytes.error().message;
+    EXPECT_EQ(*bytes, repeated(0x22u));
+}
+
+TEST_P(SlowStub, TricklingReplyCannotStretchTheCommandTimeout) {
+    stub_->byte_interval = std::chrono::milliseconds(50);
+    const auto started = std::chrono::steady_clock::now();
+    std::array<std::uint8_t, 64> out{};
+    EXPECT_FALSE(client_->read_memory(0x1000u, out).has_value());  // About 6 s of bytes.
+    EXPECT_LT(std::chrono::steady_clock::now() - started, std::chrono::seconds(2));
+}
+
+TEST_P(SlowStub, LinkIsClosedWhenAReplyNeverArrives) {
+    stub_->next_reply_delay = std::chrono::hours(1);
+    EXPECT_FALSE(read4(0x1011u).has_value());
+    const std::size_t sent = stub_->commands_received;
+    for (int i = 0; i < 3; ++i) {
+        EXPECT_FALSE(read4(0x1022u).has_value());
+    }
+    EXPECT_EQ(stub_->commands_received, sent) << "a command was sent while the link was out of step";
+    EXPECT_FALSE(client_->is_open());
+}
+
+TEST_P(SlowStub, PollKeepsAPartlyReceivedPacket) {
+    stub_->byte_interval = std::chrono::milliseconds(10);
+    ASSERT_TRUE(client_->send_command_no_reply("vCont;c").has_value());
+    std::optional<std::string> packet;
+    for (int i = 0; i < 1000 && !packet.has_value(); ++i) {
+        const auto started = std::chrono::steady_clock::now();
+        auto polled = client_->try_receive_packet(std::chrono::milliseconds(5));
+        ASSERT_TRUE(polled.has_value()) << polled.error().message;
+        EXPECT_LT(std::chrono::steady_clock::now() - started, std::chrono::seconds(1));
+        packet = *polled;
+    }
+    EXPECT_EQ(packet, std::optional<std::string>{"OK"});
+}
+
+INSTANTIATE_TEST_SUITE_P(GdbRemoteRspTest, SlowStub, ::testing::Bool(), [](const auto& mode) {
+    return std::string(mode.param ? "NoAck" : "Ack");
+});
 
 }  // namespace
 }  // namespace peelf

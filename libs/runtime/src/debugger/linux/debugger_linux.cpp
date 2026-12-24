@@ -21,7 +21,10 @@
 #include <deque>
 #include <filesystem>
 #include <format>
+#include <fstream>
+#include <functional>
 #include <future>
+#include <map>
 #include <mutex>
 #include <optional>
 #include <set>
@@ -46,6 +49,9 @@ namespace peelf::debugger {
 namespace {
 
 constexpr std::size_t kMaxEventHistory = 512u;
+constexpr std::chrono::milliseconds kSiblingStopTimeout{250};
+constexpr std::chrono::milliseconds kPauseTimeout{1000};
+constexpr std::chrono::milliseconds kTerminateTimeout{2000};
 
 [[nodiscard]] Architecture host_debug_arch() noexcept {
 #if defined(__x86_64__)
@@ -363,6 +369,33 @@ void clear_x86_dr6(ThreadId) noexcept {}
     std::ranges::sort(out);
     return out;
 }
+
+/// Returns true when `va` lies in an executable mapping of `pid`.
+[[nodiscard]] bool is_executable_va(ProcessId pid, std::uint64_t va) {
+    std::ifstream maps(std::format("/proc/{}/maps", pid));
+    std::string line;
+    while (std::getline(maps, line)) {
+        // "<start>-<end> rwxp ..."
+        char* cursor = nullptr;
+        const std::uint64_t start = std::strtoull(line.c_str(), &cursor, 16);
+        if (*cursor != '-') {
+            continue;
+        }
+        const std::uint64_t end = std::strtoull(cursor + 1, &cursor, 16);
+        if (va < start || va >= end) {
+            continue;
+        }
+        const std::string_view perms(cursor);
+        return perms.size() > 3u && perms[3] == 'x';
+    }
+    return false;
+}
+
+/// A stop consumed from `waitpid` while another thread's stop was being reported.
+struct PendingStop {
+    int wstatus{0};
+    std::optional<BreakpointId> hardware_bp{};  ///< Owner of the debug register that fired
+};
 
 struct InternalTempBreakpoint {
     std::uint64_t address{0};
@@ -916,104 +949,261 @@ private:
         ProcessExited,
     };
 
-    void record_clone_event_from_stop_locked(ThreadId parent_tid, int wstatus) {
-        if (!WIFSTOPPED(wstatus) || WSTOPSIG(wstatus) != SIGTRAP) {
-            return;
-        }
-        const unsigned int ptrace_ev = (static_cast<unsigned int>(wstatus) >> 16u) & 0xFFFFu;
-        if (ptrace_ev != PTRACE_EVENT_CLONE) {
-            return;
-        }
+    /// Starts tracking a thread reported by `PTRACE_EVENT_CLONE`. The kernel queues a SIGSTOP for it,
+    /// which must not be mistaken for a stop the user asked about.
+    void record_clone_event_from_stop_locked(ThreadId parent_tid) {
         unsigned long new_tid = 0UL;
-        if (::ptrace(PTRACE_GETEVENTMSG, static_cast<pid_t>(parent_tid), nullptr, &new_tid) == 0L &&
-            new_tid > 0UL) {
-            const auto cloned_tid = static_cast<ThreadId>(new_tid);
-            traced_tids_.insert(cloned_tid);
-            if (hw_plan_.dr7 != 0u) {
-                (void)apply_x86_debug_registers(cloned_tid, hw_plan_);
+        if (::ptrace(PTRACE_GETEVENTMSG, static_cast<pid_t>(parent_tid), nullptr, &new_tid) != 0L ||
+            new_tid == 0UL) {
+            return;
+        }
+        const auto cloned_tid = static_cast<ThreadId>(new_tid);
+        if (!traced_tids_.insert(cloned_tid).second) {
+            return;
+        }
+        expected_sigstops_.insert(cloned_tid);
+        DebugEvent ev{};
+        ev.kind = DebugEventKind::ThreadCreated;
+        ev.tid = cloned_tid;
+        ev.summary = std::format("Thread {} created", cloned_tid);
+        push_event_locked(std::move(ev));
+    }
+
+    void forget_thread_locked(ThreadId tid) {
+        traced_tids_.erase(tid);
+        stopped_tids_.erase(tid);
+        expected_sigstops_.erase(tid);
+        pending_stops_.erase(tid);
+    }
+
+    void clear_thread_tracking_locked() {
+        traced_tids_.clear();
+        stopped_tids_.clear();
+        expected_sigstops_.clear();
+        pending_stops_.clear();
+        paused_contexts_.clear();
+        paused_threads_.clear();
+    }
+
+    /// Consumes a SIGSTOP this debugger caused itself (a sibling stop request or a new thread's
+    /// initial stop). Returns false for any SIGSTOP that came from elsewhere.
+    [[nodiscard]] bool consume_expected_sigstop_locked(ThreadId tid, int wstatus) {
+        if (WSTOPSIG(wstatus) != SIGSTOP || expected_sigstops_.erase(tid) == 0u) {
+            return false;
+        }
+        if (hw_plan_.dr7 != 0u) {
+            // New threads do not inherit debug registers.
+            (void)apply_x86_debug_registers(tid, hw_plan_);
+        }
+        return true;
+    }
+
+    [[nodiscard]] bool resume_thread_locked(ThreadId tid, int signal) {
+        if (::ptrace(PTRACE_CONT,
+                     static_cast<pid_t>(tid),
+                     nullptr,
+                     reinterpret_cast<void*>(static_cast<long>(signal))) == -1L) {
+            // ESRCH: the thread is gone; its exit status is collected by the event loop.
+            const bool gone = errno == ESRCH;
+            if (gone) {
+                stopped_tids_.erase(tid);
             }
-            DebugEvent ev{};
-            ev.kind = DebugEventKind::ThreadCreated;
-            ev.tid = cloned_tid;
-            ev.summary = std::format("Thread {} created", cloned_tid);
-            push_event_locked(std::move(ev));
+            return gone;
+        }
+        stopped_tids_.erase(tid);
+        return true;
+    }
+
+    /// Resumes every stopped thread except those whose stop has not been reported yet.
+    [[nodiscard]] Result<void> resume_all_threads_locked(ThreadId signal_tid, int signal) {
+        const std::vector<ThreadId> stopped(stopped_tids_.begin(), stopped_tids_.end());
+        for (ThreadId t : stopped) {
+            if (pending_stops_.contains(t)) {
+                continue;
+            }
+            if (!resume_thread_locked(t, t == signal_tid ? signal : 0)) {
+                return make_error(std::format("PTRACE_CONT failed for TID {}: {}", t, std::strerror(errno)));
+            }
+        }
+        return {};
+    }
+
+    /// Records a stop collected while another thread's stop is being reported, so nothing is lost:
+    /// software breakpoint hits are rewound (the thread hits the breakpoint again once resumed) and
+    /// everything else is queued for the next resume.
+    void absorb_sibling_stop_locked(ThreadId tid, int wstatus) {
+        if (WIFEXITED(wstatus) || WIFSIGNALED(wstatus)) {
+            if (tid == pid_) {
+                stopped_tids_.insert(tid);
+                pending_stops_.insert_or_assign(tid, PendingStop{.wstatus = wstatus});
+            } else {
+                forget_thread_locked(tid);
+            }
+            return;
+        }
+        if (!WIFSTOPPED(wstatus)) {
+            return;
+        }
+        stopped_tids_.insert(tid);
+
+        const unsigned int ptrace_ev = (static_cast<unsigned int>(wstatus) >> 16u) & 0xFFFFu;
+        if (ptrace_ev == PTRACE_EVENT_CLONE) {
+            record_clone_event_from_stop_locked(tid);
+            return;
+        }
+        if (ptrace_ev == PTRACE_EVENT_EXEC) {
+            handle_exec_locked(tid);
+            return;
+        }
+        if (consume_expected_sigstop_locked(tid, wstatus)) {
+            return;
+        }
+
+        PendingStop stop{.wstatus = wstatus};
+        if (WSTOPSIG(wstatus) == SIGTRAP) {
+            if (rewind_software_trap_locked(tid).has_value()) {
+                return;
+            }
+            if (const auto slot = match_x86_dr6_triggered_slot(read_x86_dr6(tid), hw_plan_);
+                slot.has_value()) {
+                clear_x86_dr6(tid);
+                stop.hardware_bp = hw_plan_.slot_owner_id[*slot];
+            }
+        }
+        pending_stops_.insert_or_assign(tid, stop);
+    }
+
+    /// If `tid` just executed an armed software trap (user or temporary), moves its instruction
+    /// pointer back onto the trap address and returns that address.
+    [[nodiscard]] std::optional<std::uint64_t> rewind_software_trap_locked(ThreadId tid) {
+        const auto ctx = read_ptrace_thread_context(tid);
+        const auto trap = select_software_trap(target_arch_, target_endian_, false);
+        if (!ctx.has_value() || !trap.has_value()) {
+            return std::nullopt;
+        }
+        const std::uint64_t ip = ctx->instruction_pointer;
+        const std::uint64_t trap_va =
+            (trap->rewinds_pc_on_hit && ip >= trap->size) ? (ip - trap->size) : ip;
+        const bool hit_temp = temp_step_bp_.has_value() && temp_step_bp_->armed &&
+                              temp_step_bp_->address == trap_va;
+        if (!hit_temp && find_armed_software_bp_locked(trap_va) == nullptr) {
+            return std::nullopt;
+        }
+        if (ip != trap_va && !write_ptrace_register_by_name(tid, "rip", trap_va).has_value()) {
+            return std::nullopt;
+        }
+        return trap_va;
+    }
+
+    /// `execve` replaced the address space, so no trap byte or debug register survives. Writing the
+    /// saved bytes back would corrupt the new image.
+    void handle_exec_locked(ThreadId tid) {
+        temp_step_bp_.reset();
+        hw_plan_ = X86DebugRegisterPlan{};
+        for (BreakpointDescriptor& bp : breakpoints_) {
+            bp.enabled = false;
+            bp.armed_in_target = false;
+            bp.hardware_slot.reset();
+            bp.status = SubsystemStatus::unavailable(
+                "debugger_bp", "Removed by execve(); enable again to arm it in the new program");
+        }
+        DebugEvent ev{};
+        ev.kind = DebugEventKind::ModuleLoaded;
+        ev.tid = tid;
+        ev.summary = "Target completed execve()";
+        push_event_locked(std::move(ev));
+    }
+
+    /// Stops every running traced thread, or as many as respond before `timeout`. A thread that
+    /// misses the deadline keeps its outstanding SIGSTOP in `expected_sigstops_`.
+    void stop_running_threads_locked(std::chrono::milliseconds timeout) {
+        const auto deadline = std::chrono::steady_clock::now() + timeout;
+        while (true) {
+            bool any_running = false;
+            bool progressed = false;
+            const std::vector<ThreadId> snapshot(traced_tids_.begin(), traced_tids_.end());
+            for (ThreadId tid : snapshot) {
+                if (!traced_tids_.contains(tid) || stopped_tids_.contains(tid)) {
+                    continue;
+                }
+                int wstatus = 0;
+                const pid_t got = ::waitpid(static_cast<pid_t>(tid), &wstatus, __WALL | WNOHANG);
+                if (got == static_cast<pid_t>(tid)) {
+                    absorb_sibling_stop_locked(tid, wstatus);
+                    progressed = true;
+                    continue;
+                }
+                if (got < 0 && errno == ECHILD) {
+                    forget_thread_locked(tid);
+                    progressed = true;
+                    continue;
+                }
+                any_running = true;
+                if (!expected_sigstops_.contains(tid) &&
+                    ::syscall(SYS_tgkill, static_cast<pid_t>(pid_), static_cast<pid_t>(tid), SIGSTOP) == 0) {
+                    expected_sigstops_.insert(tid);
+                }
+            }
+            if (!any_running && !progressed) {
+                return;
+            }
+            if (std::chrono::steady_clock::now() >= deadline) {
+                return;
+            }
+            if (!progressed) {
+                std::this_thread::sleep_for(std::chrono::microseconds(200));
+            }
         }
     }
 
-    void stop_all_sibling_threads_locked(ThreadId already_stopped_tid) {
-        if (pid_ == 0u || traced_tids_.size() <= 1u) {
-            return;
+    [[nodiscard]] bool process_exit_pending_locked() const {
+        const auto it = pending_stops_.find(pid_);
+        return it != pending_stops_.end() && !WIFSTOPPED(it->second.wstatus);
+    }
+
+    /// Reports the stop queued for `tid`, if any. Returns true when there was one, in which case the
+    /// caller must not run the thread: doing so would discard the queued signal.
+    [[nodiscard]] bool report_pending_stop_locked(ThreadId tid) {
+        const auto it = pending_stops_.find(tid);
+        if (it == pending_stops_.end()) {
+            return false;
         }
+        const PendingStop stop = it->second;
+        pending_stops_.erase(it);
+        handle_wait_event_locked(tid, stop.wstatus, stop.hardware_bp);
+        return true;
+    }
 
-        std::vector<ThreadId> pending;
-        pending.reserve(traced_tids_.size());
-        const std::vector<ThreadId> initial_siblings(traced_tids_.begin(), traced_tids_.end());
-
-        for (ThreadId sib : initial_siblings) {
-            if (sib == already_stopped_tid) {
-                continue;
+    /// Single-steps a stopped thread and returns the resulting wait status, skipping stops that
+    /// belong to the debugger's own bookkeeping.
+    [[nodiscard]] Result<int> single_step_and_wait_locked(ThreadId tid) {
+        while (true) {
+            if (::ptrace(PTRACE_SINGLESTEP, static_cast<pid_t>(tid), nullptr, reinterpret_cast<void*>(0L)) == -1L) {
+                return make_error(std::format("PTRACE_SINGLESTEP failed on TID {}: {}", tid, std::strerror(errno)));
             }
-            int sw = 0;
-            const pid_t got = ::waitpid(static_cast<pid_t>(sib), &sw, __WALL | WNOHANG);
-            if (got == static_cast<pid_t>(sib)) {
-                if (WIFEXITED(sw) || WIFSIGNALED(sw)) {
-                    traced_tids_.erase(sib);
-                } else {
-                    record_clone_event_from_stop_locked(sib, sw);
-                }
-                continue;
+            int wstatus = 0;
+            pid_t got = 0;
+            do {
+                got = ::waitpid(static_cast<pid_t>(tid), &wstatus, __WALL);
+            } while (got < 0 && errno == EINTR);
+            if (got < 0) {
+                return make_error(std::format("waitpid after single-step failed: {}", std::strerror(errno)));
             }
-            if (got < 0 && errno != EINTR) {
-                traced_tids_.erase(sib);
-                continue;
-            }
-            if (::syscall(SYS_tgkill, static_cast<pid_t>(pid_), static_cast<pid_t>(sib), SIGSTOP) == 0 ||
-                errno != ESRCH) {
-                pending.push_back(sib);
-            } else {
-                traced_tids_.erase(sib);
-            }
-        }
-
-        const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(250);
-        while (!pending.empty() && std::chrono::steady_clock::now() < deadline) {
-            std::size_t idx = 0u;
-            while (idx < pending.size()) {
-                const ThreadId sib = pending[idx];
-                int sw = 0;
-                const pid_t got = ::waitpid(static_cast<pid_t>(sib), &sw, __WALL | WNOHANG);
-                if (got == static_cast<pid_t>(sib)) {
-                    if (WIFEXITED(sw) || WIFSIGNALED(sw)) {
-                        traced_tids_.erase(sib);
-                    } else {
-                        const std::size_t before_sz = traced_tids_.size();
-                        record_clone_event_from_stop_locked(sib, sw);
-                        if (traced_tids_.size() > before_sz) {
-                            for (ThreadId t : traced_tids_) {
-                                if (t != already_stopped_tid && t != sib &&
-                                    std::ranges::find(pending, t) == pending.end()) {
-                                    (void)::syscall(
-                                        SYS_tgkill, static_cast<pid_t>(pid_), static_cast<pid_t>(t), SIGSTOP);
-                                    pending.push_back(t);
-                                }
-                            }
-                        }
-                    }
-                    pending[idx] = pending.back();
-                    pending.pop_back();
+            if (WIFSTOPPED(wstatus)) {
+                const unsigned int ptrace_ev = (static_cast<unsigned int>(wstatus) >> 16u) & 0xFFFFu;
+                if (ptrace_ev == PTRACE_EVENT_CLONE) {
+                    record_clone_event_from_stop_locked(tid);
                     continue;
                 }
-                if (got < 0 && errno != EINTR) {
-                    traced_tids_.erase(sib);
-                    pending[idx] = pending.back();
-                    pending.pop_back();
+                if (ptrace_ev == PTRACE_EVENT_EXEC) {
+                    handle_exec_locked(tid);
                     continue;
                 }
-                ++idx;
+                if (consume_expected_sigstop_locked(tid, wstatus)) {
+                    continue;
+                }
             }
-            if (!pending.empty()) {
-                std::this_thread::sleep_for(std::chrono::microseconds(200));
-            }
+            return wstatus;
         }
     }
 
@@ -1046,7 +1236,9 @@ private:
             }
             const pid_t got = ::waitpid(static_cast<pid_t>(proc_tid), &out_wstatus, __WALL | WNOHANG);
             if (got > 0) {
+                // A new thread can report its initial SIGSTOP before its creator's clone event.
                 traced_tids_.insert(proc_tid);
+                expected_sigstops_.insert(proc_tid);
                 return got;
             }
         }
@@ -1068,26 +1260,14 @@ private:
             return std::unexpected(dr.error());
         }
 
-        if (::ptrace(PTRACE_SINGLESTEP, static_cast<pid_t>(tid), nullptr, reinterpret_cast<void*>(0L)) == -1L) {
-            const int err = errno;
+        const auto step_status = single_step_and_wait_locked(tid);
+        if (!step_status.has_value()) {
             if (bp.enabled) {
                 (void)arm_software_bp_locked(bp);
             }
-            return make_error(std::format("PTRACE_SINGLESTEP failed on TID {}: {}", tid, std::strerror(err)));
+            return std::unexpected(step_status.error());
         }
-
-        int wstatus = 0;
-        pid_t got = 0;
-        do {
-            got = ::waitpid(static_cast<pid_t>(tid), &wstatus, __WALL);
-        } while (got < 0 && errno == EINTR);
-        if (got < 0) {
-            const int err = errno;
-            if (bp.enabled) {
-                (void)arm_software_bp_locked(bp);
-            }
-            return make_error(std::format("waitpid after single-step failed: {}", std::strerror(err)));
-        }
+        const int wstatus = *step_status;
 
         if (WIFEXITED(wstatus) || WIFSIGNALED(wstatus)) {
             handle_process_exit_locked(wstatus);
@@ -1102,7 +1282,6 @@ private:
             const int sig = WSTOPSIG(wstatus);
             if (sig != SIGTRAP) {
                 disarm_temp_step_bp_locked();
-                stop_all_sibling_threads_locked(tid);
                 active_tid_ = tid;
                 last_stop_signal_ = (sig != SIGSTOP) ? sig : 0;
                 refresh_paused_snapshot_locked();
@@ -1127,9 +1306,7 @@ private:
     }
 
     void handle_process_exit_locked(int wstatus) {
-        traced_tids_.clear();
-        paused_contexts_.clear();
-        paused_threads_.clear();
+        clear_thread_tracking_locked();
         temp_step_bp_.reset();
         const int code = WIFEXITED(wstatus) ? WEXITSTATUS(wstatus) : -WTERMSIG(wstatus);
         DebugEvent ev{};
@@ -1146,12 +1323,17 @@ private:
         state_cv_.notify_all();
     }
 
-    void handle_wait_event_locked(ThreadId stopped_tid, int wstatus) {
+    void handle_wait_event_locked(ThreadId stopped_tid,
+                                  int wstatus,
+                                  std::optional<BreakpointId> queued_hardware_bp = std::nullopt) {
         if (WIFEXITED(wstatus) || WIFSIGNALED(wstatus)) {
             if (stopped_tid == pid_ || traced_tids_.size() <= 1u) {
                 handle_process_exit_locked(wstatus);
             } else {
-                traced_tids_.erase(stopped_tid);
+                forget_thread_locked(stopped_tid);
+                if (active_tid_ == stopped_tid) {
+                    active_tid_ = pid_;
+                }
                 DebugEvent ev{};
                 ev.kind = DebugEventKind::ThreadExited;
                 ev.tid = stopped_tid;
@@ -1166,62 +1348,51 @@ private:
         }
 
         traced_tids_.insert(stopped_tid);
-        active_tid_ = stopped_tid;
+        stopped_tids_.insert(stopped_tid);
         const int sig = WSTOPSIG(wstatus);
         const unsigned int ptrace_ev = (static_cast<unsigned int>(wstatus) >> 16u) & 0xFFFFu;
 
-        if (sig == SIGTRAP && ptrace_ev == PTRACE_EVENT_CLONE) {
-            unsigned long new_tid = 0UL;
-            if (::ptrace(PTRACE_GETEVENTMSG, static_cast<pid_t>(stopped_tid), nullptr, &new_tid) == 0L && new_tid > 0UL) {
-                const auto cloned_tid = static_cast<ThreadId>(new_tid);
-                traced_tids_.insert(cloned_tid);
-                if (hw_plan_.dr7 != 0u) {
-                    (void)apply_x86_debug_registers(cloned_tid, hw_plan_);
-                }
-                DebugEvent ev{};
-                ev.kind = DebugEventKind::ThreadCreated;
-                ev.tid = cloned_tid;
-                ev.summary = std::format("Thread {} created", new_tid);
-                push_event_locked(std::move(ev));
-            }
-            (void)::ptrace(PTRACE_CONT, static_cast<pid_t>(stopped_tid), nullptr, reinterpret_cast<void*>(0L));
+        // Stops that are bookkeeping, not something to show the user.
+        if (ptrace_ev == PTRACE_EVENT_CLONE) {
+            record_clone_event_from_stop_locked(stopped_tid);
+            (void)resume_thread_locked(stopped_tid, 0);
+            return;
+        }
+        if (ptrace_ev == PTRACE_EVENT_EXEC) {
+            handle_exec_locked(stopped_tid);
+            (void)resume_thread_locked(stopped_tid, 0);
+            return;
+        }
+        if (consume_expected_sigstop_locked(stopped_tid, wstatus)) {
+            (void)resume_thread_locked(stopped_tid, 0);
+            return;
+        }
+        if (queued_hardware_bp.has_value() &&
+            state_.load(std::memory_order_acquire) == DebugSessionState::Running &&
+            std::ranges::none_of(breakpoints_, [&](const BreakpointDescriptor& bp) {
+                return bp.id == *queued_hardware_bp && bp.enabled;
+            })) {
+            // The watchpoint was removed or disabled before its queued hit could be shown.
+            (void)resume_thread_locked(stopped_tid, 0);
             return;
         }
 
-        if (sig == SIGTRAP && ptrace_ev == PTRACE_EVENT_EXEC) {
-            DebugEvent ev{};
-            ev.kind = DebugEventKind::ModuleLoaded;
-            ev.tid = stopped_tid;
-            ev.summary = "Target completed execve()";
-            push_event_locked(std::move(ev));
-            (void)::ptrace(PTRACE_CONT, static_cast<pid_t>(stopped_tid), nullptr, reinterpret_cast<void*>(0L));
-            return;
-        }
-
-        stop_all_sibling_threads_locked(stopped_tid);
+        active_tid_ = stopped_tid;
+        stop_running_threads_locked(kSiblingStopTimeout);
         last_stop_signal_ = 0;
 
         auto ctx_res = read_ptrace_thread_context(stopped_tid);
         std::uint64_t ip = ctx_res.has_value() ? ctx_res->instruction_pointer : 0u;
 
         if (sig == SIGTRAP) {
-            const auto trap = select_software_trap(target_arch_, target_endian_, false);
-            const std::uint64_t trap_cand =
-                (trap.has_value() && trap->rewinds_pc_on_hit && ip >= trap->size)
-                    ? (ip - trap->size)
-                    : ip;
-
-            // 1. Check internal one-shot `step_over` / `step_out` temp breakpoint!
-            const bool hit_temp = temp_step_bp_.has_value() &&
-                                  temp_step_bp_->armed &&
-                                  temp_step_bp_->address == trap_cand;
-            BreakpointDescriptor* hit_user_bp = find_armed_software_bp_locked(trap_cand);
-
-            if (hit_temp || hit_user_bp != nullptr) {
-                if (trap.has_value() && trap->rewinds_pc_on_hit && ip != trap_cand) {
-                    (void)write_ptrace_register_by_name(stopped_tid, "rip", trap_cand);
-                    ip = trap_cand;
-                }
+            // 1. Check user breakpoints and the internal one-shot `step_over` / `step_out` trap.
+            const auto trap_va = queued_hardware_bp.has_value() ? std::nullopt
+                                                                : rewind_software_trap_locked(stopped_tid);
+            if (trap_va.has_value()) {
+                ip = *trap_va;
+                const bool hit_temp = temp_step_bp_.has_value() && temp_step_bp_->armed &&
+                                      temp_step_bp_->address == *trap_va;
+                BreakpointDescriptor* hit_user_bp = find_armed_software_bp_locked(*trap_va);
                 if (hit_temp) {
                     disarm_temp_step_bp_locked();
                 }
@@ -1255,11 +1426,17 @@ private:
             }
 
             // 2. Check hardware debug register (`DR6`) hit!
-            const std::uint64_t dr6 = read_x86_dr6(stopped_tid);
-            if (const auto slot = match_x86_dr6_triggered_slot(dr6, hw_plan_); slot.has_value()) {
-                clear_x86_dr6(stopped_tid);
+            std::optional<BreakpointId> hardware_bp = queued_hardware_bp;
+            if (!hardware_bp.has_value()) {
+                if (const auto slot = match_x86_dr6_triggered_slot(read_x86_dr6(stopped_tid), hw_plan_);
+                    slot.has_value()) {
+                    clear_x86_dr6(stopped_tid);
+                    hardware_bp = hw_plan_.slot_owner_id[*slot];
+                }
+            }
+            if (hardware_bp.has_value()) {
                 disarm_temp_step_bp_locked();
-                const BreakpointId owner_id = hw_plan_.slot_owner_id[*slot];
+                const BreakpointId owner_id = *hardware_bp;
                 for (BreakpointDescriptor& bp : breakpoints_) {
                     if (bp.id == owner_id) {
                         ++bp.hit_count;
@@ -1272,7 +1449,7 @@ private:
                             "Hit {} breakpoint #{} (DR{}) at 0x{:X} (IP 0x{:X}, hits: {})",
                             to_string(bp.kind),
                             bp.id,
-                            *slot,
+                            bp.hardware_slot.value_or(0u),
                             bp.address,
                             ip,
                             bp.hit_count);
@@ -1326,7 +1503,8 @@ private:
         }
 
         const ThreadId tid = active_tid_ != 0u ? active_tid_ : pid_;
-        if (const auto it = paused_contexts_.find(tid); it != paused_contexts_.end()) {
+        if (const auto it = paused_contexts_.find(tid);
+            it != paused_contexts_.end() && !pending_stops_.contains(tid)) {
             if (BreakpointDescriptor* bp = find_armed_software_bp_locked(it->second.instruction_pointer);
                 bp != nullptr) {
                 auto stepped = step_past_breakpoint_at_ip_locked(tid, *bp);
@@ -1339,15 +1517,10 @@ private:
             }
         }
 
-        const long deliver_sig = pass_signal ? static_cast<long>(last_stop_signal_) : 0L;
+        const int deliver_sig = pass_signal ? last_stop_signal_ : 0;
         last_stop_signal_ = 0;
-
-        for (ThreadId t : traced_tids_) {
-            const long sig_for_t = (t == tid) ? deliver_sig : 0L;
-            if (::ptrace(PTRACE_CONT, static_cast<pid_t>(t), nullptr, reinterpret_cast<void*>(sig_for_t)) == -1L &&
-                errno != ESRCH) {
-                return make_error(std::format("PTRACE_CONT failed for TID {}: {}", t, std::strerror(errno)));
-            }
+        if (auto rr = resume_all_threads_locked(tid, deliver_sig); !rr.has_value()) {
+            return rr;
         }
 
         last_resume_tp_ = std::chrono::steady_clock::now();
@@ -1366,28 +1539,22 @@ private:
             return make_error("Cannot pause: debuggee is not running");
         }
 
-        const ThreadId target_tid = active_tid_ != 0u ? active_tid_ : pid_;
-        if (::syscall(SYS_tgkill, static_cast<pid_t>(pid_), static_cast<pid_t>(target_tid), SIGSTOP) != 0) {
-            return make_error(std::format("tgkill(SIGSTOP) failed: {}", std::strerror(errno)));
-        }
-
-        int wstatus = 0;
-        pid_t got = 0;
-        do {
-            got = ::waitpid(static_cast<pid_t>(target_tid), &wstatus, __WALL);
-        } while (got < 0 && errno == EINTR);
-        if (got < 0) {
-            return make_error(std::format("waitpid during pause failed: {}", std::strerror(errno)));
-        }
-
-        if (WIFEXITED(wstatus) || WIFSIGNALED(wstatus)) {
-            handle_process_exit_locked(wstatus);
+        stop_running_threads_locked(kPauseTimeout);
+        if (process_exit_pending_locked()) {
+            (void)report_pending_stop_locked(pid_);
             return {};
         }
-
-        stop_all_sibling_threads_locked(static_cast<ThreadId>(got));
+        if (traced_tids_.empty()) {
+            handle_process_exit_locked(0);
+            return {};
+        }
+        if (stopped_tids_.empty()) {
+            return make_error("Timed out waiting for the debuggee to stop");
+        }
+        if (!stopped_tids_.contains(active_tid_)) {
+            active_tid_ = stopped_tids_.contains(pid_) ? pid_ : *stopped_tids_.begin();
+        }
         disarm_temp_step_bp_locked();
-        active_tid_ = static_cast<ThreadId>(got);
         last_stop_signal_ = 0;
         refresh_paused_snapshot_locked();
         DebugEvent ev{};
@@ -1410,6 +1577,9 @@ private:
         const ThreadId tid = requested_tid.value_or(active_tid_ != 0u ? active_tid_ : pid_);
         active_tid_ = tid;
         disarm_temp_step_bp_locked();
+        if (report_pending_stop_locked(tid)) {
+            return {};
+        }
 
         std::uint64_t cur_ip = 0u;
         if (const auto it = paused_contexts_.find(tid); it != paused_contexts_.end()) {
@@ -1425,13 +1595,11 @@ private:
                 return {};
             }
         } else {
-            if (::ptrace(PTRACE_SINGLESTEP, static_cast<pid_t>(tid), nullptr, reinterpret_cast<void*>(0L)) == -1L) {
-                return make_error(std::format("PTRACE_SINGLESTEP failed on TID {}: {}", tid, std::strerror(errno)));
+            const auto step_status = single_step_and_wait_locked(tid);
+            if (!step_status.has_value()) {
+                return std::unexpected(step_status.error());
             }
-            int wstatus = 0;
-            if (::waitpid(static_cast<pid_t>(tid), &wstatus, __WALL) < 0) {
-                return make_error(std::format("waitpid after PTRACE_SINGLESTEP failed: {}", std::strerror(errno)));
-            }
+            const int wstatus = *step_status;
             if (WIFEXITED(wstatus) || WIFSIGNALED(wstatus)) {
                 handle_process_exit_locked(wstatus);
                 return {};
@@ -1487,6 +1655,9 @@ private:
         if (auto dr = try_disarm_temp_step_bp_locked(); !dr.has_value()) {
             return dr;
         }
+        if (report_pending_stop_locked(tid)) {
+            return {};
+        }
 
         // Only inject temp trap if no user software breakpoint is already armed at `target_va`.
         if (find_armed_software_bp_locked(target_va) == nullptr) {
@@ -1539,12 +1710,9 @@ private:
         }
 
         last_stop_signal_ = 0;
-        for (ThreadId t : traced_tids_) {
-            if (::ptrace(PTRACE_CONT, static_cast<pid_t>(t), nullptr, reinterpret_cast<void*>(0L)) == -1L &&
-                errno != ESRCH) {
-                disarm_temp_step_bp_locked();
-                return make_error(std::format("PTRACE_CONT failed for TID {}: {}", t, std::strerror(errno)));
-            }
+        if (auto rr = resume_all_threads_locked(tid, 0); !rr.has_value()) {
+            disarm_temp_step_bp_locked();
+            return rr;
         }
 
         last_resume_tp_ = std::chrono::steady_clock::now();
@@ -1599,6 +1767,134 @@ private:
         return arm_temp_breakpoint_and_continue_locked(tid, *fallthrough);
     }
 
+    /// True when `va` is executable and directly follows a call instruction. Anything else read off
+    /// the stack may be plain data, and planting a trap there would corrupt the target.
+    [[nodiscard]] bool is_call_return_site_locked(ThreadId tid, std::uint64_t va) {
+        const bool x86 = target_arch_ == Architecture::X86 || target_arch_ == Architecture::X86_64;
+        const std::size_t min_len = x86 ? 2u : 4u;
+        const std::size_t max_len = x86 ? 7u : 4u;
+        if (va < max_len || !is_executable_va(pid_, va)) {
+            return false;
+        }
+        for (std::size_t len = min_len; len <= max_len; ++len) {
+            std::array<std::uint8_t, 8> insn{};
+            const std::span<std::uint8_t> bytes(insn.data(), len);
+            const std::uint64_t call_va = va - len;
+            if (!ptrace_read_bytes(tid, call_va, bytes).has_value()) {
+                continue;
+            }
+            apply_software_breakpoint_shadow_filter(call_va, bytes, breakpoints_);
+            if (compute_step_over_fallthrough(target_arch_, target_endian_, call_va, bytes, false) == va) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    enum class FramePhase : std::uint8_t {
+        Unknown = 0,
+        ReturnOnTop,         ///< At function entry or about to return
+        FramePointerPushed,  ///< Between `push rbp` and `mov rbp, rsp`
+    };
+
+    [[nodiscard]] FramePhase classify_x86_frame_phase_locked(
+        ThreadId tid,
+        std::uint64_t ip,
+        std::optional<std::uint64_t> return_site_on_top) {
+        if (target_arch_ != Architecture::X86 && target_arch_ != Architecture::X86_64) {
+            return FramePhase::Unknown;
+        }
+        const auto read_code = [&](std::uint64_t va, std::span<std::uint8_t> out) {
+            if (!ptrace_read_bytes(tid, va, out).has_value()) {
+                return false;
+            }
+            apply_software_breakpoint_shadow_filter(va, out, breakpoints_);
+            return true;
+        };
+        std::array<std::uint8_t, 4> insn{};
+        if (!read_code(ip, insn)) {
+            return FramePhase::Unknown;
+        }
+        const bool endbr = insn[0] == 0xF3u && insn[1] == 0x0Fu && insn[2] == 0x1Eu &&
+                           (insn[3] == 0xFAu || insn[3] == 0xFBu);
+        const bool ret = insn[0] == 0xC3u || insn[0] == 0xC2u || (insn[0] == 0xF3u && insn[1] == 0xC3u);
+        if (insn[0] == 0x55u || endbr || ret) {
+            return FramePhase::ReturnOnTop;
+        }
+        const std::size_t op = insn[0] == 0x48u ? 1u : 0u;
+        if ((insn[op] == 0x89u && insn[op + 1u] == 0xE5u) || (insn[op] == 0x8Bu && insn[op + 1u] == 0xECu)) {
+            return FramePhase::FramePointerPushed;
+        }
+        // Any other first instruction: recognise it when the direct call that led here targets it.
+        std::array<std::uint8_t, 5> call{};
+        if (return_site_on_top.has_value() && read_code(*return_site_on_top - call.size(), call) &&
+            call[0] == 0xE8u) {
+            const EndianReader rd(call, Endianness::Little, AddressWidth::Bits64);
+            const auto rel = static_cast<std::int32_t>(rd.read_u32(1u).value_or(0u));
+            if (*return_site_on_top + static_cast<std::uint64_t>(static_cast<std::int64_t>(rel)) == ip) {
+                return FramePhase::ReturnOnTop;
+            }
+        }
+        return FramePhase::Unknown;
+    }
+
+    [[nodiscard]] std::optional<std::uint64_t> resolve_caller_return_va_locked(
+        ThreadId tid,
+        const ThreadContext& ctx) {
+        constexpr std::uint64_t kMaxFrameBytes = 1ULL << 20u;
+        constexpr std::size_t kMaxScannedSlots = 64u;
+        const bool is_32bit = target_arch_ == Architecture::X86 || target_arch_ == Architecture::ARM ||
+                              target_arch_ == Architecture::RISCV32;
+        const std::size_t ptr_sz = is_32bit ? 4u : ctx.layout.pointer_size();
+
+        const auto return_site_at = [&](std::uint64_t slot) -> std::optional<std::uint64_t> {
+            std::array<std::uint8_t, 8> raw{};
+            const std::span<std::uint8_t> bytes(raw.data(), ptr_sz);
+            if (!ptrace_read_bytes(tid, slot, bytes).has_value()) {
+                return std::nullopt;
+            }
+            const EndianReader rd(bytes, target_endian_, is_32bit ? AddressWidth::Bits32 : AddressWidth::Bits64);
+            const std::uint64_t va = rd.read_pointer(0u).value_or(0u);
+            return is_call_return_site_locked(tid, va) ? std::optional<std::uint64_t>{va} : std::nullopt;
+        };
+
+        if (ctx.link_register.has_value() && is_call_return_site_locked(tid, *ctx.link_register)) {
+            return *ctx.link_register;
+        }
+        const std::uint64_t sp = ctx.stack_pointer;
+        const std::uint64_t fp = ctx.frame_pointer;
+        const auto top = return_site_at(sp);
+        const auto framed = (fp >= sp && fp - sp <= kMaxFrameBytes && fp % ptr_sz == 0u)
+            ? return_site_at(fp + ptr_sz)
+            : std::nullopt;
+
+        // 1. Before the callee has built its own frame, the frame pointer still belongs to the caller
+        //    and the return address is at (or, after `push rbp`, just above) the top of the stack.
+        const FramePhase phase = classify_x86_frame_phase_locked(tid, ctx.instruction_pointer, top);
+        if (phase == FramePhase::ReturnOnTop && top.has_value()) {
+            return top;
+        }
+        if (phase == FramePhase::FramePointerPushed) {
+            if (const auto va = return_site_at(sp + ptr_sz); va.has_value()) {
+                return va;
+            }
+        }
+        // 2. An established frame-pointer chain, then a leaf without one.
+        if (framed.has_value()) {
+            return framed;
+        }
+        if (top.has_value()) {
+            return top;
+        }
+        // 3. No frame pointer: the nearest stack slot holding a return site.
+        for (std::size_t slot = 1u; slot <= kMaxScannedSlots; ++slot) {
+            if (const auto va = return_site_at(sp + slot * ptr_sz); va.has_value()) {
+                return va;
+            }
+        }
+        return std::nullopt;
+    }
+
     [[nodiscard]] Result<void> tracer_step_out(std::optional<ThreadId> requested_tid) {
         std::uint64_t return_va = 0u;
         ThreadId tid = 0u;
@@ -1615,30 +1911,7 @@ private:
             }
             const ThreadContext& ctx = it->second;
 
-            // Try frame-pointer / link-register / return-slot resolution
-            if (ctx.frame_pointer != 0u) {
-                std::array<std::uint8_t, 8> ret_buf{};
-                const std::size_t ptr_sz = ctx.layout.pointer_size();
-                if (ptrace_read_bytes(tid,
-                                      ctx.frame_pointer + ptr_sz,
-                                      std::span<std::uint8_t>(ret_buf.data(), ptr_sz)).has_value()) {
-                    const EndianReader rd(std::span<const std::uint8_t>(ret_buf.data(), ptr_sz), ctx.layout);
-                    return_va = rd.read_pointer(0u).value_or(0u);
-                }
-            }
-            if (return_va == 0u && ctx.link_register.has_value() && *ctx.link_register != 0u) {
-                return_va = *ctx.link_register;
-            }
-            if (return_va == 0u && ctx.stack_pointer != 0u) {
-                std::array<std::uint8_t, 8> ret_buf{};
-                const std::size_t ptr_sz = ctx.layout.pointer_size();
-                if (ptrace_read_bytes(tid,
-                                      ctx.stack_pointer,
-                                      std::span<std::uint8_t>(ret_buf.data(), ptr_sz)).has_value()) {
-                    const EndianReader rd(std::span<const std::uint8_t>(ret_buf.data(), ptr_sz), ctx.layout);
-                    return_va = rd.read_pointer(0u).value_or(0u);
-                }
-            }
+            return_va = resolve_caller_return_va_locked(tid, ctx).value_or(0u);
         }
 
         if (return_va == 0u) {
@@ -1805,6 +2078,43 @@ private:
         return {};
     }
 
+    /// Swallows an outstanding debugger SIGSTOP, which would otherwise freeze the process after
+    /// detach, and returns the queued target signal that `PTRACE_DETACH` must still deliver.
+    [[nodiscard]] int settle_signals_before_detach_locked(ThreadId tid) {
+        const auto target_signal = [](int wstatus) {
+            return WIFSTOPPED(wstatus) && (wstatus >> 16) == 0 && WSTOPSIG(wstatus) != SIGTRAP
+                ? WSTOPSIG(wstatus)
+                : 0;
+        };
+        int signal = 0;
+        if (const auto it = pending_stops_.find(tid); it != pending_stops_.end()) {
+            signal = target_signal(it->second.wstatus);
+            pending_stops_.erase(it);
+        }
+        const auto deadline = std::chrono::steady_clock::now() + kSiblingStopTimeout;
+        while (stopped_tids_.contains(tid) && expected_sigstops_.contains(tid)) {
+            // The pending SIGSTOP is taken before the thread returns to user code.
+            if (!resume_thread_locked(tid, signal)) {
+                return signal;
+            }
+            signal = 0;
+            int wstatus = 0;
+            pid_t got = 0;
+            while ((got = ::waitpid(static_cast<pid_t>(tid), &wstatus, __WALL | WNOHANG)) == 0 &&
+                   std::chrono::steady_clock::now() < deadline) {
+                std::this_thread::sleep_for(std::chrono::microseconds(200));
+            }
+            if (got != static_cast<pid_t>(tid) || !WIFSTOPPED(wstatus)) {
+                break;
+            }
+            stopped_tids_.insert(tid);
+            if (!consume_expected_sigstop_locked(tid, wstatus)) {
+                signal = target_signal(wstatus);
+            }
+        }
+        return signal;
+    }
+
     [[nodiscard]] Result<void> tracer_detach() {
         std::lock_guard<std::mutex> lk(mutex_);
         const DebugSessionState cur = state_.load(std::memory_order_acquire);
@@ -1823,31 +2133,24 @@ private:
         };
 
         // 1. If currently running, stop traced threads first so we can safely restore original code bytes!
-        if (cur == DebugSessionState::Running && pid_ > 0u) {
-            std::set<ThreadId> live_tids;
-            for (ThreadId tid : traced_tids_) {
-                if (::syscall(SYS_tgkill, static_cast<pid_t>(pid_), static_cast<pid_t>(tid), SIGSTOP) ==
-                        0 ||
-                    errno != ESRCH) {
-                    live_tids.insert(tid);
-                }
-            }
-            for (ThreadId tid : live_tids) {
-                int wstatus = 0;
-                pid_t wr = 0;
-                do {
-                    wr = ::waitpid(static_cast<pid_t>(tid), &wstatus, __WALL);
-                } while (wr < 0 && errno == EINTR);
-                if (wr > 0 && (WIFEXITED(wstatus) || WIFSIGNALED(wstatus))) {
-                    traced_tids_.erase(tid);
-                }
-            }
-            if (traced_tids_.empty()) {
-                handle_process_exit_locked(0);
-                shutdown_requested_ = true;
-                return {};
-            }
-            active_tid_ = traced_tids_.contains(pid_) ? pid_ : *traced_tids_.begin();
+        stop_running_threads_locked(kPauseTimeout);
+        if (process_exit_pending_locked()) {
+            (void)report_pending_stop_locked(pid_);
+            shutdown_requested_ = true;
+            return {};
+        }
+        if (traced_tids_.empty()) {
+            handle_process_exit_locked(0);
+            shutdown_requested_ = true;
+            return {};
+        }
+        if (stopped_tids_.empty()) {
+            return make_error("detach failed: the debuggee did not stop in time");
+        }
+        if (!stopped_tids_.contains(active_tid_)) {
+            active_tid_ = stopped_tids_.contains(pid_) ? pid_ : *stopped_tids_.begin();
+        }
+        if (cur == DebugSessionState::Running) {
             refresh_paused_snapshot_locked();
             state_.store(DebugSessionState::Paused, std::memory_order_release);
             state_cv_.notify_all();
@@ -1914,11 +2217,13 @@ private:
         // 3. Detach cleanly from every traced thread without delivering synthetic SIGSTOP.
         std::string detach_errors;
         std::set<ThreadId> remaining_tids;
-        for (ThreadId tid : traced_tids_) {
+        const std::vector<ThreadId> detaching(traced_tids_.begin(), traced_tids_.end());
+        for (ThreadId tid : detaching) {
+            const int queued_signal = settle_signals_before_detach_locked(tid);
             if (::ptrace(PTRACE_DETACH,
                          static_cast<pid_t>(tid),
                          nullptr,
-                         reinterpret_cast<void*>(0L)) != 0) {
+                         reinterpret_cast<void*>(static_cast<long>(queued_signal))) != 0) {
                 const int err = errno;
                 if (err == ESRCH &&
                     ::syscall(SYS_tgkill, static_cast<pid_t>(pid_), static_cast<pid_t>(tid), 0) !=
@@ -1932,6 +2237,8 @@ private:
             }
         }
         traced_tids_ = std::move(remaining_tids);
+        std::erase_if(stopped_tids_, [this](ThreadId t) { return !traced_tids_.contains(t); });
+        std::erase_if(expected_sigstops_, [this](ThreadId t) { return !traced_tids_.contains(t); });
 
         if (!detach_errors.empty()) {
             if (!traced_tids_.empty() && !traced_tids_.contains(active_tid_)) {
@@ -1940,8 +2247,7 @@ private:
             return make_error("detach failed: " + detach_errors);
         }
 
-        paused_contexts_.clear();
-        paused_threads_.clear();
+        clear_thread_tracking_locked();
 
         DebugEvent ev{};
         ev.kind = DebugEventKind::ProcessExited;
@@ -1957,8 +2263,40 @@ private:
         return {};
     }
 
+    /// Reaps every thread of a killed process. The kernel reports the thread-group leader's exit only
+    /// after all other traced threads have been reaped, so waiting for the leader alone never ends.
+    /// The session lock is released between polls so state queries stay responsive.
+    [[nodiscard]] bool reap_killed_process_locked(std::unique_lock<std::mutex>& lk) {
+        const auto deadline = std::chrono::steady_clock::now() + kTerminateTimeout;
+        while (true) {
+            std::set<ThreadId> tids = traced_tids_;
+            for (ThreadId tid : list_proc_tids(pid_)) {
+                tids.insert(tid);
+            }
+            tids.erase(pid_);
+            for (ThreadId tid : tids) {
+                int wstatus = 0;
+                const pid_t got = ::waitpid(static_cast<pid_t>(tid), &wstatus, __WALL | WNOHANG);
+                if ((got > 0 && !WIFSTOPPED(wstatus)) || (got < 0 && errno == ECHILD)) {
+                    forget_thread_locked(tid);
+                }
+            }
+            int wstatus = 0;
+            const pid_t got = ::waitpid(static_cast<pid_t>(pid_), &wstatus, __WALL | WNOHANG);
+            if ((got > 0 && !WIFSTOPPED(wstatus)) || (got < 0 && errno == ECHILD)) {
+                return true;
+            }
+            if (std::chrono::steady_clock::now() >= deadline) {
+                return false;
+            }
+            lk.unlock();
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            lk.lock();
+        }
+    }
+
     [[nodiscard]] Result<void> tracer_terminate() {
-        std::lock_guard<std::mutex> lk(mutex_);
+        std::unique_lock<std::mutex> lk(mutex_);
         const DebugSessionState cur = state_.load(std::memory_order_acquire);
         if (cur == DebugSessionState::Exited || cur == DebugSessionState::Detached) {
             shutdown_requested_ = true;
@@ -1966,13 +2304,20 @@ private:
         }
 
         if (pid_ > 0u) {
-            (void)::kill(static_cast<pid_t>(pid_), SIGKILL);
-            int wstatus = 0;
-            (void)::waitpid(static_cast<pid_t>(pid_), &wstatus, __WALL);
+            if (::kill(static_cast<pid_t>(pid_), SIGKILL) != 0 && errno != ESRCH) {
+                return make_error(std::format("kill(SIGKILL) failed for PID {}: {}", pid_, std::strerror(errno)));
+            }
+            stopped_tids_.clear();
+            expected_sigstops_.clear();
+            pending_stops_.clear();
+            if (!reap_killed_process_locked(lk)) {
+                // The target is dying but stuck in the kernel; let the event loop collect its exit.
+                state_.store(DebugSessionState::Running, std::memory_order_release);
+                state_cv_.notify_all();
+                return make_error(std::format("PID {} was killed but has not exited yet", pid_));
+            }
         }
-        traced_tids_.clear();
-        paused_contexts_.clear();
-        paused_threads_.clear();
+        clear_thread_tracking_locked();
         temp_step_bp_.reset();
 
         DebugEvent ev{};
@@ -2089,6 +2434,7 @@ private:
                 pid_ = static_cast<ProcessId>(child);
                 active_tid_ = pid_;
                 traced_tids_.insert(pid_);
+                stopped_tids_.insert(pid_);
                 fallback_info_.pid = pid_;
                 fallback_info_.name = executable.filename().string();
                 fallback_info_.executable_path = executable;
@@ -2151,6 +2497,7 @@ private:
                 active_tid_ = attached.front();
                 for (ThreadId t : attached) {
                     traced_tids_.insert(t);
+                    stopped_tids_.insert(t);
                 }
                 fallback_info_.pid = pid_;
                 fallback_info_.name = std::format("pid_{}", pid_);
@@ -2198,6 +2545,10 @@ private:
                 } else if (state_.load(std::memory_order_acquire) == DebugSessionState::Running) {
                     // Non-blocking poll for tracee stops + adaptive wait so step/breakpoint hits
                     // complete in microseconds while steady-state running uses ~0% CPU!
+                    if (!pending_stops_.empty()) {
+                        (void)report_pending_stop_locked(pending_stops_.begin()->first);
+                        continue;
+                    }
                     int wstatus = 0;
                     const pid_t stopped = poll_tracee_wait_event_locked(wstatus);
                     if (stopped > 0) {
@@ -2261,6 +2612,9 @@ private:
     ProcessInfo fallback_info_{};
     std::unique_ptr<IProcessSession> inner_session_{};
     std::set<ThreadId> traced_tids_{};
+    std::set<ThreadId> stopped_tids_{};        ///< Traced threads currently in a ptrace stop
+    std::set<ThreadId> expected_sigstops_{};   ///< Threads owing a SIGSTOP the debugger caused
+    std::map<ThreadId, PendingStop> pending_stops_{};  ///< Stops collected but not yet reported
     std::size_t wait_poll_cursor_{0};
     std::unordered_map<ThreadId, ThreadContext> paused_contexts_{};
     std::vector<ThreadInfo> paused_threads_{};

@@ -13,6 +13,7 @@
 #include <fstream>
 #include <iomanip>
 #include <limits>
+#include <set>
 #include <sstream>
 #include <utility>
 
@@ -22,8 +23,6 @@
 
 namespace viewer {
 namespace {
-
-constexpr std::size_t max_items = 100000;
 
 void optional_address(std::ostream& out, std::optional<std::uint64_t> value) {
     out << value.has_value() << ' ' << value.value_or(0) << ' ';
@@ -102,9 +101,29 @@ bool is_wsl_windows_c_mount(const std::filesystem::path& path) {
     return generic == "/mnt/c" || generic.starts_with("/mnt/c/");
 }
 
-void write_history(std::ostream& out, std::span<const ViewerSelection> history, std::size_t cursor) {
+// A section or segment can be larger in memory than on disk (.bss has no bytes on disk at
+// all), so its file offset plus size may run past the end of the file. Keep the address and
+// the true size when there is an address; otherwise keep the part that is in the file.
+void fit_selection_to_source(ViewerSelection& s, std::uint64_t source_size) {
+    if (!s.file_offset ||
+        (*s.file_offset <= source_size && s.size <= source_size - *s.file_offset)) {
+        return;
+    }
+    if (s.virtual_address) {
+        s.file_offset.reset();
+        return;
+    }
+    s.file_offset = std::min(*s.file_offset, source_size);
+    s.size = std::min(s.size, source_size - *s.file_offset);
+}
+
+void write_history(std::ostream& out,
+                   std::span<const ViewerSelection> history,
+                   std::size_t cursor,
+                   std::uint64_t source_size) {
     out << history.size() << ' ' << cursor << '\n';
-    for (const auto& s : history) {
+    for (ViewerSelection s : history) {
+        fit_selection_to_source(s, source_size);
         out << static_cast<unsigned>(s.kind) << ' ' << std::quoted(s.label) << ' ';
         optional_address(out, s.file_offset);
         optional_address(out, s.virtual_address);
@@ -123,7 +142,7 @@ void write_history(std::ostream& out, std::span<const ViewerSelection> history, 
 
 bool read_patches_annotations_symbols(std::istream& in, AnalysisProject& p) {
     std::size_t count = 0;
-    if (!(in >> count) || count > max_items) return false;
+    if (!(in >> count) || count > kMaxProjectItems) return false;
     std::uint64_t end = 0;
     for (std::size_t i = 0; i < count; ++i) {
         peelf::PatchInterval patch;
@@ -139,7 +158,7 @@ bool read_patches_annotations_symbols(std::istream& in, AnalysisProject& p) {
         end = patch.end_offset();
         p.patches.push_back(std::move(patch));
     }
-    if (!(in >> count) || count > max_items) return false;
+    if (!(in >> count) || count > kMaxProjectItems) return false;
     for (std::size_t i = 0; i < count; ++i) {
         std::uint64_t address = 0;
         Annotation note;
@@ -148,7 +167,7 @@ bool read_patches_annotations_symbols(std::istream& in, AnalysisProject& p) {
             return false;
         }
     }
-    if (!(in >> count) || count > max_items) return false;
+    if (!(in >> count) || count > kMaxReadableProjectSymbols) return false;
     for (std::size_t i = 0; i < count; ++i) {
         DebugSymbol s;
         int function = 0;
@@ -180,9 +199,8 @@ bool read_history_and_layout(std::istream& in, AnalysisProject& p, bool require_
             view > static_cast<unsigned>(PreferredView::Graph) || root < 0 || root > 1) {
             return false;
         }
-        if (s.file_offset && (*s.file_offset > p.source_size || s.size > p.source_size - *s.file_offset)) {
-            return false;
-        }
+        // Older versions saved out-of-range entries; one of them must not block the project.
+        fit_selection_to_source(s, p.source_size);
         s.kind = static_cast<SelectionKind>(kind);
         s.preferred_view = static_cast<PreferredView>(view);
         if (root) {
@@ -402,7 +420,10 @@ std::uint64_t next_project_timestamp_ms() noexcept {
     }
 }
 
-std::string encode_project(const AnalysisProject& p) {
+namespace {
+
+std::string encode_project_with_symbols(const AnalysisProject& p,
+                                        std::span<const DebugSymbol> symbols) {
     std::string sha = p.source_sha256;
     if (!normalize_sha256_hex(sha)) {
         sha.clear();
@@ -428,8 +449,8 @@ std::string encode_project(const AnalysisProject& p) {
         out << address << ' ' << std::quoted(note.name) << ' ' << std::quoted(note.comment) << '\n';
     }
 
-    out << p.symbols.size() << '\n';
-    for (const auto& s : p.symbols) {
+    out << symbols.size() << '\n';
+    for (const auto& s : symbols) {
         out << std::quoted(s.name) << ' ' << s.relative_virtual_address << ' '
             << s.virtual_address << ' ' << s.size << ' ' << s.function << '\n';
     }
@@ -449,7 +470,7 @@ std::string encode_project(const AnalysisProject& p) {
             << std::quoted(sb.label) << '\n';
     }
 
-    write_history(out, p.history, p.cursor);
+    write_history(out, p.history, p.cursor, p.source_size);
     out << std::quoted(p.layout) << '\n';
     if (!p.custom_c_types_source.empty() || !p.custom_types.empty() || p.custom_c_types_abi != 0u) {
         const std::uint32_t abi_u32 = p.custom_c_types_abi <= 2u ? p.custom_c_types_abi : 0u;
@@ -507,6 +528,63 @@ std::string encode_project(const AnalysisProject& p) {
     return out.str();
 }
 
+std::span<const DebugSymbol> symbols_to_save(const AnalysisProject& p) {
+    return p.symbols.size() <= kMaxProjectItems ? std::span<const DebugSymbol>(p.symbols)
+                                                : std::span<const DebugSymbol>{};
+}
+
+} // namespace
+
+std::string encode_project(const AnalysisProject& p) {
+    return encode_project_with_symbols(p, symbols_to_save(p));
+}
+
+peelf::Result<EncodedProject> encode_project_for_save(const AnalysisProject& p) {
+    const std::array<std::pair<std::string_view, std::size_t>, 4> tables{{
+        {"patches", p.patches.size()},
+        {"annotations", p.annotations.size()},
+        {"bookmarks", p.bookmarks.size()},
+        {"structure bindings", p.structure_bindings.size()},
+    }};
+    for (const auto& [name, count] : tables) {
+        if (count > kMaxProjectItems) {
+            return peelf::make_error(std::format(
+                "Project not saved: it has {} {}, and the limit is {}", count, name, kMaxProjectItems));
+        }
+    }
+
+    auto symbols = symbols_to_save(p);
+    EncodedProject encoded{.text = encode_project_with_symbols(p, symbols)};
+    if (encoded.text.size() > kMaxProjectFileBytes && !symbols.empty()) {
+        symbols = {};
+        encoded.text = encode_project_with_symbols(p, symbols);
+    }
+    encoded.omitted_symbols = p.symbols.size() - symbols.size();
+
+    if (auto readable = decode_project(encoded.text); !readable) {
+        return peelf::make_error(std::format(
+            "Project not saved: it could not be opened again ({})", readable.error().message));
+    }
+    return encoded;
+}
+
+std::vector<DebugSymbol> project_symbols_missing_from_index(const AnalysisProject& project,
+                                                            const SymbolIndex& index) {
+    std::set<std::pair<std::uint64_t, std::string_view>> known;
+    for (const auto& record : index.records()) {
+        if (record.source == SymbolSource::DebugSymbol && record.virtual_address) {
+            known.emplace(*record.virtual_address, record.name);
+        }
+    }
+    std::vector<DebugSymbol> missing;
+    for (const auto& symbol : project.symbols) {
+        if (known.emplace(symbol.virtual_address, symbol.name).second) {
+            missing.push_back(symbol);
+        }
+    }
+    return missing;
+}
+
 peelf::Result<AnalysisProject> decode_project(std::string_view text) {
     if (text.size() > kMaxProjectFileBytes) return peelf::make_error("Project exceeds 64 MiB limit");
     std::istringstream in{std::string(text)};
@@ -555,7 +633,7 @@ peelf::Result<AnalysisProject> decode_project(std::string_view text) {
     if (!read_patches_annotations_symbols(in, p)) return invalid();
 
     std::size_t bm_count = 0;
-    if (!(in >> bm_count) || bm_count > max_items) return invalid();
+    if (!(in >> bm_count) || bm_count > kMaxProjectItems) return invalid();
     for (std::size_t i = 0; i < bm_count; ++i) {
         Bookmark bm;
         int is_off = 0;
@@ -569,7 +647,7 @@ peelf::Result<AnalysisProject> decode_project(std::string_view text) {
     }
 
     std::size_t sb_count = 0;
-    if (!(in >> sb_count) || sb_count > max_items) return invalid();
+    if (!(in >> sb_count) || sb_count > kMaxProjectItems) return invalid();
     for (std::size_t i = 0; i < sb_count; ++i) {
         AppliedStructureBinding sb;
         int is_off = 0;
@@ -841,7 +919,11 @@ peelf::Result<std::filesystem::path> write_recovery_journal(
     AnalysisProject stamped = project;
     stamped.saved_unix_ms = std::max(stamped.saved_unix_ms, next_project_timestamp_ms());
     auto journal_path = project_recovery_journal_path(key_path, recovery_dir);
-    if (auto res = write_analysis_file(journal_path, encode_project(stamped)); !res) {
+    const auto encoded = encode_project_for_save(stamped);
+    if (!encoded) {
+        return std::unexpected(encoded.error());
+    }
+    if (auto res = write_analysis_file(journal_path, encoded->text); !res) {
         return std::unexpected(res.error());
     }
     return journal_path;

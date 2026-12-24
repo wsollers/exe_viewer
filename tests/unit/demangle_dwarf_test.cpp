@@ -1173,3 +1173,57 @@ TEST(DemangleLimitsTest, CapsDeepMsvcNestedTemplateRecursionAndRustBackrefAmplif
     }
 }
 
+
+TEST(DemanglerTest, RejectsSubstitutionBombsBeforeTheSystemDemanglerExpandsThem) {
+    // Each step is a template with two copies of the previous one, so the text doubles every time.
+    const auto seq_id = [](std::size_t index) {
+        constexpr std::string_view kDigits = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ";
+        return index == 0u ? std::string("S_") : std::string("S") + kDigits[index - 1u] + "_";
+    };
+    const auto nested_pairs = [&](std::size_t levels) {
+        std::string sym = "_Z1fPi1gIS_S_E";  // S_ = int*, S0_ = g, S1_ = g<int*, int*>
+        for (std::size_t level = 0u; level < levels; ++level) {
+            const std::string previous = seq_id(level + 2u);
+            sym += "S0_I" + previous + previous + "E";
+        }
+        return sym;
+    };
+
+    const peelf::DemangleResult small = peelf::demangle_symbol(nested_pairs(3u));
+    EXPECT_TRUE(small.succeeded);
+    EXPECT_NE(small.demangled.find("g<int*, int*>"), std::string::npos);
+
+    const std::string bomb = nested_pairs(26u);
+    ASSERT_LT(bomb.size(), 400u);
+    const peelf::DemangleResult res = peelf::demangle_symbol(bomb);
+    EXPECT_FALSE(res.succeeded);
+    EXPECT_EQ(res.demangled, bomb);
+
+    // Pack expansions multiply rather than double.
+    std::string packs = "_Z1fIJ";
+    packs += std::string(60u, 'i');
+    packs += "EEv";
+    for (int i = 0; i < 6; ++i) {
+        packs += "DpFv";
+    }
+    packs += "DpT_";
+    packs += std::string(6u, 'E');
+    EXPECT_LE(peelf::demangle_symbol(packs).demangled.size(), 65536u);
+}
+
+TEST(DemanglerTest, SubstitutionLimitKeepsGenuineHeavilyTemplatedNames) {
+    const peelf::DemangleResult map_index = peelf::demangle_symbol(
+        "_ZNSt3mapINSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEES5_St4lessIS5_E"
+        "SaISt4pairIKS5_S5_EEEixERS9_");
+    EXPECT_TRUE(map_index.succeeded);
+    EXPECT_NE(map_index.demangled.find("operator[]"), std::string::npos);
+
+#if __has_include(<cxxabi.h>)
+    // Only the system demangler reads pack expansions, so this name must still reach it.
+    const peelf::DemangleResult pack = peelf::demangle_symbol(
+        "_ZNSt6vectorINSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEESaIS5_EE"
+        "17_M_realloc_insertIJRKS5_S8_S8_EEEvN9__gnu_cxx17__normal_iteratorIPS5_S7_EEDpOT_");
+    EXPECT_TRUE(pack.succeeded);
+    EXPECT_NE(pack.demangled.find("_M_realloc_insert"), std::string::npos);
+#endif
+}

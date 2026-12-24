@@ -3,6 +3,8 @@
 #include <peelf/symbols/demangle/demangle.hpp>
 #include <peelf/foundation/endian_reader.hpp>
 
+#include <peelf/foundation/parse_budget.hpp>
+
 #include <algorithm>
 #include <array>
 #include <cstddef>
@@ -328,7 +330,11 @@ public:
         : image_(image),
           options_(options),
           layout_(TargetLayout::from_image(image)),
-          ptr_size_(layout_.pointer_size()) {
+          ptr_size_(layout_.pointer_size()),
+          budget_(detail::scaled_parse_limit(image.container_slice_size(),
+                                             16ull * 1024u * 1024u,
+                                             4u,
+                                             std::numeric_limits<std::uint64_t>::max())) {
         build_mapped_spans();
         build_symbol_and_relocation_tables();
     }
@@ -380,6 +386,8 @@ private:
     TargetLayout layout_;
     std::size_t ptr_size_{8u};
     RttiReport report_{};
+    // Bytes of section data and demangled names held at once. Sections may all map one file range.
+    detail::ParseBudget budget_;
 
     std::vector<MappedSpanEntry> spans_{};
     std::vector<std::pair<std::uint64_t, std::uint64_t>> exec_ranges_{};
@@ -395,6 +403,26 @@ private:
         if (report_.warnings.size() < kMaxWarnings) {
             report_.warnings.push_back(std::move(msg));
         }
+    }
+
+    [[nodiscard]] bool charge_scan_bytes(std::uint64_t size) {
+        const bool already_exhausted = budget_.exhausted();
+        if (budget_.charge(size)) {
+            return true;
+        }
+        if (!already_exhausted) {
+            add_warning("RTTI scan stopped reading sections: overlapping data exceeds the scan limit");
+        }
+        return false;
+    }
+
+    // Demangled for display, or the raw name once the budget is spent.
+    [[nodiscard]] std::string display_name(const std::string& raw) {
+        if (budget_.exhausted()) {
+            return raw;
+        }
+        std::string display = demangle_or_raw(raw);
+        return budget_.charge(display.size()) ? display : raw;
     }
 
     void build_mapped_spans() {
@@ -441,7 +469,9 @@ private:
                     add_warning(std::format(
                         "RTTI scan capped section '{}' at {} bytes", sec.name, capped));
                 }
-                if (auto bytes_res = image_.read_bytes_at_offset(
+                if (!charge_scan_bytes(capped)) {
+                    // Keep the address range; only its contents are left out.
+                } else if (auto bytes_res = image_.read_bytes_at_offset(
                         sec.file_offset, static_cast<std::size_t>(capped));
                     bytes_res.has_value()) {
                     entry.bytes = std::move(*bytes_res);
@@ -483,7 +513,9 @@ private:
                     const std::uint64_t capped = (std::min)(
                         seg.file_size,
                         static_cast<std::uint64_t>(options_.max_section_scan_bytes));
-                    if (auto bytes_res = image_.read_bytes_at_offset(
+                    if (!charge_scan_bytes(capped)) {
+                        // Keep the address range; only its contents are left out.
+                    } else if (auto bytes_res = image_.read_bytes_at_offset(
                             seg.file_offset, static_cast<std::size_t>(capped));
                         bytes_res.has_value()) {
                         entry.bytes = std::move(*bytes_res);
@@ -586,7 +618,7 @@ private:
             if (!clean_it.starts_with("_ZTI") &&
                 !clean_it.starts_with("_ZTS") &&
                 !clean_it.starts_with("_ZTV")) {
-                const std::string display = demangle_or_raw(sym.name);
+                const std::string display = display_name(sym.name);
                 symbol_by_va_.try_emplace(sym.virtual_address, display);
                 if (norm_va != sym.virtual_address) {
                     symbol_by_va_.try_emplace(norm_va, display);
@@ -616,7 +648,7 @@ private:
                     exp.virtual_address,
                     std::pair<std::string, std::uint64_t>{std::string(clean_it.substr(4u)), 0u});
             } else if (!clean_it.starts_with("_ZTS")) {
-                const std::string display = demangle_or_raw(exp.name);
+                const std::string display = display_name(exp.name);
                 symbol_by_va_.try_emplace(exp.virtual_address, display);
                 if (norm_va != exp.virtual_address) {
                     symbol_by_va_.try_emplace(norm_va, display);
@@ -632,7 +664,7 @@ private:
                 pure_virtual_vas_.insert(imp.address);
             }
             register_cxxabi_vtable_symbol(imp.name, imp.address);
-            const std::string display = demangle_or_raw(imp.name);
+            const std::string display = display_name(imp.name);
             symbol_by_va_.try_emplace(imp.address, display);
         }
 

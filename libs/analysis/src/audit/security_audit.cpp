@@ -2391,6 +2391,9 @@ std::vector<HeadlessExtractedString> extract_headless_strings(
             }
             report.debug_line_count += parsed->lines.size();
             report.debug_files_loaded.push_back(dbg_path.generic_string());
+            for (const std::string& warning : parsed->warnings) {
+                report.debug_file_warnings.push_back(dbg_path.generic_string() + ": " + warning);
+            }
             continue;
         }
 
