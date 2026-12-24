@@ -151,7 +151,8 @@ TEST(AutostartTextTest, FindsTheProgramOfALinuxCommand) {
 
 TEST(AutostartTextTest, SplitsWords) {
     using Words = std::vector<std::string>;
-    EXPECT_EQ(autostart::split_words(R"(a "b c" 'd "e' f\ g "" )"),
+    constexpr std::string_view mixed = R"(a "b c" 'd "e' f\ g "" )";
+    EXPECT_EQ(autostart::split_words(mixed),
               (Words{"a", "b c", "d \"e", "f g", ""}));
     EXPECT_EQ(autostart::split_words("  "), Words{});
     EXPECT_EQ(autostart::split_words("\"open"), Words{"open"});
