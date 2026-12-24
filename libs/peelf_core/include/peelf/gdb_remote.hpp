@@ -164,7 +164,7 @@ private:
 // ---------------------------------------------------------------------------
 
 struct RspClientOptions {
-    std::chrono::milliseconds command_timeout{2000};
+    std::chrono::milliseconds command_timeout{2000};  ///< Limit for one whole command and its reply
     std::size_t max_retries{3};
     std::size_t max_packet_size{16384};
     std::size_t max_annex_size{16u * 1024u * 1024u};
@@ -508,7 +508,8 @@ public:
     [[nodiscard]] Result<void> send_interrupt(std::stop_token stop_token = {});
 
     /// Polls up to `timeout` for the next complete RSP frame (e.g. asynchronous stop-reply `$T05...#csum`),
-    /// returning `std::nullopt` if no packet begins before `timeout` elapses.
+    /// returning `std::nullopt` if none completes before `timeout` elapses. A partly received frame is
+    /// kept and continued by the next call.
     [[nodiscard]] Result<std::optional<std::string>> try_receive_packet(
         std::chrono::milliseconds timeout,
         std::stop_token stop_token = {});
@@ -516,13 +517,67 @@ public:
     /// Clears cached `Hg` thread selection after target execution or stop transitions.
     void reset_selected_thread() noexcept { selected_hg_thread_.clear(); }
 
+    /// Records that the stub still owes a reply nobody is waiting for any more. RSP replies carry no
+    /// identifier, so the next command first waits for that reply and discards it; otherwise every
+    /// later reply would be attributed to the wrong command.
+    void note_reply_outstanding() noexcept { reply_outstanding_ = true; }
+    [[nodiscard]] bool is_reply_outstanding() const noexcept { return reply_outstanding_; }
+
 private:
-    [[nodiscard]] Result<std::uint8_t> read_byte(
-        std::chrono::milliseconds timeout,
+    using Deadline = std::chrono::steady_clock::time_point;
+
+    enum class FramePhase : std::uint8_t {
+        Preamble = 0,  ///< Waiting for `$`
+        Body,
+        ChecksumHigh,
+        ChecksumLow,
+    };
+
+    enum class AckPolicy : std::uint8_t {
+        Required = 0,
+        MayBeSkipped,  ///< Accept a reply frame in place of the `+`
+    };
+
+    enum class ByteStatus : std::uint8_t {
+        Ok = 0,
+        TimedOut,
+        Cancelled,
+    };
+
+    struct ReceivedFrame {
+        std::string body{};
+        bool checksum_ok{false};
+    };
+
+    /// Fetches the next byte, reading from the transport at least once even when `deadline` passed.
+    [[nodiscard]] Result<ByteStatus> next_byte(
+        std::uint8_t& out,
+        Deadline deadline,
         std::stop_token stop_token);
 
-    [[nodiscard]] Result<std::string> receive_packet_with_nak_retries(
+    /// Continues assembling the current frame. Returns `std::nullopt` on timeout or cancellation
+    /// without losing the bytes received so far.
+    [[nodiscard]] Result<std::optional<ReceivedFrame>> receive_frame(
+        Deadline deadline,
         std::stop_token stop_token);
+
+    /// Receives one valid packet, NAKing corrupt frames in ACK mode. `std::nullopt` as above.
+    [[nodiscard]] Result<std::optional<std::string>> receive_packet(
+        Deadline deadline,
+        std::stop_token stop_token);
+
+    /// Transmits a framed command and, in ACK mode, waits for its `+`.
+    [[nodiscard]] Result<void> transmit_command(
+        std::string_view payload,
+        AckPolicy ack,
+        Deadline deadline,
+        std::stop_token stop_token);
+
+    /// Waits for and discards an outstanding reply. Closes the link after repeated failures.
+    [[nodiscard]] Result<void> resynchronize(Deadline deadline, std::stop_token stop_token);
+
+    /// Closes a link whose byte stream can no longer be interpreted and returns the error.
+    [[nodiscard]] std::unexpected<Error> abandon_link(std::string message);
 
     std::unique_ptr<IRspTransport> transport_{};
     RspClientOptions options_{};
@@ -531,6 +586,12 @@ private:
     std::string selected_hg_thread_{};
     std::vector<std::uint8_t> rx_buffer_{};
     std::size_t rx_offset_{0};
+    FramePhase frame_phase_{FramePhase::Preamble};
+    std::string frame_body_{};
+    std::uint8_t frame_checksum_high_{0};
+    std::size_t frame_preamble_bytes_{0};
+    bool reply_outstanding_{false};
+    std::size_t failed_resyncs_{0};
 };
 
 // ---------------------------------------------------------------------------

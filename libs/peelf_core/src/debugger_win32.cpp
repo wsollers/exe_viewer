@@ -840,7 +840,7 @@ private:
             stop_after_rearm_step_ = false;
         }
         const DWORD status = pass_exception ? DBG_EXCEPTION_NOT_HANDLED : DBG_CONTINUE;
-        if (!::ContinueDebugEvent(static_cast<DWORD>(pid_), static_cast<DWORD>(active_tid_), status)) {
+        if (!::ContinueDebugEvent(static_cast<DWORD>(pid_), static_cast<DWORD>(event_tid_), status)) {
             return make_error(std::format("ContinueDebugEvent failed (Win32 error {})", ::GetLastError()));
         }
         state_.store(DebugSessionState::Running, std::memory_order_release);
@@ -876,7 +876,7 @@ private:
         if (auto r = set_win_ip_and_tf_locked(tid, std::nullopt, true); !r.has_value()) {
             return r;
         }
-        if (!::ContinueDebugEvent(static_cast<DWORD>(pid_), static_cast<DWORD>(tid), DBG_CONTINUE)) {
+        if (!::ContinueDebugEvent(static_cast<DWORD>(pid_), static_cast<DWORD>(event_tid_), DBG_CONTINUE)) {
             return make_error("ContinueDebugEvent failed");
         }
         state_.store(DebugSessionState::Running, std::memory_order_release);
@@ -957,7 +957,7 @@ private:
             rearm_bp_id_after_step_ = bp->id;
             stop_after_rearm_step_ = false;
         }
-        if (!::ContinueDebugEvent(static_cast<DWORD>(pid_), static_cast<DWORD>(tid), DBG_CONTINUE)) {
+        if (!::ContinueDebugEvent(static_cast<DWORD>(pid_), static_cast<DWORD>(event_tid_), DBG_CONTINUE)) {
             const DWORD err = ::GetLastError();
             disarm_temp_bp_locked();
             return make_error(std::format("ContinueDebugEvent failed (Win32 error {})", err));
@@ -1204,14 +1204,14 @@ private:
             return make_error("detach aborted before DebugActiveProcessStop: " + restore_errors);
         }
 
-        if (cur == DebugSessionState::Paused && pid_ != 0u && active_tid_ != 0u) {
+        if (cur == DebugSessionState::Paused && pid_ != 0u && event_tid_ != 0u) {
             if (!::ContinueDebugEvent(
-                    static_cast<DWORD>(pid_), static_cast<DWORD>(active_tid_), DBG_CONTINUE)) {
+                    static_cast<DWORD>(pid_), static_cast<DWORD>(event_tid_), DBG_CONTINUE)) {
                 const DWORD err = ::GetLastError();
                 return make_error(std::format(
                     "ContinueDebugEvent(PID {}, TID {}) failed during detach (Win32 error {})",
                     pid_,
-                    active_tid_,
+                    event_tid_,
                     err));
             }
             state_.store(DebugSessionState::Running, std::memory_order_release);
@@ -1377,6 +1377,7 @@ private:
 
             std::lock_guard<std::mutex> lk(mutex_);
             active_tid_ = dev.dwThreadId;
+            event_tid_ = dev.dwThreadId;
 
             if (dev.dwDebugEventCode == CREATE_PROCESS_DEBUG_EVENT) {
                 if (dev.u.CreateProcessInfo.hFile != nullptr) {
@@ -1634,7 +1635,8 @@ private:
     Result<void> init_result_{};
 
     ProcessId pid_{0};
-    ThreadId active_tid_{0};
+    ThreadId active_tid_{0};  ///< Thread the user is looking at; stepping can change it
+    ThreadId event_tid_{0};   ///< Thread that raised the current event; only it can be continued
     HANDLE process_handle_{nullptr};
     std::unordered_map<ThreadId, HANDLE> thread_handles_{};
     Architecture target_arch_{Architecture::X86_64};

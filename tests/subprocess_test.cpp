@@ -527,7 +527,7 @@ struct ScopedReapChild {
     pid_t pid{-1};
 };
 
-TEST(ProcessResumeFailureTest, RetainsFailedThreadInSuspendedSetAndClearsOnRetry) {
+TEST(ProcessResumeTest, SuspendAndResumeWorkFromDifferentThreads) {
     int ready_pipe[2]{-1, -1};
     ASSERT_EQ(::pipe(ready_pipe), 0);
 
@@ -590,71 +590,29 @@ TEST(ProcessResumeFailureTest, RetainsFailedThreadInSuspendedSetAndClearsOnRetry
         return;
     }
 
-    // Seize worker_tid on a dedicated helper OS thread (Linux binds ptrace ownership per tracer TID),
-    // then call session.suspend() on the main thread so leader_tid is seized by main thread.
-    std::atomic<int> phase{0};
-    peelf::Result<void> aux_suspend_res{};
-    peelf::Result<void> aux_retry_resume_res{};
+    const auto is_traced_stop = [child](peelf::ThreadId tid) {
+        std::ifstream stat(std::format("/proc/{}/task/{}/stat", child, tid));
+        std::string line;
+        return std::getline(stat, line) && line.substr(line.rfind(')') + 2u, 1u) == "t";
+    };
 
-    std::jthread aux_tracer([&](std::stop_token st) {
-        aux_suspend_res = session.suspend_thread(worker_tid);
-        phase.store(1, std::memory_order_release);
-        while (!st.stop_requested() && phase.load(std::memory_order_acquire) < 2) {
-            std::this_thread::sleep_for(std::chrono::milliseconds(1));
-        }
-        aux_retry_resume_res = session.resume();
-        phase.store(3, std::memory_order_release);
-    });
+    // Linux ties a ptrace stop to the thread that requested it. The session must hide that: the
+    // caller of suspend_thread() may exit, and any other thread may resume the target.
+    peelf::Result<void> worker_suspended{};
+    std::thread([&] { worker_suspended = session.suspend_thread(worker_tid); }).join();
+    ASSERT_TRUE(worker_suspended.has_value()) << worker_suspended.error().message;
+    EXPECT_TRUE(is_traced_stop(worker_tid));
 
-    struct ScopedAuxTracerCleanup {
-        ScopedAuxTracerCleanup(std::jthread& t, std::atomic<int>& p) noexcept
-            : tracer(t), phase_ref(p) {}
-        ScopedAuxTracerCleanup(const ScopedAuxTracerCleanup&) = delete;
-        ScopedAuxTracerCleanup& operator=(const ScopedAuxTracerCleanup&) = delete;
-        ScopedAuxTracerCleanup(ScopedAuxTracerCleanup&&) = delete;
-        ScopedAuxTracerCleanup& operator=(ScopedAuxTracerCleanup&&) = delete;
-        ~ScopedAuxTracerCleanup() noexcept {
-            phase_ref.store(2, std::memory_order_release);
-            tracer.request_stop();
-            if (tracer.joinable()) {
-                tracer.join();
-            }
-        }
-
-        std::jthread& tracer;
-        std::atomic<int>& phase_ref;
-    } aux_cleanup{aux_tracer, phase};
-
-    while (phase.load(std::memory_order_acquire) < 1) {
-        std::this_thread::sleep_for(std::chrono::milliseconds(1));
-    }
-    ASSERT_TRUE(aux_suspend_res.has_value()) << aux_suspend_res.error().message;
-
-    auto full_suspend = session.suspend();
-    ASSERT_TRUE(full_suspend.has_value()) << full_suspend.error().message;
+    const auto suspended = session.suspend();
+    ASSERT_TRUE(suspended.has_value()) << suspended.error().message;
     EXPECT_TRUE(session.is_suspended());
+    EXPECT_TRUE(is_traced_stop(leader_tid));
 
-    // Calling resume() on main thread detaches leader_tid cleanly, but MUST fail on worker_tid
-    // (owned by aux_tracer), retain worker_tid in suspended_tids_, keep is_suspended() == true,
-    // and return an explicit Error naming worker_tid!
-    auto partial_resume = session.resume();
-    EXPECT_FALSE(partial_resume.has_value());
-    EXPECT_TRUE(session.is_suspended());
-    if (!partial_resume.has_value()) {
-        EXPECT_NE(partial_resume.error().message.find(std::to_string(worker_tid)),
-                  std::string::npos);
-        EXPECT_EQ(partial_resume.error().message.find(std::to_string(leader_tid)),
-                  std::string::npos);
-    }
-
-    // Retrying resume() from aux_tracer detaches the retained worker_tid and clears suspended_!
-    phase.store(2, std::memory_order_release);
-    while (phase.load(std::memory_order_acquire) < 3) {
-        std::this_thread::sleep_for(std::chrono::milliseconds(1));
-    }
-    EXPECT_TRUE(aux_retry_resume_res.has_value())
-        << (aux_retry_resume_res.has_value() ? "" : aux_retry_resume_res.error().message);
+    const auto resumed = session.resume();
+    ASSERT_TRUE(resumed.has_value()) << resumed.error().message;
     EXPECT_FALSE(session.is_suspended());
+    EXPECT_FALSE(is_traced_stop(leader_tid));
+    EXPECT_FALSE(is_traced_stop(worker_tid));
 }
 
 #if defined(__x86_64__)
