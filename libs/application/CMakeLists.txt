@@ -1,5 +1,6 @@
 peelf_module(peelf_monitor
   SOURCES
+    src/operations/monitor/autostart_list.cpp
     src/operations/monitor/catalog.cpp
     src/operations/monitor/detail_fetcher.cpp
     src/operations/monitor/detail_table.cpp

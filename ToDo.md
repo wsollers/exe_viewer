@@ -315,9 +315,10 @@ Define contracts during WU-51A and prove a shared host and process sample in WU-
 - [x] **SM-02 — Interactive utility.** Build a Task Manager workspace and htop/btop-style terminal dashboard. Include linked CPU, memory, storage and network widgets, sortable trees, thread and group views, saved layouts and keyboard navigation. [Review on change][review]
 - [x] **SM-03a — Investigation.** Bounded history, stepping back in time, pinned comparisons, growth, started and ended processes, replay, and links from a process to its memory, threads, modules, program file and debugger. [Review on change][review]
 - [x] **SM-06 — Who uses it.** Search open files, folders, mapped files, handles and sockets of all processes by path, port or text, in the CLI, terminal, GUI and Lua. It reports what it could not read. [Review on change][review]
+- [x] **SM-07 — What starts by itself.** List startup programs, services, drivers, scheduled tasks and preloaded libraries with their signature or package, in the CLI, terminal, GUI and Lua, and open each program in the viewer. [Review on change][review]
 - [ ] **SM-03b — Alerts and evidence.** Add alerts with hold time and cooldown, brushing an interval in a graph, and links from recorded stacks to symbols, disassembly and pseudocode.
   - [ ] [Re-scan changed code](docs/CODE_GUIDELINES.md#final-review) for SM-03b before committing.
-- [ ] **SM-05 — More sources.** GPU, power and thermal sensors, disk latency and queue length, scheduler delay, short-lived processes from event tracing, and startup inventory.
+- [ ] **SM-05 — More sources.** GPU, power and thermal sensors, disk latency and queue length, scheduler delay, short-lived processes from event tracing.
   - [ ] [Re-scan changed code](docs/CODE_GUIDELINES.md#final-review) for SM-05 before committing.
 - [ ] **SM-04 — Validation.** Check observer cost, capacity limits, incomplete sources, device and PID reuse, a slow consumer, offline replay and consistent results across all interfaces.
   - [ ] [Re-scan changed code](docs/CODE_GUIDELINES.md#final-review) for SM-04 before committing.

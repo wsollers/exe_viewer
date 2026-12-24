@@ -159,6 +159,16 @@ void UiApp::open_monitored_process(const peelf::ProcessInstanceKey& process,
     }
 }
 
+void UiApp::open_autostart_program(const std::string& path) {
+    if (model_.load_file(path)) {
+        on_file_loaded();
+        return;
+    }
+    const auto shown = peelf::storage::path_label(peelf::storage::selected_path(path)).text;
+    Log().error("Did not load file: {}", shown);
+    autostart_panel_.report("The viewer cannot take this file apart: " + model_.last_diagnostic());
+}
+
 void UiApp::open_gdb_remote_modal(bool debug_opt_in) {
     gdb_remote_error_message_.clear();
     gdb_remote_modal_debug_mode_ = debug_opt_in;

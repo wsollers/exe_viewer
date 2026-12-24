@@ -411,6 +411,10 @@ Result<ProcessDetail> ProcessSampler::detail(DetailRequest request, std::stop_to
     return make_error("process.cancelled");
 }
 
+Result<Autostarts> ProcessSampler::autostarts(AutostartQuery query, std::stop_token stop) {
+    return collect_autostarts(query, std::move(stop));
+}
+
 Result<ResourceUses> ProcessSampler::find_uses(ResourceQuery query, std::stop_token stop) {
     constexpr std::chrono::seconds kGrace{2}; // The provider ends by itself at the limit.
     auto& owner = *impl_;

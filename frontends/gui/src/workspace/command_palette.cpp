@@ -1728,6 +1728,8 @@ constexpr std::array<BuiltinCommandSpec, 15> kBuiltinCommands{{
         case WorkspacePanelId::FlowGraph:          return "panel:flow_graph";
         case WorkspacePanelId::Log:                return "panel:log";
         case WorkspacePanelId::SystemMonitor:      return "panel:system_monitor";
+        case WorkspacePanelId::Autostart:
+            return "panel:autostart";
     }
     return "panel:disassembly";
 }

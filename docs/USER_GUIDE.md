@@ -282,6 +282,7 @@ All 41 workspace panels are listed below (`kWorkspaceLayoutSchemaVersion = 14`).
 | Handlers | Filter recovered handlers and inspect available Linux signal dispositions. |
 | Execution Timeline | Tracy-style GPU-instanced thread swimlanes, live thread state/IP monitor, and snapshot/debug event stream. |
 | System Monitor | Watch the machine and its processes, a recording or a remote stream. See [10.7](#107-system-monitor). |
+| Autostart | See what this machine starts by itself and open the programs. See [10.7](#107-system-monitor). |
 | Debugger | Control an opt-in session, breakpoints/watchpoints, registers, stack, and debug events. |
 | Decompiler | Select a backend, configure it, and inspect address-linked output. |
 | Log | Read timestamped load, analysis, backend, and error diagnostics. |
@@ -807,6 +808,30 @@ A target with a slash or backslash, and any name that exists, is a path. Other t
 
 A normal account cannot look into the processes of others. The answer then says how many it could not read, and exits with `3`. Run as administrator or root for a full answer. On Windows, ports always name their process (the owner stays empty when you may not read it), and a search for one exact file also names processes that you may not open. On Linux, a port whose process is hidden shows the PID `unknown` and the account. The PID `none` marks a connection that only the system still holds. On Linux a deleted file that is still open shows `(deleted)`. On Windows pipes have no name here, because asking for it can block. The search only reads. It never closes a handle or a connection.
 
+**What starts by itself?** `autostart` lists the programs, services, drivers, scheduled tasks and libraries that this machine starts without being asked, and where each comes from. Open the panel with **Navigate > What Starts Automatically**, and double-click an entry to take its program apart. In the terminal dashboard press `a`.
+
+```sh
+peelf_viewer autostart                           # everything
+peelf_viewer autostart --third-party             # without what comes with the system
+peelf_viewer autostart --kind service,driver     # only some kinds
+peelf_viewer autostart updater --format json     # part of a name, program or publisher, all columns
+```
+
+| Kind | Windows | Linux |
+|---|---|---|
+| `startup` | Run and RunOnce keys, startup folders, Active Setup, logon scripts, store apps | Desktop autostart files |
+| `service` | Services that start at boot or on a trigger. The program is the library of a shared host. | What systemd starts at boot, at logon, on a connection or a changed file, start scripts and `rc.local` |
+| `driver` | Drivers that start at boot or on a trigger. One that Windows switched to manual start for this computer is left out. | Modules from `modules-load.d` and `/etc/modules` |
+| `task` | Scheduled tasks with a trigger | systemd timers and cron |
+| `library` | AppInit, AppCert, security, print and network provider libraries | `/etc/ld.so.preload` |
+| `system` | Winlogon, boot commands, command prompt AutoRun, and debuggers put in front of a program | |
+
+`origin` says how far a program can be traced. On Windows it is the signature, in the file or in a catalog of the system: `signed`, `untrusted` (the publisher is not trusted), `invalid` (changed after signing) or `unsigned`. The check stays offline, so it does not notice a certificate that was withdrawn. On Linux programs carry no signature, so it is the installed package that owns the file. That works with dpkg, pacman and apk, not yet with RPM, and does not prove that the file is unchanged.
+
+`--third-party` hides programs that Microsoft made, but not drivers that it only tested for others. On Linux it hides an entry when packages own both its program and the files that define it. A shell or script host that runs something else is never hidden. Hidden does not mean harmless.
+
+The list only reads. It never runs, changes or downloads anything, and never opens a file on another machine. A normal account does not see everything, and the answer then says what is missing. Not covered: shell and browser extensions, Office add-ins, WMI event consumers, shell profiles, `udev` rules and `at` jobs. On Linux the unit files are read as they are, so a unit whose conditions are not met is listed too.
+
 Durations need a unit: `ms`, `s`, `m` or `h`. An unknown field name prints the list of fields. The exit code is `0` when complete, `2` for an invalid request, `3` when something was missing or cut, `4` for a failure and `130` after Ctrl+C.
 
 **Another machine.** The remote side needs the same program and nothing that listens:
@@ -826,6 +851,7 @@ Accounts, control groups and services are left out of recordings and streams unl
 | `<` `>`, `g`, `t` | Sort column, group, family tree |
 | `Space`, Left, Right | Hold, then step through the last samples |
 | `f` | Who uses a file, folder or port. `Enter` inspects the process, `Esc` closes the results. |
+| `a` | What starts by itself. `/` filters, `s` hides what comes with the system, `r` reads again. |
 | `p`, `Tab` | Pin the row, switch the view |
 | `:` | Commands: `columns`, `sort`, `group`, `layout`, `interval 500ms`, `history 600`, `record`, `stop`, `save` |
 | `?`, `q` | More keys, quit |
@@ -840,6 +866,7 @@ Accounts, control groups and services are left out of recordings and streams unl
 | `monitor.range(field, {pid=, from=, to=})`, `monitor.growth(field, limit)`, `monitor.changes(limit)` | Minimum, mean, maximum and gaps, the largest changes since the pin, and the processes that started or ended since it |
 | `monitor.pin()`, `monitor.details(pid, kind)` | Keep the newest sample for comparison, read one process |
 | `monitor.who(target, {pid=, kind=, listening=, limit=})` | Who uses a file, folder, port or name. `rows` holds texts, `complete` says whether all could be read and `note` what is missing. |
+| `monitor.autostart({text=, kind=, third_party=, signatures=, limit=})` | What starts by itself. The same `rows`, `complete` and `note`. |
 | `monitor.fields(scope)`, `monitor.source()` | Available fields, and what is being read |
 
 A script cannot open files or choose another source.

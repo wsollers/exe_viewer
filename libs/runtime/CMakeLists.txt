@@ -2,6 +2,17 @@ set(peelf_capabilities_source src/contracts/capability_matrix.cpp)
 peelf_module(peelf_runtime
   SOURCES
     ${peelf_capabilities_source}
+    src/autostart/common/autostart.cpp
+    src/autostart/common/command_text.cpp
+    src/autostart/common/linux_text.cpp
+    src/autostart/linux/autostart_linux.cpp
+    src/autostart/linux/linux_files.cpp
+    src/autostart/linux/linux_packages.cpp
+    src/autostart/linux/systemd_units.cpp
+    src/autostart/win32/autostart_win32.cpp
+    src/autostart/win32/registry.cpp
+    src/autostart/win32/scheduled_tasks.cpp
+    src/autostart/win32/signature_win32.cpp
     src/contracts/provenance.cpp
     src/debugger/debugger_common.cpp
     src/debugger/linux/debugger_linux.cpp
@@ -51,5 +62,6 @@ if(WIN32 AND PEELF_DIA_INCLUDE_DIR AND PEELF_DIA_GUIDS_LIBRARY)
 endif()
 
 if(WIN32)
-  target_link_libraries(peelf_runtime PRIVATE ws2_32 iphlpapi advapi32 psapi)
+  target_link_libraries(peelf_runtime PRIVATE ws2_32 iphlpapi advapi32 psapi
+    wintrust crypt32 taskschd ole32 oleaut32 shell32 uuid)
 endif()

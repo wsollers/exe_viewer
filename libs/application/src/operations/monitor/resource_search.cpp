@@ -222,41 +222,15 @@ Outcome run_find_uses(peelf::IFrameSource& source, const ResourceQuery& query,
 
 BackgroundSearch::BackgroundSearch(std::shared_ptr<peelf::IFrameSource> source)
     : source_(std::move(source)) {}
-BackgroundSearch::~BackgroundSearch() { cancel(); }
-
-void BackgroundSearch::cancel() {
-    stop_.request_stop();
-    if (pending_.valid()) {
-        pending_.wait();
-        pending_ = {};
-    }
-}
-
-void BackgroundSearch::clear() {
-    cancel();
-    result_.reset();
-}
 
 void BackgroundSearch::start(Result<ResourceQuery> query) {
-    clear();
     if (!query) {
-        result_ = std::unexpected(std::move(query.error()));
+        task_.finish(std::unexpected(std::move(query.error())));
         return;
     }
-    stop_ = {};
-    pending_ = std::async(std::launch::async,
-                          [source = source_, query = *std::move(query), stop = stop_.get_token()] {
-                              return source->find_uses(query, stop);
-                          });
-}
-
-bool BackgroundSearch::poll() {
-    if (!pending_.valid() ||
-        pending_.wait_for(std::chrono::seconds{0}) != std::future_status::ready) {
-        return false;
-    }
-    result_ = pending_.get();
-    return true;
+    task_.start([source = source_, query = *std::move(query)](std::stop_token stop) {
+        return source->find_uses(query, std::move(stop));
+    });
 }
 
 } // namespace viewer::monitor

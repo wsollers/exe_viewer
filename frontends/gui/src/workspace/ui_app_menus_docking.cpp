@@ -215,6 +215,9 @@ void UiApp::set_workspace_panel_visible(WorkspacePanelId panel, bool visible) no
         case WorkspacePanelId::ExecutableSettings: executable_settings_panel_.set_visible(visible); break;
         case WorkspacePanelId::ExecutionTimeline:  timeline_panel_.set_visible(visible); break;
         case WorkspacePanelId::SystemMonitor:      monitor_panel_.set_visible(visible); break;
+        case WorkspacePanelId::Autostart:
+            autostart_panel_.set_visible(visible);
+            break;
         case WorkspacePanelId::Decompiler:         show_decompiler_ = visible; break;
         case WorkspacePanelId::PeHeaders:          pe_headers_panel_.set_visible(visible); break;
         case WorkspacePanelId::PeImports:          pe_imports_panel_.set_visible(visible); break;
@@ -262,6 +265,8 @@ bool UiApp::is_workspace_panel_visible(WorkspacePanelId panel) const noexcept {
         case WorkspacePanelId::ExecutableSettings: return executable_settings_panel_.visible();
         case WorkspacePanelId::ExecutionTimeline:  return timeline_panel_.visible();
         case WorkspacePanelId::SystemMonitor:      return monitor_panel_.visible();
+        case WorkspacePanelId::Autostart:
+            return autostart_panel_.visible();
         case WorkspacePanelId::Decompiler:         return show_decompiler_;
         case WorkspacePanelId::PeHeaders:          return pe_headers_panel_.visible();
         case WorkspacePanelId::PeImports:          return pe_imports_panel_.visible();
@@ -512,6 +517,10 @@ void UiApp::render_main_menu() {
             monitor_panel_.focus_search();
             activate_panel(monitor_panel_.name().c_str());
         }
+        if (ImGui::MenuItem("What Starts Automatically")) {
+            autostart_panel_.set_visible(true);
+            activate_panel(autostart_panel_.name().c_str());
+        }
         if (ImGui::MenuItem("Execution Timeline")) {
             timeline_panel_.set_visible(true);
             activate_panel(timeline_panel_.name().c_str());
@@ -712,6 +721,7 @@ void UiApp::render_main_menu() {
                                static_cast<UiPanel*>(&executable_settings_panel_),
                                static_cast<UiPanel*>(&timeline_panel_),
                                static_cast<UiPanel*>(&monitor_panel_),
+                               static_cast<UiPanel*>(&autostart_panel_),
                                static_cast<UiPanel*>(&scripting_panel_),
                                static_cast<UiPanel*>(&debugger_panel_),
                                static_cast<UiPanel*>(&binary_diff_panel_),
@@ -905,8 +915,10 @@ void UiApp::apply_workspace_preset(
         for (const WorkspacePanelId panel : all_workspace_panels()) {
             if (!visible_set.contains(panel)) {
                 const std::string title(workspace_panel_window_name(panel));
-                // The dashboard needs the width of the main area, not of a side bar.
-                const bool wide = panel == WorkspacePanelId::SystemMonitor && code_leaf_id != 0;
+                // These tables need the width of the main area, not of a side bar.
+                const bool wide = (panel == WorkspacePanelId::SystemMonitor ||
+                                   panel == WorkspacePanelId::Autostart) &&
+                                  code_leaf_id != 0;
                 ImGui::DockBuilderDockWindow(title.c_str(), wide ? code_leaf_id : fallback_leaf_id);
             }
         }
