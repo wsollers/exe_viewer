@@ -4,7 +4,7 @@
   "scope": "Offline workflow: open a local image, load symbols or continue without them, disassemble a function, decompile a batch, export results.",
   "basis_values": {
     "observed": "Seen in a run of the fresh baseline build. The observation record holds the command.",
-    "source": "Established by reading the baseline source. Not executed.",
+    "source": "Established by reading the cited source. Not executed.",
     "unverified": "Neither read to a conclusion nor executed."
   },
   "route_statuses": [
@@ -15,6 +15,7 @@
     "unverified"
   ],
   "notes": [
+    "Observations describe baseline_revision. Source references track the implementation and may describe later changes.",
     "Every GUI route is established from source. The GUI was not built or run.",
     "All operation IDs are proposed until the architecture owner accepts them.",
     "Observed commands name the built viewer as peelf_viewer and run from the repository root unless they say scratch."
@@ -326,9 +327,12 @@
           ]
         },
         {
-          "path": "libs/analysis/src/dissection/binary_dissection.cpp",
+          "path": "libs/analysis/src/operations/snapshot.cpp",
           "symbols": [
-            "load_debug_symbols_file"
+            "AnalysisSnapshot::open_local",
+            "AnalysisSnapshot::load(",
+            "read_sidecar",
+            "viewer::load_debug_symbols_file"
           ]
         },
         {
@@ -430,7 +434,7 @@
         "DWARF sidecar search by debug link, build ID and dSYM layout"
       ],
       "side_effects": [
-        "probes host paths beside the image, recorded PDB paths and /usr/lib/debug",
+        "looks up companion files beside the image and in explicitly supplied search roots through the target view",
         "adds symbols to the session index"
       ],
       "prerequisites": [
@@ -441,13 +445,15 @@
           "path": "libs/symbols/src/dwarf/dwarf.cpp",
           "symbols": [
             "find_separate_debug_file",
-            "/usr/lib/debug"
+            "TargetView",
+            "compare_debug_identity"
           ]
         },
         {
           "path": "libs/symbols/src/discovery/debug_symbols.cpp",
           "symbols": [
-            "find_local_codeview_pdb"
+            "find_local_codeview_pdb",
+            "find_local_debug_symbols_file"
           ]
         },
         {
@@ -464,6 +470,10 @@
         },
         {
           "path": "tests/unit/demangle_dwarf_test.cpp",
+          "test": "DebugFileIdentityTest.DiscoverySkipsMismatchedCandidateAndUsesTheNextMatch"
+        },
+        {
+          "path": "tests/unit/demangle_dwarf_test.cpp",
           "test": "DwarfMatrixTest.DiscoversSidecarsAndParsesFunctionsAndLinesAcrossAllArchitectures"
         }
       ],
@@ -471,11 +481,16 @@
         "cli": {
           "status": "partial",
           "entry": "automatic when --debug-file is absent",
-          "note": "Runs for --decompile, --dissect, --xrefs and --trace-to. A failed or missing sidecar is not reported, and no flag disables the search. An ELF sidecar found by name is used without checking its CRC or build ID.",
+          "note": "The dissection session opens a local snapshot. Without explicit files it attempts discovery unless debug data is embedded. ELF discovery now skips candidates without verified identity. OBS-07 records the earlier behavior.",
           "evidence": [
             {
               "path": "libs/analysis/src/dissection/binary_dissection.cpp",
-              "symbol": "auto_dbg",
+              "symbol": "AnalysisSnapshot::open_local",
+              "basis": "source"
+            },
+            {
+              "path": "libs/analysis/src/operations/snapshot.cpp",
+              "symbol": "AnalysisSnapshot::discover(",
               "basis": "source"
             },
             {
@@ -530,7 +545,7 @@
       "provider": [
         "PDB GUID and age comparison",
         "Mach-O UUID comparison",
-        "no ELF comparison"
+        "ELF image identity and debug-link CRC comparison when applicable"
       ],
       "side_effects": [
         "none"
@@ -543,20 +558,25 @@
         {
           "path": "libs/symbols/src/discovery/debug_symbols.cpp",
           "symbols": [
-            "load_dwarf_debug_symbols_from_image"
+            "load_dwarf_debug_symbols_from_image",
+            "compare_pdb_identity",
+            "validate_macho_uuid_matches_target"
           ]
         },
         {
           "path": "libs/symbols/src/dwarf/dwarf.cpp",
           "symbols": [
             "extract_elf_debug_link_info",
+            "compare_debug_identity",
             "find_separate_debug_file"
           ]
         },
         {
-          "path": "libs/runtime/include/peelf/runtime/contracts/provenance.hpp",
+          "path": "libs/images/include/peelf/images/common/image_identity.hpp",
           "symbols": [
-            "struct BackingImageIdentity"
+            "struct ImageIdentity",
+            "enum class IdentityVerdict",
+            "compare_image_identity"
           ]
         }
       ],
@@ -564,6 +584,10 @@
         {
           "path": "tests/unit/symbol_index_test.cpp",
           "test": "DebugSymbols.LocalCodeViewPdbVerifiesMsf7GuidAndAge"
+        },
+        {
+          "path": "tests/system/headless_dissection_test.cpp",
+          "test": "HeadlessDissectionCli.MismatchedDebugFileStopsEveryModeWithoutOutput"
         },
         {
           "path": "tests/integration/golden_summary_and_debug_test.cpp",
@@ -578,7 +602,7 @@
         "cli": {
           "status": "partial",
           "entry": "side effect of --debug-file",
-          "note": "A PDB or dSYM mismatch is reported only as message text. A mismatched ELF debug file is accepted and exits 0, even when it is for another architecture.",
+          "note": "The loader rejects an explicit identity mismatch, including a different ELF architecture. An explicit file can still have unproven identity. OBS-06 records the earlier mismatch behavior.",
           "evidence": [
             {
               "path": "libs/symbols/src/discovery/debug_symbols.cpp",
@@ -594,7 +618,7 @@
         "gui": {
           "status": "partial",
           "entry": "side effect of File > Open Debug Symbols...",
-          "note": "Uses the same loader, so the same ELF gap applies. The mismatch text goes to the log.",
+          "note": "Uses the same loader and logs mismatches, including ELF identity failures.",
           "evidence": [
             {
               "path": "frontends/gui/src/workspace/ui_app.cpp",
@@ -832,11 +856,16 @@
       "routes": {
         "cli": {
           "status": "missing",
-          "note": "The dissection session builds a FunctionIndex, but no headless mode prints it. A caller must filter the general symbol list.",
+          "note": "The dissection session reads the snapshot's function index. The headless CLI has no dedicated function-list command.",
           "evidence": [
             {
-              "path": "libs/analysis/src/dissection/binary_dissection.cpp",
-              "symbol": "FunctionIndex",
+              "path": "libs/analysis/src/operations/snapshot.cpp",
+              "symbol": "viewer::FunctionIndex::discover",
+              "basis": "source"
+            },
+            {
+              "path": "libs/analysis/include/peelf/analysis/dissection/binary_dissection.hpp",
+              "symbol": "snapshot_->function_index()",
               "basis": "source"
             }
           ]
@@ -878,8 +907,8 @@
       "implementation": "existing",
       "owner": "Disassembly and indexing",
       "provider": [
-        "BinaryDissectionSession::resolve_symbol",
-        "resolve_headless_graph_symbol",
+        "resolve_function",
+        "resolve_symbol_query",
         "containing_function"
       ],
       "side_effects": [
@@ -891,21 +920,20 @@
       ],
       "sources": [
         {
-          "path": "libs/analysis/src/dissection/binary_dissection.cpp",
+          "path": "libs/analysis/src/operations/function_resolver.cpp",
           "symbols": [
-            "BinaryDissectionSession::resolve_symbol"
+            "resolve_function(",
+            "resolve_symbol_query(",
+            "BinaryDissectionSession::resolve_symbol",
+            "containing_function(",
+            "AddressMatch::Containing"
           ]
         },
         {
           "path": "libs/application/src/operations/batch.cpp",
           "symbols": [
-            "resolve_headless_graph_symbol"
-          ]
-        },
-        {
-          "path": "libs/analysis/src/decompile/decompiler_symbols.cpp",
-          "symbols": [
-            "containing_function"
+            "build_single_graph_on_session",
+            "session.resolve_symbol("
           ]
         }
       ],
@@ -913,6 +941,14 @@
         {
           "path": "tests/unit/decompiler_test.cpp",
           "test": "Decompiler.ContainingFunctionWinsOverInteriorBlock"
+        },
+        {
+          "path": "tests/system/headless_dissection_test.cpp",
+          "test": "FunctionResolve.DuplicateExactEntriesAreOrderedAndFailAcrossConsumers"
+        },
+        {
+          "path": "tests/system/headless_dissection_test.cpp",
+          "test": "FunctionResolve.EntryAndContainingDifferAndAddressSpacesAgree"
         },
         {
           "path": "tests/unit/call_graph_test.cpp",
@@ -923,11 +959,16 @@
         "cli": {
           "status": "partial",
           "entry": "--symbol, --function, --symbols-file, --decompile <target>, --dissect <target>",
-          "note": "Internal step only. Two functions with the same exact name resolve silently to one of them, while a partial name reports candidates as text. An address inside a function starts a new synthetic function there.",
+          "note": "Function queries report candidates for ambiguous names and reject interior addresses when an entry is required. OBS-03 and OBS-04 record the earlier behavior.",
           "evidence": [
             {
-              "path": "libs/analysis/src/dissection/binary_dissection.cpp",
-              "symbol": "Ambiguous symbol",
+              "path": "libs/analysis/src/operations/function_resolver.cpp",
+              "symbol": "ErrorCode::SelectorAmbiguous",
+              "basis": "source"
+            },
+            {
+              "path": "libs/analysis/src/operations/function_resolver.cpp",
+              "symbol": "ErrorCode::SelectorNotAnEntry",
               "basis": "source"
             },
             {
@@ -943,7 +984,7 @@
         "gui": {
           "status": "partial",
           "entry": "palette search, Functions panel, current selection",
-          "note": "The user picks interactively. The rule differs from the CLI: an address inside a function selects the containing function.",
+          "note": "The user picks interactively. The GUI decompiler asks the shared resolver for the function containing the selected address.",
           "evidence": [
             {
               "path": "frontends/gui/src/workspace/ui_decompile.cpp",
