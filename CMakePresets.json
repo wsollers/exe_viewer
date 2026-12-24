@@ -91,6 +91,51 @@
       }
     },
     {
+      "name": "clang23-debug",
+      "displayName": "Clang 23 Debug (Ninja)",
+      "inherits": "clang18-debug",
+      "cacheVariables": {
+        "CMAKE_C_COMPILER": "clang-23",
+        "CMAKE_CXX_COMPILER": "clang++-23"
+      }
+    },
+    {
+      "name": "clang23-release",
+      "displayName": "Clang 23 Release (Ninja)",
+      "inherits": "clang18-release",
+      "cacheVariables": {
+        "CMAKE_C_COMPILER": "clang-23",
+        "CMAKE_CXX_COMPILER": "clang++-23"
+      }
+    },
+    {
+      "name": "clang23-headless-release",
+      "displayName": "Clang 23 Headless Release (Ninja, Static Core)",
+      "inherits": "clang18-headless-release",
+      "cacheVariables": {
+        "CMAKE_C_COMPILER": "clang-23",
+        "CMAKE_CXX_COMPILER": "clang++-23"
+      }
+    },
+    {
+      "name": "clang23-asan-ubsan",
+      "displayName": "Clang 23 ASan + UBSan (Ninja)",
+      "inherits": "clang18-asan-ubsan",
+      "cacheVariables": {
+        "CMAKE_C_COMPILER": "clang-23",
+        "CMAKE_CXX_COMPILER": "clang++-23"
+      }
+    },
+    {
+      "name": "clang23-fuzz",
+      "displayName": "Clang 23 Fuzzers (libFuzzer + ASan + UBSan)",
+      "inherits": "clang18-fuzz",
+      "cacheVariables": {
+        "CMAKE_C_COMPILER": "clang-23",
+        "CMAKE_CXX_COMPILER": "clang++-23"
+      }
+    },
+    {
       "name": "msvc-debug",
       "displayName": "MSVC 2022 Debug",
       "generator": "Visual Studio 17 2022",
@@ -124,6 +169,26 @@
       "configurePreset": "clang18-fuzz"
     },
     {
+      "name": "clang23-debug",
+      "configurePreset": "clang23-debug"
+    },
+    {
+      "name": "clang23-release",
+      "configurePreset": "clang23-release"
+    },
+    {
+      "name": "clang23-headless-release",
+      "configurePreset": "clang23-headless-release"
+    },
+    {
+      "name": "clang23-asan-ubsan",
+      "configurePreset": "clang23-asan-ubsan"
+    },
+    {
+      "name": "clang23-fuzz",
+      "configurePreset": "clang23-fuzz"
+    },
+    {
       "name": "msvc-debug",
       "configurePreset": "msvc-debug",
       "configuration": "Debug"
@@ -153,6 +218,26 @@
     {
       "name": "clang18-asan-ubsan",
       "configurePreset": "clang18-asan-ubsan",
+      "output": { "outputOnFailure": true }
+    },
+    {
+      "name": "clang23-debug",
+      "configurePreset": "clang23-debug",
+      "output": { "outputOnFailure": true }
+    },
+    {
+      "name": "clang23-release",
+      "configurePreset": "clang23-release",
+      "output": { "outputOnFailure": true }
+    },
+    {
+      "name": "clang23-headless-release",
+      "configurePreset": "clang23-headless-release",
+      "output": { "outputOnFailure": true }
+    },
+    {
+      "name": "clang23-asan-ubsan",
+      "configurePreset": "clang23-asan-ubsan",
       "output": { "outputOnFailure": true }
     }
   ]
