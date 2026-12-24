@@ -12,6 +12,18 @@
     "detail": "cores"
   },
   {
+    "id": "cores",
+    "version": 1,
+    "scope": "core",
+    "query": "busy_core",
+    "unit": "basis points",
+    "dimension": "core",
+    "requires": "read.core.busy_core",
+    "display": "rank",
+    "fallback": "table",
+    "detail": "cpu"
+  },
+  {
     "id": "memory",
     "version": 1,
     "scope": "host",
@@ -24,6 +36,18 @@
     "detail": "pressure"
   },
   {
+    "id": "pressure",
+    "version": 1,
+    "scope": "host",
+    "query": "stall_share",
+    "unit": "basis points",
+    "dimension": "resource",
+    "requires": "read.host.stall_share",
+    "display": "trend",
+    "fallback": "table",
+    "detail": "processes"
+  },
+  {
     "id": "storage",
     "version": 1,
     "scope": "device",
@@ -34,6 +58,18 @@
     "display": "trend",
     "fallback": "table",
     "detail": "device_detail"
+  },
+  {
+    "id": "volumes",
+    "version": 1,
+    "scope": "filesystem",
+    "query": "used_bytes",
+    "unit": "bytes",
+    "dimension": "filesystem",
+    "requires": "read.filesystem.used_bytes",
+    "display": "rank",
+    "fallback": "table",
+    "detail": "filesystem_detail"
   },
   {
     "id": "network",
@@ -60,6 +96,18 @@
     "detail": "process_detail"
   },
   {
+    "id": "services",
+    "version": 1,
+    "scope": "process",
+    "query": "group_rss_bytes",
+    "unit": "bytes",
+    "dimension": "service",
+    "requires": "read.process.group_rss_bytes",
+    "display": "rank",
+    "fallback": "table",
+    "detail": "processes"
+  },
+  {
     "id": "threads",
     "version": 1,
     "scope": "thread",
@@ -80,6 +128,18 @@
     "dimension": "instance",
     "requires": "read.process.private_change",
     "display": "trend",
+    "fallback": "table",
+    "detail": "compare_instances"
+  },
+  {
+    "id": "changes",
+    "version": 1,
+    "scope": "process",
+    "query": "lifecycle",
+    "unit": "count",
+    "dimension": "instance",
+    "requires": "read.process.lifecycle",
+    "display": "rank",
     "fallback": "table",
     "detail": "compare_instances"
   },

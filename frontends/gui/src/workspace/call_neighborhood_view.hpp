@@ -20,7 +20,7 @@ void draw_call_neighborhood(const CallNeighborhood& graph, Navigate navigate) {
     std::map<VA, Card> cards;
     std::array<int, 5> counts{};
     const auto add = [&](VA va, int level) {
-        if (!cards.contains(va)) cards.emplace(va, Card{level, counts[level]++, {}});
+        if (!cards.contains(va)) cards.emplace(va, Card{level, counts[static_cast<std::size_t>(level)]++, {}});
     };
     add(graph.center, 2);
     for (const auto& edge : graph.links) {
@@ -45,9 +45,9 @@ void draw_call_neighborhood(const CallNeighborhood& graph, Navigate navigate) {
         const auto x = [&](int level) { return base.x + (width + gap) * static_cast<float>(level - first); };
         constexpr std::array headings{"Callers of callers", "Callers", "Selection", "Callees", "Further calls"};
         for (int level = first; level <= last; ++level)
-            draw->AddText({x(level), base.y}, ImGui::GetColorU32(ImGuiCol_TextDisabled), headings[level]);
+            draw->AddText({x(level), base.y}, ImGui::GetColorU32(ImGuiCol_TextDisabled), headings[static_cast<std::size_t>(level)]);
         for (auto& [va, card] : cards) {
-            const float inset = std::min(1.0f, 0.5f * static_cast<float>(rows - counts[card.level]));
+            const float inset = std::min(1.0f, 0.5f * static_cast<float>(rows - counts[static_cast<std::size_t>(card.level)]));
             card.pos = {x(card.level), base.y + line * 1.4f + pitch * (static_cast<float>(card.row) + inset)};
         }
         constexpr ImU32 stack = IM_COL32(73, 213, 151, 255);

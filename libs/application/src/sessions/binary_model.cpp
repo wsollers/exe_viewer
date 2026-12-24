@@ -42,6 +42,7 @@ namespace {
             std::string script_source{};
             peelf::ScriptLimits limits{};
             std::string chunk_name{};
+            std::shared_ptr<peelf::IFrameSource> monitor{};
         };
 
         AsyncScriptRunner() = default;
@@ -157,6 +158,7 @@ namespace {
                         ctx.allow_mutations = job.allow_mutations_effective;
                         ctx.is_read_only = !job.allow_mutations_effective;
                         ctx.remote_gdb_rsp = job.remote_gdb_rsp;
+                        ctx.monitor = job.monitor.get();
 
                         peelf::ScriptExecutionResult exec_res = job.execute(
                             job.script_source,
@@ -1246,7 +1248,8 @@ namespace {
         peelf::ScriptLimits limits,
         bool request_allow_mutations,
         peelf::ProjectWorkspace initial_workspace,
-        std::string chunk_name) {
+        std::string chunk_name,
+        std::shared_ptr<peelf::IFrameSource> monitor) {
         if (!has_file()) {
             return peelf::make_error("No binary image or live process target is loaded");
         }
@@ -1282,6 +1285,7 @@ namespace {
         job.script_source = std::move(script_source);
         job.limits = limits;
         job.chunk_name = std::move(chunk_name);
+        job.monitor = std::move(monitor);
 
         if (job.live_target) {
             job.live_session = session_;

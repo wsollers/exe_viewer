@@ -110,10 +110,14 @@ void build_imgui_dock_subtree(
     const DockNodeSpec& node,
     ImGuiID node_id,
     std::vector<WorkspacePanelId>& out_active_tabs,
-    ImGuiID& fallback_leaf_id) {
+    ImGuiID& fallback_leaf_id,
+    ImGuiID& code_leaf_id) {
     if (node.is_leaf()) {
         if (fallback_leaf_id == 0) {
             fallback_leaf_id = node_id;
+        }
+        if (std::ranges::contains(node.tabbed_panels, WorkspacePanelId::Disassembly)) {
+            code_leaf_id = node_id;
         }
         for (const WorkspacePanelId panel : node.tabbed_panels) {
             const std::string title(workspace_panel_window_name(panel));
@@ -138,8 +142,8 @@ void build_imgui_dock_subtree(
     const ImGuiDir split_dir =
         (node.split_axis == DockSplitAxis::Horizontal) ? ImGuiDir_Left : ImGuiDir_Up;
     ImGui::DockBuilderSplitNode(node_id, split_dir, node.split_ratio, &first_id, &second_id);
-    build_imgui_dock_subtree(*node.first, first_id, out_active_tabs, fallback_leaf_id);
-    build_imgui_dock_subtree(*node.second, second_id, out_active_tabs, fallback_leaf_id);
+    build_imgui_dock_subtree(*node.first, first_id, out_active_tabs, fallback_leaf_id, code_leaf_id);
+    build_imgui_dock_subtree(*node.second, second_id, out_active_tabs, fallback_leaf_id, code_leaf_id);
 }
 
 } // namespace
@@ -210,6 +214,7 @@ void UiApp::set_workspace_panel_visible(WorkspacePanelId panel, bool visible) no
         case WorkspacePanelId::TargetCapabilities: capabilities_panel_.set_visible(visible); break;
         case WorkspacePanelId::ExecutableSettings: executable_settings_panel_.set_visible(visible); break;
         case WorkspacePanelId::ExecutionTimeline:  timeline_panel_.set_visible(visible); break;
+        case WorkspacePanelId::SystemMonitor:      monitor_panel_.set_visible(visible); break;
         case WorkspacePanelId::Decompiler:         show_decompiler_ = visible; break;
         case WorkspacePanelId::PeHeaders:          pe_headers_panel_.set_visible(visible); break;
         case WorkspacePanelId::PeImports:          pe_imports_panel_.set_visible(visible); break;
@@ -256,6 +261,7 @@ bool UiApp::is_workspace_panel_visible(WorkspacePanelId panel) const noexcept {
         case WorkspacePanelId::TargetCapabilities: return capabilities_panel_.visible();
         case WorkspacePanelId::ExecutableSettings: return executable_settings_panel_.visible();
         case WorkspacePanelId::ExecutionTimeline:  return timeline_panel_.visible();
+        case WorkspacePanelId::SystemMonitor:      return monitor_panel_.visible();
         case WorkspacePanelId::Decompiler:         return show_decompiler_;
         case WorkspacePanelId::PeHeaders:          return pe_headers_panel_.visible();
         case WorkspacePanelId::PeImports:          return pe_imports_panel_.visible();
@@ -497,6 +503,10 @@ void UiApp::render_main_menu() {
             process_internals_panel_.set_visible(true);
             activate_panel(process_internals_panel_.name().c_str());
         }
+        if (ImGui::MenuItem("System Monitor")) {
+            monitor_panel_.set_visible(true);
+            activate_panel(monitor_panel_.name().c_str());
+        }
         if (ImGui::MenuItem("Execution Timeline")) {
             timeline_panel_.set_visible(true);
             activate_panel(timeline_panel_.name().c_str());
@@ -696,6 +706,7 @@ void UiApp::render_main_menu() {
         for (UiPanel* extra : {static_cast<UiPanel*>(&capabilities_panel_),
                                static_cast<UiPanel*>(&executable_settings_panel_),
                                static_cast<UiPanel*>(&timeline_panel_),
+                               static_cast<UiPanel*>(&monitor_panel_),
                                static_cast<UiPanel*>(&scripting_panel_),
                                static_cast<UiPanel*>(&debugger_panel_),
                                static_cast<UiPanel*>(&binary_diff_panel_),
@@ -882,13 +893,16 @@ void UiApp::apply_workspace_preset(
 
     std::vector<WorkspacePanelId> active_tabs;
     ImGuiID fallback_leaf_id = 0;
-    build_imgui_dock_subtree(spec.root, dockspace_id, active_tabs, fallback_leaf_id);
+    ImGuiID code_leaf_id = 0;
+    build_imgui_dock_subtree(spec.root, dockspace_id, active_tabs, fallback_leaf_id, code_leaf_id);
 
     if (fallback_leaf_id != 0) {
         for (const WorkspacePanelId panel : all_workspace_panels()) {
             if (!visible_set.contains(panel)) {
                 const std::string title(workspace_panel_window_name(panel));
-                ImGui::DockBuilderDockWindow(title.c_str(), fallback_leaf_id);
+                // The dashboard needs the width of the main area, not of a side bar.
+                const bool wide = panel == WorkspacePanelId::SystemMonitor && code_leaf_id != 0;
+                ImGui::DockBuilderDockWindow(title.c_str(), wide ? code_leaf_id : fallback_leaf_id);
             }
         }
     }

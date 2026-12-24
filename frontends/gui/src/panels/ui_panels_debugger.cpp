@@ -1,4 +1,5 @@
 #include <peelf/gui/panels/ui_panels_debugger.hpp>
+#include <peelf/application/operations/monitor/problem.hpp>
 #include <peelf/storage/paths.hpp>
 
 #include <peelf/gui/workspace/logger.hpp>
@@ -94,40 +95,9 @@ void DebuggerPanel::open_opt_in_modal() {
             std::snprintf(launch_cwd_buf_.data(), launch_cwd_buf_.size(), "%s", peelf::storage::path_label(parent).text.c_str());
         }
     }
-    refresh_modal_process_list();
+    selected_process_.reset();
+    inventory_ = std::make_unique<monitor::ProcessInventory>(model_.process_source());
     open_modal_next_frame_ = true;
-}
-
-void DebuggerPanel::refresh_modal_process_list() {
-    if (!process_samples_) {
-        auto sub = model_.subscribe_processes();
-        if (!sub) {
-            modal_error_ = sub.error().message;
-            return;
-        }
-        process_samples_ = std::move(*sub);
-    }
-    const auto delivery = process_samples_->try_next();
-    if (!delivery) {
-        if (const auto failure = process_samples_->failure()) {
-            modal_error_ = failure->message;
-            cached_processes_.clear();
-            selected_pid_.reset();
-        }
-        return;
-    }
-    auto listed = peelf::inventory_rows(*delivery->frame);
-    if (selected_pid_) {
-        const auto before = std::ranges::find(cached_processes_, *selected_pid_, &peelf::ProcessInventoryRow::pid);
-        const auto after = std::ranges::find(listed, *selected_pid_, &peelf::ProcessInventoryRow::pid);
-        if (before == cached_processes_.end() || after == listed.end() || !before->creation ||
-            before->creation != after->creation ||
-            (attach_accessible_only_ && after->access != peelf::ProcessAccessStatus::ReadOnly &&
-             after->access != peelf::ProcessAccessStatus::Accessible)) {
-            selected_pid_.reset();
-        }
-    }
-    cached_processes_ = std::move(listed);
 }
 
 std::optional<std::uint64_t> DebuggerPanel::parse_address_or_symbol(std::string_view raw) const {
@@ -142,12 +112,32 @@ void DebuggerPanel::render_opt_in_modal() {
 
     ImGui::SetNextWindowSize(ImVec2(820.0f, 560.0f), ImGuiCond_FirstUseEver);
     if (!ImGui::BeginPopupModal("Start / Attach Debugger (Opt-In)", nullptr)) {
-        process_samples_.reset();
+        inventory_.reset();
         return;
     }
-    refresh_modal_process_list();
 
     bool deferred_session_changed = false;
+    const auto debug_process = [&](const auto& process, peelf::ProcessId pid) {
+        if (auto res = model_.attach_debug_process(process); res.has_value()) {
+            modal_error_.clear();
+            set_visible(true);
+            status_msg_ = std::format("Attached opt-in debugger to PID {}.", pid);
+            deferred_session_changed = true;
+            ImGui::CloseCurrentPopup();
+        } else {
+            modal_error_ = res.error().message;
+        }
+    };
+    if (inventory_) {
+        inventory_->poll();
+        if (const auto& problem = inventory_->error()) {
+            modal_error_ = monitor::problem_text(*problem);
+        }
+        const auto* selected = selected_process_ ? inventory_->find(*selected_process_) : nullptr;
+        if (selected == nullptr || (attach_accessible_only_ && !monitor::can_inspect(*selected))) {
+            selected_process_.reset();
+        }
+    }
 
     // Mode comparison banner explicitly distinguishing Read-Only Attach vs Opt-In Active Debugger
     ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0.14f, 0.17f, 0.22f, 1.0f));
@@ -211,28 +201,15 @@ void DebuggerPanel::render_opt_in_modal() {
         }
 
         if (ImGui::BeginTabItem("Attach to Running PID (Opt-In)")) {
-            if (ImGui::Button("Refresh")) {
-                process_samples_.reset();
-                refresh_modal_process_list();
+            if (ImGui::Button("Refresh") && inventory_) {
+                inventory_->refresh();
             }
             ImGui::SameLine();
             ImGui::SetNextItemWidth(220.0f);
             ImGui::InputTextWithHint("##DbgProcFilter", "Filter PID / name / cmd...",
                                      attach_filter_buf_.data(), attach_filter_buf_.size());
             ImGui::SameLine();
-            if (ImGui::Checkbox("Accessible only", &attach_accessible_only_) &&
-                attach_accessible_only_ && selected_pid_.has_value()) {
-                const bool still_accessible = std::ranges::any_of(
-                    cached_processes_,
-                    [this](const peelf::ProcessInventoryRow& proc) noexcept {
-                        return proc.pid == *selected_pid_ &&
-                               (proc.access == peelf::ProcessAccessStatus::Accessible ||
-                                proc.access == peelf::ProcessAccessStatus::ReadOnly);
-                    });
-                if (!still_accessible) {
-                    selected_pid_.reset();
-                }
-            }
+            ImGui::Checkbox("Accessible only", &attach_accessible_only_);
             ImGui::SameLine();
             ImGui::SetNextItemWidth(100.0f);
             ImGui::InputTextWithHint("##DbgManualPid", "PID",
@@ -244,22 +221,14 @@ void DebuggerPanel::render_opt_in_modal() {
                 peelf::ProcessId pid = 0;
                 const auto [p, ec] = std::from_chars(sv.data(), sv.data() + sv.size(), pid, 10);
                 if (ec == std::errc{} && p == sv.data() + sv.size() && pid > 0) {
-                    if (auto res = model_.attach_debug_process(pid); res.has_value()) {
-                        modal_error_.clear();
-                        set_visible(true);
-                        status_msg_ = std::format("Attached opt-in debugger to PID {}.", pid);
-                        deferred_session_changed = true;
-                        ImGui::CloseCurrentPopup();
-                    } else {
-                        modal_error_ = res.error().message;
-                    }
+                    debug_process(pid, pid);
                 } else {
                     modal_error_ = "Enter a valid numeric PID.";
                 }
             }
 
             const std::string_view filter = trim_ws(attach_filter_buf_.data());
-            std::optional<peelf::ProcessId> pending_attach_pid;
+            std::optional<peelf::ProcessInstanceKey> pending_attach;
             if (ImGui::BeginTable("##DbgProcTable", 5,
                                   ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg |
                                   ImGuiTableFlags_ScrollY | ImGuiTableFlags_Resizable,
@@ -272,10 +241,11 @@ void DebuggerPanel::render_opt_in_modal() {
                 ImGui::TableSetupScrollFreeze(0, 1);
                 ImGui::TableHeadersRow();
 
-                for (const peelf::ProcessInventoryRow& proc : cached_processes_) {
-                    const bool accessible = proc.access == peelf::ProcessAccessStatus::Accessible ||
-                                            proc.access == peelf::ProcessAccessStatus::ReadOnly;
-                    if (attach_accessible_only_ && !accessible) continue;
+                const auto processes = inventory_ ? inventory_->rows()
+                                                  : std::span<const peelf::ProcessInventoryRow>{};
+                for (const peelf::ProcessInventoryRow& proc : processes) {
+                    if (attach_accessible_only_ && !monitor::can_inspect(proc)) continue;
+                    const auto process = inventory_->key(proc);
                     const std::string pid_s = std::to_string(proc.pid);
                     const std::string exe_s = peelf::storage::path_label(proc.executable_path).text;
                     if (!filter.empty() &&
@@ -288,56 +258,44 @@ void DebuggerPanel::render_opt_in_modal() {
 
                     ImGui::TableNextRow();
                     ImGui::TableNextColumn();
-                    const bool is_sel = selected_pid_.has_value() && *selected_pid_ == proc.pid;
+                    const bool is_sel = process && selected_process_ == process;
                     ImGui::PushID(static_cast<int>(proc.pid & 0x7FFFFFFFu));
                     if (ImGui::Selectable(pid_s.c_str(), is_sel,
                                           ImGuiSelectableFlags_SpanAllColumns |
                                           ImGuiSelectableFlags_AllowDoubleClick)) {
-                        selected_pid_ = proc.pid;
+                        selected_process_ = process;
                         if (ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left)) {
-                            pending_attach_pid = proc.pid;
+                            pending_attach = process;
                         }
                     }
                     ImGui::PopID();
 
                     ImGui::TableNextColumn();
-                    ImGui::TextUnformatted(proc.name.empty() ? "<unknown>" : proc.name.c_str());
+                    ImGui::TextUnformatted(
+                        proc.name.empty() ? "<unknown>" : sanitize_single_line_control_chars(proc.name).c_str());
                     ImGui::TableNextColumn();
                     const auto arch_sv = peelf::to_string(proc.architecture);
                     ImGui::TextUnformatted(arch_sv.data(), arch_sv.data() + arch_sv.size());
                     ImGui::TableNextColumn();
                     ImGui::TextUnformatted(proc.user.empty() ? "-" : proc.user.c_str());
                     ImGui::TableNextColumn();
-                    const std::string& detail = !exe_s.empty() ? exe_s : proc.command_line;
+                    const std::string detail =
+                        sanitize_single_line_control_chars(!exe_s.empty() ? exe_s : proc.command_line);
                     ImGui::TextUnformatted(detail.empty() ? "-" : detail.c_str());
                 }
                 ImGui::EndTable();
             }
 
-            if (pending_attach_pid.has_value()) {
-                if (auto res = model_.attach_debug_process(*pending_attach_pid); res.has_value()) {
-                    modal_error_.clear();
-                    set_visible(true);
-                    status_msg_ = std::format("Attached opt-in debugger to PID {}.", *pending_attach_pid);
-                    deferred_session_changed = true;
-                    ImGui::CloseCurrentPopup();
-                } else {
-                    modal_error_ = res.error().message;
-                }
+            if (pending_attach) {
+                debug_process(*pending_attach, pending_attach->instance.pid);
             }
 
             {
-                const ScopedDisabled attach_guard{!selected_pid_.has_value()};
-                if (ImGui::Button("Attach Active Debugger (Opt-In)", ImVec2(240.0f, 0.0f)) && selected_pid_) {
-                    if (auto res = model_.attach_debug_process(*selected_pid_); res.has_value()) {
-                        modal_error_.clear();
-                        set_visible(true);
-                        status_msg_ = std::format("Attached opt-in debugger to PID {}.", *selected_pid_);
-                        deferred_session_changed = true;
-                        ImGui::CloseCurrentPopup();
-                    } else {
-                        modal_error_ = res.error().message;
-                    }
+                const ScopedDisabled attach_guard{!selected_process_.has_value()};
+                if (ImGui::Button("Attach Active Debugger (Opt-In)", ImVec2(240.0f, 0.0f)) &&
+                    selected_process_) {
+                    const auto process = *selected_process_;
+                    debug_process(process, process.instance.pid);
                 }
             }
             ImGui::EndTabItem();

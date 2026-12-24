@@ -53,6 +53,7 @@ constexpr std::array<WorkspacePanelId, kWorkspacePanelCount> kAllPanels{{
     WorkspacePanelId::Disassembly,
     WorkspacePanelId::FlowGraph,
     WorkspacePanelId::Log,
+    WorkspacePanelId::SystemMonitor,
 }};
 
 [[nodiscard]] constexpr bool is_valid_panel_id(WorkspacePanelId panel) noexcept {
@@ -228,6 +229,7 @@ std::string_view workspace_panel_window_name(WorkspacePanelId panel) noexcept {
         case WorkspacePanelId::Disassembly:        return "Disassembly";
         case WorkspacePanelId::FlowGraph:          return "Flow Graph";
         case WorkspacePanelId::Log:                return "Log";
+        case WorkspacePanelId::SystemMonitor:      return "System Monitor";
     }
     return "Disassembly";
 }
@@ -327,7 +329,7 @@ WorkspacePresetSpec build_workspace_preset(WorkspacePreset preset) {
                 {P::Structure, P::Dependencies, P::FileInfo, P::ExecutableSettings, P::TargetCapabilities},
                 P::Structure);
             auto center_top = DockNodeSpec::make_leaf(
-                {P::MemoryMap, P::MemoryHeatmap, P::ByteEntropyViz},
+                {P::MemoryMap, P::MemoryHeatmap, P::ByteEntropyViz, P::SystemMonitor},
                 P::MemoryMap);
             auto center_bottom = DockNodeSpec::make_leaf(
                 {P::HexView, P::Disassembly, P::MemorySearch, P::ExecutionTimeline},

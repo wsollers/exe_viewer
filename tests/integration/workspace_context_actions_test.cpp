@@ -63,9 +63,9 @@ TEST(WorkspaceLayoutTest, AllFivePresetsPassStructuralValidationAndCopyMoveClean
     }
 }
 
-TEST(WorkspaceLayoutTest, PanelWindowNameRoundTripsAcrossAll41Panels) {
-    EXPECT_EQ(kWorkspaceLayoutSchemaVersion, 14u);
-    EXPECT_EQ(kWorkspacePanelCount, 41u);
+TEST(WorkspaceLayoutTest, PanelWindowNameRoundTripsAcrossAllPanels) {
+    EXPECT_EQ(kWorkspaceLayoutSchemaVersion, 15u);
+    EXPECT_EQ(kWorkspacePanelCount, 42u);
     const std::span<const WorkspacePanelId> panels = all_workspace_panels();
     EXPECT_EQ(panels.size(), kWorkspacePanelCount);
 

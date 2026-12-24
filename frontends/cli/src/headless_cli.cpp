@@ -25,6 +25,7 @@ void print_help_usage(std::ostream& stdout_stream) {
         << "  peelf_viewer                                  Launch Vulkan/ImGui desktop viewer\n"
         << "  peelf_viewer --headless                       Smoke check without loading GUI (exits 0)\n"
         << "  peelf_viewer --headless <binary> [options]    Run headless static, security, or Lua inspection\n"
+        << "  peelf_viewer ps | top | monitor [options]     Watch processes (see: peelf_viewer monitor --help)\n"
         << "  peelf_viewer --processes [--rates] [--samples N] [--interval-ms N]\n"
         << "      [--format json|text|csv|tui] [--record FILE | --replay FILE] [--script FILE]\n"
         << "\nHeadless Inspection Options:\n"

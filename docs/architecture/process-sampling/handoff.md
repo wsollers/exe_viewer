@@ -15,7 +15,7 @@ The following record covers the working tree based on `2d887bb`. The original re
 | S5 | [Subscriptions](../../../libs/monitoring/src/process_sampler.cpp) use one publisher, independent interval histories, merged requests and bounded queues. Slow readers receive a coalesced count. Generation changes discard late results. Failed collectors wake waiters. [Detail requests](../../../libs/runtime/src/processes/common/process_observer.cpp) name a single instance and a data kind. They run separately, with two concurrent requests by default and one per instance. The caller waits for the detail result. |
 | S6 | [Process Samples](../../../frontends/gui/src/workspace/process_samples.cpp), [CLI and terminal](../../../frontends/cli/src/process_cli.cpp) and [Lua](../../../frontends/lua/src/scripting.cpp) consume the same [table projection](../../../libs/monitoring/src/sample_table.cpp). The attachment dialogs share the model's live publisher. Background inventories omit command line, path, account and environment data. The GUI no longer fetches these for every process. The dedicated recording window has no attachment actions. |
 
-[Recording and playback](../../../libs/monitoring/src/recording.cpp) stores raw counters, scope, timestamps, logical CPUs, units and gaps in `PEELF-SAMPLES/1`. Files use length-prefixed strings and decimal integers with bounded reads and create-only publication through storage. Replay recalculates rates without a live backend. A field omitted during capture is `not_captured` on playback. Seek and sequence gaps break continuity. This format is a counter recording. It contains no OS handles, memory pages, module files, detailed socket tables or debugger events.
+[Recording and playback](../../../libs/monitoring/src/recording.cpp) stores raw counters, scope, timestamps, logical CPUs, units and gaps in `PEELF-SAMPLES/2` (extended below). Files use length-prefixed strings and decimal integers with bounded reads and create-only publication through storage. Replay recalculates rates without a live backend. A field omitted during capture is `not_captured` on playback. Seek and sequence gaps break continuity. This format is a counter recording. It contains no OS handles, memory pages, module files, detailed socket tables or debugger events.
 
 ### Validation
 
@@ -45,6 +45,22 @@ Eight focused Linux tests passed with AddressSanitizer and UndefinedBehaviorSani
 - Execution limits apply to publication, mailbox capacity, output rows, data size and observer requests. A native call in progress may finish after cancellation or a deadline. Some detail providers build a bounded inventory before applying the caller's smaller output limit. The proposed CPU and aggregate allocator budgets still need a sustained load study.
 - The [field catalog](fields.tsv) distinguishes current counters from proposed extensions such as scheduler delay, context switches, peak memory and physical storage I/O. Remote stream transport, event tracing and the full System Monitor are separate work.
 - The terminal view advances on Enter. The GUI was built on Windows without a manual interaction test. Real PID recycling and abrupt changes in host CPU capacity were simulated. Full sanitizer builds and an installed-package matrix remain open.
+
+## Extensions for System Monitor
+
+The [System Monitor](../system-monitor/README.md) uses these observers, keys, rates, subscriptions and recordings. The following changes to the shared contracts were needed because the capability was missing. Nothing was duplicated beside them.
+
+| Contract | Extension | Reason |
+|---|---|---|
+| [`MetricGroup`](../../../libs/runtime/include/peelf/runtime/contracts/process_observer.hpp) | `Owner`, `Placement` and `Host` groups, and `metric_mask` | Accounts, services, control groups, jobs and machine totals are read only when a subscriber asks. |
+| [`ProcessCounters`](../../../libs/runtime/include/peelf/runtime/contracts/process_sample.hpp) | `owner`, `cgroup`, `service`, `job` as indexes into the frame's `labels`, and `entry_reason` | Grouping needs a membership at sample time. An unreadable process stays in the list with its reason. |
+| `CounterFrame::host` with `HostCounters`, `HostRates` and `derive_host_rates` | Processor, cores, load, memory, swap, commit, pressure, devices, filesystems, interfaces and uptime | One frame holds machine and process counters with the same clock, gap and identity rules. |
+| `DetailKind::Descriptor`, `kLongestDetail` | Paths, arguments and account of one process on request | The attach dialogs and the inspector no longer need a second inventory. |
+| [`IFrameSource`, `SourceStatus`](../../../libs/monitoring/include/peelf/monitoring/process_sampler.hpp) | Interface over `subscribe`, `detail` and `status` | A live sampler, a recording and a stream answer the same calls. |
+| Sampler | A failed read is retried, and five in a row end the source. Popping a full mailbox wakes a waiting replay. A hanging detail returns at its deadline. | Long monitoring must survive one bad read, and replay must not lose its last frames. |
+| [`PEELF-SAMPLES/2`](../../../libs/monitoring/include/peelf/monitoring/recording.hpp) | Framed records with a final status, host counters and labels, `RecordingWriter`, `SampleDecoder`, and redacted accounts by default | Recordings of any length are written as they arrive, a cut file is recognised, and the same bytes work as a stream. |
+
+`PEELF-SAMPLES/1` files are refused with a message. The format was one day old, so there is no converter.
 
 ## Design history
 

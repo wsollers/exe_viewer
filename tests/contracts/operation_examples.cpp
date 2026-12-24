@@ -3,7 +3,7 @@
 // The fixture uses symbolic snapshot handles and omits payloads such as pseudo-C.
 // No operation executes here. Production report formatting belongs to T9.
 #include <peelf/analysis/operations/offline.hpp>
-#include <peelf/reports/json.hpp>
+#include <peelf/foundation/json.hpp>
 
 #include <cstdint>
 #include <filesystem>

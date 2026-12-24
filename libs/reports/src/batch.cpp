@@ -2,7 +2,7 @@
 #include <peelf/reports/batch.hpp>
 #include <peelf/foundation/format_hex.hpp>
 #include <peelf/foundation/text.hpp>
-#include <peelf/reports/json.hpp>
+#include <peelf/foundation/json.hpp>
 
 #include <format>
 #include <sstream>

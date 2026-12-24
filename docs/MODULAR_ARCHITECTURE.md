@@ -4,7 +4,7 @@
 
 The user can start in a shell, a terminal interface, a Lua script or the graphical viewer and perform the same supported work. Every product operation has a typed, testable contract and a noninteractive route. The contract governs the result, its evidence, the permitted effects and the failure behavior. Each interface decides how to present it.
 
-This is the target design. The current launcher routes headless requests before loading the GUI. The proposed TUI, unified operation catalog and multicore scheduler still need implementation.
+This is the target design. The current launcher routes headless requests before loading the GUI. Monitoring already runs through one operation module for the CLI, TUI, GUI and Lua. The other operations, the unified catalog and the multicore scheduler still need implementation.
 
 **First deliverable — architecture, organization and responsibility contracts.** Use the [source map](architecture/SOURCE_MAP.tsv) and §4 to verify responsibilities. Move each source directly to its owner and then update declarations, includes, consumers, build wiring and installation. Intermediate states may fail to compile. Remove obsolete paths without shims, forwarding headers, compatibility targets or duplicate source lists. Require both multithreaded and multiprocess execution for scalable analysis. Every operation declares what may run concurrently, what must stay ordered and how to verify the result.
 
@@ -41,7 +41,7 @@ Follow the [shared services and provider boundaries](SHARED_SERVICES.md). Centra
 | System monitoring | [System Monitor contracts](SYSTEM_MONITOR.md#widget-and-sampling-contracts), native providers and shared history | Collect host, device and workload data once per scope and interval. Serve the process picker, dashboards, terminal, scripts and recording through one query engine. Keep monitoring independent of opening a file or attaching a debugger. |
 | Projects and delivery | [Project files](../libs/projects/include/peelf/projects/project.hpp), [patches](../libs/editing/include/peelf/editing/patches/patching.hpp), [comparison](../libs/analysis/include/peelf/analysis/comparison/binary_diff.hpp) | Validate revisions, transact edits, compare artifacts and persist verified outputs without depending on GUI layout |
 | Application operations | Extract orchestration from [BinaryModel](../libs/application/include/peelf/application/sessions/binary_model.hpp), [headless dispatch](../frontends/cli/src/headless_cli.cpp) and UI callbacks | Resolve requests, check policy, manage jobs, coordinate domain modules and return owned results |
-| Interfaces and integrations | [Launcher](../apps/viewer/src/launcher.cpp), current GUI, [Lua host](../frontends/lua/include/peelf/lua/scripting.hpp), planned TUI | Map input to requests and results to text, structured data or interaction. Keep platform and provider SDK details private to adapters. |
+| Interfaces and integrations | [Launcher](../apps/viewer/src/launcher.cpp), current GUI, [Lua host](../frontends/lua/include/peelf/lua/scripting.hpp), TUI for monitoring | Map input to requests and results to text, structured data or interaction. Keep platform and provider SDK details private to adapters. |
 
 These rows define ownership boundaries. Split a target further only when the dependency graph and tests justify it. Avoid a universal mutable model shared by all modules.
 

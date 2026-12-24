@@ -144,7 +144,14 @@ namespace viewer {
         void set_process_backend(std::shared_ptr<peelf::IProcessBackend> backend);
         [[nodiscard]] peelf::IProcessBackend& process_backend();
         [[nodiscard]] peelf::Result<peelf::Subscription> subscribe_processes();
+        /// The one sampler that every view of this machine shares.
+        [[nodiscard]] std::shared_ptr<peelf::IFrameSource> process_source();
+        /// Path of the program file that this process runs.
+        [[nodiscard]] peelf::Result<std::filesystem::path> executable_of(
+            const peelf::ProcessInstanceKey& process);
         [[nodiscard]] peelf::Result<void> attach_process(peelf::ProcessId pid);
+        /// Refuses when the PID belongs to another process by now.
+        [[nodiscard]] peelf::Result<void> attach_process(const peelf::ProcessInstanceKey& process);
         [[nodiscard]] peelf::Result<void> attach_session(std::unique_ptr<peelf::IProcessSession> session);
         void detach_process();
         [[nodiscard]] peelf::Result<void> refresh_process_map();
@@ -157,6 +164,7 @@ namespace viewer {
             std::span<const std::string> args = {},
             const std::filesystem::path& working_dir = {});
         [[nodiscard]] peelf::Result<void> attach_debug_process(peelf::ProcessId pid);
+        [[nodiscard]] peelf::Result<void> attach_debug_process(const peelf::ProcessInstanceKey& process);
         [[nodiscard]] peelf::Result<void> attach_debug_session(
             std::unique_ptr<peelf::debugger::IDebugSession> debug_session,
             bool launched_by_session = false);
@@ -537,7 +545,8 @@ namespace viewer {
             peelf::ScriptLimits limits = {},
             bool request_allow_mutations = false,
             peelf::ProjectWorkspace initial_workspace = {},
-            std::string chunk_name = "=panel_script");
+            std::string chunk_name = "=panel_script",
+            std::shared_ptr<peelf::IFrameSource> monitor = {});
         void cancel_script_execution() noexcept;
         [[nodiscard]] bool is_script_running() const noexcept;
         void wait_for_script_idle() noexcept;
@@ -578,6 +587,8 @@ namespace viewer {
             const ReferenceIndex* references = nullptr) const;
 
     private:
+        [[nodiscard]] peelf::Result<std::unique_ptr<peelf::IProcessSession>> open_exactly(
+            const peelf::ProcessInstanceKey& process);
         class AsyncScriptRunner;
         struct PreMoveTeardown {
             BinaryModel* owner{nullptr};

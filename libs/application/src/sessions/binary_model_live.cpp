@@ -191,8 +191,43 @@ private:
     }
 
     peelf::Result<peelf::Subscription> BinaryModel::subscribe_processes() {
+        return process_source()->subscribe();
+    }
+
+    std::shared_ptr<peelf::IFrameSource> BinaryModel::process_source() {
         if (!sampler_) { sampler_ = std::make_shared<peelf::ProcessSampler>(); }
-        return sampler_->subscribe();
+        return sampler_;
+    }
+
+    peelf::Result<std::unique_ptr<peelf::IProcessSession>> BinaryModel::open_exactly(
+        const peelf::ProcessInstanceKey& process) {
+        auto opened = process_backend().open_process(process.instance.pid);
+        if (opened && (*opened)->process_key() != process) {
+            opened = peelf::make_error(std::format(
+                "Process {} has ended and its number belongs to another process now",
+                process.instance.pid));
+        }
+        if (!opened) {
+            last_diagnostic_ = opened.error().message;
+        }
+        return opened;
+    }
+
+    peelf::Result<std::filesystem::path> BinaryModel::executable_of(
+        const peelf::ProcessInstanceKey& process) {
+        const auto opened = open_exactly(process);
+        if (!opened) {
+            return std::unexpected(opened.error());
+        }
+        if ((*opened)->info().executable_path.empty()) {
+            return peelf::make_error("The system did not name the program file of this process");
+        }
+        return (*opened)->info().executable_path;
+    }
+
+    peelf::Result<void> BinaryModel::attach_process(const peelf::ProcessInstanceKey& process) {
+        auto opened = open_exactly(process);
+        return opened ? attach_session(std::move(*opened)) : std::unexpected(opened.error());
     }
 
     peelf::Result<void> BinaryModel::attach_process(peelf::ProcessId pid) {
@@ -298,6 +333,24 @@ private:
 
     peelf::Result<void> BinaryModel::attach_debug_process(peelf::ProcessId pid) {
         auto attached = debug_backend().attach(pid);
+        if (!attached) {
+            last_diagnostic_ = attached.error().message;
+            return std::unexpected(attached.error());
+        }
+        return attach_debug_session(std::move(*attached), false);
+    }
+
+    peelf::Result<void> BinaryModel::attach_debug_process(const peelf::ProcessInstanceKey& process) {
+        // The read-only session stays open meanwhile. If it is still alive after the debugger
+        // attached, the PID never changed hands in between.
+        const auto witness = open_exactly(process);
+        if (!witness) {
+            return std::unexpected(witness.error());
+        }
+        auto attached = debug_backend().attach(process.instance.pid);
+        if (attached && !(*witness)->is_alive()) {
+            attached = peelf::make_error("The process ended while the debugger was attaching");
+        }
         if (!attached) {
             last_diagnostic_ = attached.error().message;
             return std::unexpected(attached.error());

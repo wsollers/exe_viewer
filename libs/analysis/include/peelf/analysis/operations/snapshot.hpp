@@ -26,6 +26,7 @@ class AnalysisSnapshot final {
 
   public:
     explicit AnalysisSnapshot(ConstructionKey) {}
+    ~AnalysisSnapshot() = default;
     AnalysisSnapshot(const AnalysisSnapshot&) = delete;
     AnalysisSnapshot& operator=(const AnalysisSnapshot&) = delete;
 

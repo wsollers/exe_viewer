@@ -2,7 +2,7 @@
 #include <peelf/lua/scripting.hpp>
 #include <peelf/monitoring/recording.hpp>
 #include <peelf/monitoring/sample_table.hpp>
-#include <peelf/reports/json.hpp>
+#include <peelf/foundation/json.hpp>
 #include <peelf/storage/bytes.hpp>
 #include <peelf/storage/paths.hpp>
 
@@ -133,12 +133,17 @@ int run_process_cli(std::span<const std::string_view> args, std::istream& input,
     std::optional<ProcessSampler> sampler;
     std::optional<Subscription> sub;
     std::optional<ProcessReplay> playback;
-    ProcessRecording recording(request.interval);
+    std::optional<RecordingWriter> recording;
     if (!replay_path.empty()) {
         auto frames = ProcessRecording::load(replay_path);
         if (!frames) { return fail(frames.error().message); }
         playback.emplace(std::move(*frames));
     } else {
+        if (!record_path.empty()) {
+            auto writer = RecordingWriter::create(record_path);
+            if (!writer) { return fail(writer.error().message); }
+            recording.emplace(std::move(*writer));
+        }
         sampler.emplace();
         auto subscription = sampler->subscribe(request, record_path.empty() ? 1 : 4);
         if (!subscription) { return fail(subscription.error().message); }
@@ -157,11 +162,22 @@ int run_process_cli(std::span<const std::string_view> args, std::istream& input,
             }
         } else {
             auto result = sub->wait_next();
-            if (!result) { return fail(result.error().message); }
+            if (!result) {
+                // What was recorded so far is still good.
+                if (recording && recording->frames()) {
+                    (void)recording->commit({RecordingStatus::Partial, result.error().message});
+                }
+                return fail(result.error().message);
+            }
             delivery = std::move(*result);
         }
-        if (!record_path.empty()) {
-            if (auto saved = recording.append(*delivery); !saved) { return fail(saved.error().message); }
+        if (recording) {
+            auto saved = recording->append(*delivery);
+            if (!saved) { return fail(saved.error().message); }
+            if (!*saved) {
+                (void)recording->commit({RecordingStatus::Partial, "process.recording_limit"});
+                return fail("process.recording_limit");
+            }
         }
         if (rates && !i) { continue; }
         const auto table = project_sample(*delivery);
@@ -189,8 +205,8 @@ int run_process_cli(std::span<const std::string_view> args, std::istream& input,
         output.flush();
         if (!output) { return fail("output stream failed"); }
     }
-    if (!record_path.empty()) {
-        if (auto result = recording.save(record_path); !result) { return fail(result.error().message); }
+    if (recording) {
+        if (auto result = recording->commit({}); !result) { return fail(result.error().message); }
     }
     return 0;
 }

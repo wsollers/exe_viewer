@@ -2,7 +2,8 @@
 #include <peelf/analysis/dissection/binary_dissection.hpp>
 #include <peelf/analysis/operations/function_resolver.hpp>
 
-#include <peelf/analysis/decompile/structured_decompiler.hpp>
+#include <peelf/analysis/operations/decompile.hpp>
+#include "../operations/symbol_display.hpp"
 
 #include <peelf/symbols/demangle/demangle.hpp>
 #include <peelf/foundation/sha256.hpp>
@@ -120,16 +121,7 @@ void append_json_str(std::string& out, std::string_view text) {
     return std::ranges::find(kSensitiveSinks, std::string_view(low)) != kSensitiveSinks.end();
 }
 
-[[nodiscard]] SymbolRecord enrich_sym_display(const SymbolRecord& rec) {
-    SymbolRecord copy = rec;
-    if (copy.demangled_name.empty() && !copy.raw_name.empty()) {
-        copy.demangled_name = peelf::demangle_symbol(copy.raw_name).demangled;
-    } else if (copy.demangled_name.empty() && !copy.name.empty()) {
-        copy.demangled_name = peelf::demangle_symbol(copy.name).demangled;
-    }
-    if (!copy.demangled_name.empty()) copy.name = copy.demangled_name;
-    return copy;
-}
+using detail::enrich_sym_display;
 
 [[nodiscard]] std::string pick_source_path_display(const SourceLineMapping& entry) {
     return !entry.file_path.empty() ? entry.file_path : entry.file_name;
@@ -428,189 +420,27 @@ const CallGraph& BinaryDissectionSession::cached_function_cfg(const SymbolRecord
     return cfg_cache_.emplace(key_va, std::move(cfg)).first->second;
 }
 
-namespace {
-
-[[nodiscard]] std::optional<DecompilerFunctionOverride> build_debug_decompiler_override(
-    std::uint64_t fn_va,
-    std::span<const DebugFunctionVariableSet> debug_fn_vars) {
-    const DebugFunctionVariableSet* matched = nullptr;
-    for (const DebugFunctionVariableSet& fv : debug_fn_vars) {
-        if (fv.virtual_address == fn_va) {
-            matched = &fv;
-            break;
-        }
-    }
-    if (matched == nullptr) return std::nullopt;
-
-    DecompilerOverrideStore store{};
-    if (!matched->return_or_signature_type.empty() &&
-        matched->return_or_signature_type.find('(') == std::string::npos) {
-        if (const auto norm_ret = normalize_decompiler_c_type(matched->return_or_signature_type);
-            norm_ret.has_value() && !norm_ret->empty()) {
-            (void)store.set_function_prototype(fn_va, *norm_ret, {});
-        }
-    }
-
-    // Build parameter list signature override if all parameter names/types validate cleanly
-    if (!matched->parameters.empty()) {
-        std::string sig_params = "(";
-        bool all_valid = true;
-        for (std::size_t i = 0u; i < matched->parameters.size(); ++i) {
-            const DebugVariableRecord& p = matched->parameters[i];
-            const auto norm_t = normalize_decompiler_c_type(p.type_name);
-            if (!norm_t.has_value() || norm_t->empty() ||
-                !is_valid_decompiler_c_identifier(p.name)) {
-                all_valid = false;
-                break;
-            }
-            if (i > 0u) sig_params += ", ";
-            sig_params += *norm_t + " " + p.name;
-        }
-        sig_params += ")";
-        if (all_valid) {
-            const std::string ret_str =
-                store.find(fn_va) != nullptr ? store.find(fn_va)->return_type : std::string{};
-            (void)store.set_function_prototype(fn_va, ret_str, sig_params);
-        }
-    }
-
-    // Map frame-offset locals onto StructuredPseudoC's stack_var_<HEX> / stack_slot_<HEX> names
-    for (const DebugVariableRecord& lv : matched->locals) {
-        if (!is_valid_decompiler_c_identifier(lv.name)) continue;
-        const auto norm_t = normalize_decompiler_c_type(lv.type_name);
-        if (!norm_t.has_value() || norm_t->empty()) continue;
-
-        std::string orig_slot{};
-        if (lv.frame_offset.has_value()) {
-            const std::int64_t off = *lv.frame_offset;
-            if (lv.location.starts_with("[fbreg-") && off < -16) {
-                // On x86-64 System V, CFA = rbp + 16, so [rbp - K] == [fbreg - (K + 16)]
-                const auto rbp_mag = static_cast<std::uint64_t>(-(off + 16));
-                if (rbp_mag > 0u && rbp_mag <= 0x10000ULL) {
-                    orig_slot = std::format("stack_var_{:X}", rbp_mag);
-                }
-            } else if (off < 0 && (lv.location.starts_with("[rbp-") ||
-                                   lv.location.starts_with("[ebp-") ||
-                                   lv.location.starts_with("[fp-"))) {
-                const auto mag = static_cast<std::uint64_t>(-off);
-                if (mag > 0u && mag <= 0x10000ULL) {
-                    orig_slot = std::format("stack_var_{:X}", mag);
-                }
-            } else if (off >= 0 && (lv.location.starts_with("[rsp") ||
-                                    lv.location.starts_with("[esp") ||
-                                    lv.location.starts_with("[sp"))) {
-                const auto mag = static_cast<std::uint64_t>(off);
-                if (mag <= 0x10000ULL) {
-                    orig_slot = std::format("stack_slot_{:X}", mag);
-                }
-            }
-        }
-        if (orig_slot.empty()) {
-            // Still declare the typed local in the function header for LLM context!
-            (void)store.set_variable_override(fn_va, lv.name, {}, *norm_t);
-        } else {
-            (void)store.set_variable_override(fn_va, orig_slot, lv.name, *norm_t);
-        }
-    }
-
-    if (const DecompilerFunctionOverride* ov = store.find(fn_va)) {
-        return *ov;
-    }
-    return std::nullopt;
-}
-
-} // namespace
-
 peelf::Result<DecompiledFunctionItem> BinaryDissectionSession::decompile_function(
     std::string_view query) const {
     auto sym_res = resolve_symbol(query, true);
     if (!sym_res.has_value()) return std::unexpected(sym_res.error());
     const SymbolRecord& sym = *sym_res;
 
-    const auto extent =
-        discover_function_extent(image(), symbol_index(), sym, raw_bytes().size(), 65536u);
-    if (!extent.has_value() || extent->size == 0u || extent->file_offset >= raw_bytes().size()) {
-        return peelf::make_error(std::format(
-            "Unable to discover executable bytes for '{}' in '{}'",
-            sym.display_name(true),
-            peelf::storage::path_label(binary_path_).text));
+    if (!sym.virtual_address) return peelf::make_error("Missing function address");
+    namespace ops = peelf::operations;
+    ops::OperationRequest<ops::FunctionDecompile> request{
+        .snapshot = snapshot_,
+        .input = ops::AddressSelector{.value = *sym.virtual_address,
+            .decode_mode = sym.thumb ? ops::DecodeMode::Thumb : ops::DecodeMode::Default}};
+    // Existing CLI output uses the entire 64 KiB function window.
+    request.limits.instructions = 65536;
+    auto result = ops::decompile_function(request);
+    if (!result.value) {
+        return peelf::make_error(std::format("Decompilation failed for '{}': {}",
+            sym.display_name(true), result.error ? result.error->message : "no structured output"));
     }
-
-    const std::size_t slice_len = std::min<std::size_t>(
-        static_cast<std::size_t>(extent->size),
-        raw_bytes().size() - static_cast<std::size_t>(extent->file_offset));
-    const std::span<const std::uint8_t> fn_bytes(
-        raw_bytes().data() + static_cast<std::ptrdiff_t>(extent->file_offset), slice_len);
-
-    const GraphByteReader va_reader = [this](std::uint64_t va, std::size_t size) {
-        const auto off = image().virtual_address_to_file_offset(va);
-        if (!off.has_value() || *off >= raw_bytes().size() || size == 0u) {
-            return std::vector<std::uint8_t>{};
-        }
-        const std::size_t avail = std::min<std::size_t>(
-            size, raw_bytes().size() - static_cast<std::size_t>(*off));
-        return std::vector<std::uint8_t>(
-            raw_bytes().begin() + static_cast<std::ptrdiff_t>(*off),
-            raw_bytes().begin() + static_cast<std::ptrdiff_t>(*off + avail));
-    };
-
-    const bool thumb = image().architecture() == peelf::Architecture::ARM &&
-                       (sym.thumb || (sym.virtual_address.value_or(0) & 1u) != 0);
-
-    CallGraph cfg = build_function_cfg_call_graph(
-        fn_bytes,
-        extent->virtual_address,
-        image().architecture(),
-        image().endianness(),
-        extent->file_offset,
-        sym.display_name(true),
-        thumb,
-        false,
-        va_reader);
-
-    // Enrich symbol records with PLT/import targets resolved along CFG call instructions
-    std::vector<SymbolRecord> decomp_syms(
-        symbol_index().records().begin(), symbol_index().records().end());
-    for (const CallGraphNode& bb : cfg.nodes) {
-        if (bb.kind != CallGraphNodeKind::BasicBlock) continue;
-        for (const GraphInstruction& ins : bb.instructions) {
-            if (!ins.branch_target.has_value()) continue;
-            if (const SymbolRecord* target_sym = resolve_call_target_for_address(
-                    image(), raw_bytes(), symbol_index(), *ins.branch_target)) {
-                SymbolRecord alias = enrich_sym_display(*target_sym);
-                alias.virtual_address = *ins.branch_target;
-                alias.function = true;
-                decomp_syms.push_back(std::move(alias));
-            }
-        }
-    }
-
-    DecompileRequest req{};
-    req.address = extent->virtual_address;
-    req.architecture = image().architecture();
-    req.endianness = image().endianness();
-    req.thumb = thumb;
-    req.function_size = extent->size;
-    req.fallback_graph = std::move(cfg);
-    // Resolve the root once. Provider-specific alias ordering must not rename it.
-    std::erase_if(decomp_syms, [&](const auto& item) {
-        return item.virtual_address && (*item.virtual_address == extent->virtual_address ||
-            (thumb && *item.virtual_address == (extent->virtual_address | 1u)));
-    });
-    decomp_syms.push_back(sym);
-    req.symbols = std::move(decomp_syms);
-    req.types = snapshot_->debug_types();
-    req.function_override = build_debug_decompiler_override(
-        extent->virtual_address, snapshot_->function_variables());
-
-    StructuredPseudoCDecompiler decompiler{};
-    const DecompiledUnit unit = decompiler.decompile(req);
-    if (unit.status != DecompileStatus::Ready) {
-        return peelf::make_error(std::format(
-            "Decompilation failed for '{}': {}",
-            sym.display_name(true),
-            unit.diagnostic.empty() ? "no structured output" : unit.diagnostic));
-    }
+    const auto& unit = result.value->unit;
+    const auto& extent = result.value->function.extent;
 
     std::string pseudo_c{};
     for (const DecompiledLine& ln : unit.lines) {
@@ -619,15 +449,15 @@ peelf::Result<DecompiledFunctionItem> BinaryDissectionSession::decompile_functio
     }
 
     const ResolvedSourceSpan src_span =
-        resolve_function_source_span(extent->virtual_address, extent->size);
+        resolve_function_source_span(extent.virtual_address, extent.size);
 
     return DecompiledFunctionItem{
         .query = std::string(query),
         .symbol = sym.display_name(true),
         .raw_symbol = !sym.raw_name.empty() ? sym.raw_name : sym.name,
-        .virtual_address = extent->virtual_address,
-        .file_offset = extent->file_offset,
-        .size = extent->size,
+        .virtual_address = extent.virtual_address,
+        .file_offset = extent.file_offset,
+        .size = extent.size,
         .source_file = src_span.source_file,
         .source_line = src_span.line_start,
         .provider = unit.provider,

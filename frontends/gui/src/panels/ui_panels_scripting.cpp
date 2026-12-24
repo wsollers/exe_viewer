@@ -122,7 +122,8 @@ void ScriptingPanel::start_execution() {
             configured_limits(),
             effective_allow,
             std::move(seed_ws),
-            "=scripting_panel");
+            "=scripting_panel",
+            model_.process_source());
         !res.has_value()) {
         launch_error_ = res.error().message;
     }

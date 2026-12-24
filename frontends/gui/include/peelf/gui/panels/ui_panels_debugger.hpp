@@ -1,5 +1,6 @@
 #pragma once
 
+#include <peelf/application/operations/monitor/inventory.hpp>
 #include <peelf/application/sessions/binary_model.hpp>
 #include <peelf/application/navigation/viewer_navigation.hpp>
 #include <peelf/gui/panels/ui_panel.hpp>
@@ -9,6 +10,7 @@
 #include <array>
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <optional>
 #include <string>
 #include <vector>
@@ -33,7 +35,6 @@ protected:
     void draw_contents() override;
 
 private:
-    void refresh_modal_process_list();
     void draw_transport_bar();
     void draw_breakpoints_tab();
     void draw_registers_tab();
@@ -55,9 +56,8 @@ private:
     std::array<char, 128> attach_filter_buf_{};
     std::array<char, 32> manual_pid_buf_{};
     bool attach_accessible_only_{false};
-    std::optional<peelf::Subscription> process_samples_{};
-    std::vector<peelf::ProcessInventoryRow> cached_processes_{};
-    std::optional<peelf::ProcessId> selected_pid_{};
+    std::unique_ptr<monitor::ProcessInventory> inventory_{};  ///< Only while the dialog is open.
+    std::optional<peelf::ProcessInstanceKey> selected_process_{};
     std::string modal_error_{};
 
     // Remote GDB RSP opt-in tab state

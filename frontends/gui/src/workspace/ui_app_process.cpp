@@ -1,5 +1,6 @@
 #include <peelf/application/operations/disassembly_session.hpp>
 #include <peelf/gui/workspace/ui_app.hpp>
+#include <peelf/application/operations/monitor/problem.hpp>
 #include "ui_app_internal.hpp"
 
 #include <peelf/gui/workspace/logger.hpp>
@@ -106,49 +107,56 @@ constexpr std::array<const char*, 9> kGdbFallbackArchLabels{{
 
 void UiApp::open_attach_process_modal() {
     attach_error_message_.clear();
-    refresh_process_list();
+    selected_process_.reset();
+    process_inventory_ = std::make_unique<monitor::ProcessInventory>(model_.process_source());
     open_attach_modal_next_frame_ = true;
 }
 
-void UiApp::refresh_process_list() {
-    if (!process_samples_) {
-        auto sub = model_.subscribe_processes();
-        if (!sub) {
-            attach_error_message_ = sub.error().message;
+void UiApp::open_monitored_process(const peelf::ProcessInstanceKey& process,
+                                   MonitorDestination destination) {
+    const auto fail = [&](const peelf::Error& error) {
+        Log().error("PID {}: {}", process.instance.pid, error.message);
+    };
+    const auto show = [](UiPanel& panel) {
+        panel.set_visible(true);
+        activate_panel(panel.name().c_str());
+    };
+    if (destination == MonitorDestination::ProgramFile) {
+        const auto path = model_.executable_of(process);
+        if (!path) {
+            fail(path.error());
             return;
         }
-        process_samples_ = std::move(*sub);
-    }
-    const auto delivery = process_samples_->try_next();
-    if (!delivery) {
-        if (const auto failure = process_samples_->failure()) {
-            attach_error_message_ = failure->message;
-            cached_process_list_.clear();
-            selected_attach_pid_.reset();
+        const auto text = peelf::storage::native_path_to_utf8(*path);
+        if (text && model_.load_file(*text)) {
+            on_file_loaded();
+        } else {
+            Log().error("Did not load file: {}", peelf::storage::path_label(*path).text);
         }
         return;
     }
-    auto listed = peelf::inventory_rows(*delivery->frame);
-    if (selected_attach_pid_.has_value()) {
-        const peelf::ProcessId wanted = *selected_attach_pid_;
-        const auto previous = std::ranges::find(cached_process_list_, wanted, &peelf::ProcessInventoryRow::pid);
-        // A recycled PID must not silently inherit the user's selection on refresh.
-        const bool still_present = previous != cached_process_list_.end() && previous->creation &&
-            std::ranges::any_of(listed, [this, wanted, previous](const peelf::ProcessInventoryRow& proc) {
-                if (proc.pid != wanted || proc.creation != previous->creation) {
-                    return false;
-                }
-                if (!process_accessible_only_) {
-                    return true;
-                }
-                return proc.access == peelf::ProcessAccessStatus::Accessible ||
-                       proc.access == peelf::ProcessAccessStatus::ReadOnly;
-            });
-        if (!still_present) {
-            selected_attach_pid_.reset();
+    const auto* session = model_.process_session();
+    const bool attached = session != nullptr && session->is_alive() &&
+                          session->process_key() == process &&
+                          destination != MonitorDestination::Debugger;
+    if (!attached) {
+        const auto opened = destination == MonitorDestination::Debugger
+                                ? model_.attach_debug_process(process)
+                                : model_.attach_process(process);
+        if (!opened) {
+            fail(opened.error());
+            return;
         }
+        on_process_attached();
     }
-    cached_process_list_ = std::move(listed);
+    switch (destination) {
+    case MonitorDestination::Inspector: show(process_internals_panel_); break;
+    case MonitorDestination::MemoryMap: show(memory_map_panel_); break;
+    case MonitorDestination::Threads:   show(threads_panel_); break;
+    case MonitorDestination::Modules:   show(structure_panel_); break;
+    case MonitorDestination::Debugger:  show(debugger_panel_); break;
+    case MonitorDestination::ProgramFile: break;
+    }
 }
 
 void UiApp::open_gdb_remote_modal(bool debug_opt_in) {
@@ -351,13 +359,25 @@ void UiApp::render_attach_process_modal() {
     ImGui::SetNextWindowSize(ImVec2(1080.0f, 580.0f), ImGuiCond_FirstUseEver);
     bool modal_open = true;
     if (!ImGui::BeginPopupModal("Attach to Process", &modal_open)) {
-        process_samples_.reset();
+        process_inventory_.reset();
         return;
     }
-    refresh_process_list();
+    if (process_inventory_) {
+        process_inventory_->poll();
+        if (const auto& problem = process_inventory_->error()) {
+            attach_error_message_ = monitor::problem_text(*problem);
+        }
+        // A recycled PID must not silently inherit the person's selection.
+        const auto* selected = selected_process_ ? process_inventory_->find(*selected_process_) : nullptr;
+        if (selected == nullptr || (process_accessible_only_ && !monitor::can_inspect(*selected))) {
+            selected_process_.reset();
+        }
+    }
+    const auto processes = process_inventory_ ? process_inventory_->rows()
+                                              : std::span<const peelf::ProcessInventoryRow>{};
 
-    auto try_attach_pid = [this](peelf::ProcessId pid) {
-        auto attached = model_.attach_process(pid);
+    const auto try_attach = [this](const auto& process, peelf::ProcessId pid) {
+        auto attached = model_.attach_process(process);
         if (!attached) {
             attach_error_message_ = std::format("Attach to PID {} failed: {}", pid, attached.error().message);
             Log().error("{}", attach_error_message_);
@@ -374,29 +394,15 @@ void UiApp::render_attach_process_modal() {
                              process_filter_buf_,
                              sizeof(process_filter_buf_));
     ImGui::SameLine();
-    if (ImGui::Button("Refresh")) {
-        process_samples_.reset();
-        refresh_process_list();
+    if (ImGui::Button("Refresh") && process_inventory_) {
+        process_inventory_->refresh();
     }
     ImGui::SameLine();
     if (ImGui::Button("Attach Self")) {
-        try_attach_pid(peelf::current_process_id());
+        try_attach(peelf::current_process_id(), peelf::current_process_id());
     }
     ImGui::SameLine();
-    if (ImGui::Checkbox("Accessible only", &process_accessible_only_) &&
-        process_accessible_only_ && selected_attach_pid_.has_value()) {
-        const peelf::ProcessId wanted = *selected_attach_pid_;
-        const bool still_accessible = std::ranges::any_of(
-            cached_process_list_,
-            [wanted](const peelf::ProcessInventoryRow& proc) {
-                return proc.pid == wanted &&
-                       (proc.access == peelf::ProcessAccessStatus::Accessible ||
-                        proc.access == peelf::ProcessAccessStatus::ReadOnly);
-            });
-        if (!still_accessible) {
-            selected_attach_pid_.reset();
-        }
-    }
+    ImGui::Checkbox("Accessible only", &process_accessible_only_);
     ImGui::SameLine();
     ImGui::Checkbox("Tree view (PPID)", &process_tree_hierarchy_);
 
@@ -408,13 +414,13 @@ void UiApp::render_attach_process_modal() {
         const unsigned long long parsed = std::strtoull(manual_pid_buf_, &end, 10);
         if (end != manual_pid_buf_ && parsed > 0 &&
             parsed <= static_cast<unsigned long long>(std::numeric_limits<peelf::ProcessId>::max())) {
-            try_attach_pid(static_cast<peelf::ProcessId>(parsed));
+            try_attach(static_cast<peelf::ProcessId>(parsed), static_cast<peelf::ProcessId>(parsed));
         } else {
             attach_error_message_ = "Enter a valid positive numeric PID.";
         }
     }
     ImGui::SameLine();
-    ImGui::TextDisabled("%zu enumerated", cached_process_list_.size());
+    ImGui::TextDisabled("%zu enumerated", processes.size());
 
     if (!attach_error_message_.empty()) {
         ImGui::TextColored(ImVec4(0.86f, 0.25f, 0.25f, 1.0f), "%s", attach_error_message_.c_str());
@@ -485,7 +491,7 @@ void UiApp::render_attach_process_modal() {
         }
 
         const std::vector<ProcessInventoryRow> rows = build_process_inventory_view(
-            cached_process_list_,
+            processes,
             filter,
             process_accessible_only_,
             sort_col,
@@ -501,10 +507,9 @@ void UiApp::render_attach_process_modal() {
                     continue;
                 }
                 const peelf::ProcessInventoryRow& proc = *row.info;
-                const bool is_accessible =
-                    proc.access == peelf::ProcessAccessStatus::Accessible ||
-                    proc.access == peelf::ProcessAccessStatus::ReadOnly;
-                const bool is_sel = selected_attach_pid_ && *selected_attach_pid_ == proc.pid;
+                const bool is_accessible = monitor::can_inspect(proc);
+                const auto process = process_inventory_->key(proc);
+                const bool is_sel = process && selected_process_ == process;
                 const std::string pid_str = std::format("{}", proc.pid);
 
                 ImGui::TableNextRow();
@@ -514,9 +519,9 @@ void UiApp::render_attach_process_modal() {
                                       is_sel,
                                       ImGuiSelectableFlags_SpanAllColumns |
                                           ImGuiSelectableFlags_AllowDoubleClick)) {
-                    selected_attach_pid_ = proc.pid;
-                    if (ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left)) {
-                        try_attach_pid(proc.pid);
+                    selected_process_ = process;
+                    if (process && ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left)) {
+                        try_attach(*process, proc.pid);
                     }
                 }
                 ImGui::PopID();
@@ -600,9 +605,10 @@ void UiApp::render_attach_process_modal() {
         ImGui::EndTable();
     }
 
-    ImGui::BeginDisabled(!selected_attach_pid_.has_value());
-    if (ImGui::Button("Attach", ImVec2(110.0f, 0.0f)) && selected_attach_pid_) {
-        try_attach_pid(*selected_attach_pid_);
+    ImGui::BeginDisabled(!selected_process_.has_value());
+    if (ImGui::Button("Attach", ImVec2(110.0f, 0.0f)) && selected_process_) {
+        const auto process = *selected_process_;
+        try_attach(process, process.instance.pid);
     }
     ImGui::EndDisabled();
     ImGui::SameLine();

@@ -7,7 +7,7 @@ peelf_module(peelf_workspace
     src/workspace/logger.cpp
     src/workspace/panel_helpers.cpp
     src/workspace/workspace_layout.cpp
-  PUBLIC peelf_application
+  PUBLIC peelf_application peelf_monitor
 )
 
 if(NOT PEELF_BUILD_VIEWER OR NOT PEELF_BUILD_GUI)
@@ -34,6 +34,7 @@ add_library(peelf_gui SHARED
     src/panels/ui_panels_log.cpp
     src/panels/ui_panels_memmap.cpp
     src/panels/ui_panels_memory_heatmap.cpp
+    src/panels/ui_panels_monitor.cpp
     src/panels/ui_panels_patch_set.cpp
     src/panels/ui_panels_pe_exports.cpp
     src/panels/ui_panels_pe_headers.cpp
