@@ -91,13 +91,13 @@ Never send a target path as something to open, a host path as identity, or a pro
 
 | # | Decision | Recommendation |
 |---|---|---|
-| D1 | When a user opens a core made on this same machine, may the viewer use local files automatically? | No. Offer one explicit action that adds the local system as a view, with identity checks. |
-| D2 | Should Windows keep DIA as the default PDB reader? | No. Use the portable reader by default and DIA on request. This changes symbol and library names shown on Windows today. |
+| D1 | When a user opens a core made on this same machine, may the viewer use local files automatically? | **Accepted by William on 2026-12-24.** No. Offer one explicit action that adds the local system as a view, with identity checks. |
+| D2 | Should Windows keep DIA as the default PDB reader? | **Accepted by William on 2026-12-24.** No. Use the portable reader by default and DIA on request. This changes symbol and library names shown on Windows today. |
 | D3 | Does a mismatched debug file found by search stop the command? | **Already decided** by William in operations decision D1: only a file named by the caller stops it. Search skips it. |
 | D4 | The operations proposal opens an image by host path. This one uses artifact IDs. | **Settled in integration:** `image.open` accepts the file services `SourceRef`, which holds either. Everything after it uses IDs. |
 | D5 | The worker protocol sends target facts without their basis. | Add the basis before version 1 is frozen. |
 | D6 | Should a link above the target root be refused or clamped? | Refuse. A collected folder is often only part of a system. |
-| D7 | Corrected search order changes the dependency list and possibly the exit code of existing headless reports. | Accept, with a release note. |
+| D7 | Corrected search order changes the dependency list and possibly the exit code of existing headless reports. | **Accepted by William on 2026-12-24.** Accept, with a release note. |
 | D8 | `TargetDescriptor` replaces `TargetProfile`, which the capability matrix exposes. | **Settled in integration:** the move happens in R2, after S1 because both edit `provenance.hpp`. |
 
 ## Validation

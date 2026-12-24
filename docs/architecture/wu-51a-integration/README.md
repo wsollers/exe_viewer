@@ -93,11 +93,11 @@ One editor at a time for these files, in this order:
 
 **Wave 1 starts with R1.** Its change can make a core dump show gaps in code where it showed bytes before. The [cross-host handoff](../cross-host/handoff.md#implementation-tasks) explains that effect.
 
-## Decisions for William
+## Decisions
 
-These change what users see. Nothing below blocks R1, S1 or T2.
+**William accepted all five recommendations on 2026-12-24.** Each one changes what users see and still arrives through its own reviewed task.
 
-| # | Question | Recommendation | Needed before |
+| # | Question | Decision | Applies to |
 |---|---|---|---|
 | 1 | When a core dump comes from this machine, may the viewer fill gaps from local files automatically? | No. Offer it as an explicit action, and mark those bytes as file content. | R3 |
 | 2 | Should a save through a symbolic link update the linked file? Today it replaces the link. | Yes, with a release note. | M2 |

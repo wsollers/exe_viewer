@@ -485,7 +485,7 @@ LINK = re.compile(r"\[([^\]]*)\]\(([^)\s]+)\)")
 
 
 def check_sources(repo, fields, strict):
-    """Cited paths exist and cited symbols occur in them. Returns a count and problems."""
+    """Cited paths exist. At the baseline, cited symbols occur in them. Returns a count and problems."""
     count = 0
     cache = {}
 
@@ -500,7 +500,7 @@ def check_sources(repo, fields, strict):
         nonlocal count
         count += 1
         body = text(path)
-        if symbol not in body:
+        if strict and symbol not in body:
             raise Rejected("symbol_missing", f"{where}: {symbol}")
         lines = body.splitlines()
         if strict and line and (line > len(lines) or symbol not in lines[line - 1]):

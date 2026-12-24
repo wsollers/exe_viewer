@@ -276,6 +276,42 @@ TEST(AssemblerProviderTest, LlvmMcTriplesAndShowEncodingParserCoverMultiArchAndE
 }
 
 #if PEELF_ASMTK_AVAILABLE
+TEST(AssemblerProviderTest, LlvmMcRejectsOutputLinesWhoseBytesAreUnknown) {
+    const std::string nop = "\tnop                                     # encoding: [0x90]\n";
+    for (const std::string_view line : {
+             "\t.short\t4660", "\t.byte\t1", "\t.long\t4", "\t.quad\t5", "\t.zero\t3",
+             "\t.fill\t2, 1, 0x3", "\t.inst\t0xd503201f", "\t.ascii\t\"a # encoding: [0x90]\"",
+             "\t.section\t.rodata,\"a\",@progbits", "\t.p2align\t4, 0x90", "\tunknown"}) {
+        SCOPED_TRACE(line);
+        const std::string text = "\t.text\n" + nop + std::string(line) + "\n" + nop;
+        const auto parsed = peelf::parse_llvm_mc_show_encoding_output(text, "", 0x1000);
+        ASSERT_FALSE(parsed.has_value());
+        EXPECT_NE(parsed.error().message.find("no encoded bytes"), std::string::npos)
+            << parsed.error().message;
+    }
+}
+
+TEST(AssemblerProviderTest, LlvmMcAcceptsOutputLinesThatEmitNoBytes) {
+    // Forms printed by llvm-mc 18 for x86, ARM, RISC-V, MIPS and PowerPC input.
+    for (const std::string_view line : {
+             "", "foo:", ".Ltmp0:", "foo: # a label", "# a comment", "\t// a comment", "@ a comment",
+             ".set x, 5", "\t.set\tnoreorder", "\t.globl\tfoo", "\t.code\t32", "\t.code32",
+             "\t.thumb_func", "\t.fpu\tneon", "\t.option\tnorvc", "\t.attribute\t5, \"rv64i2p1\"",
+             "\t.machine any", "\t.insn", "\t.cfi_startproc", "\t.cfi_endproc", "\t.p2align\t2"}) {
+        SCOPED_TRACE(line);
+        const std::string text = "\t.text\n" + std::string(line) +
+                                 "\n\tnop                    # encoding: [0x00,0xf0,0x20,0xe3]\n";
+        const auto parsed = peelf::parse_llvm_mc_show_encoding_output(text, "", 0x1000);
+        ASSERT_TRUE(parsed.has_value()) << parsed.error().message;
+        EXPECT_EQ(parsed->bytes, (std::vector<std::uint8_t>{0x00u, 0xF0u, 0x20u, 0xE3u}));
+    }
+
+    const auto directive_instruction = peelf::parse_llvm_mc_show_encoding_output(
+        "\t.insn r 51, 0, 0, a0, a1, a2            # encoding: [0x33,0x85,0xc5,0x00]\n", "", 0x1000);
+    ASSERT_TRUE(directive_instruction.has_value()) << directive_instruction.error().message;
+    EXPECT_EQ(directive_instruction->bytes, (std::vector<std::uint8_t>{0x33u, 0x85u, 0xC5u, 0x00u}));
+}
+
 TEST(AssemblyPatchPreviewTest, DetectsOverwrittenInstructionSlackAndSupportsNopPadding) {
     viewer::BinaryModel model;
     ASSERT_TRUE(model.load_file((std::filesystem::path(PEELF_TEST_FIXTURES_DIR) / "hello.elf").string()));

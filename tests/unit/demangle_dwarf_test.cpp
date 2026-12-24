@@ -571,6 +571,97 @@ TEST(DwarfReaderTest, ParsesSyntheticBigEndianDwarfV5StructsUnionsAndSubprograms
     ASSERT_EQ(payload_it->members.size(), 2u);
 }
 
+TEST(DwarfReaderTest, ResolvesReferencesBetweenUnitsInLargeLinkTimeOptimizedOutput) {
+    // GCC link-time optimization puts names in units that contain no DW_FORM_ref_addr themselves and
+    // refers to them from another unit. Both named units hold enough entries to reach the size at which
+    // the reader releases finished units.
+    constexpr std::size_t kFillerEntries = 5000u;
+    std::vector<std::uint8_t> abbrev;
+    // Table for the named units.
+    // 1: DW_TAG_compile_unit (children)
+    append_u8(abbrev, 1); append_u8(abbrev, 0x11); append_u8(abbrev, 1);
+    append_u16_be(abbrev, 0);
+    // 2: DW_TAG_base_type, no attributes
+    append_u8(abbrev, 2); append_u8(abbrev, 0x24); append_u8(abbrev, 0);
+    append_u16_be(abbrev, 0);
+    // 3: DW_TAG_subprogram: DW_AT_name (string), DW_AT_declaration (flag_present)
+    append_u8(abbrev, 3); append_u8(abbrev, 0x2E); append_u8(abbrev, 0);
+    append_u8(abbrev, 0x03); append_u8(abbrev, 0x08);
+    append_u8(abbrev, 0x3C); append_u8(abbrev, 0x19);
+    append_u16_be(abbrev, 0);
+    append_u8(abbrev, 0);
+    // Table for the unit with code.
+    const auto code_abbrev_offset = static_cast<std::uint32_t>(abbrev.size());
+    // 1: DW_TAG_compile_unit (children)
+    append_u8(abbrev, 1); append_u8(abbrev, 0x11); append_u8(abbrev, 1);
+    append_u16_be(abbrev, 0);
+    // 2: DW_TAG_subprogram: DW_AT_abstract_origin (ref_addr), DW_AT_low_pc (addr), DW_AT_high_pc (data4)
+    append_u8(abbrev, 2); append_u8(abbrev, 0x2E); append_u8(abbrev, 0);
+    append_u8(abbrev, 0x31); append_u8(abbrev, 0x10);
+    append_u8(abbrev, 0x11); append_u8(abbrev, 0x01);
+    append_u8(abbrev, 0x12); append_u8(abbrev, 0x06);
+    append_u16_be(abbrev, 0);
+    append_u8(abbrev, 0);
+
+    std::vector<std::uint8_t> info;
+    const auto write_u32_be = [&info](std::size_t offset, std::uint32_t value) {
+        for (std::size_t i = 0; i < 4u; ++i) {
+            info[offset + i] = static_cast<std::uint8_t>((value >> (24u - 8u * i)) & 0xFFu);
+        }
+    };
+    const auto begin_unit = [&info](std::uint32_t abbrev_offset) {
+        const std::size_t start = info.size();
+        append_u32_be(info, 0);    // unit length, filled in by end_unit
+        append_u16_be(info, 5);    // DWARF v5
+        append_u8(info, 0x01);     // DW_UT_compile
+        append_u8(info, 8);        // address size
+        append_u32_be(info, abbrev_offset);
+        append_u8(info, 1);        // compile unit entry
+        return start;
+    };
+    const auto end_unit = [&](std::size_t start) {
+        append_u8(info, 0);        // end of the unit's children
+        write_u32_be(start, static_cast<std::uint32_t>(info.size() - start - 4u));
+    };
+    const auto append_named_unit = [&](std::string_view function_name) {
+        const std::size_t start = begin_unit(0u);
+        info.insert(info.end(), kFillerEntries, std::uint8_t{2});
+        const auto declaration = static_cast<std::uint32_t>(info.size());
+        append_u8(info, 3);
+        append_cstr(info, function_name);
+        end_unit(start);
+        return declaration;
+    };
+
+    const std::uint32_t earlier_declaration = append_named_unit("named_earlier");
+    const std::size_t code_unit = begin_unit(code_abbrev_offset);
+    append_u8(info, 2);
+    append_u32_be(info, earlier_declaration);
+    append_u64_be(info, 0x1000u);
+    append_u32_be(info, 0x10u);
+    append_u8(info, 2);
+    const std::size_t later_reference = info.size();
+    append_u32_be(info, 0);
+    append_u64_be(info, 0x2000u);
+    append_u32_be(info, 0x20u);
+    end_unit(code_unit);
+    static_cast<void>(append_named_unit("unrelated"));
+    write_u32_be(later_reference, append_named_unit("named_later"));
+
+    const auto parsed = peelf::parse_dwarf_sections(peelf::DwarfSectionViews{
+        .endian = peelf::Endianness::Big,
+        .default_address_size = 8,
+        .debug_info = std::move(info),
+        .debug_abbrev = std::move(abbrev),
+    });
+    ASSERT_TRUE(parsed.has_value()) << parsed.error().message;
+    ASSERT_EQ(parsed->functions.size(), 2u);
+    EXPECT_EQ(parsed->functions[0].name, "named_earlier");
+    EXPECT_EQ(parsed->functions[0].low_pc, 0x1000u);
+    EXPECT_EQ(parsed->functions[1].name, "named_later");
+    EXPECT_EQ(parsed->functions[1].low_pc, 0x2000u);
+}
+
 #if defined(PEELF_CALLGRAPH_FIXTURE_EXE) && !defined(_WIN32)
 TEST(DwarfBinaryModelTest, AutoDiscoversEmbeddedCppDwarfTypesDemanglesAndMapsLines) {
     const std::filesystem::path exe_path(PEELF_CALLGRAPH_FIXTURE_EXE);

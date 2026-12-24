@@ -15,6 +15,7 @@
 #include <string_view>
 #include <system_error>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -1004,12 +1005,123 @@ struct ResolvedTypeInfo {
     }
 }
 
+struct UnitHeader {
+    CompileUnitContext context{};
+    std::uint64_t abbrev_offset = 0;
+    std::size_t entries_offset = 0;
+};
+
+// Reads the header that starts at `cu_start` and ends no later than `cu_end`. `cursor` is just past the
+// unit length. Returns nothing for a truncated header or an unsupported version.
+[[nodiscard]] std::optional<UnitHeader> read_unit_header(const DwarfSectionViews& views,
+                                                         std::size_t cu_start,
+                                                         std::size_t cursor,
+                                                         std::size_t cu_end,
+                                                         std::uint8_t offset_size) {
+    const EndianReader reader(std::span<const std::uint8_t>(views.debug_info).first(cu_end), views.endian);
+    const auto version = reader.read_u16(cursor);
+    if (!version || *version < 2 || *version > 5) {
+        return std::nullopt;
+    }
+    cursor += 2;
+
+    UnitHeader unit;
+    unit.context.cu_start = cu_start;
+    unit.context.cu_end = cu_end;
+    unit.context.version = *version;
+    unit.context.offset_size = offset_size;
+
+    std::uint8_t address_size = 0;
+    std::size_t trailing_bytes = 0;
+    if (*version >= 5) {
+        const auto unit_type = reader.read_u8(cursor);
+        const auto size = reader.read_u8(cursor + 1);
+        if (!unit_type || !size) {
+            return std::nullopt;
+        }
+        address_size = *size;
+        cursor += 2;
+        if (*unit_type == kDW_UT_skeleton || *unit_type == kDW_UT_split_compile) {
+            trailing_bytes = 8u;
+        } else if (*unit_type == kDW_UT_type || *unit_type == kDW_UT_split_type) {
+            trailing_bytes = 8u + offset_size;
+        }
+    }
+    const auto abbrev_offset = read_sized_uint(reader, cursor, offset_size);
+    if (!abbrev_offset || cursor > cu_end) {
+        return std::nullopt;
+    }
+    if (*version < 5) {
+        const auto size = reader.read_u8(cursor);
+        if (!size) {
+            return std::nullopt;
+        }
+        address_size = *size;
+        trailing_bytes = 1u;
+    }
+    if ((address_size != 4 && address_size != 8) || cu_end - cursor < trailing_bytes) {
+        return std::nullopt;
+    }
+    unit.context.address_size = address_size;
+    unit.abbrev_offset = *abbrev_offset;
+    unit.entries_offset = cursor + trailing_bytes;
+    return unit;
+}
+
+[[nodiscard]] std::vector<UnitHeader> read_unit_headers(const DwarfSectionViews& views) {
+    const EndianReader reader(views.debug_info, views.endian);
+    std::vector<UnitHeader> units;
+    std::size_t cursor = 0;
+    while (cursor <= views.debug_info.size() && views.debug_info.size() - cursor >= 4u) {
+        const std::size_t cu_start = cursor;
+        const auto length32 = reader.read_u32(cursor);
+        if (!length32 || *length32 == 0) {
+            break;
+        }
+        cursor += 4;
+        std::uint8_t offset_size = 4;
+        std::uint64_t unit_length = *length32;
+        if (*length32 == 0xFFFF'FFFFu) {
+            const auto length64 = reader.read_u64(cursor);
+            if (!length64) break;
+            cursor += 8;
+            offset_size = 8;
+            unit_length = *length64;
+        }
+        if (cursor > views.debug_info.size() || unit_length > views.debug_info.size() - cursor) {
+            break;
+        }
+        const std::size_t cu_end = cursor + static_cast<std::size_t>(unit_length);
+        if (auto unit = read_unit_header(views, cu_start, cursor, cu_end, offset_size)) {
+            units.push_back(std::move(*unit));
+        }
+        cursor = cu_end;
+    }
+    return units;
+}
+
+[[nodiscard]] bool uses_cross_unit_references(std::span<const std::uint8_t> debug_abbrev,
+                                              std::span<const UnitHeader> units) {
+    std::unordered_set<std::uint64_t> checked_offsets;
+    return std::ranges::any_of(units, [&](const UnitHeader& unit) {
+        if (!checked_offsets.insert(unit.abbrev_offset).second) {
+            return false;
+        }
+        const AbbrevTable abbrevs = parse_abbrev_table(debug_abbrev, unit.abbrev_offset);
+        return std::ranges::any_of(abbrevs, [](const auto& entry) {
+            return std::ranges::any_of(entry.second.attrs, [](const AbbrevAttrSpec& spec) {
+                // DW_FORM_indirect stores the real form beside the value, so it may be a reference.
+                return spec.form == kDW_FORM_ref_addr || spec.form == kDW_FORM_indirect;
+            });
+        });
+    });
+}
+
 void parse_debug_info_units(const DwarfSectionViews& views, DwarfDebugData& out) {
     if (views.debug_info.empty() || views.debug_abbrev.empty()) {
         return;
     }
 
-    EndianReader reader(views.debug_info, views.endian);
     std::unordered_map<std::uint64_t, DieNode> all_dies;
     std::unordered_map<std::uint64_t, DecodedDwarfLocation> var_locations;
     std::unordered_map<std::uint64_t, ResolvedTypeInfo> resolved_type_cache;
@@ -1180,115 +1292,19 @@ void parse_debug_info_units(const DwarfSectionViews& views, DwarfDebugData& out)
     };
 
 
-    std::size_t cursor = 0;
-    while (cursor <= views.debug_info.size() && views.debug_info.size() - cursor >= 4u) {
-        const std::size_t cu_start = cursor;
-        const auto initial_len32 = reader.read_u32(cursor);
-        if (!initial_len32 || *initial_len32 == 0) {
-            break;
-        }
-        cursor += 4;
-        bool is_dwarf64 = false;
-        std::uint64_t unit_len = *initial_len32;
-        if (*initial_len32 == 0xFFFF'FFFFu) {
-            const auto len64 = reader.read_u64(cursor);
-            if (!len64) break;
-            cursor += 8;
-            is_dwarf64 = true;
-            unit_len = *len64;
-        }
-        if (cursor > views.debug_info.size() || unit_len > views.debug_info.size() - cursor) {
-            break;
-        }
-        const std::size_t cu_end = cursor + static_cast<std::size_t>(unit_len);
+    const std::vector<UnitHeader> units = read_unit_headers(views);
+    // A unit may name an entry in any other unit, before or after it. When such references exist,
+    // every entry has to stay available until all units are read.
+    const bool references_cross_units = uses_cross_unit_references(views.debug_abbrev, units);
+
+    for (const UnitHeader& unit : units) {
+        CompileUnitContext cu = unit.context;
+        const std::size_t cu_end = cu.cu_end;
         const std::span<const std::uint8_t> cu_bytes =
             std::span<const std::uint8_t>(views.debug_info).first(cu_end);
         const EndianReader cu_reader(cu_bytes, views.endian);
-
-        if (cursor > cu_end || cu_end - cursor < 2u) {
-            cursor = cu_end;
-            continue;
-        }
-        const auto version = cu_reader.read_u16(cursor);
-        if (!version || *version < 2 || *version > 5) {
-            cursor = cu_end;
-            continue;
-        }
-        cursor += 2;
-
-        CompileUnitContext cu;
-        cu.cu_start = cu_start;
-        cu.cu_end = cu_end;
-        cu.version = *version;
-        cu.offset_size = is_dwarf64 ? 8 : 4;
-        cu.address_size = views.default_address_size;
-
-        std::uint64_t abbrev_offset = 0;
-        if (*version >= 5) {
-            if (cursor > cu_end || cu_end - cursor < 2u) {
-                cursor = cu_end;
-                continue;
-            }
-            const auto unit_type = cu_reader.read_u8(cursor);
-            const auto addr_sz = cu_reader.read_u8(cursor + 1);
-            if (!unit_type || !addr_sz) {
-                cursor = cu_end;
-                continue;
-            }
-            cursor += 2;
-            cu.address_size = *addr_sz;
-            const auto abbrev_off = read_sized_uint(cu_reader, cursor, cu.offset_size);
-            if (!abbrev_off || cursor > cu_end) {
-                cursor = cu_end;
-                continue;
-            }
-            abbrev_offset = *abbrev_off;
-            if (*unit_type == kDW_UT_skeleton || *unit_type == kDW_UT_split_compile) {
-                if (cursor > cu_end || cu_end - cursor < 8u) { cursor = cu_end; continue; }
-                cursor += 8;
-            } else if (*unit_type == kDW_UT_type || *unit_type == kDW_UT_split_type) {
-                if (cursor > cu_end || cu_end - cursor < static_cast<std::size_t>(8u + cu.offset_size)) {
-                    cursor = cu_end;
-                    continue;
-                }
-                cursor += 8u + cu.offset_size;
-            }
-        } else {
-            const auto abbrev_off = read_sized_uint(cu_reader, cursor, cu.offset_size);
-            if (!abbrev_off || cursor >= cu_end) {
-                cursor = cu_end;
-                continue;
-            }
-            abbrev_offset = *abbrev_off;
-            const auto addr_sz = cu_reader.read_u8(cursor);
-            if (!addr_sz) {
-                cursor = cu_end;
-                continue;
-            }
-            cursor += 1;
-            cu.address_size = *addr_sz;
-        }
-
-        if (cu.address_size != 4 && cu.address_size != 8) {
-            cursor = cu_end;
-            continue;
-        }
-
-        const AbbrevTable abbrevs = parse_abbrev_table(views.debug_abbrev, abbrev_offset);
-        if (abbrevs.empty()) {
-            cursor = cu_end;
-            continue;
-        }
-        bool cu_uses_ref_addr = false;
-        for (const auto& [_, adecl] : abbrevs) {
-            for (const AbbrevAttrSpec& aspec : adecl.attrs) {
-                if (aspec.form == kDW_FORM_ref_addr) {
-                    cu_uses_ref_addr = true;
-                    break;
-                }
-            }
-            if (cu_uses_ref_addr) break;
-        }
+        const AbbrevTable abbrevs = parse_abbrev_table(views.debug_abbrev, unit.abbrev_offset);
+        std::size_t cursor = unit.entries_offset;
 
         std::vector<std::uint64_t> parent_stack;
         bool is_root_die = true;
@@ -1443,10 +1459,9 @@ void parse_debug_info_units(const DwarfSectionViews& views, DwarfDebugData& out)
             all_dies.try_emplace(offset, std::move(node));
         }
 
-        if (!cu_uses_ref_addr && die_order.size() >= 4096u) {
+        if (!references_cross_units && die_order.size() >= 4096u) {
             flush_accumulated_dies();
         }
-        cursor = cu_end;
     }
 
     flush_accumulated_dies();

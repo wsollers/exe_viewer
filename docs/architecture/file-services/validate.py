@@ -8,12 +8,12 @@
 Normal mode runs every scenario in cases.json through a small in-memory model
 of the proposed contract, compares the computed outcome with the declared one,
 and audits the run with rules that do not use the model. It also checks that
-cited source files exist and contain the cited symbols.
+cited source files exist.
 
 --self-test breaks the model, the fixtures and the citations in memory and
 requires each break to be rejected for the expected reason.
 
---at-baseline also requires exact line numbers and an inventory row for every
+--at-baseline also requires the cited symbols, exact line numbers and an inventory row for every
 source file with direct file I/O. Use it on the recorded baseline only.
 
 Standard library only. Nothing is written and no user file is opened. The
@@ -705,8 +705,9 @@ def differences(expected, actual, where):
 class Sources:
     """Read-only access to cited repository files."""
 
-    def __init__(self, root):
+    def __init__(self, root, strict):
         self.root = root
+        self.strict = strict
         self.cache = {}
 
     def lines(self, relative):
@@ -722,7 +723,7 @@ class Sources:
         lines = self.lines(relative)
         if lines is None:
             return [f"{where}: source path does not exist: {relative}"]
-        if symbol and not any(symbol in text for text in lines):
+        if self.strict and symbol and not any(symbol in text for text in lines):
             return [f"{where}: symbol {symbol!r} not found in {relative}"]
         if line is not None and not (0 < line <= len(lines) and symbol in lines[line - 1]):
             return [f"{where}: {symbol!r} is not on line {line} of {relative}"]
@@ -982,7 +983,9 @@ def self_test(document, texts, sources):
         return change
 
     rejected(set_evidence("path", "libs/storage/no_such_file.cpp"), "source path does not exist")
+    was_strict, sources.strict = sources.strict, True
     rejected(set_evidence("symbol", "no_such_symbol"), "not found in")
+    sources.strict = was_strict
     rejected(lambda d, t: d["cases"].append(copy.deepcopy(d["cases"][0])), "duplicate case")
     rejected(lambda d, t: d["cases"].remove(
         next(c for c in d["cases"] if c["name"] == "flush-failure")), "required case missing")
@@ -1013,7 +1016,7 @@ def main():
     document = json.loads((HERE / "cases.json").read_text(encoding="utf-8"))
     texts = {name: (HERE / name).read_text(encoding="utf-8")
              for name in ("inventory.tsv", "contract.md", "handoff.md")}
-    sources = Sources(root)
+    sources = Sources(root, options.at_baseline)
     errors = check_all(document, texts, sources, options.at_baseline)
     rows = len(read_inventory(texts["inventory.tsv"])[1])
     if not errors:

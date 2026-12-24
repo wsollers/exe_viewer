@@ -1778,14 +1778,52 @@ private:
 // CodeView Symbol Records & C13 Line Info
 // ============================================================================
 
-[[nodiscard]] std::string format_cv_reg_name(std::uint16_t reg) {
-    switch (reg) {
-    case 17u: return "esp"; case 18u: return "ebp";
-    case 328u: return "rax"; case 329u: return "rcx"; case 330u: return "rdx"; case 331u: return "rbx";
-    case 332u: return "rsi"; case 333u: return "rdi"; case 334u: return "rbp"; case 335u: return "rsp";
-    case 336u: return "r8";  case 337u: return "r9";  case 79u:  return "fp";  case 81u:  return "sp";
-    default: return std::format("reg{}", reg);
+// CodeView numbers registers separately for each machine, so a number only has a meaning together with
+// the machine type from the DBI header. The values are CV_HREG_e in Microsoft's cvconst.h.
+[[nodiscard]] std::optional<std::string> x86_cv_reg_name(std::uint16_t reg) {
+    constexpr std::array<std::string_view, 24> kNames{
+        "al", "cl", "dl", "bl", "ah", "ch", "dh", "bh",
+        "ax", "cx", "dx", "bx", "sp", "bp", "si", "di",
+        "eax", "ecx", "edx", "ebx", "esp", "ebp", "esi", "edi"};
+    if (reg >= 1u && reg <= kNames.size()) return std::string(kNames[reg - 1u]);
+    if (reg >= 154u && reg <= 161u) return std::format("xmm{}", reg - 154u);
+    return std::nullopt;
+}
+
+[[nodiscard]] std::optional<std::string> amd64_cv_reg_name(std::uint16_t reg) {
+    constexpr std::array<std::string_view, 12> kNames{
+        "sil", "dil", "bpl", "spl",
+        "rax", "rbx", "rcx", "rdx", "rsi", "rdi", "rbp", "rsp"};
+    if (reg >= 324u && reg <= 335u) return std::string(kNames[reg - 324u]);
+    if (reg >= 336u && reg <= 343u) return std::format("r{}", reg - 336u + 8u);
+    if (reg >= 344u && reg <= 351u) return std::format("r{}b", reg - 344u + 8u);
+    if (reg >= 352u && reg <= 359u) return std::format("r{}w", reg - 352u + 8u);
+    if (reg >= 360u && reg <= 367u) return std::format("r{}d", reg - 360u + 8u);
+    if (reg >= 252u && reg <= 259u) return std::format("xmm{}", reg - 252u + 8u);
+    return x86_cv_reg_name(reg);
+}
+
+[[nodiscard]] std::optional<std::string> arm64_cv_reg_name(std::uint16_t reg) {
+    if (reg >= 10u && reg <= 40u) return std::format("w{}", reg - 10u);
+    if (reg >= 50u && reg <= 78u) return std::format("x{}", reg - 50u);
+    if (reg == 79u) return "fp";
+    if (reg == 80u) return "lr";
+    if (reg == 81u) return "sp";
+    return std::nullopt;
+}
+
+[[nodiscard]] std::string format_cv_reg_name(std::uint16_t machine, std::uint16_t reg) {
+    constexpr std::uint16_t kMachineI386 = 0x014Cu;
+    constexpr std::uint16_t kMachineAmd64 = 0x8664u;
+    constexpr std::uint16_t kMachineArm64 = 0xAA64u;
+    std::optional<std::string> name{};
+    switch (machine) {
+    case kMachineI386: name = x86_cv_reg_name(reg); break;
+    case kMachineAmd64: name = amd64_cv_reg_name(reg); break;
+    case kMachineArm64: name = arm64_cv_reg_name(reg); break;
+    default: break;
     }
+    return name.has_value() ? *std::move(name) : std::format("reg{}", reg);
 }
 
 [[nodiscard]] std::string format_cv_base_disp(std::string_view base, std::int32_t disp) {
@@ -1813,6 +1851,7 @@ private:
     std::span<const std::uint8_t> sym_bytes,
     const SectionRvaTranslator& rva_translator,
     const TpiTable& tpi,
+    std::uint16_t machine,
     std::string_view module_name,
     std::string_view library_name,
     std::vector<PdbSymbol>& out_symbols,
@@ -1989,7 +2028,7 @@ private:
             const auto vname = read_cstr(payload, nc);
             if (!vname.has_value() || vname->empty()) break;
             const auto rtype = tpi.resolve_type(type_idx, output);
-            const std::string reg_str = format_cv_reg_name(reg_id);
+            const std::string reg_str = format_cv_reg_name(machine, reg_id);
             const bool is_bp = (reg_str == "ebp" || reg_str == "rbp" || reg_str == "fp");
             const bool is_param = nested_scope_depth == 0u && is_bp && reg_off >= 8;
             PdbVariableInfo vinfo{
@@ -2053,7 +2092,7 @@ private:
                 (last_s_local->location.empty() || last_s_local->location == "<optimized_out>")) {
                 const std::uint16_t base_reg = load_u16_le(payload, 0u);
                 const auto disp = static_cast<std::int32_t>(load_u32_le(payload, 4u));
-                last_s_local->location = format_cv_base_disp(format_cv_reg_name(base_reg), disp);
+                last_s_local->location = format_cv_base_disp(format_cv_reg_name(machine, base_reg), disp);
                 last_s_local->frame_offset = static_cast<std::int64_t>(disp);
             }
             break;
@@ -2062,7 +2101,7 @@ private:
             if (last_s_local != nullptr && payload.size() >= 2u &&
                 (last_s_local->location.empty() || last_s_local->location == "<optimized_out>")) {
                 const std::uint16_t reg_id = load_u16_le(payload, 0u);
-                last_s_local->location = format_cv_reg_name(reg_id);
+                last_s_local->location = format_cv_reg_name(machine, reg_id);
             }
             break;
         }
@@ -2678,7 +2717,7 @@ Result<PdbDebugData> parse_pdb_bytes(std::span<const std::uint8_t> bytes,
             return std::unexpected(sym_raw.error());
         }
         if (auto sym_res = parse_cv_symbol_stream(
-                *sym_raw, rva_translator, tpi, {}, {}, result.symbols, output);
+                *sym_raw, rva_translator, tpi, result.machine, {}, {}, result.symbols, output);
             !sym_res) {
             return std::unexpected(sym_res.error());
         }
@@ -2738,7 +2777,8 @@ Result<PdbDebugData> parse_pdb_bytes(std::span<const std::uint8_t> bytes,
                 const auto mod_syms = std::span<const std::uint8_t>(*mod_raw).subspan(
                     4u, sym_byte_size - 4u);
                 if (auto sym_res = parse_cv_symbol_stream(
-                        mod_syms, rva_translator, tpi, *mod_name, lib_name, result.symbols, output);
+                        mod_syms, rva_translator, tpi, result.machine, *mod_name, lib_name,
+                        result.symbols, output);
                     !sym_res) {
                     return std::unexpected(sym_res.error());
                 }

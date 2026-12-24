@@ -14,7 +14,7 @@
 | D4 | What does an operation report when some fields are denied? | `Partial` in the open `OutcomeStatus` proposal when a requested field is denied, capped or failed. `Complete` when fields are only unsupported or waiting for a second sample. |
 | D5 | The word stale has two meanings | In the operation proposal `Stale` discards the value because the session moved on. Here `CaptureAvailability::Stale` keeps an old value and its age. Keep both and never map one to the other. |
 | D6 | Budgets, the 2.5 interval limit and three decimals | Accept as starting points. Confirm budgets in S2 and S3. |
-| D7 | Should the default snapshot stop threads and read the environment? | No. Make both explicit choices (PS-08). This changes what a default capture contains, so the snapshot owner decides. |
+| D7 | Should the default snapshot stop threads and read the environment? | **Accepted by William on 2026-12-24.** No. Make both explicit choices (PS-08). |
 
 ## 2. Work packages
 

@@ -88,7 +88,7 @@ Implemented. The original acceptance criteria follow.
 | Consumer reviewers | Projects and editing owner. CLI owner. |
 | Rollback | The old destination stays until the commit step. A failure at any earlier step removes the temporary file. File formats do not change, so reverting the commit is enough. |
 | Tests | Every output case in `cases.json` as a C++ test against the in-memory store. Against real files: symbolic link, long file name, full disk (`RLIMIT_FSIZE`), competing file with `create_new`. Existing: `AnalysisProject.AtomicFileSaveAndReadRoundTrip`, `PagedBinaryImage.RefusesToOverwriteExistingOutputByDefault`, `RecentBinaries.PersistsUtf8PathsAndSeedsOnlyEmptyHistory`. |
-| Needs first | Decisions F1 and F2 |
+| Needs first | Decision F2. F1 is accepted. |
 
 ### M3 · Private workspace
 
@@ -134,7 +134,7 @@ Unit 2 also asks for a view built from a folder, an archive or a manifest. Stora
 
 | # | Decision | Recommendation |
 |---|---|---|
-| F1 | Should a save through a symbolic link update the linked file? Today it replaces the link. | Yes. Add a release note. |
+| F1 | Should a save through a symbolic link update the linked file? Today it replaces the link. | **Accepted by William on 2026-12-24.** Yes. Add a release note. |
 | F2 | Which saves ask for `durable`? | Projects, recovery journals and patched binaries. Reports ask for `visible`. |
 | F3 | What is the size limit for the main binary? None exists today. | 2 GiB by default, with an explicit option to raise it. Set the final value after measuring memory. |
 | F4 | Should replacing a project check that the file is still the version that was opened? | Yes, as a separate change after M2 |
@@ -189,7 +189,7 @@ The three WU-51A units shared one build. It was configured fresh at `b5c61ff` an
 | `git status --short` | Only `docs/architecture/file-services/` |
 | `ctest --test-dir /tmp/build-wu51a --output-on-failure -j 2 -R "FileMapping\|StoragePaths\|AnalysisProject\|PatchBundleTest\|SecurityHeadlessCliTest"` | 29 selected: 29 passed, 0 skipped, 0 failed |
 
-`--at-baseline` is meant for commit `3b22896` only. Later commits move lines, so normal mode checks that paths, symbols and tests exist, not line numbers.
+`--at-baseline` is meant for commit `3b22896` only. Later commits change the cited code, so normal mode checks only that paths and tests exist.
 
 ## Not verified at the design baseline
 
