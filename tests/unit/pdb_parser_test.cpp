@@ -1216,7 +1216,8 @@ TEST(PdbParserTest, EndToEndViewerLoadPdbSymbolsLinesStructureCatalogAndRebase) 
 
     const auto discovered = viewer::find_local_codeview_pdb(image, exe_path);
     ASSERT_TRUE(discovered.has_value());
-    EXPECT_EQ(*discovered, pdb_path);
+    // Discovery returns the resolved path. A Windows temp path can hold a short name (RUNNER~1).
+    EXPECT_EQ(*discovered, std::filesystem::canonical(pdb_path));
 
     const viewer::DebugSymbolLoadResult loaded = viewer::load_pdb_debug_symbols(pdb_path, image);
     EXPECT_EQ(loaded.provider, "symbols.pdb.native");
