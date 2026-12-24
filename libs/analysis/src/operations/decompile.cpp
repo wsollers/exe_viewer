@@ -342,27 +342,13 @@ void execute(DecompileItemResult& result, const Request& request, const Budget& 
     if (!request.limits.instructions || !request.limits.function_bytes || !request.limits.unique_functions)
         return fail(result, ErrorCode::LimitExceeded, "No function or instruction budget");
 
+    auto identity = identify_decompiler(request.options, binding);
+    if (!identity) return fail(result, identity.error().code, std::move(identity.error().message));
+    provider = std::move(*identity);
     viewer::StructuredPseudoCDecompiler structured;
-    const viewer::IDecompiler* implementation = &structured;
-    bool needs_image = false;
-    if (provider.id == "structured") {
-        provider.version = "1";
-        if (!request.options.settings.empty())
-            return fail(result, ErrorCode::RequestInvalid, "Structured provider has no configurable settings");
-    } else {
-        if (!binding || binding->info.id != provider.id)
-            return fail(result, ErrorCode::ProviderUnavailable, "Requested provider is not configured");
-        provider.version = binding->info.version;
-        if (binding->info.state == ProviderState::Unsupported)
-            return fail(result, ErrorCode::ProviderUnsupported, binding->info.reason);
-        if (binding->info.state != ProviderState::Usable || !binding->implementation)
-            return fail(result, ErrorCode::ProviderUnavailable, binding->info.reason);
-        if (provider.version.empty() || request.options.settings != binding->settings)
-            return fail(result, ErrorCode::RequestInvalid, "Missing provider version or unmatched settings");
-        implementation = binding->implementation;
-        needs_image = binding->needs_image_bytes;
-    }
-    provider.options_sha256 = options_digest(request.options);
+    const bool builtin = provider.id == "structured";
+    const viewer::IDecompiler* implementation = builtin ? &structured : binding->implementation;
+    const bool needs_image = !builtin && binding->needs_image_bytes;
 
     auto limits = request.limits;
     // The decoder consumes scratch space. The result budget is charged on provider output.
@@ -419,6 +405,32 @@ void execute(DecompileItemResult& result, const Request& request, const Budget& 
     (void)budget.interrupted(result);
 }
 } // namespace
+
+std::expected<ProviderIdentity, OperationError>
+identify_decompiler(const DecompileOptions& options, const DecompileBinding* binding) {
+    ProviderIdentity provider{.id = options.provider.empty() ? "structured" : options.provider};
+    const auto reject = [&](ErrorCode code, std::string message) {
+        return std::unexpected(OperationError{.code = code, .message = std::move(message),
+            .stage = std::string(DecompilerConfigure::id), .provider = provider.id});
+    };
+    if (provider.id == "structured") {
+        provider.version = "1";
+        if (!options.settings.empty())
+            return reject(ErrorCode::RequestInvalid, "Structured provider has no configurable settings");
+    } else {
+        if (!binding || binding->info.id != provider.id)
+            return reject(ErrorCode::ProviderUnavailable, "Requested provider is not configured");
+        provider.version = binding->info.version;
+        if (binding->info.state == ProviderState::Unsupported)
+            return reject(ErrorCode::ProviderUnsupported, binding->info.reason);
+        if (binding->info.state != ProviderState::Usable || !binding->implementation)
+            return reject(ErrorCode::ProviderUnavailable, binding->info.reason);
+        if (provider.version.empty() || options.settings != binding->settings)
+            return reject(ErrorCode::RequestInvalid, "Missing provider version or unmatched settings");
+    }
+    provider.options_sha256 = options_digest(options);
+    return provider;
+}
 
 DecompileItemResult decompile_item(const Request& request, std::uint32_t ordinal,
                                    std::stop_token stop, const DecompileBinding* binding) {

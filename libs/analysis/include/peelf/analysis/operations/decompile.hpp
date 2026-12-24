@@ -2,6 +2,7 @@
 #pragma once
 
 #include <peelf/analysis/operations/offline.hpp>
+#include <expected>
 #include <stop_token>
 
 namespace peelf::operations {
@@ -14,6 +15,10 @@ struct DecompileBinding {
     std::map<std::string, std::string> settings{};
     bool needs_image_bytes{};
 };
+
+// Resolve and fingerprint the binding before admitting work to a batch.
+[[nodiscard]] std::expected<ProviderIdentity, OperationError>
+identify_decompiler(const DecompileOptions& options, const DecompileBinding* binding = nullptr);
 
 struct DecompileItemResult {
     ProviderIdentity provider{};

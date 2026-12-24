@@ -14,6 +14,8 @@
 
 namespace peelf::operations {
 
+struct SymbolFile;
+
 // Copy only the inputs that affect analysis. No editor callbacks or session views.
 struct SnapshotAnnotations {
     std::map<std::uint64_t, std::string> names{};
@@ -40,8 +42,11 @@ class AnalysisSnapshot final {
     [[nodiscard]] static Result<Snapshot> open_local(const std::filesystem::path&,
         const BinaryOpenOptions&, std::span<const std::filesystem::path> explicit_files);
 
+    // Optional per-source diagnostics come from the exact load used to build the snapshot.
     [[nodiscard]] Result<Snapshot> with_symbols(std::span<const std::filesystem::path>,
-                                                std::stop_token = {}) const;
+                                                std::stop_token = {},
+                                                std::vector<SymbolFile>* attempts = nullptr) const;
+    [[nodiscard]] SymbolFile verify_symbols(const std::filesystem::path& path) const;
     [[nodiscard]] Result<Snapshot> discover_symbols(const std::filesystem::path& local_image,
                                                     std::stop_token = {}) const;
     [[nodiscard]] Result<Snapshot> select_slice(const BinaryOpenOptions&, std::stop_token = {}) const;
@@ -63,7 +68,8 @@ class AnalysisSnapshot final {
   private:
     [[nodiscard]] Result<void> initialize(storage::ByteLease, const BinaryOpenOptions&,
                                           std::uint64_t, SnapshotAnnotations, std::stop_token);
-    [[nodiscard]] Result<void> load(std::span<const std::filesystem::path>, std::stop_token);
+    [[nodiscard]] Result<void> load(std::span<const std::filesystem::path>, std::stop_token,
+                                    std::vector<SymbolFile>* attempts = nullptr);
     void absorb(viewer::DebugSymbolLoadResult);
     void discover(const std::filesystem::path&);
     void finish();

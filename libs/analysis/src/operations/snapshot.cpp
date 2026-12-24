@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause
 #include <peelf/analysis/operations/snapshot.hpp>
+#include <peelf/analysis/operations/offline.hpp>
 
 #include <peelf/foundation/sha256.hpp>
 #include <peelf/symbols/dwarf/dwarf.hpp>
@@ -90,7 +91,36 @@ std::string fingerprint(const SnapshotAnnotations& annotations) {
     return hash.finish();
 }
 
+SymbolFile describe_file(const std::filesystem::path& path, const viewer::DebugSymbolLoadResult& debug) {
+    SymbolFile file{.path = path, .identity_basis = debug.diagnostic};
+    switch (debug.identity) {
+        case IdentityVerdict::Verified: file.identity = SymbolIdentity::Verified; break;
+        case IdentityVerdict::Mismatched: file.identity = SymbolIdentity::Mismatched; break;
+        case IdentityVerdict::Unproven: break;
+    }
+    if (file.identity_basis.empty()) file.identity_basis = debug.provider;
+    using enum viewer::DebugSymbolLoadStatus;
+    auto code = ErrorCode::ProviderFailed;
+    switch (debug.status) {
+        case Loaded: return file;
+        case FileNotFound: code = ErrorCode::SymbolsNotFound; break;
+        case UnsupportedFormat: code = ErrorCode::SymbolsUnsupportedFormat; break;
+        case BackendUnavailable: code = ErrorCode::ProviderUnavailable; break;
+        case IdentityMismatch: code = ErrorCode::SymbolsIdentityMismatch; break;
+        case BackendError: break;
+    }
+    file.error = OperationError{.code = code, .message = debug.diagnostic,
+        .stage = std::string(SymbolsLoad::id), .provider = debug.provider};
+    file.error->evidence.push_back({.tag = ProvenanceTag::DebugSymbols,
+        .source = storage::path_label(path).text, .detail = file.identity_basis});
+    return file;
+}
+
 } // namespace
+
+SymbolFile AnalysisSnapshot::verify_symbols(const std::filesystem::path& path) const {
+    return describe_file(path, viewer::load_debug_symbols_file(path, image()));
+}
 
 Result<Snapshot> AnalysisSnapshot::open(const storage::IByteReader& reader,
                                         const storage::SourceRef& source,
@@ -177,15 +207,19 @@ void AnalysisSnapshot::absorb(viewer::DebugSymbolLoadResult debug) {
     std::ranges::move(debug.function_variables, std::back_inserter(variables_));
 }
 
-Result<void> AnalysisSnapshot::load(std::span<const std::filesystem::path> paths, std::stop_token stop) {
+Result<void> AnalysisSnapshot::load(std::span<const std::filesystem::path> paths, std::stop_token stop,
+                                    std::vector<SymbolFile>* attempts) {
     for (const auto& path : paths) {
         if (stop.stop_requested()) return make_error("Snapshot cancelled");
         auto debug = viewer::load_debug_symbols_file(path, image());
+        const auto before = symbols_.size();
+        if (attempts) attempts->push_back(describe_file(path, debug));
         if (debug.status != viewer::DebugSymbolLoadStatus::Loaded) {
             return make_error(std::format("Failed to load --debug-file '{}': {} ({})",
                 storage::path_label(path).text, viewer::to_string(debug.status), debug.diagnostic));
         }
         absorb(std::move(debug));
+        if (attempts) attempts->back().symbols_added = symbols_.size() - before;
         files_.push_back(path);
     }
     if (stop.stop_requested()) return make_error("Snapshot cancelled");
@@ -224,11 +258,12 @@ std::shared_ptr<AnalysisSnapshot> AnalysisSnapshot::fork_inputs() const {
 }
 
 Result<Snapshot> AnalysisSnapshot::with_symbols(std::span<const std::filesystem::path> paths,
-                                                 std::stop_token stop) const {
+                                                 std::stop_token stop, std::vector<SymbolFile>* attempts) const {
+    if (attempts) attempts->clear();
     if (paths.empty()) return make_error("No symbol files specified");
     if (stop.stop_requested()) return make_error("Snapshot cancelled");
     auto draft = fork_inputs();
-    if (auto result = draft->load(paths, stop); !result) return std::unexpected(result.error());
+    if (auto result = draft->load(paths, stop, attempts); !result) return std::unexpected(result.error());
     draft->finish();
     if (stop.stop_requested()) return make_error("Snapshot cancelled");
     return draft;
