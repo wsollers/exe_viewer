@@ -997,6 +997,105 @@ public:
         return resolved;
     }
 
+    // Empty when the type is not a function, or is too complex to describe in full.
+    [[nodiscard]] std::optional<FunctionPrototype>
+    resolve_prototype(std::uint32_t ti, detail::ParseBudget& output) const {
+        const RawRecord* function = find_record(ti);
+        if (function == nullptr || output.exhausted() ||
+            (function->kind != kLfProcedure && function->kind != kLfMFunction)) {
+            return std::nullopt;
+        }
+        const bool member = function->kind == kLfMFunction;
+        const auto payload = payload_of(*function);
+        FunctionPrototype prototype{};
+        const auto name_of = [&](std::uint32_t type) { return resolve_type(type, output).name; };
+        const std::uint32_t return_ti = load_u32_le(payload, 0u);
+        prototype.return_type = name_of(return_ti);
+        prototype.return_storage_type = storage_type_name(return_ti, output);
+        switch (payload[member ? 12u : 4u]) {
+        case 0x00u:
+            prototype.calling_convention = "__cdecl";
+            break;
+        case 0x04u:
+            prototype.calling_convention = "__fastcall";
+            break;
+        case 0x07u:
+            prototype.calling_convention = "__stdcall";
+            break;
+        case 0x0bu:
+            prototype.calling_convention = "__thiscall";
+            break;
+        case 0x18u:
+            prototype.calling_convention = "__vectorcall";
+            break;
+        default:
+            break;
+        }
+        if (member) {
+            // A static member function has no `this`.
+            if (const std::uint32_t this_ti = load_u32_le(payload, 8u); this_ti != 0u) {
+                prototype.parameters.push_back(
+                    {.name = "this", .type = name_of(this_ti), .storage_type = {}});
+            }
+        }
+        const std::uint32_t arglist_ti = load_u32_le(payload, member ? 16u : 8u);
+        const RawRecord* arguments = find_record(arglist_ti);
+        if (arguments == nullptr || arguments->kind != kLfArgList) {
+            return std::nullopt;
+        }
+        const auto list = payload_of(*arguments);
+        const std::uint32_t count = load_u32_le(list, 0u);
+        constexpr std::uint32_t maximum_parameters = 64u;
+        if (count > maximum_parameters) {
+            return std::nullopt;
+        }
+        for (std::uint32_t i = 0; i < count; ++i) {
+            const std::uint32_t parameter =
+                load_u32_le(list, 4u + static_cast<std::size_t>(i) * 4u);
+            if (parameter == 0u) { // T_NOTYPE marks a variable argument list.
+                prototype.variadic = true;
+                break;
+            }
+            prototype.parameters.push_back({.name = {},
+                                            .type = name_of(parameter),
+                                            .storage_type = storage_type_name(parameter, output)});
+        }
+        if (output.exhausted()) {
+            return std::nullopt;
+        }
+        return prototype;
+    }
+
+    // What the processor passes when the type's own name does not say so.
+    [[nodiscard]] std::string storage_type_name(std::uint32_t ti,
+                                                detail::ParseBudget& output) const {
+        for (unsigned depth = 0; depth < 8u; ++depth) {
+            const RawRecord* record = find_record(ti);
+            if (record == nullptr) {
+                return {};
+            }
+            switch (record->kind) {
+            case kLfModifier:
+                ti = load_u32_le(payload_of(*record), 0u);
+                continue;
+            case kLfEnum: {
+                const std::uint64_t size = resolve_type(ti, output).byte_size;
+                return size == 0u ? std::string{} : std::format("int{}_t", size * 8u);
+            }
+            case kLfPointer: {
+                const RawRecord* target = find_record(load_u32_le(payload_of(*record), 0u));
+                return target != nullptr &&
+                               (target->kind == kLfProcedure || target->kind == kLfMFunction)
+                           ? "void*"
+                           : std::string{};
+            }
+            default:
+                return {};
+            }
+        }
+        return {};
+    }
+
     [[nodiscard]] Result<void> populate_layouts(std::vector<PdbAggregateType>& out_types,
                                                 std::vector<PdbEnumType>& out_enums,
                                                 detail::ParseBudget& output) const {
@@ -1396,6 +1495,10 @@ private:
                 out += ", ";
             }
             const std::uint32_t param_ti = load_u32_le(payload, 4u + static_cast<std::size_t>(i) * 4u);
+            if (param_ti == 0u && i + 1u == arg_count) {
+                out += "..."; // T_NOTYPE marks a variable argument list.
+                break;
+            }
             out += resolve_type_impl(param_ti, depth + 1u, state).name;
         }
         return out;
@@ -1840,6 +1943,20 @@ private:
     return sizeof(PdbVariableInfo) + var.name.size() + var.type_name.size() + var.location.size();
 }
 
+[[nodiscard]] std::uint64_t
+output_cost(const std::optional<FunctionPrototype>& prototype) noexcept {
+    if (!prototype) {
+        return 0u;
+    }
+    std::uint64_t total = prototype->return_type.size() + prototype->return_storage_type.size() +
+                          prototype->calling_convention.size();
+    for (const PrototypeParameter& parameter : prototype->parameters) {
+        total += sizeof(PrototypeParameter) + parameter.name.size() + parameter.type.size() +
+                 parameter.storage_type.size();
+    }
+    return total;
+}
+
 [[nodiscard]] std::uint64_t output_cost(std::span<const PdbVariableInfo> vars) noexcept {
     std::uint64_t total = 0u;
     for (const PdbVariableInfo& var : vars) {
@@ -1951,10 +2068,13 @@ private:
             const auto rva = rva_translator.to_rva(seg, off);
             if (!rva.has_value() || *rva == 0u) break;
             std::string sig_str{};
+            std::optional<FunctionPrototype> prototype{};
             if ((rec_kind == kSGProc32 || rec_kind == kSLProc32) && proc_ti != 0u) {
                 sig_str = tpi.resolve_type(proc_ti, output).name;
+                prototype = tpi.resolve_prototype(proc_ti, output);
             }
-            if (!charge_symbol(*name, sig_str)) return {};
+            if (!charge_symbol(*name, sig_str) || !output.charge(output_cost(prototype)))
+                return {};
             active_proc_index = out_symbols.size();
             out_symbols.push_back(PdbSymbol{
                 .name = std::move(*name),
@@ -1964,9 +2084,11 @@ private:
                 .segment_offset = off,
                 .is_function = true,
                 .is_public = false,
+                .is_local = rec_kind == kSLProc32 || rec_kind == kSLProc32Id,
                 .module_name = std::string(module_name),
                 .library_name = std::string(library_name),
                 .signature_type = std::move(sig_str),
+                .prototype = std::move(prototype),
             });
             break;
         }
@@ -2155,6 +2277,7 @@ void merge_and_deduplicate_pdb_symbols(std::vector<PdbSymbol>& symbols,
         std::string module_name{};
         std::string library_name{};
         std::string signature_type{};
+        std::optional<FunctionPrototype> prototype{};
         std::vector<PdbVariableInfo> parameters{};
         std::vector<PdbVariableInfo> locals{};
     };
@@ -2166,6 +2289,8 @@ void merge_and_deduplicate_pdb_symbols(std::vector<PdbSymbol>& symbols,
             if (meta.module_name.empty() && !sym.module_name.empty()) meta.module_name = sym.module_name;
             if (meta.library_name.empty() && !sym.library_name.empty()) meta.library_name = sym.library_name;
             if (meta.signature_type.empty() && !sym.signature_type.empty()) meta.signature_type = sym.signature_type;
+            if (!meta.prototype)
+                meta.prototype = sym.prototype;
             if (meta.parameters.empty() && !sym.parameters.empty()) meta.parameters = sym.parameters;
             if (meta.locals.empty() && !sym.locals.empty()) meta.locals = sym.locals;
         }
@@ -2179,13 +2304,15 @@ void merge_and_deduplicate_pdb_symbols(std::vector<PdbSymbol>& symbols,
                 // Any number of public names can alias one procedure.
                 const ProcMetadata& meta = it->second;
                 if (!output.charge(meta.module_name.size() + meta.library_name.size() +
-                                   meta.signature_type.size() + output_cost(meta.parameters) +
-                                   output_cost(meta.locals))) {
+                                   meta.signature_type.size() + output_cost(meta.prototype) +
+                                   output_cost(meta.parameters) + output_cost(meta.locals))) {
                     continue;
                 }
                 if (sym.module_name.empty()) sym.module_name = it->second.module_name;
                 if (sym.library_name.empty()) sym.library_name = it->second.library_name;
                 if (sym.signature_type.empty()) sym.signature_type = it->second.signature_type;
+                if (!sym.prototype)
+                    sym.prototype = it->second.prototype;
                 if (sym.parameters.empty()) sym.parameters = it->second.parameters;
                 if (sym.locals.empty()) sym.locals = it->second.locals;
             }
@@ -2228,6 +2355,9 @@ void merge_and_deduplicate_pdb_symbols(std::vector<PdbSymbol>& symbols,
             }
             if (dst.signature_type.empty() && !sym.signature_type.empty()) {
                 dst.signature_type = std::move(sym.signature_type);
+            }
+            if (!dst.prototype) {
+                dst.prototype = std::move(sym.prototype);
             }
             if (dst.parameters.empty() && !sym.parameters.empty()) {
                 dst.parameters = std::move(sym.parameters);

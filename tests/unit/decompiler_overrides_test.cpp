@@ -1,6 +1,7 @@
 #include <peelf/application/operations/project_session.hpp>
 #include <peelf/analysis/types/c_type_parser.hpp>
 #include <peelf/projects/project.hpp>
+#include <peelf/analysis/decompile/debug_signatures.hpp>
 #include <peelf/analysis/decompile/decompiler.hpp>
 #include <peelf/analysis/decompile/structured_decompiler.hpp>
 #include <peelf/symbols/index/data_types.hpp>
@@ -8,10 +9,14 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <filesystem>
 #include <map>
+#include <ranges>
 #include <string>
+#include <string_view>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -360,4 +365,104 @@ TEST(DecompilerOverrides, ProjectEncodeDecodeRoundTripsAndPreservesBackwardCompa
     viewer::AnalysisProject corrupted = proj;
     corrupted.decompiler_overrides[0].variables[0].renamed_to = "return";
     EXPECT_FALSE(viewer::decode_project(viewer::encode_project(corrupted)).has_value());
+}
+
+namespace {
+
+viewer::DecompileRequest request_with_debug_function() {
+    viewer::DecompileRequest request;
+    request.address = 0x1000;
+    request.architecture = peelf::Architecture::X86_64;
+    request.debug_function = viewer::DebugFunctionVariableSet{
+        .name = "copy",
+        .virtual_address = 0x1000,
+        .source_kind = "dwarf",
+        .prototype =
+            peelf::FunctionPrototype{
+                .return_type = "size_t",
+                .return_storage_type = "long unsigned int",
+                .parameters = {{.name = "out", .type = "char*", .storage_type = "char*"},
+                               {.name = "done", .type = "void()*", .storage_type = "void*"},
+                               {.name = "", .type = "size_t", .storage_type = "long unsigned int"}},
+                .variadic = true,
+                .calling_convention = {}},
+        .locals = {{.name = "left",
+                    .type_name = "int",
+                    .byte_size = 4,
+                    .location = "[rbp-20]",
+                    .frame_offset = -20}}};
+    return request;
+}
+
+} // namespace
+
+TEST(DebugSignatureText, ShowsTheDeclarationFromTheDebugInformation) {
+    const auto shown = viewer::text_override(request_with_debug_function());
+    ASSERT_TRUE(shown);
+    EXPECT_EQ(shown->return_type, "size_t");
+    EXPECT_EQ(shown->signature_override, "(char* out, void* done, size_t param_3, ...)");
+    const viewer::DecompilerVariableOverride first{
+        .original_name = "param_1", .renamed_to = "out", .c_type = {}};
+    EXPECT_TRUE(std::ranges::contains(shown->variables, first));
+    const viewer::DecompilerVariableOverride local{
+        .original_name = "stack_var_14", .renamed_to = "left", .c_type = "int"};
+    EXPECT_TRUE(std::ranges::contains(shown->variables, local));
+}
+
+TEST(DebugSignatureText, KeepsTheChangesOfTheUser) {
+    auto request = request_with_debug_function();
+    request.function_override = viewer::DecompilerFunctionOverride{
+        .function_address = 0x1000,
+        .variables = {{.original_name = "out", .renamed_to = "target", .c_type = "Text*"},
+                      {.original_name = "left", .renamed_to = "remaining", .c_type = {}},
+                      {.original_name = "rax", .renamed_to = "result", .c_type = {}}}};
+    auto shown = viewer::text_override(request);
+    ASSERT_TRUE(shown);
+    EXPECT_EQ(shown->signature_override, "(Text* target, void* done, size_t param_3, ...)");
+    const auto renamed = [&](std::string_view from) {
+        const auto found = std::ranges::find(shown->variables, from,
+                                             &viewer::DecompilerVariableOverride::original_name);
+        return found == shown->variables.end() ? std::string{} : found->renamed_to;
+    };
+    EXPECT_EQ(renamed("param_1"), "target");
+    EXPECT_EQ(renamed("stack_var_14"), "remaining");
+    EXPECT_EQ(renamed("rax"), "result");
+
+    request.function_override->return_type = "int";
+    request.function_override->signature_override = "(void)";
+    shown = viewer::text_override(request);
+    ASSERT_TRUE(shown);
+    EXPECT_EQ(shown->return_type, "int");
+    EXPECT_EQ(shown->signature_override, "(void)");
+}
+
+TEST(DebugSignatureText, DoesNotGuessWhichParameterIsWhich) {
+    // Floating-point arguments use their own registers, so the numbers no longer match.
+    auto request = request_with_debug_function();
+    request.debug_function->prototype->parameters[0] = {
+        .name = "scale", .type = "double", .storage_type = "double"};
+    const auto shown = viewer::text_override(request);
+    ASSERT_TRUE(shown);
+    EXPECT_EQ(shown->signature_override, "(double scale, void* done, size_t param_3, ...)");
+    EXPECT_FALSE(std::ranges::contains(shown->variables, "param_1",
+                                       &viewer::DecompilerVariableOverride::original_name));
+}
+
+TEST(DebugSignatures, LeaveOutMergedFunctionsThatDiffer) {
+    const auto function = [](std::uint64_t address, std::string name, std::string type) {
+        return viewer::DebugFunctionVariableSet{
+            .name = std::move(name),
+            .virtual_address = address,
+            .prototype = peelf::FunctionPrototype{
+                .return_type = "int", .parameters = {{.name = "value", .type = std::move(type)}}}};
+    };
+    const std::vector functions{function(0x3000, "same_a", "int"), function(0x2000, "one", "int"),
+                                function(0x2000, "two", "char*"), function(0x3000, "same_b", "int"),
+                                function(0, "nowhere", "int")};
+    const auto prototypes = viewer::describe_function_prototypes(functions);
+    ASSERT_EQ(prototypes.size(), 1u);
+    EXPECT_EQ(prototypes[0].address, 0x3000u);
+    EXPECT_EQ(viewer::find_debug_function(functions, 0x2000, "two"), &functions[2]);
+    EXPECT_EQ(viewer::find_debug_function(functions, 0x2000, "other"), &functions[1]);
+    EXPECT_EQ(viewer::find_debug_function(functions, 0x4000, "one"), nullptr);
 }

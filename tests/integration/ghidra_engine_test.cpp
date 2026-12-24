@@ -94,6 +94,13 @@ TEST(GhidraEngine, JobDescribesMemorySymbolsAndTypes) {
     request.types.push_back({.name = "Pair",
                              .size = 8,
                              .members = {{.name = "low", .type = "int", .offset = 0, .size = 4}}});
+    request.prototypes.push_back(
+        {.address = 0x401100,
+         .prototype = {.return_type = "int",
+                       .return_storage_type = {},
+                       .parameters = {{.name = "p", .type = "int", .storage_type = "int"}},
+                       .variadic = true,
+                       .calling_convention = {}}});
     const auto job = encode_ghidra_engine_job(request, "x86:LE:64:default:gcc");
     EXPECT_TRUE(job.starts_with("PEELF_ENGINE 1\n")) << job;
     EXPECT_NE(job.find("\n4198400 6 0\n"), std::string::npos) << job;
@@ -102,6 +109,11 @@ TEST(GhidraEngine, JobDescribesMemorySymbolsAndTypes) {
     // Names are hexadecimal, so spaces and line breaks cannot change the format.
     EXPECT_NE(job.find("4198656 0 1 0 6120620a\n"), std::string::npos) << job;
     EXPECT_NE(job.find("4206592 0 2 0 70757473\n"), std::string::npos) << job;
+    // Each type name is written once: "int" is number 0 and the empty name is number 1.
+    EXPECT_NE(job.find("type_names 2\n696e74\n-\n"
+                       "prototypes 1\n4198656 1 - 0 1 parameters 1 70 0 0\n"),
+              std::string::npos)
+        << job;
     EXPECT_NE(job.find("types 1\n50616972 8 0 members 1\n0 4 6c6f77 696e74\n"), std::string::npos)
         << job;
 }

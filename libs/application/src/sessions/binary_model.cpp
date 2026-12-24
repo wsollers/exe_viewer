@@ -429,6 +429,7 @@ namespace {
         analysis_thumb_mode_ = false;
         debug_symbols_by_key_.clear();
         debug_types_by_key_.clear();
+        debug_functions_by_key_.clear();
         source_lines_by_key_.clear();
         auto_loaded_debug_keys_.clear();
         active_debug_types_.clear();

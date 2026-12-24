@@ -28,6 +28,7 @@ constexpr std::uint64_t kDW_TAG_array_type            = 0x01;
 constexpr std::uint64_t kDW_TAG_class_type            = 0x02;
 constexpr std::uint64_t kDW_TAG_enumeration_type      = 0x04;
 constexpr std::uint64_t kDW_TAG_formal_parameter      = 0x05;
+constexpr std::uint64_t kDW_TAG_unspecified_parameters = 0x18;
 constexpr std::uint64_t kDW_TAG_lexical_block         = 0x0b;
 constexpr std::uint64_t kDW_TAG_member                = 0x0d;
 constexpr std::uint64_t kDW_TAG_variable              = 0x34;
@@ -61,6 +62,9 @@ constexpr std::uint64_t kDW_AT_count                = 0x37;
 constexpr std::uint64_t kDW_AT_data_member_location = 0x38;
 constexpr std::uint64_t kDW_AT_decl_line            = 0x3b;
 constexpr std::uint64_t kDW_AT_declaration          = 0x3c;
+constexpr std::uint64_t kDW_AT_calling_convention = 0x36;
+constexpr std::uint64_t kDW_AT_external = 0x3f;
+constexpr std::uint64_t kDW_CC_nocall = 0x03;
 constexpr std::uint64_t kDW_AT_specification        = 0x47;
 constexpr std::uint64_t kDW_AT_type                 = 0x49;
 constexpr std::uint64_t kDW_AT_MIPS_linkage_name    = 0x2007;
@@ -809,6 +813,8 @@ struct DieNode {
     std::optional<std::uint64_t> array_count{};
     std::uint32_t decl_line = 0;
     bool is_declaration = false;
+    bool is_external = false;
+    bool nonstandard_call = false;
     std::vector<std::uint64_t> child_offsets{};
 };
 
@@ -893,6 +899,48 @@ struct ResolvedTypeInfo {
     std::uint64_t byte_size = 0;
     bool is_array = false;
 };
+
+// Names what the processor passes for a type: the target of a typedef, an integer for an
+// enumeration, and an untyped pointer for a function pointer.
+[[nodiscard]] std::string
+storage_type_name(std::optional<std::uint64_t> die_offset,
+                  const std::unordered_map<std::uint64_t, DieNode>& dies) {
+    std::string suffix;
+    for (unsigned depth = 0; depth <= 16; ++depth) {
+        if (!die_offset) {
+            return "void" + suffix;
+        }
+        const auto it = dies.find(*die_offset);
+        if (it == dies.end()) {
+            return {};
+        }
+        const DieNode& die = it->second;
+        switch (die.tag) {
+        case kDW_TAG_typedef:
+        case kDW_TAG_const_type:
+        case kDW_TAG_volatile_type:
+        case kDW_TAG_restrict_type:
+        case kDW_TAG_atomic_type:
+            break;
+        case kDW_TAG_pointer_type:
+        case kDW_TAG_reference_type:
+        case kDW_TAG_rvalue_reference_type:
+            suffix.insert(suffix.begin(), '*');
+            break;
+        case kDW_TAG_enumeration_type:
+            return std::format("uint{}_t{}", die.byte_size.value_or(4) * 8, suffix);
+        case kDW_TAG_subroutine_type:
+            return "void" + suffix;
+        case kDW_TAG_array_type:
+            // Only a pointer to an array can be passed.
+            return suffix.empty() ? std::string{} : "void" + suffix;
+        default:
+            return die.name.empty() ? std::string{} : die.name + suffix;
+        }
+        die_offset = die.type_ref;
+    }
+    return {};
+}
 
 [[nodiscard]] ResolvedTypeInfo resolve_die_type(
     std::optional<std::uint64_t> die_offset,
@@ -1206,6 +1254,26 @@ void parse_debug_info_units(const DwarfSectionViews& views, DwarfDebugData& out)
                 : *d.low_pc;
             fn.byte_size = fn_size;
             fn.decl_line = decl_line;
+            fn.external = d.is_external;
+            fn.nonstandard_call = d.nonstandard_call;
+            fn.prototype.return_type = fn.return_type;
+            fn.prototype.return_storage_type = storage_type_name(eff_ret_type, all_dies);
+            // The out-of-line copy of an inlined function leaves some facts to its origin.
+            std::optional<std::uint64_t> origin = d.spec_ref;
+            for (unsigned hop = 0; hop < 4 && origin.has_value(); ++hop) {
+                const auto oit = all_dies.find(*origin);
+                if (oit == all_dies.end())
+                    break;
+                fn.external = fn.external || oit->second.is_external;
+                for (const std::uint64_t child_off : oit->second.child_offsets) {
+                    const auto cit = all_dies.find(child_off);
+                    if (cit != all_dies.end() &&
+                        cit->second.tag == kDW_TAG_unspecified_parameters) {
+                        fn.prototype.variadic = true;
+                    }
+                }
+                origin = oit->second.spec_ref;
+            }
 
             constexpr std::size_t kMaxFnVars = 128u;
             auto collect_fn_vars = [&](auto& self, const DieNode& scope_die, unsigned depth, bool top_lvl) -> void {
@@ -1217,6 +1285,10 @@ void parse_debug_info_units(const DwarfSectionViews& views, DwarfDebugData& out)
                     const DieNode& ch = cit->second;
                     if (ch.tag == kDW_TAG_lexical_block) {
                         self(self, ch, depth + 1u, false);
+                        continue;
+                    }
+                    if (ch.tag == kDW_TAG_unspecified_parameters && top_lvl) {
+                        fn.prototype.variadic = true;
                         continue;
                     }
                     const bool is_param = (ch.tag == kDW_TAG_formal_parameter && top_lvl);
@@ -1236,8 +1308,15 @@ void parse_debug_info_units(const DwarfSectionViews& views, DwarfDebugData& out)
                         origin = oit->second.spec_ref;
                     }
                     const auto loc_it = var_locations.find(ch.offset);
-                    if (vname.empty() && loc_it == var_locations.end()) continue;
                     const ResolvedTypeInfo rtype = resolve_cached_type(vtype_ref, d.address_size);
+                    if (is_param) {
+                        fn.prototype.parameters.push_back(
+                            {.name = vname,
+                             .type = rtype.name,
+                             .storage_type = storage_type_name(vtype_ref, all_dies)});
+                    }
+                    if (vname.empty() && loc_it == var_locations.end())
+                        continue;
                     const DecodedDwarfLocation loc =
                         (loc_it != var_locations.end()) ? loc_it->second : DecodedDwarfLocation{};
                     DwarfVariableInfo vinfo{
@@ -1417,6 +1496,12 @@ void parse_debug_info_units(const DwarfSectionViews& views, DwarfDebugData& out)
                     break;
                 case kDW_AT_declaration:
                     node.is_declaration = (val->uval != 0);
+                    break;
+                case kDW_AT_calling_convention:
+                    node.nonstandard_call = (val->uval == kDW_CC_nocall);
+                    break;
+                case kDW_AT_external:
+                    node.is_external = (val->uval != 0);
                     break;
                 default:
                     break;

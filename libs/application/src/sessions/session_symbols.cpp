@@ -56,6 +56,11 @@ namespace viewer {
                 }).begin(),
                 stored_types.end());
         }
+        if (!result.function_variables.empty()) {
+            auto& stored_functions = debug_functions_by_key_[key];
+            stored_functions.insert(stored_functions.end(), result.function_variables.begin(),
+                                    result.function_variables.end());
+        }
         if (!result.lines.empty()) {
             const std::vector<SourceLineMapping> rebased_lines =
                 (image_ != nullptr && image_->image_base() != 0)
@@ -157,6 +162,10 @@ namespace viewer {
             }
             if (const auto tit = debug_types_by_key_.find(key); tit != debug_types_by_key_.end()) {
                 active_debug_types_ = tit->second;
+            }
+            if (const auto functions = debug_functions_by_key_.find(key);
+                functions != debug_functions_by_key_.end() && image_->image_base() != 0) {
+                rebase_debug_functions(functions->second, image_->image_base());
             }
             if (const auto lit = source_lines_by_key_.find(key); lit != source_lines_by_key_.end()) {
                 active_source_lines_ =
@@ -604,6 +613,13 @@ namespace viewer {
             base_tag,
             "No symbol or mapped module covers this virtual address",
             base_stamp);
+    }
+
+    std::span<const DebugFunctionVariableSet> BinaryModel::debug_functions() const {
+        const auto found = debug_functions_by_key_.find(current_debug_symbol_key());
+        return image_ == nullptr || found == debug_functions_by_key_.end()
+                   ? std::span<const DebugFunctionVariableSet>{}
+                   : found->second;
     }
 
     void BinaryModel::add_debug_symbols(std::span<const DebugSymbol> symbols) {

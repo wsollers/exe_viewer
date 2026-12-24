@@ -1,4 +1,5 @@
 #include <peelf/gui/workspace/ui_app.hpp>
+#include <peelf/analysis/decompile/debug_signatures.hpp>
 #include <peelf/analysis/decompile/structured_decompiler.hpp>
 #include <peelf/gui/workspace/logger.hpp>
 #include <peelf/platform/runtime_paths.hpp>
@@ -489,6 +490,11 @@ void UiApp::request_decompile(bool force_reanalyze) {
                 request.function_override = *alt_ov;
             }
         }
+        if (const auto* debug =
+                find_debug_function(model_.debug_functions(), request.address,
+                                    root->raw_name.empty() ? root->name : root->raw_name)) {
+            request.debug_function = *debug;
+        }
         if (root->virtual_address.has_value()) {
             if (const auto* note = annotations_.find(*root->virtual_address);
                 note != nullptr && !note->name.empty()) {
@@ -557,6 +563,9 @@ void UiApp::request_decompile(bool force_reanalyze) {
                 request.image_bytes = std::move(*snapshot);
             }
             request.layout = describe_image_layout(*image, symbol_index_);
+            if (chosen_provider == DecompilerProvider::GhidraEngine) {
+                request.prototypes = describe_function_prototypes(model_.debug_functions());
+            }
         }
         resolved_cache_key = cache_key;
     } else if (model_.is_live_process()) {

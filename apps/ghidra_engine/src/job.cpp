@@ -5,12 +5,16 @@
 #include <fstream>
 #include <iterator>
 #include <stdexcept>
+#include <utility>
 
 namespace ghidra_engine {
 namespace {
 
 constexpr std::uint64_t maximum_regions = 65536;
 constexpr std::uint64_t maximum_symbols = 4'000'000;
+constexpr std::uint64_t maximum_type_names = 4'000'000;
+constexpr std::uint64_t maximum_prototypes = 4'000'000;
+constexpr std::uint64_t maximum_parameters = 1024;
 constexpr std::uint64_t maximum_types = 200'000;
 constexpr std::uint64_t maximum_members = 65536;
 
@@ -130,6 +134,28 @@ Job read_job(const std::string& job_path, const std::string& image_path) {
         symbol.thumb = in.number() != 0;
         symbol.name = in.text();
         job.symbols.push_back(std::move(symbol));
+    }
+
+    for (auto left = in.count("type_names", maximum_type_names); left != 0; --left)
+        job.type_names.push_back(in.text());
+    const auto declaration = [&](std::string name) {
+        const auto type = in.number();
+        const auto storage_type = in.number();
+        if (type >= job.type_names.size() || storage_type >= job.type_names.size())
+            throw std::runtime_error("Invalid type number in decompiler job");
+        return Declaration{.name = std::move(name),
+                           .type = job.type_names[static_cast<std::size_t>(type)],
+                           .storage_type = job.type_names[static_cast<std::size_t>(storage_type)]};
+    };
+    for (auto left = in.count("prototypes", maximum_prototypes); left != 0; --left) {
+        Prototype prototype;
+        prototype.address = in.number();
+        prototype.variadic = in.number() != 0;
+        prototype.calling_convention = in.text();
+        prototype.result = declaration({});
+        for (auto count = in.count("parameters", maximum_parameters); count != 0; --count)
+            prototype.parameters.push_back(declaration(in.text()));
+        job.prototypes.push_back(std::move(prototype));
     }
 
     for (auto left = in.count("types", maximum_types); left != 0; --left) {

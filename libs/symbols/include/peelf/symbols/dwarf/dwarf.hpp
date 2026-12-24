@@ -3,6 +3,7 @@
 
 #include <peelf/images/common/binary_image.hpp>
 #include <peelf/foundation/error.hpp>
+#include <peelf/symbols/index/function_prototype.hpp>
 
 #include <cstdint>
 #include <filesystem>
@@ -39,8 +40,11 @@ struct DwarfFunctionSymbol {
     std::uint64_t relative_address = 0;
     std::uint64_t byte_size = 0;
     std::uint32_t decl_line = 0;
+    bool external = false;         // Callers in other files can use it.
+    bool nonstandard_call = false; // The compiler changed the parameters or how they are passed.
     std::vector<DwarfVariableInfo> parameters{};
     std::vector<DwarfVariableInfo> locals{};
+    FunctionPrototype prototype{};
 };
 
 enum class DwarfAggregateKind : std::uint8_t {

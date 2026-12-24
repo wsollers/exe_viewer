@@ -1,3 +1,4 @@
+#include <peelf/analysis/decompile/debug_signatures.hpp>
 #include <peelf/analysis/decompile/decompiler.hpp>
 #include <peelf/foundation/sha256.hpp>
 #include <algorithm>
@@ -997,10 +998,8 @@ DecompiledUnit BinaryNinjaDecompiler::decompile(const DecompileRequest& request,
     if (process.exit_code != 0 && unit.status == DecompileStatus::Ready) {
         return failure(DecompileStatus::Failed, "Binary Ninja bridge exited abnormally after writing output");
     }
-    if (unit.status == DecompileStatus::Ready &&
-        request.function_override.has_value() &&
-        !request.function_override->empty()) {
-        apply_decompiler_overrides(unit, *request.function_override);
+    if (const auto shown = text_override(request); shown && unit.status == DecompileStatus::Ready) {
+        apply_decompiler_overrides(unit, *shown);
     }
     return unit;
 }
@@ -1587,7 +1586,7 @@ DecompileCacheKey make_decompile_cache_key(const DecompileRequest& request,
         .patch_revision = request.patch_revision,
         .symbol_revision = request.symbol_revision,
         .symbols_sha256 = compute_decompiler_symbols_digest(request.symbols, request.types),
-        .function_override_sha256 = compute_decompiler_override_digest(request.function_override),
+        .function_override_sha256 = compute_decompiler_override_digest(text_override(request)),
         .provider = settings.provider,
         .settings_fingerprint = compute_decompiler_settings_fingerprint(settings),
         .architecture = request.architecture,

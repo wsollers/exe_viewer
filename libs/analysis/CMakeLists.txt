@@ -5,6 +5,7 @@ peelf_module(peelf_analysis
     src/dependencies/capture_ranges.cpp
     src/bytes/byte_viz.cpp
     src/comparison/binary_diff.cpp
+    src/decompile/debug_signatures.cpp
     src/decompile/decompiler.cpp
     src/decompile/decompiler_symbols.cpp
     src/decompile/ghidra_decompiler.cpp

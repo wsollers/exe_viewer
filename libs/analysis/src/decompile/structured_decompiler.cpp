@@ -1,3 +1,4 @@
+#include <peelf/analysis/decompile/debug_signatures.hpp>
 #include <peelf/analysis/decompile/structured_decompiler.hpp>
 
 #include <peelf/foundation/endian_reader.hpp>
@@ -2650,8 +2651,9 @@ DecompiledUnit StructuredPseudoCDecompiler::decompile(
     std::string_view effective_return_type = int_type;
     std::string header_line;
 
-    if (request.function_override.has_value() && !request.function_override->empty()) {
-        const DecompilerFunctionOverride& fn_ov = *request.function_override;
+    const auto function_override = text_override(request);
+    if (function_override.has_value() && !function_override->empty()) {
+        const DecompilerFunctionOverride& fn_ov = *function_override;
         if (!fn_ov.return_type.empty()) {
             effective_return_type = fn_ov.return_type;
         }
@@ -2747,8 +2749,8 @@ DecompiledUnit StructuredPseudoCDecompiler::decompile(
         emitted_any_local = true;
     }
 
-    if (request.function_override.has_value()) {
-        for (const DecompilerVariableOverride& v : request.function_override->variables) {
+    if (function_override.has_value()) {
+        for (const DecompilerVariableOverride& v : function_override->variables) {
             if (emitted_locals.contains(v.original_name)) {
                 continue;
             }
@@ -3065,8 +3067,8 @@ DecompiledUnit RetDecDecompiler::decompile(
     if (unit.lines.empty()) {
         return failure(DecompileStatus::NoFunction, "RetDec produced empty output");
     }
-    if (request.function_override.has_value() && !request.function_override->empty()) {
-        apply_decompiler_overrides(unit, *request.function_override);
+    if (const auto shown = text_override(request)) {
+        apply_decompiler_overrides(unit, *shown);
     }
     return unit;
 }

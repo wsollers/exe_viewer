@@ -13,6 +13,7 @@
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <peelf/symbols/discovery/debug_symbols.hpp>
 #include <peelf/symbols/index/data_types.hpp>
 
 namespace viewer {
@@ -68,6 +69,12 @@ struct DecompileImageLayout {
 };
 [[nodiscard]] DecompileImageLayout describe_image_layout(const peelf::IBinaryImage& image, const SymbolIndex& symbols);
 
+// How to call the function at this address, from the debug information.
+struct DecompileFunctionPrototype {
+    std::uint64_t address{};
+    peelf::FunctionPrototype prototype{};
+};
+
 struct DecompileRequest {
     std::uint64_t address{};
     peelf::Architecture architecture = peelf::Architecture::Unknown;
@@ -82,8 +89,12 @@ struct DecompileRequest {
     std::uint64_t patch_revision = 0;
     std::uint64_t symbol_revision = 0;
     bool force_reanalyze = false;
-    std::optional<DecompilerFunctionOverride> function_override{};
-    DecompileImageLayout layout{}; // Describes image_bytes. Only the bundled Ghidra engine needs it.
+    std::optional<DecompilerFunctionOverride> function_override{}; // The user's own changes.
+    std::optional<DebugFunctionVariableSet> debug_function{};      // The selected function.
+    // Only the bundled Ghidra engine needs these two. The layout describes image_bytes.
+    // A change to the prototypes changes symbol_revision.
+    DecompileImageLayout layout{};
+    std::vector<DecompileFunctionPrototype> prototypes{};
 };
 
 [[nodiscard]] std::string rewrite_decompiler_c_tokens(

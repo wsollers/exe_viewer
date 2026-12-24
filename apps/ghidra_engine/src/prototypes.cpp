@@ -47,12 +47,12 @@ constexpr std::uint64_t maximum_composite_size = 1u << 24;
     return result;
 }
 
-struct Declaration {
+struct ParsedParameter {
     std::string_view type;
     std::string_view name;
 };
 
-[[nodiscard]] Declaration split_declaration(std::string_view text) {
+[[nodiscard]] ParsedParameter split_declaration(std::string_view text) {
     text = trim(text);
     std::size_t begin = text.size();
     while (begin > 0 && is_word(text[begin - 1]))
@@ -161,6 +161,7 @@ constexpr auto base_names = std::to_array<BaseName>({
     {"double", Kind::Float, 8},
     {"wchar_t", Kind::WideChar, 0},
     {"WCHAR", Kind::WideChar, 2},
+    {"char8_t", Kind::Unsigned, 1},
     {"char16_t", Kind::WideChar, 2},
     {"char32_t", Kind::WideChar, 4},
 });
@@ -399,7 +400,9 @@ ghidra::Datatype* TypeResolver::composite(const Type& type) {
     return structure;
 }
 
-ghidra::Datatype* TypeResolver::resolve(std::string_view text) {
+ghidra::Datatype* TypeResolver::resolve(std::string_view text) { return resolve(text, true); }
+
+ghidra::Datatype* TypeResolver::resolve(std::string_view text, bool accept_unknown_targets) {
     text = trim(text);
     if (text.empty() || text.size() > 512)
         return nullptr;
@@ -412,7 +415,7 @@ ghidra::Datatype* TypeResolver::resolve(std::string_view text) {
         std::uint32_t count{};
         const auto [end, error] =
             std::from_chars(digits.data(), digits.data() + digits.size(), count);
-        auto* element = resolve(text.substr(0, open));
+        auto* element = resolve(text.substr(0, open), accept_unknown_targets);
         if (error != std::errc{} || end != digits.data() + digits.size() || count == 0 ||
             element == nullptr || element->getSize() <= 0 || element->isIncomplete() ||
             count > maximum_composite_size / static_cast<std::uint64_t>(element->getSize()))
@@ -432,7 +435,7 @@ ghidra::Datatype* TypeResolver::resolve(std::string_view text) {
             type = composite(*found->second);
     }
     // A pointer is still a pointer when nothing is known about its target.
-    if (type == nullptr && pointers != 0)
+    if (type == nullptr && pointers != 0 && accept_unknown_targets)
         type = factory.getTypeVoid();
     if (type == nullptr)
         return nullptr;
@@ -489,6 +492,53 @@ std::optional<ghidra::PrototypePieces> TypeResolver::prototype(const std::string
         pieces.intypes.push_back(type);
         pieces.innames.emplace_back(declaration.name);
     }
+    return pieces;
+}
+
+bool TypeResolver::is_composite(std::string_view text) const {
+    const auto name = without_qualifiers(trim(text));
+    return declared_.contains(std::string_view(name));
+}
+
+// The type that a parameter or a return value has in its register or stack slot.
+ghidra::Datatype* TypeResolver::passed_type(const Declaration& declaration) {
+    // C++ passes some structures by address and returns some through a hidden parameter. The
+    // debug information that reaches us does not say which.
+    if (is_composite(declaration.type) || is_composite(declaration.storage_type))
+        return nullptr;
+    auto* named = resolve(declaration.type, false);
+    auto* stored = resolve(declaration.storage_type, false);
+    if (named == nullptr || (stored != nullptr && stored->getSize() != named->getSize()))
+        named = stored != nullptr ? stored : resolve(declaration.type);
+    if (named == nullptr || named->isIncomplete() || named->getMetatype() == ghidra::TYPE_ARRAY ||
+        named->getMetatype() == ghidra::TYPE_STRUCT)
+        return nullptr;
+    return named;
+}
+
+std::optional<ghidra::PrototypePieces> TypeResolver::prototype(const std::string& name,
+                                                               const Prototype& declared) {
+    ghidra::PrototypePieces pieces;
+    pieces.model = architecture_.defaultfp;
+    if (architecture_.getDefaultCodeSpace()->getAddrSize() == 4 &&
+        !declared.calling_convention.empty()) {
+        // Only 32-bit x86 has several conventions, and only its description knows their names.
+        if (auto* model = architecture_.getModel(declared.calling_convention))
+            pieces.model = model;
+    }
+    pieces.name = name;
+    pieces.outtype = passed_type(declared.result);
+    if (pieces.outtype == nullptr)
+        return std::nullopt;
+    for (const auto& parameter : declared.parameters) {
+        auto* type = passed_type(parameter);
+        if (type == nullptr || type->getSize() <= 0 || type->getMetatype() == ghidra::TYPE_VOID)
+            return std::nullopt;
+        pieces.intypes.push_back(type);
+        pieces.innames.push_back(parameter.name);
+    }
+    pieces.firstVarArgSlot =
+        declared.variadic ? static_cast<ghidra::int4>(pieces.intypes.size()) : -1;
     return pieces;
 }
 

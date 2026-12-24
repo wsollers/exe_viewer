@@ -1,3 +1,4 @@
+#include <peelf/analysis/decompile/debug_signatures.hpp>
 #include <peelf/analysis/decompile/decompiler.hpp>
 #include <peelf/projects/project_io.hpp>
 #include <peelf/foundation/sha256.hpp>
@@ -591,10 +592,9 @@ DecompiledUnit GhidraDecompiler::decompile(const DecompileRequest& request, std:
         unit.provider = "Ghidra";
         if (result.exit_code != 0 && unit.status == DecompileStatus::Ready)
             return {result, failure(DecompileStatus::Failed, "Ghidra exited unsuccessfully; output discarded")};
-        if (unit.status == DecompileStatus::Ready &&
-            request.function_override.has_value() &&
-            !request.function_override->empty()) {
-            apply_decompiler_overrides(unit, *request.function_override);
+        if (const auto shown = text_override(request);
+            shown && unit.status == DecompileStatus::Ready) {
+            apply_decompiler_overrides(unit, *shown);
         }
         return {result, std::move(unit)};
     };

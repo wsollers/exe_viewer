@@ -10,6 +10,7 @@
 #include <iterator>
 #include <map>
 #include <set>
+#include <unordered_map>
 #include <utility>
 
 namespace viewer {
@@ -167,6 +168,38 @@ std::string encode_ghidra_engine_job(const DecompileRequest& request, std::strin
                slot.data ? SymbolKind::ImportedDataSlot : SymbolKind::ImportedFunctionSlot, false,
                slot.name);
 
+    // Large C++ programs repeat the same long type names in many thousands of functions.
+    std::unordered_map<std::string_view, std::size_t> type_numbers;
+    std::vector<std::string_view> type_names;
+    const auto type_number = [&](std::string_view name) {
+        const auto [entry, added] = type_numbers.try_emplace(name, type_names.size());
+        if (added)
+            type_names.push_back(name);
+        return entry->second;
+    };
+    std::string prototypes;
+    for (const auto& [address, prototype] : request.prototypes) {
+        std::format_to(std::back_inserter(prototypes), "{} {} ", address,
+                       prototype.variadic ? 1 : 0);
+        append_text(prototypes, prototype.calling_convention);
+        std::format_to(std::back_inserter(prototypes), " {} {} parameters {}",
+                       type_number(prototype.return_type),
+                       type_number(prototype.return_storage_type), prototype.parameters.size());
+        for (const auto& parameter : prototype.parameters) {
+            prototypes += ' ';
+            append_text(prototypes, parameter.name);
+            std::format_to(std::back_inserter(prototypes), " {} {}", type_number(parameter.type),
+                           type_number(parameter.storage_type));
+        }
+        prototypes += '\n';
+    }
+    append("type_names {}\n", type_names.size());
+    for (const auto name : type_names) {
+        append_text(out, name);
+        out += '\n';
+    }
+    append("prototypes {}\n", request.prototypes.size());
+    out += prototypes;
     append("types {}\n", request.types.size());
     for (const auto& type : request.types) {
         append_text(out, type.name);

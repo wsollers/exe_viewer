@@ -51,3 +51,7 @@ cmake-build-*/
 
 # Dear ImGui runtime layout scratch file
 imgui.ini
+
+# Small programs with debug information that the tests read
+!tests/fixtures/debug_calls/*.exe
+!tests/fixtures/debug_calls/*.pdb

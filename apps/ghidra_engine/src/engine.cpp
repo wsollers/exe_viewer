@@ -217,10 +217,20 @@ struct PrinterAccess : ghidra::PrintLanguage {
     return std::string(name);
 }
 
-// Demangled names carry their parameter list. The call already shows the arguments.
+// Demangled names carry their parameter list, and those from Microsoft's compiler also start
+// with "public: int __cdecl". The call already shows the arguments.
 [[nodiscard]] std::string function_name(std::string_view name) {
+    static constexpr auto conventions = std::to_array<std::string_view>(
+        {"__cdecl ", "__stdcall ", "__fastcall ", "__thiscall ", "__vectorcall "});
     int depth = 0;
     for (std::size_t i = 0; i < name.size(); ++i) {
+        const auto convention = std::ranges::find_if(conventions, [&](std::string_view word) {
+            return depth == 0 && name.substr(i).starts_with(word);
+        });
+        if (convention != conventions.end()) {
+            name.remove_prefix(i + convention->size());
+            i = 0;
+        }
         if (name.substr(i).starts_with("operator")) {
             i += std::string_view("operator").size();
             while (i < name.size() && !std::isalnum(static_cast<unsigned char>(name[i])) &&
@@ -272,6 +282,8 @@ class Decompilation {
     ghidra::Funcdata& add_function(std::uint64_t address, const std::string& name);
     void apply_call_fixup(ghidra::Funcdata& function, const std::string& name);
     void apply_prototype(ghidra::Funcdata& function, const ghidra::PrototypePieces& pieces);
+    bool apply_debug_prototype(ghidra::Funcdata& function);
+    bool apply_debug_prototype(ghidra::Funcdata& function, const Prototype& declared);
     void analyze_flow();
     bool add_callee(std::uint64_t address);
     [[nodiscard]] bool learn_from_result();
@@ -287,6 +299,8 @@ class Decompilation {
     std::unique_ptr<FlowAnalysis> flow_;
     std::map<std::uint64_t, std::string> function_names_;
     std::map<std::uint64_t, std::string> import_slots_;
+    std::map<std::uint64_t, const Prototype*> declared_;
+    std::map<std::string, const Prototype*, std::less<>> declared_names_;
     std::set<std::uint64_t> named_data_;
     std::uint64_t entry_{};
     std::uint64_t external_address_{};
@@ -374,7 +388,11 @@ void Decompilation::prepare_context() {
 void Decompilation::apply_prototype(ghidra::Funcdata& function,
                                     const ghidra::PrototypePieces& pieces) {
     auto complete = pieces;
-    const bool known_return = pieces.outtype != nullptr;
+    // 32-bit x86 returns every floating-point type at full precision in the same register. The
+    // engine sees that by itself, but only when it is not told about a smaller type.
+    const bool known_return =
+        pieces.outtype != nullptr && !(job_.language.starts_with("x86:LE:32") &&
+                                       pieces.outtype->getMetatype() == ghidra::TYPE_FLOAT);
     if (!known_return)
         complete.outtype = types_->undefined(space_->getAddrSize());
     try {
@@ -387,6 +405,21 @@ void Decompilation::apply_prototype(ghidra::Funcdata& function,
         function.getFuncProto().setInputLock(false);
         function.getFuncProto().setOutputLock(false);
     }
+}
+
+// Returns whether the debug information changed what is known about the function. A program
+// can declare many thousands of functions, so this happens only for the ones in use.
+bool Decompilation::apply_debug_prototype(ghidra::Funcdata& function) {
+    const auto declared = declared_.extract(function.getAddress().getOffset());
+    return !declared.empty() && apply_debug_prototype(function, *declared.mapped());
+}
+
+bool Decompilation::apply_debug_prototype(ghidra::Funcdata& function, const Prototype& declared) {
+    const auto pieces = types_->prototype(function.getName(), declared);
+    if (!pieces)
+        return false;
+    apply_prototype(function, *pieces);
+    return true;
 }
 
 // Compiler support routines with their own calling convention. The processor description
@@ -422,7 +455,12 @@ ghidra::Funcdata& Decompilation::add_function(std::uint64_t address, const std::
     if (auto* existing = globals().findFunction(at(address)))
         return *existing;
     auto& function = *globals().addFunction(at(address), name)->getFunction();
-    if (const auto pieces = types_->library_prototype(name))
+    // A shared library can call its own functions the way it calls those of others.
+    const auto declared = declared_names_.find(name);
+    const bool own = !declared_.contains(address) && declared != declared_names_.end() &&
+                     declared->second != nullptr &&
+                     apply_debug_prototype(function, *declared->second);
+    if (const auto pieces = own ? std::nullopt : types_->library_prototype(name))
         apply_prototype(function, *pieces);
     if (is_known_never_returning(name))
         function.getFuncProto().setNoReturn(true);
@@ -448,6 +486,8 @@ void Decompilation::add_import_slot(std::uint64_t address, const std::string& na
 }
 
 void Decompilation::add_symbols() {
+    for (const auto& prototype : job_.prototypes)
+        declared_.try_emplace(prototype.address, &prototype);
     std::string entry_name;
     std::map<std::uint64_t, const Symbol*> data;
     for (const auto& symbol : job_.symbols) {
@@ -459,7 +499,13 @@ void Decompilation::add_symbols() {
             const bool inside = job_.size != 0 && address > entry_ && address - entry_ < job_.size;
             if (inside || find_region(job_, address) == nullptr)
                 continue;
-            function_names_.try_emplace(address, function_name(symbol.name));
+            auto name = function_name(symbol.name);
+            if (const auto declared = declared_.find(address); declared != declared_.end())
+                // Overloads share a name here, which then says nothing.
+                if (const auto [entry, added] = declared_names_.try_emplace(name, declared->second);
+                    !added)
+                    entry->second = nullptr;
+            function_names_.try_emplace(address, std::move(name));
         } else if (symbol.kind == SymbolKind::Data) {
             data.try_emplace(address, &symbol);
         }
@@ -472,6 +518,7 @@ void Decompilation::add_symbols() {
     function_ = &add_function(entry_, entry_name);
     // The file's own code decides how the selected function behaves, not its name.
     function_->getFuncProto().setNoReturn(false);
+    (void)apply_debug_prototype(*function_);
     if (auto pieces = types_->prototype(entry_name, job_.return_type, job_.parameters))
         apply_prototype(*function_, *pieces);
     // A generated name says nothing. add_callee may find a better one.
@@ -534,14 +581,16 @@ bool Decompilation::add_callee(std::uint64_t address) {
     if (region == nullptr || !region->executable)
         return false;
     if (auto* known = globals().findFunction(at(address)); known != nullptr) {
+        const bool declared = apply_debug_prototype(*known);
         if (known == function_ || known->getFuncProto().isNoReturn() ||
             !flow_->never_returns(address))
-            return false;
+            return declared;
         known->getFuncProto().setNoReturn(true);
         return true;
     }
     const auto* import = flow_->import_behind(address);
     auto& callee = add_function(address, import != nullptr ? *import : generated_name(address));
+    (void)apply_debug_prototype(callee);
     if (flow_->never_returns(address))
         callee.getFuncProto().setNoReturn(true);
     // "mov ebx, [esp]; ret" is how 32-bit x86 code learns its own address, also when stripped.

@@ -19,6 +19,7 @@ class TypeResolver {
     TypeResolver(ghidra::Architecture& architecture, bool windows, const std::vector<Type>& types);
 
     // Null when the text is not a type this resolver understands.
+    // A pointer to an unknown type becomes a pointer to void.
     [[nodiscard]] ghidra::Datatype* resolve(std::string_view text);
     [[nodiscard]] ghidra::Datatype* undefined(std::uint64_t size);
 
@@ -26,10 +27,17 @@ class TypeResolver {
     [[nodiscard]] std::optional<ghidra::PrototypePieces>
     prototype(const std::string& name, std::string_view return_type, std::string_view parameters);
 
+    // Null when a type is unknown, or when only the compiler knows how it passes one.
+    [[nodiscard]] std::optional<ghidra::PrototypePieces> prototype(const std::string& name,
+                                                                   const Prototype& declared);
+
     // The declaration of a common C or Windows library function.
     [[nodiscard]] std::optional<ghidra::PrototypePieces> library_prototype(const std::string& name);
 
   private:
+    [[nodiscard]] ghidra::Datatype* resolve(std::string_view text, bool accept_unknown_targets);
+    [[nodiscard]] ghidra::Datatype* passed_type(const Declaration& declaration);
+    [[nodiscard]] bool is_composite(std::string_view text) const;
     [[nodiscard]] ghidra::Datatype* bytes(std::uint64_t size);
     [[nodiscard]] ghidra::Datatype* base_type(std::string_view name);
     [[nodiscard]] ghidra::Datatype* composite(const Type& type);

@@ -95,6 +95,7 @@ add_executable(peelf_tests
   integration/crash_dump_test.cpp
   system/debugger_test.cpp
   unit/decompiler_test.cpp
+  integration/debug_signatures_test.cpp
   integration/ghidra_engine_test.cpp
   unit/recent_binaries_test.cpp
   unit/shellcode_converter_test.cpp

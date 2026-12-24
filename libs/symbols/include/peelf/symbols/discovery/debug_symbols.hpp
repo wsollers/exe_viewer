@@ -12,6 +12,7 @@
 
 #include <peelf/symbols/index/symbol_index.hpp>
 #include <peelf/symbols/index/data_types.hpp>
+#include <peelf/symbols/index/function_prototype.hpp>
 
 namespace viewer {
 
@@ -51,6 +52,8 @@ struct DebugFunctionVariableSet {
     std::uint64_t byte_size = 0;
     std::string return_or_signature_type{};
     std::string source_kind{}; // "dwarf" or "pdb"
+    // Absent when the debug information leaves out how the function is called.
+    std::optional<peelf::FunctionPrototype> prototype{};
     std::vector<DebugVariableRecord> parameters{};
     std::vector<DebugVariableRecord> locals{};
 };
@@ -102,6 +105,10 @@ load_pdb_debug_symbols(const std::filesystem::path& pdb_path, const peelf::IBina
 
 [[nodiscard]] std::vector<DebugSymbol> rebase_debug_symbols(std::span<const DebugSymbol> symbols,
                                                             std::uint64_t image_base);
+
+// Rebases in place. A function that does not fit in the address space gets address zero.
+void rebase_debug_functions(std::span<DebugFunctionVariableSet> functions,
+                            std::uint64_t image_base);
 
 [[nodiscard]] std::vector<SourceLineMapping> rebase_source_lines(std::span<const SourceLineMapping> lines,
                                                                  std::uint64_t image_base);

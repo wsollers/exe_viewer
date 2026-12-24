@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: BSD-2-Clause
+#include <peelf/analysis/decompile/debug_signatures.hpp>
 #include <peelf/analysis/operations/decompile.hpp>
 #include <peelf/analysis/operations/disassembly.hpp>
 #include <peelf/analysis/operations/snapshot.hpp>
@@ -16,102 +17,6 @@
 #include <limits>
 #include <set>
 #include <utility>
-
-namespace viewer {
-namespace {
-
-[[nodiscard]] std::optional<DecompilerFunctionOverride> build_debug_decompiler_override(
-    std::uint64_t fn_va,
-    std::span<const DebugFunctionVariableSet> debug_fn_vars) {
-    const DebugFunctionVariableSet* matched = nullptr;
-    for (const DebugFunctionVariableSet& fv : debug_fn_vars) {
-        if (fv.virtual_address == fn_va) {
-            matched = &fv;
-            break;
-        }
-    }
-    if (matched == nullptr) return std::nullopt;
-
-    DecompilerOverrideStore store{};
-    if (!matched->return_or_signature_type.empty() &&
-        matched->return_or_signature_type.find('(') == std::string::npos) {
-        if (const auto norm_ret = normalize_decompiler_c_type(matched->return_or_signature_type);
-            norm_ret.has_value() && !norm_ret->empty()) {
-            (void)store.set_function_prototype(fn_va, *norm_ret, {});
-        }
-    }
-
-    // Build parameter list signature override if all parameter names/types validate cleanly
-    if (!matched->parameters.empty()) {
-        std::string sig_params = "(";
-        bool all_valid = true;
-        for (std::size_t i = 0u; i < matched->parameters.size(); ++i) {
-            const DebugVariableRecord& p = matched->parameters[i];
-            const auto norm_t = normalize_decompiler_c_type(p.type_name);
-            if (!norm_t.has_value() || norm_t->empty() ||
-                !is_valid_decompiler_c_identifier(p.name)) {
-                all_valid = false;
-                break;
-            }
-            if (i > 0u) sig_params += ", ";
-            sig_params += *norm_t + " " + p.name;
-        }
-        sig_params += ")";
-        if (all_valid) {
-            const std::string ret_str =
-                store.find(fn_va) != nullptr ? store.find(fn_va)->return_type : std::string{};
-            (void)store.set_function_prototype(fn_va, ret_str, sig_params);
-        }
-    }
-
-    // Map frame-offset locals onto StructuredPseudoC's stack_var_<HEX> / stack_slot_<HEX> names
-    for (const DebugVariableRecord& lv : matched->locals) {
-        if (!is_valid_decompiler_c_identifier(lv.name)) continue;
-        const auto norm_t = normalize_decompiler_c_type(lv.type_name);
-        if (!norm_t.has_value() || norm_t->empty()) continue;
-
-        std::string orig_slot{};
-        if (lv.frame_offset.has_value()) {
-            const std::int64_t off = *lv.frame_offset;
-            if (lv.location.starts_with("[fbreg-") && off < -16) {
-                // On x86-64 System V, CFA = rbp + 16, so [rbp - K] == [fbreg - (K + 16)]
-                const auto rbp_mag = static_cast<std::uint64_t>(-(off + 16));
-                if (rbp_mag > 0u && rbp_mag <= 0x10000ULL) {
-                    orig_slot = std::format("stack_var_{:X}", rbp_mag);
-                }
-            } else if (off < 0 && (lv.location.starts_with("[rbp-") ||
-                                   lv.location.starts_with("[ebp-") ||
-                                   lv.location.starts_with("[fp-"))) {
-                const auto mag = 0ULL - static_cast<std::uint64_t>(off);
-                if (mag > 0u && mag <= 0x10000ULL) {
-                    orig_slot = std::format("stack_var_{:X}", mag);
-                }
-            } else if (off >= 0 && (lv.location.starts_with("[rsp") ||
-                                    lv.location.starts_with("[esp") ||
-                                    lv.location.starts_with("[sp"))) {
-                const auto mag = static_cast<std::uint64_t>(off);
-                if (mag <= 0x10000ULL) {
-                    orig_slot = std::format("stack_slot_{:X}", mag);
-                }
-            }
-        }
-        if (orig_slot.empty()) {
-            // Still declare the typed local in the function header for LLM context!
-            (void)store.set_variable_override(fn_va, lv.name, {}, *norm_t);
-        } else {
-            (void)store.set_variable_override(fn_va, orig_slot, lv.name, *norm_t);
-        }
-    }
-
-    if (const DecompilerFunctionOverride* ov = store.find(fn_va)) {
-        return *ov;
-    }
-    return std::nullopt;
-}
-
-} // namespace
-
-} // namespace viewer
 
 namespace peelf::operations {
 namespace {
@@ -327,8 +232,11 @@ void prepare_types(viewer::DecompileRequest& input, const AnalysisSnapshot& snap
     const auto& overrides = snapshot.annotations().overrides;
     if (const auto it = overrides.find(input.address); it != overrides.end()) {
         input.function_override = it->second;
-    } else {
-        input.function_override = viewer::build_debug_decompiler_override(input.address, snapshot.function_variables());
+    }
+    // prepare_symbols put the selected function last.
+    if (const auto* debug = viewer::find_debug_function(
+            snapshot.function_variables(), input.address, input.symbols.back().raw_name)) {
+        input.debug_function = *debug;
     }
 }
 
@@ -380,6 +288,7 @@ void execute(DecompileItemResult& result, const Request& request, const Budget& 
     if (budget.interrupted(result)) return;
     if (needs_image) {
         input.layout = viewer::describe_image_layout(snapshot.image(), snapshot.symbol_index());
+        input.prototypes = viewer::describe_function_prototypes(snapshot.function_variables());
         for (auto& symbol : input.symbols) {
             if (!symbol.demangled_name.empty()) symbol.name = symbol.demangled_name;
         }
