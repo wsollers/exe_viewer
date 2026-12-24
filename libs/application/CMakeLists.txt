@@ -14,7 +14,9 @@ peelf_module(peelf_monitor
 peelf_module(peelf_batch
   SOURCES
     src/operations/batch.cpp
-  PUBLIC peelf_reports peelf_dependencies peelf_storage
+    src/operations/dispatch.cpp
+    src/operations/offline_catalog.cpp
+  PUBLIC peelf_reports peelf_dependencies peelf_storage peelf_execution
   PRIVATE peelf_projects
 )
 

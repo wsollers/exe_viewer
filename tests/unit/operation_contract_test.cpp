@@ -2,6 +2,7 @@
 #include <peelf/analysis/operations/decompile.hpp>
 #include <peelf/analysis/operations/disassembly.hpp>
 #include <peelf/analysis/operations/offline.hpp>
+#include <peelf/application/operations/dispatch.hpp>
 #include <peelf/foundation/json.hpp>
 #include <peelf/foundation/sha256.hpp>
 #include <peelf/reports/operations/export.hpp>
@@ -420,5 +421,229 @@ TEST(OperationExport, RejectsWrongHandleOrExpiredRequestBeforeStaging) {
     EXPECT_TRUE(result.valid_outcome());
     EXPECT_FALSE(store.discarded);
     EXPECT_FALSE(store.published);
+}
+
+namespace exec = peelf::execution;
+
+TEST(OfflineDispatch, CatalogMatchesEveryNonPresentationInventoryVersion) {
+    const auto path = std::filesystem::path(PEELF_BIN_MATRIX_DIR).parent_path() /
+                      "docs/architecture/operations/inventory.json";
+    const auto inventory = peelf::parse_json(contents_of(path));
+    ASSERT_TRUE(inventory);
+    const auto& operations = *inventory->as_object()->at("operations").as_array();
+    std::size_t count = 0;
+    for (const auto& entry : operations) {
+        const auto& object = *entry.as_object();
+        const auto& id = *object.at("id").as_string();
+        const auto version = object.at("version").as_u64().value();
+        ASSERT_LE(version, UINT32_MAX);
+        const auto* descriptor = op::find_operation(id, static_cast<std::uint32_t>(version));
+        if (*object.at("kind").as_string() == "presentation") {
+            EXPECT_EQ(descriptor, nullptr);
+            continue;
+        }
+        ++count;
+        ASSERT_NE(descriptor, nullptr) << id;
+        EXPECT_FALSE(descriptor->title.empty());
+        EXPECT_EQ(op::find_operation(id, 0), nullptr);
+    }
+    EXPECT_EQ(count, op::offline_catalog().size());
+    EXPECT_EQ(op::find_operation("nonexistent", 1), nullptr);
+}
+
+class DispatchFixture : public ::testing::Test {
+  protected:
+    const std::filesystem::path matrix{PEELF_BIN_MATRIX_DIR};
+    const std::filesystem::path image = matrix / "elf-linux-x86_64-64-le-callgraph.elf";
+    const std::filesystem::path debug = matrix / "elf-linux-x86_64-64-le-callgraph.debug";
+    storage::NativeByteReader reader;
+    storage::NativeOutputStore output;
+    exec::SerialExecutor serial;
+    op::OfflineDispatcher dispatcher{{serial, reader, output}};
+    op::Snapshot snapshot;
+    void SetUp() override {
+        const auto file = storage::NativeSource::local(image);
+        ASSERT_TRUE(file);
+        const auto opened = dispatcher.run(op::OperationRequest<op::ImageOpen>{.request_id = "open", .input = *file});
+        ASSERT_TRUE(opened.value) << opened.error->message;
+        EXPECT_EQ(opened.value->format, peelf::Format::ELF);
+        EXPECT_EQ(opened.snapshot, opened.value->snapshot->id());
+        snapshot = opened.value->snapshot;
+    }
+};
+
+TEST_F(DispatchFixture, SerialAndThreadedWorkflowPublishIdenticalMixedResults) {
+    const auto original = snapshot->id();
+    auto loaded = dispatcher.run(op::OperationRequest<op::SymbolsLoad>{
+        .request_id = "symbols", .snapshot = snapshot, .input = {debug}});
+    ASSERT_TRUE(loaded.value) << loaded.error->message;
+    ASSERT_EQ(loaded.value->files.size(), 1u);
+    EXPECT_EQ(loaded.value->files.front().path, debug);
+    EXPECT_EQ(loaded.value->files.front().identity, op::SymbolIdentity::Verified);
+    EXPECT_EQ(loaded.snapshot, loaded.value->snapshot->id());
+    EXPECT_NE(loaded.snapshot.symbols_sha256, original.symbols_sha256);
+    EXPECT_EQ(snapshot->id(), original);
+    snapshot = loaded.value->snapshot;
+
+    const auto listing = dispatcher.run(op::OperationRequest<op::FunctionList>{
+        .snapshot = snapshot, .input = {.filter = "first", .limit = 1}});
+    ASSERT_TRUE(listing.value);
+    ASSERT_EQ(listing.value->entries.size(), 1u);
+    const auto resolved = dispatcher.run(op::OperationRequest<op::FunctionResolve>{
+        .snapshot = snapshot, .input = op::NameSelector{"first"}});
+    ASSERT_TRUE(resolved.value);
+    const auto va = resolved.value->entry_va();
+    auto offset = dispatcher.run(op::OperationRequest<op::AddressConvert>{
+        .snapshot = snapshot, .input = {.value = va}});
+    ASSERT_TRUE(offset.value);
+    EXPECT_EQ(*offset.value, resolved.value->extent.file_offset);
+    const auto decoded = dispatcher.run(op::OperationRequest<op::FunctionDisassemble>{
+        .snapshot = snapshot, .input = op::NameSelector{"first"}});
+    ASSERT_TRUE(decoded.value);
+    ASSERT_FALSE(decoded.value->instructions.empty());
+    EXPECT_EQ(decoded.value->instructions.front().address, va);
+
+    exec::ThreadPoolExecutor pool({.slots = 2});
+    op::OfflineDispatcher threaded({pool, reader, output});
+    exec::BatchRequest batch{.request_id = "work", .snapshot = snapshot,
+        .input = {op::NameSelector{"first"}, op::NameSelector{"no_such_function"},
+                  op::NameSelector{"second"}, op::AddressSelector{.value = va}}};
+    batch.options.force_reanalyze = false;
+    const auto reference = dispatcher.run(batch);
+    ASSERT_TRUE(reference.value);
+    ASSERT_EQ(reference.status, op::OutcomeStatus::Partial);
+    const auto parallel = threaded.run(batch);
+    ASSERT_TRUE(parallel.value);
+    ASSERT_TRUE(parallel.value->has_ordered_outcomes(4));
+    EXPECT_EQ(parallel.value->unique_work_items, 2u);
+    EXPECT_EQ(parallel.value->items[3].same_as_ordinal, 0u);
+    ASSERT_TRUE(parallel.value->items[1].error);
+    EXPECT_EQ(parallel.value->items[1].error->code, op::ErrorCode::SelectorNotFound);
+    ASSERT_TRUE(parallel.value->items[0].unit);
+    ASSERT_TRUE(parallel.value->items[2].unit);
+    const auto single = dispatcher.run(op::OperationRequest<op::FunctionDecompile>{
+        .snapshot = snapshot, .input = batch.input.front()});
+    ASSERT_TRUE(single.value);
+    EXPECT_EQ(single.value->provider.options_sha256, parallel.value->provider.options_sha256);
+    EXPECT_EQ(single.value->unit.lines.size(), parallel.value->items[0].unit->lines.size());
+
+    peelf_test::ScopedTempDir temp("dispatch");
+    const auto file = temp.path() / "batch.json";
+    const auto saved = threaded.run(op::OperationRequest<op::ResultExport>{
+        .request_id = "export", .snapshot = snapshot, .input = {"result:work", file, "json"}}, parallel);
+    ASSERT_TRUE(saved.value) << saved.error->message;
+    const auto expected = op::serialize_result(reference);
+    ASSERT_TRUE(expected);
+    EXPECT_EQ(contents_of(file), *expected);
+    EXPECT_EQ(saved.value->sha256, peelf::sha256_hex(*expected));
+    EXPECT_GE(pool.usage().peak_running_slots, 1u);
+}
+
+TEST_F(DispatchFixture, FailedSymbolLoadCannotReplaceASnapshotOrSilentlyFallback) {
+    const auto id = snapshot->id();
+    const auto mismatch = dispatcher.run(op::OperationRequest<op::SymbolsLoad>{
+        .snapshot = snapshot, .input = {debug, matrix / "elf-linux-x86-32-le-callgraph.debug"}});
+    ASSERT_TRUE(mismatch.error);
+    EXPECT_EQ(mismatch.error->code, op::ErrorCode::SymbolsIdentityMismatch);
+    EXPECT_FALSE(mismatch.value);
+    EXPECT_EQ(mismatch.snapshot, id);
+    EXPECT_TRUE(snapshot->loaded_debug_files().empty());
+    op::OperationRequest<op::SymbolsDiscover> discover{.snapshot = snapshot};
+    discover.options.search = op::SearchPolicy::Disabled;
+    EXPECT_EQ(dispatcher.run(discover, image).value.value().snapshot, snapshot);
+    peelf_test::ScopedTempDir empty("empty_symbols");
+    discover.options = {.search = op::SearchPolicy::ListedDirectories, .directories = {empty.path()}};
+    const auto absent = dispatcher.run(discover, image);
+    ASSERT_TRUE(absent.value);
+    EXPECT_TRUE(absent.value->files.empty());
+    EXPECT_EQ(absent.snapshot, id);
+    const auto verified = dispatcher.run(op::OperationRequest<op::SymbolsVerify>{
+        .snapshot = snapshot, .input = debug});
+    ASSERT_TRUE(verified.value);
+    EXPECT_EQ(verified.value->symbols_added, 0u);
+    EXPECT_EQ(verified.snapshot, id);
+}
+
+TEST_F(DispatchFixture, ListsAndConvertsFromTheSelectedSlice) {
+    const auto selected = dispatcher.run(op::OperationRequest<op::ImageSelectSlice>{.snapshot = snapshot});
+    ASSERT_TRUE(selected.value);
+    const auto frozen = selected.value->snapshot;
+    const auto page = dispatcher.run(op::OperationRequest<op::SymbolsList>{
+        .snapshot = frozen, .input = {.filter = "first", .limit = 0}});
+    ASSERT_TRUE(page.value);
+    EXPECT_GT(page.value->total, 0u);
+    EXPECT_TRUE(page.value->entries.empty());
+    const auto va = frozen->image().entry_point();
+    const auto offset = frozen->image().virtual_address_to_file_offset(va);
+    ASSERT_TRUE(offset);
+    const auto range = dispatcher.run(op::OperationRequest<op::RangeDisassemble>{
+        .snapshot = frozen, .input = {.space = op::AddressSpace::FileOffset,
+                                     .start = *offset, .until = op::InstructionCount{1}}});
+    ASSERT_TRUE(range.value);
+    ASSERT_EQ(range.value->instructions.size(), 1u);
+    EXPECT_EQ(range.value->instructions.front().address, va);
+    const auto bad = dispatcher.run(op::OperationRequest<op::AddressConvert>{
+        .snapshot = frozen, .input = {.from = op::AddressSpace::FileOffset, .value = UINT64_MAX}});
+    ASSERT_TRUE(bad.error);
+    EXPECT_EQ(bad.error->code, op::ErrorCode::AddressUnmapped);
+}
+
+TEST_F(DispatchFixture, InjectedBindingIsIdenticalForConfigurationAndExecution) {
+    class TestDecompiler final : public viewer::IDecompiler {
+      public:
+        viewer::DecompiledUnit decompile(const viewer::DecompileRequest& input, std::stop_token) const override {
+            return {.status = viewer::DecompileStatus::Ready, .provider = "test",
+                    .lines = {{.address = input.address, .text = "result"}}};
+        }
+    } provider;
+    op::DecompileBinding binding{.info = {"test", "42", op::ProviderState::Usable, {}},
+                                 .implementation = &provider, .settings = {{"mode", "fast"}}};
+    op::OfflineDispatcher custom({serial, reader, output, binding});
+    const auto providers = custom.run(op::OperationRequest<op::DecompilerList>{.snapshot = snapshot});
+    ASSERT_TRUE(providers.value);
+    ASSERT_EQ(providers.value->size(), 2u);
+    EXPECT_EQ(providers.value->back().id, "test");
+    const op::DecompileOptions options{.provider = "test", .settings = binding.settings};
+    const auto configured = custom.run(op::OperationRequest<op::DecompilerConfigure>{
+        .snapshot = snapshot, .input = options});
+    ASSERT_TRUE(configured.value);
+    const auto batch = custom.run(exec::BatchRequest{.snapshot = snapshot,
+        .input = {op::NameSelector{"first"}}, .options = options});
+    ASSERT_TRUE(batch.value);
+    ASSERT_EQ(batch.status, op::OutcomeStatus::Complete);
+    EXPECT_EQ(batch.value->provider.options_sha256, configured.value->options_sha256);
+    ASSERT_EQ(batch.value->items.size(), 1u);
+    ASSERT_TRUE(batch.value->items[0].unit);
+    EXPECT_EQ(batch.value->items[0].unit->provider, "test");
+}
+
+TEST_F(DispatchFixture, ProviderSelectionCancellationAndLimitsReachTheExecutor) {
+    exec::BatchRequest batch{.request_id = "work", .snapshot = snapshot,
+        .input = {op::NameSelector{"first"}, op::NameSelector{"first"}}};
+    batch.options.provider = "missing";
+    const auto missing = dispatcher.run(batch);
+    ASSERT_TRUE(missing.error);
+    EXPECT_EQ(missing.error->code, op::ErrorCode::ProviderUnavailable);
+    batch.options.provider.clear();
+    std::stop_source cancelled;
+    cancelled.request_stop();
+    const auto stopped = dispatcher.run(batch, {.cancel = cancelled.get_token()});
+    EXPECT_EQ(stopped.status, op::OutcomeStatus::Cancelled);
+    ASSERT_TRUE(stopped.value);
+    EXPECT_TRUE(stopped.value->has_ordered_outcomes(batch.input.size()));
+    const auto mixed = dispatcher.run(batch, {.cancel_items = {cancelled.get_token(), {}}});
+    ASSERT_TRUE(mixed.value);
+    ASSERT_EQ(mixed.value->items.size(), 2u);
+    EXPECT_EQ(mixed.value->items.front().status, op::OutcomeStatus::Cancelled);
+    EXPECT_TRUE(mixed.value->items.back().unit);
+    batch.options.force_reanalyze = true;
+    const auto forced = dispatcher.run(batch);
+    ASSERT_TRUE(forced.value);
+    EXPECT_EQ(forced.value->unique_work_items, 2u);
+    batch.limits.unique_functions = 1;
+    const auto limited = dispatcher.run(batch);
+    ASSERT_TRUE(limited.value);
+    ASSERT_TRUE(limited.value->items.back().error);
+    EXPECT_EQ(limited.value->items.back().error->code, op::ErrorCode::LimitExceeded);
 }
 } // namespace

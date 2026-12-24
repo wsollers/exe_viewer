@@ -232,6 +232,22 @@ bool begin(const OperationRequest<Op>& request, OperationResult<Op>& result, con
 
 } // namespace
 
+std::expected<std::uint64_t, ErrorCode>
+convert_address(const AnalysisSnapshot& snapshot, const AddressConversion& conversion) {
+    const auto& image = snapshot.image();
+    const auto mapped = detail::map_address(image, snapshot.raw_bytes().size(), conversion.from,
+                                             conversion.value, {});
+    if (!mapped) return std::unexpected(mapped.error());
+    switch (conversion.to) {
+        case AddressSpace::FileOffset: return mapped->offset;
+        case AddressSpace::VirtualAddress: return mapped->va;
+        case AddressSpace::RelativeVirtualAddress:
+            if (mapped->va < image.image_base()) return std::unexpected(ErrorCode::AddressUnmapped);
+            return mapped->va - image.image_base();
+    }
+    return std::unexpected(ErrorCode::RequestInvalid);
+}
+
 OperationResult<FunctionDisassemble> disassemble_function(
         const OperationRequest<FunctionDisassemble>& request, std::stop_token stop) {
     const Budget budget{request.limits, stop};
