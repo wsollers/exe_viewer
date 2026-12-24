@@ -31,7 +31,7 @@ GUI routes come from reading the source. The GUI was not built or run.
 
 ## Gaps in priority order
 
-1. **Wrong ELF debug symbols are accepted silently.** Build ID, debug-link CRC and architecture are never compared. A 32-bit debug file loaded for a 64-bit image exits 0, reports function `first` at `0x401175` instead of `0x40112A`, and prints pseudo-C for unrelated bytes. Automatic discovery does the same (OBS-06, OBS-07).
+1. **Wrong ELF debug symbols are accepted silently.** Build ID, debug-link CRC and architecture are never compared. A 32-bit debug file loaded for a 64-bit image exits 0, reports function `first` at `0x401175` instead of `0x40112A`, and prints pseudo-C for unrelated bytes. Automatic discovery does the same (OBS-06, OBS-07). **Fixed after the baseline by T1.** The inventory, contracts and examples still describe the baseline.
 2. **There is no function identity that all interfaces share.** The CLI has two resolver copies and the GUI has a third rule. A duplicate exact name silently picks one function (OBS-03). An address inside a function means a new function in the CLI and the containing function in the GUI (OBS-04). Errors are text only.
 3. **Batch decompilation exists only as a serial CLI loop.** It loses the position of failed items, repeats duplicates and has no cancellation, deadline, budget or provider choice (OBS-02). The GUI controller holds one job at a time. Lua and the TUI have no route.
 4. **Lua cannot perform the workflow.** It has no function list, symbol loading, decompile or export binding.
@@ -99,6 +99,8 @@ The pattern `Decompiler` does not match the `DecompileController` tests. Those r
 - Concurrent use of one session was ruled out by reading the source, not by a thread sanitizer run.
 
 ## Implementation tasks
+
+**T1 is done.** It landed on main after the baseline. Its tests are `DebugFileIdentityTest.*` and `HeadlessDissectionCli.MismatchedDebugFileStopsEveryModeWithoutOutput`.
 
 Owners are the roles in the [migration plan](../../MODULAR_ARCHITECTURE.md#ownership-and-integration). No person has been assigned. Paths marked new do not exist yet. Every task also runs the module boundary check and its module's tests.
 
@@ -182,6 +184,6 @@ None of these reviews has happened. The decisions above are settled and do not n
 - Is one selector grammar practical for names, VAs, RVAs and file offsets?
 - Which existing scripts do D1, D3 and D5 affect, and what should the release notes tell their owners?
 
-## First task after review
+## Next task
 
-Start with **T1**. D1 is settled, and the task stops the current wrong output. T2 can start at the same time because D2 is settled.
+T1 is complete, so **T2** is next. D2 is settled.
