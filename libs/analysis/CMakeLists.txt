@@ -15,6 +15,7 @@ peelf_module(peelf_analysis
     src/graphs/call_graph_build.cpp
     src/graphs/call_graph_cfg.cpp
     src/languages/clr_metadata.cpp
+    src/operations/function_resolver.cpp
     src/operations/snapshot.cpp
     src/references/reference_index.cpp
     src/signatures/signatures.cpp

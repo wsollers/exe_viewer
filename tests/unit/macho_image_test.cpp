@@ -1,4 +1,5 @@
 #include <peelf/analysis/operations/snapshot.hpp>
+#include <peelf/analysis/operations/function_resolver.hpp>
 // Unit tests for WU-26a: IBinaryImage safe format defaults, cross-endian
 // 32/64-bit Mach-O & Universal FAT container parser, Java .class disambiguation,
 // container-consistent slice offsets, and adversarial malformed inputs.
@@ -1174,6 +1175,19 @@ TEST(MachOImageTest, Universal32And64SliceSelectionAndContainerConsistentOffsets
     EXPECT_EQ((*frozen)->raw_bytes().data(), (*switched)->raw_bytes().data());
     EXPECT_EQ((*switched)->image().architecture(), peelf::Architecture::ARM64);
     EXPECT_EQ((*frozen)->image().architecture(), peelf::Architecture::X86_64);
+
+    {
+        using namespace peelf::operations;
+        OperationRequest<FunctionResolve> request{.snapshot = *switched,
+            .input = AddressSelector{AddressSpace::FileOffset, 0x1C00u}};
+        const auto foreign = resolve_function(request);
+        ASSERT_TRUE(foreign.error);
+        EXPECT_EQ(foreign.error->code, ErrorCode::AddressUnmapped);
+        request.input = AddressSelector{AddressSpace::FileOffset, 0x5400u};
+        const auto native = resolve_function(request);
+        ASSERT_TRUE(native.value);
+        EXPECT_EQ(native.value->entry_va(), 0x100000400ULL);
+    }
 
     const auto arm_img = peelf::open_binary_image(fat32.bytes(), opt_slice1);
     ASSERT_TRUE(arm_img.has_value()) << arm_img.error().message;

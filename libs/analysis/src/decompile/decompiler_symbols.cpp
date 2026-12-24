@@ -5,32 +5,6 @@
 #include <sstream>
 
 namespace viewer {
-std::optional<SymbolRecord> containing_function(const peelf::IBinaryImage& image, const SymbolIndex& index,
-    std::uint64_t address, const std::optional<SymbolRecord>& fallback) {
-    const SymbolRecord* best = nullptr;
-    for (const auto& symbol : index.records()) {
-        if (!symbol.virtual_address || !symbol_has_code(image,symbol) || symbol.source == SymbolSource::EntryPoint) continue;
-        const auto start = *symbol.virtual_address;
-        if (address < start || (symbol.size ? address-start >= symbol.size : address != start)) continue;
-        if (!best || (symbol.function.value_or(false) && !best->function.value_or(false)) ||
-            (symbol.function == best->function && symbol.size > best->size)) best = &symbol;
-    }
-    if (best) return *best;
-    if (image.format() == peelf::Format::PE && image.architecture() == peelf::Architecture::X86_64 && address >= image.image_base()) {
-        const auto rva = address-image.image_base();
-        for (const auto& runtime : image.pe_runtime_functions()) if (rva >= runtime.begin_address_rva && rva < runtime.end_address_rva) {
-            const auto start = image.image_base()+runtime.begin_address_rva;
-            return SymbolRecord{.name=std::format("sub_{:X}",start), .virtual_address=start,
-                .file_offset=image.virtual_address_to_file_offset(start), .size=runtime.end_address_rva-runtime.begin_address_rva, .function=true};
-        }
-    }
-    if (fallback && fallback->virtual_address && address >= *fallback->virtual_address &&
-        (!fallback->size || address-*fallback->virtual_address < fallback->size)) return fallback;
-    const auto offset=image.virtual_address_to_file_offset(address);
-    if (!offset) return std::nullopt;
-    SymbolRecord root{.name=std::format("sub_{:X}",address),.virtual_address=address,.file_offset=offset};
-    return symbol_has_code(image,root) ? std::optional(root) : std::nullopt;
-}
 std::string encode_decompiler_symbols(const DecompileRequest& request) {
     const auto hex=[](std::string_view text) {
         std::string encoded;

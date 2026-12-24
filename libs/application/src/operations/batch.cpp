@@ -1,4 +1,5 @@
 #include <peelf/application/operations/batch.hpp>
+#include <peelf/analysis/operations/function_resolver.hpp>
 #include <peelf/storage/output.hpp>
 #include <peelf/storage/bytes.hpp>
 #include <peelf/projects/project.hpp>
@@ -449,90 +450,6 @@ namespace {
     return sym;
 }
 
-struct DemangledNameParts {
-    std::string qualified{};
-    std::string unqualified{};
-};
-
-[[nodiscard]] DemangledNameParts split_demangled_function_parts(std::string_view text) {
-    std::string_view work = strip_elf_symbol_version(text);
-    int angle_depth = 0;
-    std::size_t paren_pos = std::string_view::npos;
-    for (std::size_t i = 0u; i < work.size(); ++i) {
-        const char ch = work[i];
-        if (ch == '<') {
-            ++angle_depth;
-        } else if (ch == '>' && angle_depth > 0) {
-            --angle_depth;
-        } else if (ch == '(' && angle_depth == 0) {
-            paren_pos = i;
-            break;
-        }
-    }
-    if (paren_pos != std::string_view::npos) {
-        work = work.substr(0u, paren_pos);
-    }
-    while (!work.empty() && std::isspace(static_cast<unsigned char>(work.back())) != 0) {
-        work.remove_suffix(1u);
-    }
-    angle_depth = 0;
-    std::size_t last_space = std::string_view::npos;
-    for (std::size_t i = 0u; i < work.size(); ++i) {
-        const char ch = work[i];
-        if (ch == '<') {
-            ++angle_depth;
-        } else if (ch == '>' && angle_depth > 0) {
-            --angle_depth;
-        } else if ((std::isspace(static_cast<unsigned char>(ch)) != 0 || ch == '*' || ch == '&') &&
-                   angle_depth == 0) {
-            if (work.substr(0u, i).ends_with("operator")) {
-                continue;
-            }
-            last_space = i;
-        }
-    }
-    if (last_space != std::string_view::npos && (last_space + 1u) < work.size()) {
-        work = work.substr(last_space + 1u);
-    }
-
-    std::string qualified(work);
-    angle_depth = 0;
-    std::size_t tmpl_pos = std::string::npos;
-    for (std::size_t i = 0u; i < qualified.size(); ++i) {
-        if (qualified[i] == '<') {
-            if (angle_depth == 0) tmpl_pos = i;
-            ++angle_depth;
-        } else if (qualified[i] == '>' && angle_depth > 0) {
-            --angle_depth;
-        }
-    }
-    std::string qualified_no_tmpl =
-        (tmpl_pos != std::string::npos && tmpl_pos > 0u) ? qualified.substr(0u, tmpl_pos) : qualified;
-
-    std::string unqualified = qualified_no_tmpl;
-    if (const std::size_t sep = unqualified.rfind("::"); sep != std::string::npos) {
-        unqualified = unqualified.substr(sep + 2u);
-    }
-    return DemangledNameParts{
-        .qualified = std::move(qualified_no_tmpl),
-        .unqualified = std::move(unqualified),
-    };
-}
-
-[[nodiscard]] int score_symbol_record(
-    const peelf::IBinaryImage& image,
-    const SymbolRecord& rec) noexcept {
-    int score = 0;
-    if (rec.virtual_address.has_value() && *rec.virtual_address != 0u) score += 80;
-    if (symbol_has_code(image, rec)) score += 100;
-    if (!rec.external && rec.source != SymbolSource::Import) score += 40;
-    if (rec.function.value_or(false)) score += 20;
-    if (rec.size > 0u) score += 15;
-    if (!rec.demangled_name.empty()) score += 5;
-    if (!rec.dynamic) score += 3;
-    return score;
-}
-
 [[nodiscard]] SymbolRecord enrich_symbol_display(const SymbolRecord& rec) {
     SymbolRecord copy = rec;
     if (copy.demangled_name.empty() && !copy.raw_name.empty()) {
@@ -545,233 +462,6 @@ struct DemangledNameParts {
     }
     return copy;
 }
-
-[[nodiscard]] std::vector<SymbolRecord> deduplicate_candidates_by_va(
-    const peelf::IBinaryImage& image,
-    const std::vector<const SymbolRecord*>& matches) {
-    std::vector<SymbolRecord> out{};
-    std::map<std::string, std::size_t> key_to_idx{};
-    for (const SymbolRecord* ptr : matches) {
-        if (ptr == nullptr) continue;
-        const std::string key =
-            (ptr->virtual_address.has_value() && *ptr->virtual_address != 0u)
-                ? std::format("va:{:X}", *ptr->virtual_address)
-                : std::format("sym:{}", !ptr->raw_name.empty() ? ptr->raw_name : ptr->name);
-        const auto it = key_to_idx.find(key);
-        if (it == key_to_idx.end()) {
-            key_to_idx.emplace(key, out.size());
-            out.push_back(enrich_symbol_display(*ptr));
-        } else {
-            SymbolRecord& existing = out[it->second];
-            if (score_symbol_record(image, *ptr) > score_symbol_record(image, existing)) {
-                SymbolRecord best = enrich_symbol_display(*ptr);
-                if (best.size == 0u && existing.size > 0u) best.size = existing.size;
-                existing = std::move(best);
-            } else if (existing.size == 0u && ptr->size > 0u) {
-                existing.size = ptr->size;
-            }
-        }
-    }
-    return out;
-}
-
-[[nodiscard]] bool address_in_executable_region(
-    const peelf::IBinaryImage& image,
-    std::uint64_t file_offset) noexcept {
-    for (const auto& sec : image.sections()) {
-        if (sec.executable && file_offset >= sec.file_offset &&
-            (file_offset - sec.file_offset) < sec.file_size) {
-            return true;
-        }
-    }
-    for (const auto& seg : image.segments()) {
-        if (seg.executable && file_offset >= seg.file_offset &&
-            (file_offset - seg.file_offset) < seg.file_size) {
-            return true;
-        }
-    }
-    return false;
-}
-
-[[nodiscard]] std::string format_ambiguous_candidates(
-    std::string_view query,
-    const std::vector<SymbolRecord>& candidates) {
-    std::string msg = std::format("Ambiguous --symbol '{}' matches {} functions: ",
-                                  query,
-                                  candidates.size());
-    const std::size_t limit = std::min<std::size_t>(candidates.size(), 6u);
-    for (std::size_t i = 0u; i < limit; ++i) {
-        if (i > 0u) msg += ", ";
-        const SymbolRecord& c = candidates[i];
-        if (c.virtual_address.has_value()) {
-            msg += std::format("'{}' (0x{:X})", c.display_name(true), *c.virtual_address);
-        } else {
-            msg += std::format("'{}'", c.display_name(true));
-        }
-    }
-    if (candidates.size() > limit) {
-        msg += ", ...";
-    }
-    return msg;
-}
-[[nodiscard]] peelf::Result<SymbolRecord> resolve_headless_graph_symbol(
-    const peelf::IBinaryImage& image,
-    const SymbolIndex& symbol_index,
-    std::string_view query,
-    bool require_code,
-    const std::filesystem::path& binary_path) {
-    if (query.empty()) {
-        return peelf::make_error("--symbol must not be empty");
-    }
-
-    if (query.starts_with("0x") || query.starts_with("0X")) {
-        const std::string_view hex_digits = query.substr(2u);
-        std::uint64_t va = 0u;
-        const auto [ptr, ec] =
-            std::from_chars(hex_digits.data(), hex_digits.data() + hex_digits.size(), va, 16);
-        if (hex_digits.empty() || ec != std::errc{} || ptr != hex_digits.data() + hex_digits.size()) {
-            return peelf::make_error(std::format("Invalid hex address for --symbol: '{}'", query));
-        }
-        std::vector<const SymbolRecord*> exact_va{};
-        for (const SymbolRecord& rec : symbol_index.records()) {
-            if (rec.virtual_address.has_value() && *rec.virtual_address == va) {
-                exact_va.push_back(&rec);
-            }
-        }
-        if (!exact_va.empty()) {
-            auto dedup = deduplicate_candidates_by_va(image, exact_va);
-            return dedup.front();
-        }
-        if (const SymbolRecord* containing = symbol_index.find_containing_address(va)) {
-            if (containing->virtual_address.has_value() && *containing->virtual_address == va) {
-                return enrich_symbol_display(*containing);
-            }
-        }
-        if (const auto mapped = image.virtual_address_to_file_offset(va);
-            mapped.has_value() && address_in_executable_region(image, *mapped)) {
-            const std::string synth_name = std::format("sub_{:X}", va);
-            return SymbolRecord{
-                .name = synth_name,
-                .raw_name = synth_name,
-                .demangled_name = {},
-                .source = SymbolSource::ImageSymbol,
-                .source_index = 0u,
-                .virtual_address = va,
-                .file_offset = *mapped,
-                .size = 0u,
-                .function = true,
-            };
-        }
-        if (const SymbolRecord* containing = symbol_index.find_containing_address(va)) {
-            return enrich_symbol_display(*containing);
-        }
-        return peelf::make_error(std::format(
-            "Address 0x{:X} does not map to a symbol or executable region in '{}'",
-            va,
-            peelf::storage::path_label(binary_path).text));
-    }
-
-    const auto filter_preferred = [&](const std::vector<const SymbolRecord*>& raw) {
-        std::vector<const SymbolRecord*> code_only{};
-        for (const SymbolRecord* r : raw) {
-            if (r != nullptr && symbol_has_code(image, *r)) {
-                code_only.push_back(r);
-            }
-        }
-        if (!code_only.empty()) {
-            return deduplicate_candidates_by_va(image, code_only);
-        }
-        if (require_code) {
-            return std::vector<SymbolRecord>{};
-        }
-        return deduplicate_candidates_by_va(image, raw);
-    };
-
-    {
-        std::vector<const SymbolRecord*> exact{};
-        for (const SymbolRecord& rec : symbol_index.records()) {
-            const std::string_view raw = !rec.raw_name.empty() ? std::string_view{rec.raw_name}
-                                                               : std::string_view{rec.name};
-            const std::string demangled = !rec.demangled_name.empty()
-                                              ? rec.demangled_name
-                                              : peelf::demangle_symbol(raw).demangled;
-            if (rec.name == query || rec.raw_name == query ||
-                strip_elf_symbol_version(rec.name) == query ||
-                strip_elf_symbol_version(raw) == query ||
-                (!demangled.empty() && demangled == query)) {
-                exact.push_back(&rec);
-            }
-        }
-        auto preferred = filter_preferred(exact);
-        if (preferred.size() == 1u) {
-            return preferred.front();
-        }
-        if (preferred.size() > 1u) {
-            std::ranges::sort(preferred, [&](const SymbolRecord& a, const SymbolRecord& b) {
-                return score_symbol_record(image, a) > score_symbol_record(image, b);
-            });
-            return preferred.front();
-        }
-        if (!exact.empty() && require_code) {
-            return peelf::make_error(std::format(
-                "Symbol '{}' in '{}' is an external/non-code symbol without a function body",
-                query,
-                peelf::storage::path_label(binary_path).text));
-        }
-    }
-
-    {
-        std::vector<const SymbolRecord*> base_matches{};
-        for (const SymbolRecord& rec : symbol_index.records()) {
-            const std::string_view raw = !rec.raw_name.empty() ? std::string_view{rec.raw_name}
-                                                               : std::string_view{rec.name};
-            const std::string demangled = !rec.demangled_name.empty()
-                                              ? rec.demangled_name
-                                              : peelf::demangle_symbol(raw).demangled;
-            const std::string_view target_str =
-                !demangled.empty() ? std::string_view{demangled} : std::string_view{rec.name};
-            const DemangledNameParts parts = split_demangled_function_parts(target_str);
-            if (parts.qualified == query || parts.unqualified == query) {
-                base_matches.push_back(&rec);
-            }
-        }
-        auto preferred = filter_preferred(base_matches);
-        if (preferred.size() == 1u) {
-            return preferred.front();
-        }
-        if (preferred.size() > 1u) {
-            return peelf::make_error(format_ambiguous_candidates(query, preferred));
-        }
-    }
-
-    {
-        std::vector<const SymbolRecord*> sub_matches{};
-        for (const SymbolRecord& rec : symbol_index.records()) {
-            const std::string_view raw = !rec.raw_name.empty() ? std::string_view{rec.raw_name}
-                                                               : std::string_view{rec.name};
-            const std::string demangled = !rec.demangled_name.empty()
-                                              ? rec.demangled_name
-                                              : peelf::demangle_symbol(raw).demangled;
-            if (symbol_name_matches(rec.name, query) ||
-                (!rec.raw_name.empty() && symbol_name_matches(rec.raw_name, query)) ||
-                (!demangled.empty() && symbol_name_matches(demangled, query))) {
-                sub_matches.push_back(&rec);
-            }
-        }
-        auto preferred = filter_preferred(sub_matches);
-        if (preferred.size() == 1u) {
-            return preferred.front();
-        }
-        if (preferred.size() > 1u) {
-            return peelf::make_error(format_ambiguous_candidates(query, preferred));
-        }
-    }
-
-    return peelf::make_error(std::format(
-        "Symbol '{}' not found in '{}'", query, peelf::storage::path_label(binary_path).text));
-}
-
-
 
 [[nodiscard]] std::string canonical_node_key(const CallGraphNode& node) {
     if (node.symbol.has_value() && !node.symbol->name.empty() &&
@@ -918,7 +608,7 @@ void expand_callees_bfs(
                             va_recs.push_back(&r);
                         }
                     }
-                    auto best = deduplicate_candidates_by_va(image, va_recs);
+                    auto best = peelf::operations::group_code_symbols(image, va_recs);
                     if (!best.empty()) {
                         queue.emplace_back(target_id, std::move(best.front()), cur_depth + 1u);
                     }
@@ -1113,7 +803,7 @@ namespace {
                             recs.push_back(&r);
                         }
                     }
-                    auto best = deduplicate_candidates_by_va(image, recs);
+                    auto best = peelf::operations::group_code_symbols(image, recs);
                     if (!best.empty()) {
                         queue.emplace_back(n.id, std::move(best.front()), 0u);
                     }
@@ -1129,8 +819,7 @@ namespace {
     }
 
     if (graph_kind == HeadlessGraphKind::Fanout) {
-        auto root_sym = resolve_headless_graph_symbol(
-            image, symbol_index, *symbol_query, false, binary_path);
+        auto root_sym = session.resolve_symbol(*symbol_query, false);
         if (!root_sym.has_value()) return std::unexpected(root_sym.error());
         const std::string root_label = root_sym->display_name(true);
         report.root = root_label;
@@ -1156,7 +845,7 @@ namespace {
                     code_ptrs.push_back(&r);
                 }
             }
-            auto candidates = deduplicate_candidates_by_va(image, code_ptrs);
+            auto candidates = peelf::operations::group_code_symbols(image, code_ptrs);
             std::ranges::sort(candidates, [&](const SymbolRecord& a, const SymbolRecord& b) {
                 const std::uint64_t va_a = a.virtual_address.value_or(0u);
                 const std::uint64_t va_b = b.virtual_address.value_or(0u);
@@ -1211,8 +900,7 @@ namespace {
         return report;
     }
 
-    auto root_sym = resolve_headless_graph_symbol(
-        image, symbol_index, *symbol_query, true, binary_path);
+    auto root_sym = session.resolve_symbol(*symbol_query, true);
     if (!root_sym.has_value()) return std::unexpected(root_sym.error());
     const std::string root_label = root_sym->display_name(true);
     report.root = root_label;
@@ -1244,8 +932,7 @@ namespace {
     };
 
     const bool thumb = image.architecture() == peelf::Architecture::ARM &&
-                       root_sym->virtual_address.has_value() &&
-                       ((*root_sym->virtual_address & 1ULL) != 0ULL);
+                       root_sym->thumb;
 
     CallGraph cfg = build_function_cfg_call_graph(
         fn_bytes,

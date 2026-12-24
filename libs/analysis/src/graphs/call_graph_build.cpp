@@ -1544,6 +1544,7 @@ std::string_view function_extent_source_name(FunctionExtentSource source) noexce
         case FunctionExtentSource::RuntimeMetadata: return "Runtime function extent";
         case FunctionExtentSource::NextSymbol: return "Bounded by next function";
         case FunctionExtentSource::ExecutableRegion: return "Executable region preview";
+        case FunctionExtentSource::Synthetic: return "Synthetic entry in executable bytes";
     }
     return "Unknown extent";
 }

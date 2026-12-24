@@ -44,6 +44,7 @@ struct SymbolRecord {
     // Known PDB/DWARF classification; other symbol formats use executable section membership.
     std::optional<bool> function{};
     std::string library{};
+    bool thumb{}; // Resolved ARM selections carry a canonical, even address.
 
     [[nodiscard]] const std::string& display_name(bool demangle = true) const noexcept {
         if (demangle && !demangled_name.empty()) {

@@ -61,7 +61,7 @@ struct GraphInstruction {
     std::uint32_t source_line = 0;
 };
 
-enum class FunctionExtentSource : std::uint8_t { Symbol, RuntimeMetadata, NextSymbol, ExecutableRegion };
+enum class FunctionExtentSource : std::uint8_t { Symbol, RuntimeMetadata, NextSymbol, ExecutableRegion, Synthetic };
 
 struct FunctionExtent {
     std::uint64_t file_offset = 0;

@@ -443,17 +443,6 @@ void UiApp::request_decompile(bool force_reanalyze) {
 
     if (image != nullptr) {
         auto root = containing_function(*image, symbol_index_, selected_va, navigation_graph_root(selected_va));
-        if (!root) {
-            if (const auto mapped = image->virtual_address_to_file_offset(selected_va)) {
-                root = SymbolRecord{
-                    .name = std::format("sub_{:X}", selected_va),
-                    .virtual_address = selected_va,
-                    .file_offset = *mapped,
-                    .function = true,
-                    .library = {},
-                };
-            }
-        }
         if (!root || !root->virtual_address) {
             decompile_controller_.reset_for_new_target();
             decompiled_ = make_decompile_message(DecompileStatus::NoFunction, "No function selected");
@@ -507,7 +496,7 @@ void UiApp::request_decompile(bool force_reanalyze) {
             }
         }
         resolved_root = root;
-        request.thumb = image->architecture() == peelf::Architecture::ARM && thumb_mode_;
+        request.thumb = image->architecture() == peelf::Architecture::ARM && (thumb_mode_ || root->thumb);
 
         auto bytes = model_.read_virtual_bytes(extent->virtual_address, static_cast<std::size_t>(extent->size));
         if (!bytes) {
@@ -549,7 +538,7 @@ void UiApp::request_decompile(bool force_reanalyze) {
             image->endianness(),
             static_cast<std::size_t>(extent->file_offset),
             root->name,
-            thumb_mode_,
+            request.thumb,
             true,
             va_reader);
         const auto chosen_provider = static_cast<DecompilerProvider>(decompiler_provider_);

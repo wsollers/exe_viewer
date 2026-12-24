@@ -3,6 +3,9 @@
 
 #include <peelf/analysis/dissection/binary_dissection.hpp>
 #include <peelf/cli/headless_cli.hpp>
+#include <peelf/analysis/operations/function_resolver.hpp>
+#include <iterator>
+#include <limits>
 #include "test_temp_dir.hpp"
 
 #include <algorithm>
@@ -390,3 +393,169 @@ TEST(HeadlessDissectionCli, DetectsEndbr64AtKnownElfFunctionEntryOnEveryHost) {
     ASSERT_TRUE(std::ranges::equal(bytes.subspan(0x1161u, kEndbr64.size()), kEndbr64));
     EXPECT_TRUE(rec->posture.has_indirect_branch_tracking);
 }
+
+namespace {
+using namespace peelf::operations;
+
+std::filesystem::path matrix_elf(std::string_view arch) {
+    return std::filesystem::path(PEELF_BIN_MATRIX_DIR) /
+           ("elf-linux-" + std::string(arch) + "-le-callgraph.elf");
+}
+
+TEST(FunctionResolve, DuplicateExactEntriesAreOrderedAndFailAcrossConsumers) {
+    const peelf_test::ScopedTempDir dir("duplicate_function");
+    const auto path = dir.path() / "duplicates.elf";
+    std::ifstream input(matrix_elf("x86_64-64"), std::ios::binary);
+    std::string bytes(std::istreambuf_iterator<char>{input}, {});
+    const auto first = bytes.find(std::string_view{"\0first\0", 7});
+    ASSERT_NE(first, std::string::npos);
+    bytes.replace(first + 1, 5, "leaf\0", 5);
+    {
+        std::ofstream file(path, std::ios::binary);
+        ASSERT_TRUE(file.write(bytes.data(), static_cast<std::streamsize>(bytes.size())));
+    }
+    auto session = viewer::BinaryDissectionSession::open(path);
+    ASSERT_TRUE(session) << session.error().message;
+    OperationRequest<FunctionResolve> request{.request_id = "duplicate", .snapshot = session->snapshot(),
+                                              .input = NameSelector{"leaf"}};
+    auto result = resolve_function(request);
+    ASSERT_TRUE(result.valid_outcome());
+    ASSERT_TRUE(result.error);
+    EXPECT_EQ(result.error->code, ErrorCode::SelectorAmbiguous);
+    ASSERT_EQ(result.error->candidates.size(), 2u);
+    EXPECT_LT(result.error->candidates.front().entry_va(), result.error->candidates.back().entry_va());
+    for (const auto& candidate : result.error->candidates) {
+        EXPECT_EQ(candidate.name, "leaf");
+        EXPECT_NE(candidate.extent.size, 0u);
+    }
+    request.limits.unique_functions = 1;
+    const auto limited = resolve_function(request);
+    ASSERT_TRUE(limited.error);
+    EXPECT_EQ(limited.error->code, ErrorCode::SelectorAmbiguous);
+    ASSERT_EQ(limited.error->candidates.size(), 1u);
+    EXPECT_EQ(limited.error->candidates.front().entry_va(), result.error->candidates.front().entry_va());
+    request.input = NameSelector{"lea", true};
+    ASSERT_TRUE(resolve_function(request).error);
+    EXPECT_EQ(resolve_function(request).error->code, ErrorCode::SelectorAmbiguous);
+    request.input = NameSelector{"lea"};
+    ASSERT_TRUE(resolve_function(request).error);
+    EXPECT_EQ(resolve_function(request).error->code, ErrorCode::SelectorNotFound);
+
+    const auto path_text = path.string();
+    std::string out, err;
+    const auto check = [&](std::initializer_list<std::string_view> args) {
+        (void)run_cli(args, out, err);
+        EXPECT_NE((out + err).find("selector.ambiguous"), std::string::npos) << out << err;
+    };
+    check({"--headless", path_text, "--graph", "cfg", "--symbol", "leaf", "--graph-format", "json"});
+    check({"--headless", path_text, "--decompile", "leaf", "--format", "json"});
+    check({"--headless", path_text, "--dissect", "leaf", "--format", "json"});
+    const auto xrefs = session->harvest_xrefs("leaf");
+    ASSERT_FALSE(xrefs);
+    EXPECT_NE(xrefs.error().message.find("selector.ambiguous"), std::string::npos);
+}
+
+TEST(FunctionResolve, EntryAndContainingDifferAndAddressSpacesAgree) {
+    auto session = viewer::BinaryDissectionSession::open(matrix_elf("x86_64-64"));
+    ASSERT_TRUE(session);
+    OperationRequest<FunctionResolve> req{.request_id = "first", .snapshot = session->snapshot(),
+                                         .input = NameSelector{"first"}};
+    const auto named = resolve_function(req);
+    ASSERT_TRUE(named.value);
+    EXPECT_EQ(named.request_id, req.request_id);
+    EXPECT_EQ(named.snapshot, req.snapshot->id());
+    const auto va = named.value->entry_va();
+    ASSERT_GT(named.value->extent.size, 1u);
+    req.input = AddressSelector{.value = va + 1};
+    auto inside = resolve_function(req);
+    ASSERT_TRUE(inside.error);
+    EXPECT_EQ(inside.error->code, ErrorCode::SelectorNotAnEntry);
+    ASSERT_EQ(inside.error->candidates.size(), 1u);
+    EXPECT_EQ(inside.error->candidates.front().entry_va(), va);
+    req.input = AddressSelector{.value = va + 1, .match = AddressMatch::Containing};
+    req.limits.function_bytes = 1;
+    auto containing = resolve_function(req);
+    ASSERT_TRUE(containing.value);
+    EXPECT_EQ(containing.value->entry_va(), va);
+    EXPECT_TRUE(containing.value->extent.truncated);
+    EXPECT_EQ(containing.value->extent.size, 1u);
+    req.input = AddressSelector{AddressSpace::FileOffset, named.value->extent.file_offset};
+    auto by_offset = resolve_function(req);
+    ASSERT_TRUE(by_offset.value);
+    EXPECT_EQ(by_offset.value->entry_va(), va);
+    req.input = AddressSelector{AddressSpace::RelativeVirtualAddress, va - session->image().image_base()};
+    auto by_rva = resolve_function(req);
+    ASSERT_TRUE(by_rva.value);
+    EXPECT_EQ(by_rva.value->entry_va(), va);
+    req.input = AddressSelector{AddressSpace::RelativeVirtualAddress, std::numeric_limits<std::uint64_t>::max()};
+    const auto overflow = resolve_function(req);
+    ASSERT_TRUE(overflow.error);
+    EXPECT_EQ(overflow.error->code, ErrorCode::AddressUnmapped);
+    req.input = AddressSelector{.value = va, .decode_mode = DecodeMode::Thumb};
+    const auto wrong_mode = resolve_function(req);
+    ASSERT_TRUE(wrong_mode.error);
+    EXPECT_EQ(wrong_mode.error->code, ErrorCode::RequestInvalid);
+}
+
+TEST(FunctionResolve, UserNameWinsAndEntryPointRemainsAnAlias) {
+    auto image = peelf::storage::load_file(std::filesystem::path(PEELF_TEST_FIXTURES_DIR) /
+                                           "known-win-x64.exe", peelf::storage::image_limit);
+    ASSERT_TRUE(image);
+    auto original = AnalysisSnapshot::from_bytes(*image);
+    ASSERT_TRUE(original);
+    OperationRequest<FunctionResolve> req{.snapshot = *original, .input = NameSelector{"Entry Point"}};
+    const auto entry = resolve_function(req);
+    ASSERT_TRUE(entry.value);
+    EXPECT_EQ(entry.value->name, "known_export");
+    EXPECT_TRUE(std::ranges::contains(entry.value->aliases, "Entry Point"));
+    SnapshotAnnotations labels;
+    labels.names.emplace(entry.value->entry_va(), "my_entry");
+    const auto edited = AnalysisSnapshot::from_bytes(*image, {}, 0, std::move(labels));
+    ASSERT_TRUE(edited);
+    req.snapshot = *edited;
+    req.input = NameSelector{"known_export"};
+    auto renamed = resolve_function(req);
+    ASSERT_TRUE(renamed.value);
+    EXPECT_EQ(renamed.value->name, "my_entry");
+    EXPECT_TRUE(std::ranges::contains(renamed.value->aliases, "known_export"));
+    req.input = NameSelector{"my_entry"};
+    const auto user = resolve_function(req);
+    ASSERT_TRUE(user.value);
+    EXPECT_EQ(user.value->entry_va(), entry.value->entry_va());
+    req.limits.deadline = std::chrono::steady_clock::time_point{};
+    const auto late = resolve_function(req);
+    ASSERT_TRUE(late.error);
+    EXPECT_EQ(late.error->code, ErrorCode::JobDeadlineExceeded);
+}
+
+TEST(FunctionResolve, SyntheticEntryIsBoundedByTheNextKnownSymbol) {
+    auto session = viewer::BinaryDissectionSession::open(
+        std::filesystem::path(PEELF_TEST_FIXTURES_DIR) / "hello.elf");
+    ASSERT_TRUE(session);
+    // The start routine ends at 0x1086. Padding precedes the next function at 0x1090.
+    OperationRequest<FunctionResolve> req{.snapshot = session->snapshot(),
+        .input = AddressSelector{.value = 0x1088}};
+    const auto result = resolve_function(req);
+    ASSERT_TRUE(result.value) << result.error->message;
+    EXPECT_EQ(result.value->name, "sub_1088");
+    EXPECT_EQ(result.value->extent.source, viewer::FunctionExtentSource::Synthetic);
+    EXPECT_LE(result.value->extent.size, 8u);
+    EXPECT_GT(result.value->extent.size, 0u);
+}
+
+TEST(FunctionResolve, ArmLowBitSelectsThumbWithoutShiftingTheBytes) {
+    auto session = viewer::BinaryDissectionSession::open(matrix_elf("arm-32"));
+    ASSERT_TRUE(session);
+    auto odd = session->image().entry_point() | 1u;
+    OperationRequest<FunctionResolve> req{.snapshot = session->snapshot(), .input = AddressSelector{.value = odd}};
+    const auto selected = resolve_function(req);
+    ASSERT_TRUE(selected.value) << selected.error->message;
+    EXPECT_EQ(selected.value->entry_va(), odd - 1);
+    EXPECT_EQ(selected.value->decode_mode, DecodeMode::Thumb);
+    EXPECT_EQ(selected.value->extent.file_offset, session->image().virtual_address_to_file_offset(odd - 1));
+    req.input = AddressSelector{.value = odd, .decode_mode = DecodeMode::Default};
+    const auto conflict = resolve_function(req);
+    ASSERT_TRUE(conflict.error);
+    EXPECT_EQ(conflict.error->code, ErrorCode::RequestInvalid);
+}
+} // namespace
