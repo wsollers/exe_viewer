@@ -77,6 +77,7 @@ add_executable(peelf_tests
   integration/process_internals_test.cpp
   unit/process_sample_test.cpp
   unit/operation_contract_test.cpp
+  unit/batch_scheduler_test.cpp
   integration/analysis_project_test.cpp
   unit/dependency_tree_test.cpp
   unit/binary_diff_test.cpp
