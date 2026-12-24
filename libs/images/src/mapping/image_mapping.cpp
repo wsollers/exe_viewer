@@ -409,6 +409,20 @@ std::vector<std::uint8_t> normalize_mapped_pe_for_file_parsers(
         wr32_endian(out, cert_dir_off + 4, 0, false);
     }
 
+    // The debug directory (index 6) names its data by file offset and by address in memory.
+    constexpr std::uint64_t debug_entry_size = 0x1c;
+    const std::size_t debug_dir_off = opt + (is64 ? 0x70u : 0x60u) + 6u * 8u;
+    if (size_of_opt >= ((is64 ? 0x70u : 0x60u) + 7u * 8u)) {
+        const std::uint64_t entries = rd32(out, debug_dir_off, false);
+        const std::uint64_t end = entries + rd32(out, debug_dir_off + 4, false);
+        for (std::uint64_t entry = entries;
+             entry != 0 && entry + debug_entry_size <= std::min<std::uint64_t>(end, out.size());
+             entry += debug_entry_size) {
+            const auto at = static_cast<std::size_t>(entry);
+            wr32_endian(out, at + 24, rd32(out, at + 20, false), false);
+        }
+    }
+
     const std::size_t sect_table = opt + size_of_opt;
     for (std::uint16_t i = 0; i < num_sections; ++i) {
         const std::uint64_t hdr64 =

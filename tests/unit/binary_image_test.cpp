@@ -591,6 +591,34 @@ TEST(BinaryImage, ParsesPeDebugDirectoriesAcrossFixtureMatrix) {
     }
 }
 
+// In memory the record that names the PDB file is at its address, not at its file offset.
+TEST(BinaryImage, FindsTheCodeViewRecordOfAMappedPeImage) {
+    for (const char* name : {"known-win-x86.exe", "known-win-x64.exe"}) {
+        SCOPED_TRACE(name);
+        const auto file = read_all(fixture_path(name));
+        const auto on_disk = peelf::open_binary_image(file);
+        ASSERT_TRUE(on_disk) << on_disk.error().message;
+        std::vector<std::uint8_t> memory(0x10000);
+        std::copy_n(file.begin(), 0x220, memory.begin());
+        for (const auto& section : (*on_disk)->sections()) {
+            const auto rva = section.virtual_address - (*on_disk)->image_base();
+            ASSERT_LE(rva + section.file_size, memory.size());
+            std::copy_n(file.begin() + static_cast<std::ptrdiff_t>(section.file_offset),
+                        section.file_size, memory.begin() + static_cast<std::ptrdiff_t>(rva));
+        }
+
+        const auto mapped = peelf::parse_mapped_image(memory, 0x10000000);
+        ASSERT_TRUE(mapped) << mapped.error().message;
+        const auto& expected = (*on_disk)->pe_debug_directories();
+        const auto& found = (*mapped)->pe_debug_directories();
+        ASSERT_EQ(found.size(), 1u);
+        ASSERT_EQ(found[0].codeview_guid.size(), 16u);
+        EXPECT_EQ(found[0].codeview_guid, expected.at(0).codeview_guid);
+        EXPECT_EQ(found[0].codeview_age, expected.at(0).codeview_age);
+        EXPECT_EQ(found[0].codeview_pdb_path, expected.at(0).codeview_pdb_path);
+    }
+}
+
 TEST(BinaryImage, ParsesPeTlsDirectoriesAcrossFixtureMatrix) {
     struct ExpectedTls {
         const char* name;
