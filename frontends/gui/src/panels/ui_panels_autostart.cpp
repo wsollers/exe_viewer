@@ -18,7 +18,8 @@ constexpr ImGuiTableFlags kTableFlags =
     ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg | ImGuiTableFlags_Resizable |
     ImGuiTableFlags_ScrollY | ImGuiTableFlags_ScrollX | ImGuiTableFlags_Hideable |
     ImGuiTableFlags_Reorderable | ImGuiTableFlags_Sortable;
-constexpr ImVec4 kWarning{0.95F, 0.70F, 0.30F, 1.0F};
+// Readable on the light and the dark theme.
+constexpr ImVec4 kWarning{0.80F, 0.45F, 0.05F, 1.0F};
 
 void text(const std::string& value) {
     ImGui::TextUnformatted(value.data(), value.data() + value.size());
@@ -81,7 +82,7 @@ void AutostartPanel::draw_controls() {
     changed = ImGui::InputTextWithHint("##text", "Name, program, publisher or location",
                                        text_.data(), text_.size()) || changed;
     ImGui::SameLine();
-    changed = ImGui::Checkbox("Hide what comes with the system", &filter_.third_party) || changed;
+    changed = ImGui::Checkbox("Hide system entries", &filter_.third_party) || changed;
     if (ImGui::IsItemHovered()) {
         ImGui::SetTooltip("Hides programs that Microsoft signed, or on Linux entries whose files\n"
                           "belong to installed packages. A shell or script host always stays.");
