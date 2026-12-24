@@ -116,7 +116,8 @@ Bytes core_file(const Bytes& memory, std::uint64_t base, const std::string& path
     put(core, 1, 4);
     put(core, 0, 8);
     put(core, 64, 8);
-    put(core, 0, 12);
+    put(core, 0, 8); // no sections
+    put(core, 0, 4);
     for (const std::uint64_t value : {64u, 56u, 2u, 64u, 0u, 0u})
         put(core, value, 2);
     const std::uint64_t notes_at = 64 + 2 * 56;
