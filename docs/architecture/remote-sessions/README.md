@@ -1,6 +1,6 @@
 # Remote sessions · WU-51A
 
-This proposal translates [the remote agent brief](../../REMOTE_AGENT.md) into ownership and acceptance decisions for `a785a6e`. The only executable here is a synthetic policy model. There is no listener, native attachment, credential handling or network client. The [local worker protocol](../../MODULAR_ARCHITECTURE.md#worker-process-and-publication-rules) has a different trust boundary and no remote authority.
+This proposal translates [the remote agent brief](../../REMOTE_AGENT.md) into ownership and acceptance decisions for `a785a6e`. The [offline C++ demonstration](offline-demo.md) exercises monitoring, passive inspection, loss and recording replay with a fake endpoint. The Python traces below cover the broader policy model. There is no listener, native attachment, credential handling or network client. The [local worker protocol](../../MODULAR_ARCHITECTURE.md#worker-process-and-publication-rules) has a different trust boundary and no remote authority.
 
 ## Responsibilities and permissions
 
