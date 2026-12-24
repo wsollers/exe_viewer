@@ -69,6 +69,7 @@ add_executable(peelf_tests
   unit/call_graph_test.cpp
   unit/symbol_index_test.cpp
   unit/pdb_parser_test.cpp
+  unit/symbol_server_test.cpp
   unit/reference_index_test.cpp
   unit/strings_index_test.cpp
   unit/demangle_dwarf_test.cpp

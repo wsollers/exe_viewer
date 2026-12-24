@@ -35,6 +35,7 @@
 #include <peelf/gui/panels/ui_panels_capabilities.hpp>
 #include <peelf/gui/panels/ui_panels_settings_overview.hpp>
 #include <peelf/gui/panels/ui_panels_autostart.hpp>
+#include <peelf/gui/panels/ui_panels_symbol_download.hpp>
 #include <peelf/gui/panels/ui_panels_monitor.hpp>
 #include <peelf/gui/panels/ui_panels_timeline.hpp>
 #include <peelf/gui/panels/ui_panels_scripting.hpp>
@@ -265,6 +266,7 @@ namespace viewer {
         ExecutionTimelinePanel timeline_panel_;
         MonitorPanel    monitor_panel_;
         AutostartPanel autostart_panel_;
+        SymbolDownloadPanel symbol_download_panel_;
         ScriptingPanel  scripting_panel_;
         LogPanel        log_panel_;
         PeHeadersPanel  pe_headers_panel_;
@@ -501,6 +503,8 @@ namespace viewer {
         void open_gdb_remote_modal(bool debug_opt_in);
         void open_monitored_process(const peelf::ProcessInstanceKey& process, MonitorDestination destination);
         void open_autostart_program(const std::string& path);
+        void open_symbol_download();
+        void show_new_symbols();
         void sync_live_process_view(bool navigate_to_entry);
         void render_call_graph_panel();
         void render_call_galaxy_view();

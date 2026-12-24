@@ -360,9 +360,9 @@ Not started, and in suggested build order. Start after the architecture and qual
 - [ ] **WU-59** — **PE Resource Previews.** *(Depends on: `WU-52`)*
   - Preview icons, bitmaps, dialogs, string tables and text, and export a resource to a file. `Structure` currently lists resources by numeric type/name/language ID and opens them as raw hex. Treat resource data as hostile input: bounded decoding plus fuzz coverage.
   - [ ] [Re-scan changed code](docs/CODE_GUIDELINES.md#final-review) for WU-59 before committing.
-- [ ] **WU-60** — **Symbol Server Downloads.** *(Depends on: `WU-52`)*
-  - Fetch matching PDBs from the Microsoft symbol server into a local cache, verified by the existing RSDS GUID+Age check. Off by default, because a request reveals which file is being inspected; keep the offline guarantee covered by `P7-11`.
-  - [ ] [Re-scan changed code](docs/CODE_GUIDELINES.md#final-review) for WU-60 before committing.
+- [x] **WU-60** — **Symbol Server Downloads.** *(Depends on: `WU-52`)*
+  - **File > Download Symbols...** and `--download-symbols` fetch matching PDBs from Microsoft and debug files from debuginfod servers, for files, processes, minidumps and core files. Off unless the user asks, so the offline guarantee of `P7-11` holds. Full spec: [`docs/ROADMAP_DESIGN.md` §5](docs/ROADMAP_DESIGN.md#wu-60--symbol-server-downloads).
+  - [x] [Re-scan changed code](docs/CODE_GUIDELINES.md#final-review) for WU-60 before committing.
 - [ ] **WU-61** — **Conditional Breakpoints.** *(Depends on: `WU-52`)*
   - Stop only when an expression over registers, memory or `hit_count` is true. Cover the `ptrace`, Win32 and GDB remote sessions, and pause with a diagnostic if a condition cannot be evaluated.
   - [ ] [Re-scan changed code](docs/CODE_GUIDELINES.md#final-review) for WU-61 before committing.

@@ -12,6 +12,7 @@
 #include <bit>
 #include <cctype>
 #include <filesystem>
+#include <iterator>
 #include <peelf/storage/bytes.hpp>
 #include <limits>
 #include <map>
@@ -949,12 +950,47 @@ std::optional<std::filesystem::path> find_local_debug_symbols_file(
     return find_local_elf_debug_file(image, image_path);
 }
 
+std::vector<DebugSymbol> symbol_table_names(const peelf::IBinaryImage& debug_image) {
+    constexpr std::uint8_t kObject = 1;
+    constexpr std::uint8_t kFunction = 2;
+    constexpr std::uint8_t kIndirectFunction = 10;
+    constexpr std::uint16_t kFirstReservedSection = 0xff00;
+    if (debug_image.format() != peelf::Format::ELF) {
+        return {};
+    }
+    const std::uint64_t base = debug_image.image_base();
+    std::vector<DebugSymbol> names;
+    for (const peelf::Symbol& symbol : debug_image.symbols()) {
+        const bool function = symbol.type == kFunction || symbol.type == kIndirectFunction;
+        if (symbol.dynamic || symbol.name.empty() || (!function && symbol.type != kObject) ||
+            symbol.section_index == 0 || symbol.section_index >= kFirstReservedSection ||
+            symbol.virtual_address <= base) {
+            continue;
+        }
+        std::uint64_t address = symbol.virtual_address;
+        if (function && debug_image.architecture() == peelf::Architecture::ARM) {
+            address &= ~std::uint64_t{1}; // marks Thumb code
+        }
+        names.push_back({.name = symbol.name,
+                         .relative_virtual_address = address - base,
+                         .virtual_address = address,
+                         .size = symbol.size,
+                         .function = function});
+    }
+    return names;
+}
+
 DebugSymbolLoadResult load_dwarf_debug_symbols_from_image(
     const peelf::IBinaryImage& dwarf_source_image,
     std::span<const std::uint8_t> dwarf_source_bytes,
     const peelf::IBinaryImage& target_image,
-    std::string_view diagnostic_label) {
-    if (!peelf::has_embedded_dwarf(dwarf_source_image)) {
+    std::string_view diagnostic_label,
+    std::shared_ptr<const peelf::DwarfSectionViews> supplementary) {
+    // An image that carries its own DWARF also has its symbol table indexed already.
+    const bool separate_file = &dwarf_source_image != &target_image;
+    const auto table_names =
+        separate_file ? symbol_table_names(dwarf_source_image) : std::vector<DebugSymbol>{};
+    if (!peelf::has_embedded_dwarf(dwarf_source_image) && table_names.empty()) {
         return DebugSymbolLoadResult{
             .status = DebugSymbolLoadStatus::UnsupportedFormat,
             .diagnostic = "Image contains neither .debug_info nor .debug_line DWARF sections",
@@ -980,12 +1016,18 @@ DebugSymbolLoadResult load_dwarf_debug_symbols_from_image(
                                      .identity = identity.verdict};
     }
 
-    auto parsed = peelf::parse_dwarf_image(dwarf_source_image, dwarf_source_bytes);
+    auto parsed = peelf::parse_dwarf_image(dwarf_source_image, dwarf_source_bytes,
+                                           std::move(supplementary));
+    std::string dwarf_problem;
     if (!parsed) {
-        return DebugSymbolLoadResult{
-            .status = DebugSymbolLoadStatus::BackendError,
-            .diagnostic = parsed.error().message,
-        };
+        dwarf_problem = parsed.error().message;
+        if (table_names.empty()) {
+            return DebugSymbolLoadResult{
+                .status = DebugSymbolLoadStatus::BackendError,
+                .diagnostic = dwarf_problem,
+            };
+        }
+        parsed.emplace();
     }
 
     std::uint64_t source_base = dwarf_source_image.image_base();
@@ -1091,6 +1133,8 @@ DebugSymbolLoadResult load_dwarf_debug_symbols_from_image(
             result.function_variables.push_back(std::move(fset));
         }
     }
+    std::ranges::move(rebase_debug_symbols(table_names, target_base),
+                      std::back_inserter(result.symbols));
     sort_and_deduplicate_debug_symbols(result.symbols);
 
     result.types.reserve(parsed->types.size());
@@ -1141,6 +1185,9 @@ DebugSymbolLoadResult load_dwarf_debug_symbols_from_image(
 
     result.identity = identity.verdict;
     result.provider = "symbols.dwarf";
+    if (!dwarf_problem.empty()) {
+        result.diagnostic += " (names only: " + dwarf_problem + ")";
+    }
     return result;
 }
 
@@ -1192,8 +1239,15 @@ DebugSymbolLoadResult load_dwarf_debug_symbols(const std::filesystem::path& debu
         };
     }
 
-    auto result = load_dwarf_debug_symbols_from_image(
-        **parsed_image, bytes, target_image, peelf::storage::path_label(effective_path).text);
+    auto label = peelf::storage::path_label(effective_path).text;
+    const auto shared_id = peelf::supplementary_build_id(**parsed_image, bytes);
+    auto shared = peelf::load_supplementary_debug_file(effective_path, shared_id);
+    if (!shared_id.empty() && !shared) {
+        label += " (some types have no name, because the shared debug file with build ID " +
+                 shared_id + " is missing)";
+    }
+    auto result = load_dwarf_debug_symbols_from_image(**parsed_image, bytes, target_image, label,
+                                                      std::move(shared));
     if (result.status == DebugSymbolLoadStatus::Loaded) result.source_sha256 = peelf::sha256_hex(bytes);
     return result;
 }

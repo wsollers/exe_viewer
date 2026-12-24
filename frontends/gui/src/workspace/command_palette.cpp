@@ -1576,7 +1576,7 @@ struct BuiltinCommandSpec {
     bool requires_file = false;
 };
 
-constexpr std::array<BuiltinCommandSpec, 15> kBuiltinCommands{{
+constexpr std::array<BuiltinCommandSpec, 16> kBuiltinCommands{{
     {PaletteCommandId::OpenBinary,
      "cmd:open_binary",
      "Open Binary...",
@@ -1611,6 +1611,13 @@ constexpr std::array<BuiltinCommandSpec, 15> kBuiltinCommands{{
      "Load external PDB or DWARF debug symbol information",
      "",
      "pdb dwarf dsym symbols types",
+     true},
+    {PaletteCommandId::DownloadSymbols,
+     "cmd:download_symbols",
+     "Download Symbols...",
+     "Fetch matching debug files from Microsoft or debuginfod servers",
+     "",
+     "symbol server msdl debuginfod pdb dwarf build id",
      true},
     {PaletteCommandId::SaveProject,
      "cmd:save_project",

@@ -161,6 +161,14 @@ UiApp::UiApp(BinaryModel& model, VulkanManager& vulkan)
                            pending_navigations_.enqueue_custom(
                                [this, path]() { open_autostart_program(path); });
                        }),
+      symbol_download_panel_(
+          model,
+          [this](std::vector<ModuleSymbols> found) {
+              pending_navigations_.enqueue_custom([this, found = std::move(found)]() mutable {
+                  model_.apply_module_symbols(std::move(found));
+                  show_new_symbols();
+              });
+          }),
       scripting_panel_(model, annotations_, pending_navigations_), log_panel_(),
       pe_headers_panel_(model), pe_imports_panel_(model), pe_exports_panel_(model),
       clr_panel_(model, current_selection_,
@@ -1045,6 +1053,7 @@ void UiApp::render() {
     timeline_panel_.draw();
     monitor_panel_.draw();
     autostart_panel_.draw();
+    symbol_download_panel_.draw();
     scripting_panel_.draw();
     if (show_decompiler_) render_decompiler();
     if (focus_references_) {
@@ -1534,16 +1543,24 @@ void UiApp::process_deferred_gpu_work() {
         }
 
         model_.apply_debug_symbol_result(result);
-        symbol_index_ = model_.symbol_index();
-        debug_types_.assign(model_.debug_types().begin(), model_.debug_types().end());
-        ++symbol_revision_;
+        show_new_symbols();
         Log().info("Loaded {} debug symbols, {} types, and {} source lines from {}; symbol index now has {} records",
                    result.symbols.size(),
                    result.types.size(),
                    result.lines.size(),
                    peelf::storage::path_label(path).text,
                    model_.symbol_index().size());
+    }
 
+    void UiApp::open_symbol_download() {
+        symbol_download_panel_.open();
+        activate_panel(symbol_download_panel_.name().c_str());
+    }
+
+    void UiApp::show_new_symbols() {
+        symbol_index_ = model_.symbol_index();
+        debug_types_.assign(model_.debug_types().begin(), model_.debug_types().end());
+        ++symbol_revision_;
         call_graph_status_ = "Debug symbols loaded. Use Reload to rebuild the call graph.";
         pending_call_graph_request_.reset();
         pending_call_graph_root_.reset();

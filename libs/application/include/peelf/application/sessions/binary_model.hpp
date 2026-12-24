@@ -13,6 +13,7 @@
 #include <string>
 #include <vector>
 
+#include <peelf/analysis/debuginfo/process_symbols.hpp>
 #include <peelf/analysis/types/c_type_parser.hpp>
 #include <peelf/analysis/functions/function_index.hpp>
 #include <peelf/analysis/references/reference_index.hpp>
@@ -276,6 +277,16 @@ namespace viewer {
         [[nodiscard]] const peelf::RttiReport& rtti_report() const noexcept { return rtti_report_; }
         void add_debug_symbols(std::span<const DebugSymbol> symbols);
         void apply_debug_symbol_result(const DebugSymbolLoadResult& result);
+        /// Debug files that would name the code in this file, process or crash dump. Empty when
+        /// nothing is open.
+        [[nodiscard]] std::vector<ModuleSymbolTarget> symbol_download_targets(SymbolScope scope);
+        /// Uses what `fetch_module_symbols` found: names in call stacks for every module, and all
+        /// debug information for the module that is shown.
+        /// Skips modules that are no longer loaded.
+        void apply_module_symbols(std::vector<ModuleSymbols> found);
+        [[nodiscard]] std::span<const ModuleSymbols> module_symbols() const noexcept {
+            return module_symbols_;
+        }
         [[nodiscard]] std::span<const DataTypeRecord> debug_types() const noexcept { return active_debug_types_; }
         [[nodiscard]] std::span<const SourceLineMapping> source_lines() const noexcept { return active_source_lines_; }
         [[nodiscard]] const SourceLineMapping* find_source_line(std::uint64_t virtual_address,
@@ -632,6 +643,10 @@ namespace viewer {
         std::map<std::string, std::vector<DataTypeRecord>> debug_types_by_key_;
         std::map<std::string, std::vector<SourceLineMapping>> source_lines_by_key_;
         std::set<std::string> auto_loaded_debug_keys_;
+        std::vector<ModuleSymbols> module_symbols_; ///< For modules of a process or crash dump.
+        std::set<std::string> fetched_debug_keys_;
+        void load_fetched_symbols_for_current_image();
+        void forget_symbols_of_unloaded_modules();
         std::vector<DataTypeRecord> active_debug_types_;
         std::vector<SourceLineMapping> active_source_lines_;
         struct PatchEntryMetadata {

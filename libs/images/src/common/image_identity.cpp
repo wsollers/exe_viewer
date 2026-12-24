@@ -230,6 +230,10 @@ std::string ImageIdentity::primary_identifier() const {
     return {};
 }
 
+std::string recorded_pdb_name(std::string_view recorded_path) {
+    return std::string(recorded_path.substr(recorded_path.find_last_of("\\/") + 1u));
+}
+
 ImageIdentity extract_image_identity(const IBinaryImage& image,
                                      std::span<const std::uint8_t> raw_file_bytes) {
     ImageIdentity id;
@@ -254,6 +258,7 @@ ImageIdentity extract_image_identity(const IBinaryImage& image,
                 std::ranges::any_of(dbg.codeview_guid, [](auto byte) { return byte != 0; })) {
                 id.codeview_guid_hex = bytes_to_lower_hex(dbg.codeview_guid);
                 id.codeview_age = dbg.codeview_age;
+                id.codeview_pdb_name = recorded_pdb_name(dbg.codeview_pdb_path);
                 break;
             }
         }

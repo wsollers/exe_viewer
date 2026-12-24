@@ -19,6 +19,7 @@ add_library(peelf_gui SHARED
     src/crash_handler.cpp
     src/gui_entry.cpp
     src/panels/ui_panels_autostart.cpp
+    src/panels/ui_panels_symbol_download.cpp
     src/panels/ui_panels_byte_viz.cpp
     src/panels/ui_panels_capabilities.cpp
     src/panels/ui_panels_clr.cpp

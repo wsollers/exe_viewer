@@ -431,6 +431,8 @@ namespace {
         debug_types_by_key_.clear();
         source_lines_by_key_.clear();
         auto_loaded_debug_keys_.clear();
+        module_symbols_.clear();
+        fetched_debug_keys_.clear();
         active_debug_types_.clear();
         active_source_lines_.clear();
         applied_structures_.clear();

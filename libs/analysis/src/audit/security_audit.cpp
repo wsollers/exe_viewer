@@ -22,6 +22,7 @@
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 
 #ifdef _WIN32
@@ -2483,13 +2484,24 @@ std::vector<HeadlessExtractedString> extract_headless_strings(
                                           storage::path_label(eff_path).text, comparison.summary));
         if (!comparison.verified())
             report.debug_file_warnings.push_back("Explicit DWARF identity unproven");
-        auto dwarf = parse_dwarf_image(**dbg_img, dbg_bytes);
+        auto dwarf = parse_dwarf_image(
+            **dbg_img, dbg_bytes,
+            load_supplementary_debug_file(eff_path, supplementary_build_id(**dbg_img, dbg_bytes)));
+        auto table_names = viewer::symbol_table_names(**dbg_img);
         if (!dwarf.has_value()) {
-            return make_error(std::format(
-                "Failed to parse DWARF sections in '{}': {}",
-                peelf::storage::path_label(eff_path).text,
-                dwarf.error().message));
+            const auto problem =
+                std::format("Failed to parse DWARF sections in '{}': {}",
+                            storage::path_label(eff_path).text, dwarf.error().message);
+            if (table_names.empty() && explicit_files) {
+                return make_error(problem);
+            }
+            report.debug_file_warnings.push_back(problem);
+            if (table_names.empty()) {
+                continue;
+            }
+            dwarf.emplace();
         }
+        std::unordered_set<std::uint64_t> named;
         const std::uint64_t src_base = (*dbg_img)->image_base();
         for (const DwarfFunctionSymbol& fn : dwarf->functions) {
             if (fn.low_pc == 0u) continue;
@@ -2507,7 +2519,19 @@ std::vector<HeadlessExtractedString> extract_headless_strings(
             sym.size = fn.byte_size;
             sym.type = 2u;
             sym.dynamic = false;
+            named.insert(va);
             report.hydrated_debug_symbols.push_back(std::move(sym));
+        }
+        for (viewer::DebugSymbol& name : table_names) {
+            const std::uint64_t address = target_base + name.relative_virtual_address;
+            if (named.contains(address)) {
+                continue;
+            }
+            report.hydrated_debug_symbols.push_back({.name = std::move(name.name),
+                                                     .virtual_address = address,
+                                                     .size = name.size,
+                                                     .type = name.function ? std::uint8_t{2}
+                                                                           : std::uint8_t{1}});
         }
         report.debug_line_count += dwarf->lines.size();
         report.debug_providers.emplace_back("symbols.dwarf/1");
@@ -2624,9 +2648,32 @@ Result<HeadlessAnalysisReport> analyze_binary_headless(const HeadlessCliOptions&
         const ProcessInternalsSnapshot internals = report.crash_dump->crash_internals();
         const ProcessSecurityProfile* sec_ptr =
             internals.security.has_value() ? &(*internals.security.value) : nullptr;
-        if (report.image && !options.debug_file_paths.empty()) {
-            auto loaded = hydrate_headless_report_debug_files(report, options.debug_file_paths,
-                                                              options.use_dia, true);
+        auto dump_debug_files = options.debug_file_paths;
+        if ((options.symbol_download || !options.symbol_roots.empty()) && regs && mods) {
+            const auto threads =
+                report.crash_dump->threads().value_or(std::vector<ThreadInfo>{});
+            const auto lookup = options.symbol_download.value_or(SymbolDownloadOptions{});
+            auto settings = lookup.settings;
+            settings.folders = options.symbol_roots;
+            SymbolStore store(std::move(settings));
+            report.module_symbols = viewer::fetch_module_symbols(
+                store,
+                viewer::symbol_targets(*report.crash_dump, *mods, *regs, threads, lookup.scope));
+            report.call_stacks = viewer::named_call_stacks(*report.crash_dump, *mods, *regs,
+                                                           threads, report.module_symbols);
+            const auto fetched =
+                mods->empty() ? report.module_symbols.end()
+                              : std::ranges::find(report.module_symbols,
+                                                  (*mods)[chosen_module].base_address,
+                                                  &viewer::ModuleSymbols::base_address);
+            if (dump_debug_files.empty() && fetched != report.module_symbols.end() &&
+                fetched->fetch.available())
+                dump_debug_files.push_back(fetched->fetch.path);
+        }
+        if (report.image && !dump_debug_files.empty()) {
+            auto loaded = hydrate_headless_report_debug_files(report, dump_debug_files,
+                                                              options.use_dia,
+                                                              !options.debug_file_paths.empty());
             if (!loaded)
                 return std::unexpected(loaded.error());
         }
@@ -2829,6 +2876,15 @@ Result<HeadlessAnalysisReport> analyze_binary_headless(const HeadlessCliOptions&
         if (auto dwarf =
                 find_separate_debug_file(options.binary_path, *report.image, options.symbol_roots))
             debug_files.push_back(*dwarf);
+    }
+    if (debug_files.empty() && options.symbol_download) {
+        SymbolStore store(options.symbol_download->settings);
+        const auto& found = report.module_symbols.emplace_back(viewer::ModuleSymbols{
+            .name = storage::path_label(options.binary_path.filename()).text,
+            .base_address = report.image->image_base(),
+            .fetch = store.fetch(extract_image_identity(*report.image))});
+        if (found.fetch.available())
+            debug_files.push_back(found.fetch.path);
     }
     if (!debug_files.empty()) {
         if (auto dbg_res = hydrate_headless_report_debug_files(report, debug_files, options.use_dia,

@@ -1,12 +1,11 @@
 #include <peelf/platform/llvm_mc.hpp>
+#include <peelf/platform/environment.hpp>
 #include <peelf/storage/paths.hpp>
 #include <peelf/platform/subprocess.hpp>
 
 #include <array>
 #include <chrono>
-#include <cstdlib>
 #include <format>
-#include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -18,23 +17,6 @@
 
 namespace peelf {
 namespace {
-
-[[nodiscard]] std::filesystem::path tool_environment(const char* name) {
-#ifdef _WIN32
-    const std::wstring wide_name = std::filesystem::path(name).wstring();
-    wchar_t* value = nullptr;
-    std::size_t length = 0;
-    if (::_wdupenv_s(&value, &length, wide_name.c_str()) != 0 || value == nullptr) {
-        return {};
-    }
-    const std::unique_ptr<wchar_t, decltype(&std::free)> storage(value, &std::free);
-    return std::filesystem::path(storage.get());
-#else
-    const char* value = std::getenv(name);
-    return value != nullptr ? std::filesystem::path(value) : std::filesystem::path{};
-#endif
-}
-
 
 [[nodiscard]] std::string trim_output(std::string_view text) {
     constexpr std::string_view whitespace = " \t\r\n\f\v";
@@ -63,7 +45,7 @@ namespace {
         return is_executable_file(explicit_path) ? explicit_path : std::filesystem::path{};
     }
 
-    auto override_path = tool_environment("PEELF_LLVM_MC");
+    auto override_path = environment_path("PEELF_LLVM_MC");
     if (!override_path.empty() && is_executable_file(override_path)) {
         return override_path;
     }
@@ -78,7 +60,7 @@ namespace {
     constexpr char path_sep = ':';
 #endif
 
-    const auto path_env = tool_environment("PATH");
+    const auto path_env = environment_path("PATH");
     if (!path_env.empty()) {
         using PathView = std::basic_string_view<std::filesystem::path::value_type>;
         const PathView sv(path_env.native());

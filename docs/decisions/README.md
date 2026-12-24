@@ -5,6 +5,7 @@ One short file per decision that later work must respect. Open only the one your
 | Topic | Where |
 |---|---|
 | Decompiler engine: bundle Ghidra's, not Rizin | [2026-12-24](2026-12-24-ghidra-engine-over-rizin.md) |
+| Symbol downloads: only on request, through `curl` | [2026-12-24](2026-12-24-symbol-downloads-on-request.md) |
 | Process sampling: one foundation for all monitoring | [2026-12-24](2026-12-24-one-process-sampling-foundation.md) |
 | Offline operations: debug file mismatches, Lua dispatch, exit codes, duplicate names | [Operations handoff](../architecture/operations/handoff.md#decisions) |
 | Core dump gaps, saving through links, PDB reader, library search order, snapshot defaults | [WU-51A integration record](../architecture/wu-51a-integration/README.md#decisions) |
