@@ -178,18 +178,23 @@ std::string encode_ghidra_engine_job(const DecompileRequest& request, std::strin
         return entry->second;
     };
     std::string prototypes;
+    const auto append_types = [&](std::string_view type, std::string_view storage_type) {
+        // Compilers differ in which argument of a call they evaluate first.
+        const auto type_index = type_number(type);
+        const auto storage_index = type_number(storage_type);
+        std::format_to(std::back_inserter(prototypes), " {} {}", type_index, storage_index);
+    };
     for (const auto& [address, prototype] : request.prototypes) {
         std::format_to(std::back_inserter(prototypes), "{} {} ", address,
                        prototype.variadic ? 1 : 0);
         append_text(prototypes, prototype.calling_convention);
-        std::format_to(std::back_inserter(prototypes), " {} {} parameters {}",
-                       type_number(prototype.return_type),
-                       type_number(prototype.return_storage_type), prototype.parameters.size());
+        append_types(prototype.return_type, prototype.return_storage_type);
+        std::format_to(std::back_inserter(prototypes), " parameters {}",
+                       prototype.parameters.size());
         for (const auto& parameter : prototype.parameters) {
             prototypes += ' ';
             append_text(prototypes, parameter.name);
-            std::format_to(std::back_inserter(prototypes), " {} {}", type_number(parameter.type),
-                           type_number(parameter.storage_type));
+            append_types(parameter.type, parameter.storage_type);
         }
         prototypes += '\n';
     }
