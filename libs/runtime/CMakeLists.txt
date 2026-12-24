@@ -1,0 +1,39 @@
+peelf_module(peelf_runtime
+  SOURCES
+    src/contracts/capability_matrix.cpp
+    src/contracts/provenance.cpp
+    src/debugger/debugger_common.cpp
+    src/debugger/linux/debugger_linux.cpp
+    src/debugger/win32/debugger_win32.cpp
+    src/dumps/crash_dump_elf_core.cpp
+    src/dumps/crash_dump_macho.cpp
+    src/dumps/crash_dump_minidump.cpp
+    src/gdb/gdb_remote_debug.cpp
+    src/gdb/gdb_remote_rsp.cpp
+    src/gdb/gdb_remote_session.cpp
+    src/internals/executable_settings.cpp
+    src/internals/handlers.cpp
+    src/internals/runtime_structures.cpp
+    src/memory/memory_search.cpp
+    src/processes/common/process_common.cpp
+    src/processes/common/process_internals_common.cpp
+    src/processes/linux/process_internals_linux.cpp
+    src/processes/linux/process_linux.cpp
+    src/processes/win32/process_internals_win32.cpp
+    src/processes/win32/process_win32.cpp
+    src/snapshots/process_snapshot.cpp
+    src/stacks/stack_tls.cpp
+    src/timeline/execution_timeline.cpp
+    src/timeline/timeline_viewport.cpp
+  PUBLIC peelf_images peelf_platform peelf_step_decoder
+)
+
+peelf_module(peelf_heatmap
+  SOURCES
+    src/memory/memory_heatmap.cpp
+  PUBLIC peelf_runtime peelf_editing
+)
+
+if(WIN32)
+  target_link_libraries(peelf_runtime PRIVATE ws2_32 advapi32 psapi)
+endif()

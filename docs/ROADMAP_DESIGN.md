@@ -1,12 +1,14 @@
 # PE / ELF Explorer — C++23 Conformance & Next-Gen Roadmap Design
 
-This document is the authoritative, validated architectural specification and dependency-ordered execution plan for the **C++23 / CppCoreGuidelines / Effective Modern C++ Conformance Upgrade (`WU-19a..WU-19d`)** and the **Next-Gen Capability Roadmap (`WU-21..WU-28`)**.
+This document preserves the historical architectural specification and dependency-ordered execution plan for the **C++23 / CppCoreGuidelines / Effective Modern C++ Conformance Upgrade (`WU-19a..WU-19d`)** and the **Next-Gen Capability Roadmap (`WU-21..WU-28`)**.
+
+These waves have been implemented. Historical baseline counts and future-tense requirements below describe the original plan, not the current feature inventory. See the [User Guide](USER_GUIDE.md) and [Architecture](ARCHITECTURE.md) for current behavior, and [ToDo.md](../ToDo.md) for subsequent work.
 
 Each work unit is scoped as a self-contained, single-PR/commit slice on `main` that must compile cleanly under `-Werror` (Clang 18 Debug, Release, and `clang18-asan-ubsan`) and `/W4 /WX /FS` (MSVC 2022 Debug and Release) with **zero regressions across the CTest suite (`326+` tests)** and new focused unit tests for every added behavior.
 
 Related documentation:
 - **[User Guide (`docs/USER_GUIDE.md`)](USER_GUIDE.md)** — Current capabilities, UI workflows, and headless CLI reference
-- **[Architecture (`docs/ARCHITECTURE.md`)](ARCHITECTURE.md)** — Post-`89cf67f` target boundaries and runtime data flows
+- **[Architecture (`docs/ARCHITECTURE.md`)](ARCHITECTURE.md)** — Current target boundaries and runtime data flows
 - **[Development Tracker (`ToDo.md`)](../ToDo.md)** — Master checklist and historical `WU-01..WU-18` log
 
 ---

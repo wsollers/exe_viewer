@@ -64,7 +64,8 @@ jobs:
           -j "$(nproc)"
           -p out/build/${{ matrix.preset }}
           -quiet
-          libs/peelf_core
+          libs
+          frontends
           apps/viewer
 
       - name: Run CTest suite (${{ matrix.preset }})

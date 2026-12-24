@@ -1,6 +1,7 @@
-#include "headless_cli.hpp"
-#include "runtime_paths.hpp"
+#include <peelf/cli/headless_cli.hpp>
+#include <peelf/platform/runtime_paths.hpp>
 
+#include <bit>
 #include <cstdio>
 #include <filesystem>
 #include <iostream>
@@ -38,7 +39,7 @@ int main(int argc, char** argv) {
     const auto module = LoadLibraryExW(module_path.c_str(), nullptr,
         LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
     SetThreadErrorMode(previous_error_mode, nullptr);
-    const auto run = module ? reinterpret_cast<int(*)()>(GetProcAddress(module, "peelf_run_gui")) : nullptr;
+    const auto run = module ? std::bit_cast<int (*)()>(GetProcAddress(module, "peelf_run_gui")) : nullptr;
 #else
     const auto module = dlopen(module_path.c_str(), RTLD_NOW | RTLD_LOCAL);
     const auto run = module ? reinterpret_cast<int(*)()>(dlsym(module, "peelf_run_gui")) : nullptr;

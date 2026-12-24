@@ -1,17 +1,18 @@
 # PE / ELF Explorer (C++23)
 
 A cross-platform executable, shared-library, crash-dump, and live-process analysis suite:
-- **Core parsing & runtime library (`peelf_core`)**: Unified `IBinaryImage` spine (`viewer::PeParser` retired in `473ee3f`) covering PE32/PE32+ (ordinals, forwarders, delay-load/bound imports, `.pdata`/`.xdata` unwind, Rich header `DanS`/`Rich` XOR decoder, clean-room cross-platform MSF 7.00/CodeView `.pdb` parser `peelf/pdb.hpp` + RSDS GUID+Age verification, Authenticode `WinVerifyTrust` & structural checks, LoadConfig/GuardCF, TLS, resources/manifest/version, clean-room ECMA-335 `.NET` / CLR metadata & CIL bytecode disassembler `peelf/clr_metadata.hpp`), ELF32/ELF64 LE/BE across 10 CPU variants (including `SHN_XINDEX`/`PN_XNUM` extended numbering and static sectionless `PT_DYNAMIC` recovery), and cross-endian **Mach-O** (`MH_MAGIC`/`MH_MAGIC_64`/`MH_CIGAM`/`MH_CIGAM_64` + Universal `FAT_MAGIC`/`FAT_CIGAM_64`, `LC_DYLD_EXPORTS_TRIE`, `LC_DYLD_CHAINED_FIXUPS`, structural `LC_CODE_SIGNATURE`, `@executable_path`/`@loader_path`/`@rpath` & dyld shared-cache resolution); first-class `TargetCapabilityMatrix` & `Observed<T>` provenance (`WU-21`); static & observed runtime `ExecutableSettings` (`WU-22`); timestamped `ProcessStateSnapshot`, `SnapshotDiff`, and multi-thread `ExecutionTimeline` (`WU-23`, `WU-24`); DWARF v2–v5 + `.gnu_debuglink`/`.note.gnu.build-id` sidecars + Mach-O `__DWARF` & `LC_UUID`-verified `.dSYM` bundle auto-discovery (`WU-39`); Itanium/Rust/MSVC demangling; relocation-tolerant binary & disk-vs-live-RAM diffing; formalized BinSkim/checksec security rules (`PE1001..PE1008`, `ELF2001..ELF2008`, `LIVE3001..LIVE3003`, `MACHO4001..MACHO4006`); static/live crypto & packer constant detector + clean-room YARA-lite rule scanner (`peelf/signatures.hpp`, `WU-38`); offline Windows `.dmp` Minidump, Linux `ET_CORE`, & macOS/iOS Mach-O `MH_CORE` crash dumps (`WU-14`, `WU-39`); strictly read-only `IProcessSession` (`/proc/<pid>/smaps`, `QueryWorkingSetEx`, and **GDB Remote / QEMU RSP** `GdbRemoteBackend::open_read_only`); opt-in BSD-2-Clause `IDebugSession` (`ptrace`, Win32 Debug API, and `GdbRemoteBackend::open_debug`); and embedded MIT **Lua 5.4** transactional scripting (`LuaScriptingEngine`)
-- **Vulkan-free CLI launcher & dynamically loaded GUI (`peelf_viewer` + `peelf_gui`)**: `peelf_viewer` links only `peelf_core` for zero-GUI `--headless` JSON, OASIS SARIF 2.1.0, RFC 4180 CSV, & text CI/LLM automation (`--clr` `.NET` ECMA-335 + `CLR5001` P/Invoke SARIF, `--rtti` MSVC/Itanium C++ class & vtable recovery + `RTTI6001..6003` SARIF, `--debug-file <path>` explicit external `.pdb`/DWARF hydration, single & `peelf_graph_batch/1` multi-symbol/multi-kind `--graph` with hydrated `source_file`/`source_line`, `--decompile` built-in `StructuredPseudoC`, `--xrefs` incoming/outgoing cross-references, `--trace-to` entry-to-sink call-chain tracing with dominating guard summaries, `--dissect` unified `peelf_dissection/1` LLM function dissection bundles, `--rules <path>` YARA-lite scanning, & `--script <file.lua>` batch scripting), and dynamically loads `peelf_gui` (Vulkan 2-frames-in-flight `VulkanManager` + pre-swapchain GPU compute & instanced 2D offscreen canvases + GLFW + Dear ImGui docking with 5 `DockNodeSpec` `View > Workspaces` presets, `Ctrl+K` / `Ctrl+Shift+P` Omni-Search Command Palette, `Ctrl+G` symbolic expression Go-To, and universal capability-aware entity context menus) across 41 dockable panels including `Structure` (live filter bar + static & live thread/FD/security/RTTI subtrees), `Details` (2-column format-specific property tables), `Hex View`, `Entropy & Digram`, `Disassembly` (virtualized whole-binary linear listing + branch-arc gutter), `.NET / CLR` (ECMA-335 tables, P/Invoke, `#US` literals, & CIL method body disassembler), `Classes & VTables` (MSVC & Itanium RTTI hierarchies + subobject vtables), `Flow Graph` (Graphviz CFG/Calls + `GPU Galaxy` Barnes-Hut force layout), `Decompile`, `References & Notes`, `Strings`, `Structure View` (interactive custom C `struct`/`union`/`enum`/`#pragma pack` parser), `Signatures & Crypto`, `Dependencies`, `Executable & Settings`, `Target Capabilities`, `Binary Diff`, `Scripting`, VMMap `Memory Map`, `Memory Heatmap`, `Process Internals`, `Threads & Stack`, `Execution Timeline`, `Thread Locals`, `Memory Search` (including safe bounded `Regex (UTF-8)`), `PEB / TEB & Flags`, `Handlers`, and opt-in `Debugger`
+- **Parsing, symbols, analysis and runtime libraries**: Unified `IBinaryImage` spine (`viewer::PeParser` retired in `473ee3f`) covering PE32/PE32+ (ordinals, forwarders, delay-load/bound imports, `.pdata`/`.xdata` unwind, Rich header `DanS`/`Rich` XOR decoder, clean-room cross-platform MSF 7.00/CodeView `.pdb` parser `peelf/symbols/pdb/pdb.hpp` + RSDS GUID+Age verification, Authenticode `WinVerifyTrust` & structural checks, LoadConfig/GuardCF, TLS, resources/manifest/version, clean-room ECMA-335 `.NET` / CLR metadata & CIL bytecode disassembler `peelf/analysis/languages/clr_metadata.hpp`), ELF32/ELF64 LE/BE across 10 CPU variants (including `SHN_XINDEX`/`PN_XNUM` extended numbering and static sectionless `PT_DYNAMIC` recovery), and cross-endian **Mach-O** (`MH_MAGIC`/`MH_MAGIC_64`/`MH_CIGAM`/`MH_CIGAM_64` + Universal `FAT_MAGIC`/`FAT_CIGAM_64`, `LC_DYLD_EXPORTS_TRIE`, `LC_DYLD_CHAINED_FIXUPS`, structural `LC_CODE_SIGNATURE`, `@executable_path`/`@loader_path`/`@rpath` & dyld shared-cache resolution); first-class `TargetCapabilityMatrix` & `Observed<T>` provenance (`WU-21`); static & observed runtime `ExecutableSettings` (`WU-22`); timestamped `ProcessStateSnapshot`, `SnapshotDiff`, and multi-thread `ExecutionTimeline` (`WU-23`, `WU-24`); DWARF v2–v5 + `.gnu_debuglink`/`.note.gnu.build-id` sidecars + Mach-O `__DWARF` & `LC_UUID`-verified `.dSYM` bundle auto-discovery (`WU-39`); Itanium/Rust/MSVC demangling; relocation-tolerant binary & disk-vs-live-RAM diffing; formalized BinSkim/checksec security rules (`PE1001..PE1008`, `ELF2001..ELF2008`, `LIVE3001..LIVE3003`, `MACHO4001..MACHO4006`); static/live crypto & packer constant detector + clean-room YARA-lite rule scanner (`peelf/analysis/signatures/signatures.hpp`, `WU-38`); offline Windows `.dmp` Minidump, Linux `ET_CORE`, & macOS/iOS Mach-O `MH_CORE` crash dumps (`WU-14`, `WU-39`); strictly read-only `IProcessSession` (`/proc/<pid>/smaps`, `QueryWorkingSetEx`, and **GDB Remote / QEMU RSP** `GdbRemoteBackend::open_read_only`); opt-in BSD-2-Clause `IDebugSession` (`ptrace`, Win32 Debug API, and `GdbRemoteBackend::open_debug`); and embedded MIT **Lua 5.4** transactional scripting (`LuaScriptingEngine`)
+- **Vulkan-free CLI launcher & dynamically loaded GUI (`peelf_viewer` + `peelf_gui`)**: `peelf_viewer` uses the CLI and shared domain targets for zero-GUI `--headless` JSON, OASIS SARIF 2.1.0, RFC 4180 CSV, & text CI/LLM automation (`--clr` `.NET` ECMA-335 + `CLR5001` P/Invoke SARIF, `--rtti` MSVC/Itanium C++ class & vtable recovery + `RTTI6001..6003` SARIF, `--debug-file <path>` explicit external `.pdb`/DWARF hydration, single & `peelf_graph_batch/1` multi-symbol/multi-kind `--graph` with hydrated `source_file`/`source_line`, `--decompile` built-in `StructuredPseudoC`, `--xrefs` incoming/outgoing cross-references, `--trace-to` entry-to-sink call-chain tracing with dominating guard summaries, `--dissect` unified `peelf_dissection/1` LLM function dissection bundles, `--rules <path>` YARA-lite scanning, & `--script <file.lua>` batch scripting), and dynamically loads `peelf_gui` (Vulkan 2-frames-in-flight `VulkanManager` + pre-swapchain GPU compute & instanced 2D offscreen canvases + GLFW + Dear ImGui docking with 5 `DockNodeSpec` `View > Workspaces` presets, `Ctrl+K` / `Ctrl+Shift+P` Omni-Search Command Palette, `Ctrl+G` symbolic expression Go-To, and universal capability-aware entity context menus) across 41 dockable panels including `Structure` (live filter bar + static & live thread/FD/security/RTTI subtrees), `Details` (2-column format-specific property tables), `Hex View`, `Entropy & Digram`, `Disassembly` (virtualized whole-binary linear listing + branch-arc gutter), `.NET / CLR` (ECMA-335 tables, P/Invoke, `#US` literals, & CIL method body disassembler), `Classes & VTables` (MSVC & Itanium RTTI hierarchies + subobject vtables), `Flow Graph` (Graphviz CFG/Calls + `GPU Galaxy` Barnes-Hut force layout), `Decompile`, `References & Notes`, `Strings`, `Structure View` (interactive custom C `struct`/`union`/`enum`/`#pragma pack` parser), `Signatures & Crypto`, `Dependencies`, `Executable & Settings`, `Target Capabilities`, `Binary Diff`, `Scripting`, VMMap `Memory Map`, `Memory Heatmap`, `Process Internals`, `Threads & Stack`, `Execution Timeline`, `Thread Locals`, `Memory Search` (including safe bounded `Regex (UTF-8)`), `PEB / TEB & Flags`, `Handlers`, and opt-in `Debugger`
 - **GPU-accelerated Vulkan visualization suite (`WU-29..WU-33`)**: Zero-latency pre-swapchain `GpuOffscreenCanvas` + `GpuHostRingBuffer` + double-precision `ViewportCamera2D` (with automatic deterministic CPU RGBA8 fallback when Vulkan compute/graphics is unavailable) powering four interactive views: **Memory Heatmap** (2D Hilbert/linear live RAM residency, soft-dirty page watcher, RWX & heap/stack attribution), **Entropy & Digram** (multi-resolution 2D byte-entropy & $256 \times 256$ Cantor-dust adjacent-byte plot for packed/encrypted/code/data triage), **Execution Timeline** (Tracy-style GPU-instanced thread swimlanes with nanosecond-to-hour zoom & read-only `LiveThreadMonitor`), and **Flow Graph -> GPU Galaxy** ($O(N \log N + E)$ Barnes-Hut quadtree force layout rendering $10,000+$ whole-binary functions & CFGs with reachability, security-finding, and binary-diff overlays)
 - **Analysis & patching integrations**: Capstone multi-arch disassembly, resumable background `ReferenceIndex` & jump-table/indirect-branch recovery, Graphviz CFG/call-graph layout + built-in GPU force-layout fallback, `AsmTK` (in-process x86/x86_64) + `llvm-mc` (multi-arch) assembly-to-bytes providers, transactional `PagedBinaryImage` (with UTC commit timestamps, analyst notes, & RAII `0600` off-`/mnt/c` temp-workspace spillover) + `.pepatch.json` & `IPS`/`IPS32` patch bundles, sandboxed Lua 5.4 `peelf.*` scripting with `ScriptLimits` quotas and explicit `peelf.commit()` / dry-run rollback, `.peproj` v2 `SHA-256` sessions with crash-recovery journals, and `DecompileCache` + persistent LRU-reusable headless Ghidra / Structured Pseudo-C / RetDec / Binary Ninja (`PEELF_DECOMPILE 3`) decompilation with interactive variable/parameter renaming (`N`) & C-type/prototype overrides (`Y`) persisted in `.peproj` v2 (`WU-48`)
 
-> **Status (`v1.0.0`)**: Phase 0 (`P0-1..P0-10`), Wave 1 (`WU-19a..WU-19d`), Wave 2 (`WU-01..WU-28`), the 261-file C++23 audit (`FBF-01..FBF-07`), Wave 3 (`WU-29..WU-33`), Wave 4 (`WU-34..WU-39`), Wave 5 (`WU-40..WU-43`), Wave 6 (`WU-44..WU-48`), and Wave 7 (`WU-49..WU-50`) are active with **664 registered CTests** passing (`0` failures) under `-Werror` and `clang-tidy-18` (Clang 18 Debug/Release + `clang18-asan-ubsan` AddressSanitizer/UBSan/LSan + `clang18-fuzz` `libFuzzer` + `malformed_inputs_matrix_test`) and `/W4 /WX /FS` (MSVC 2022 Debug/Release), gated continuously by [`.github/workflows/ci.yml`](.github/workflows/ci.yml) and packaged into portable Linux `TGZ` + Windows `ZIP` archives by [`.github/workflows/release.yml`](.github/workflows/release.yml).
+> **Status (`v1.0.0`)**: Phase 0 (`P0-1..P0-10`), Wave 1 (`WU-19a..WU-19d`), Wave 2 (`WU-01..WU-28`), the 261-file C++23 audit (`FBF-01..FBF-07`), Wave 3 (`WU-29..WU-33`), Wave 4 (`WU-34..WU-39`), Wave 5 (`WU-40..WU-43`), Wave 6 (`WU-44..WU-48`), and Wave 7 (`WU-49..WU-50`) are active with unit, integration, sanitizer, and fuzz checks configured under `-Werror` and `clang-tidy-18` (Clang 18 Debug/Release + `clang18-asan-ubsan` AddressSanitizer/UBSan/LSan + `clang18-fuzz` `libFuzzer` + `malformed_inputs_matrix_test`) and `/W4 /WX /FS` (MSVC 2022 Debug/Release), gated continuously by [`.github/workflows/ci.yml`](.github/workflows/ci.yml) and packaged into portable Linux `TGZ` + Windows `ZIP` archives by [`.github/workflows/release.yml`](.github/workflows/release.yml).
 
 ## Documentation
 
 - **[User Guide (`docs/USER_GUIDE.md`)](docs/USER_GUIDE.md)** — End-to-end walkthrough of every UI panel, keyboard shortcut, workflow, security rule, and `--headless` CI/CD recipe
-- **[Architecture (`docs/ARCHITECTURE.md`)](docs/ARCHITECTURE.md)** — Target boundaries (`peelf_core` / `peelf_gui` / `peelf_viewer`), subsystem data-flow diagrams, and threading/caching invariants
+- **[Architecture (`docs/ARCHITECTURE.md`)](docs/ARCHITECTURE.md)** — Target boundaries, subsystem data flow and threading rules
+- **[Repository structure and module ownership](docs/architecture/REPOSITORY_STRUCTURE.md)** — Direct source cutover, family responsibilities, dependency direction and [source map](docs/architecture/SOURCE_MAP.tsv)
 - **[Roadmap & C++23 Conformance Design (`docs/ROADMAP_DESIGN.md`)](docs/ROADMAP_DESIGN.md)** — Validated specification for the C++23 / CppCoreGuidelines upgrade (`WU-19a..WU-19d`) and Next-Gen Roadmap (`WU-21..WU-28`)
 - **[Development Tracker (`ToDo.md`)](ToDo.md)** — Historical phase checklist and active execution queue
 
@@ -57,13 +58,13 @@ The GUI loads `resources/theme.ini` beside the executable at startup. It contain
 RGBA color tokens and spacing/rounding metrics. Use **View > Reload theme** to
 apply edits, or **View > Interface scale** to adjust text size. Invalid resource
 entries are ignored, with built-in defaults for missing values. Build outputs
-include the resource directory; distribute it alongside the GUI module and launcher.
+include the resource directory; distribute it alongside the GUI module and launcher. Installed POSIX layouts also resolve resources under `share/peelf_explorer/resources` and the GUI module under `lib` or `lib64` relative to the install prefix.
 
 Theme parsing, fonts, menus, and rendering belong exclusively to the UI layer.
 Binary models, parsers, navigation, symbols, disassembly, and patch operations
 have no ImGui/GLFW/Vulkan dependency and are exercised by the non-GUI test binary.
 
-Menus provide **File**, **Edit**, **Navigate**, **Analyze**, **Inspect**, **View**, and **Help** commands. `Ctrl+O` opens a binary; `Ctrl+P` attaches read-only to a live process; `Ctrl+K` / `Ctrl+Shift+P` opens the Omni-Search Command Palette; `Ctrl+G` jumps to a symbolic address expression; `Ctrl+Shift+S` exports a patched copy; `Alt+F4` (**File > Exit**) closes the application. Code views retain monospace fonts; Windows interface controls use Segoe UI when available.
+Menus provide **File**, **Edit**, **Navigate**, **Analyze**, **Inspect**, **View**, and **Help** commands. `Ctrl+O` opens a binary; **File > Attach to Process...** opens read-only process inspection (the displayed `Ctrl+P` shortcut is not registered); `Ctrl+K` / `Ctrl+Shift+P` opens the Omni-Search Command Palette; `Ctrl+G` jumps to a symbolic address expression; `Ctrl+Shift+S` exports a patched copy; `Alt+F4` (**File > Exit**) closes the application. Code views retain monospace fonts; Windows interface controls use Segoe UI when available.
 
 Windows builds embed `resources/viewer.ico` in the launcher and use it for the
 window/taskbar icon. On GUI startup, a responsive splash displays the original
@@ -81,8 +82,8 @@ You need all of the following before configuring:
 - **CMake 3.25+**
 - **Git** and a working network connection — third-party libraries are downloaded at configure time (see below)
 - A **C++23** compiler (see Toolchains)
-- The **Vulkan SDK** (from LunarG). The build calls `find_package(Vulkan REQUIRED)`, so the SDK must be installed and discoverable. The SDK installer sets the `VULKAN_SDK` environment variable for you.
-- **Graphviz** is optional today, but recommended for call-flow / CFG rendering. The project emits DOT without it; installing Graphviz puts `dot` on `PATH` so CMake can define `PEELF_GRAPHVIZ_DOT_AVAILABLE=1` and the viewer can later render DOT through an external process.
+- For **GUI builds**, the **Vulkan SDK** (from LunarG) must be installed and discoverable. The SDK installer sets `VULKAN_SDK`. A CLI-only build with `-DPEELF_BUILD_GUI=OFF` does not require Vulkan or GLFW platform dependencies.
+- **Graphviz** is optional today, but recommended for call-flow / CFG rendering. The project emits DOT without it; installing Graphviz puts `dot` on `PATH` so the viewer can use external `dot` for layout and graph export. The native interactive canvas also works without Graphviz.
 - **Linux only:** GLFW's system dependencies, e.g. on Debian/Ubuntu:
   `sudo apt install xorg-dev libwayland-dev libxkbcommon-dev pkg-config graphviz`
 
@@ -158,7 +159,7 @@ To run the viewer directly:
 ### Linux: Clang 18 + Ninja (Debug, Release, & ASan+UBSan)
 
 ```bash
-# Debug (664 registered CTests)
+# Debug
 cmake --preset clang18-debug
 cmake --build --preset clang18-debug
 ctest --test-dir out/build/clang18-debug --output-on-failure
@@ -219,7 +220,7 @@ cmake --install out/build/clang18-release --prefix /tmp/peelf-explorer
 cpack --config out/build/clang18-release/CPackConfig.cmake -B dist
 ```
 
-Tagged `v*` pushes (and manual `workflow_dispatch` runs) build, smoke-test, checksum (`SHA256SUMS.txt`), and publish Linux `TGZ` + Windows `ZIP` archives via [`.github/workflows/release.yml`](.github/workflows/release.yml).
+Tagged `v*` pushes and manual `workflow_dispatch` runs build, smoke-test, checksum (`SHA256SUMS.txt`), and upload Linux `TGZ` + Windows `ZIP` workflow artifacts. Only tagged `v*` runs publish a GitHub release via [`.github/workflows/release.yml`](.github/workflows/release.yml).
 
 ### Clang Docker image
 
@@ -239,8 +240,8 @@ ctest --test-dir out/build/clang23-debug --output-on-failure
 
 The first configure will take a while because it clones and builds GLFW, ImGui,
 nativefiledialog-extended, Capstone, and, by default, AsmJit/AsmTK. Enabling
-`PEELF_ENABLE_GRAPHVIZ` also fetches the pinned Graphviz source tree for future
-DOT rendering hooks.
+`PEELF_ENABLE_GRAPHVIZ` also fetches the pinned Graphviz source tree for optional
+Graphviz integration; this does not replace installing `dot` for external rendering.
 
 ### Cross-architecture fixture matrix
 
@@ -274,13 +275,17 @@ These CMake options are defined in the top-level `CMakeLists.txt`:
 | --- | --- | --- |
 | `PEELF_BUILD_VIEWER` | `ON` | Build the `peelf_viewer` CLI/GUI launcher executable |
 | `PEELF_BUILD_GUI` | `ON` | Build the `peelf_gui` Vulkan/GLFW/ImGui shared module (`OFF` builds a Vulkan-free CLI launcher) |
-| `PEELF_BUILD_SHARED` | `OFF` (Win32) / `ON` (POSIX) | Build `peelf_core` as a shared library |
-| `PEELF_BUILD_TESTS` | `ON` | Build the GoogleTest unit & integration suite (`626` CTests) |
+| `PEELF_BUILD_ANALYSIS` | `ON` | Set to `OFF` with viewer, tests and fuzzers disabled to build only foundation, platform, storage, images and symbols. See the [minimal build](docs/architecture/REPOSITORY_STRUCTURE.md#file-and-symbol-build). |
+| `PEELF_BUILD_SHARED` | `OFF` (Win32) / `ON` (POSIX) | Build supported library targets as shared libraries |
+| `PEELF_BUILD_TESTS` | `ON` | Build the GoogleTest unit & integration suite (registered tests depend on configuration and optional providers) |
 | `PEELF_WARNINGS_AS_ERRORS` | `ON` | Enforce `-Werror` (Clang/GCC) and `/W4 /WX /FS` (MSVC) on project targets while isolating `FetchContent` headers as `SYSTEM` |
 | `PEELF_ENABLE_SANITIZERS` | `OFF` (`ON` in `clang18-asan-ubsan`) | Enable AddressSanitizer and UndefinedBehaviorSanitizer across project and test targets |
+| `PEELF_ENABLE_FUZZERS` | `OFF` | Build the four Clang libFuzzer harnesses with ASan/UBSan; enabled by `clang18-fuzz` |
+| `PEELF_ENABLE_BINARY_NINJA_SDK` | `OFF` | Validate a local Binary Ninja C++ SDK/core library as a developer probe; the production integration uses the Python bridge |
+| `PEELF_ENABLE_BINARY_NINJA_TESTS` | `OFF` | Register integration tests requiring a local Binary Ninja installation |
 | `PEELF_ENABLE_ASMTK` | `ON` | Fetch and build pinned AsmJit + AsmTK sources for in-process x86/x86_64 assembly |
 | `PEELF_ENABLE_GRAPHVIZ` | `OFF` | Fetch optional Graphviz source and expose Graphviz feature macros through `peelf::graphviz` |
-| `PEELF_ENABLE_CLANG_TIDY` | `OFF` | Run `clang-tidy` on `peelf_core`, `peelf_gui`, `peelf_viewer`, and `peelf_tests` (Ninja/Makefile generators) |
+| `PEELF_ENABLE_CLANG_TIDY` | `OFF` | Run `clang-tidy` on first-party targets (Ninja/Makefile generators) |
 | `PEELF_INSTALL_DIA_REDIST` | `OFF` | Opt-in installation of `msdia140.dll` next to `peelf_viewer.exe` on Windows (subject to Microsoft DIA redistributable license; native cross-platform `.pdb` parsing works without DIA) |
 | `PEELF_ENABLE_BIN_MATRIX_DOCKER_TEST` | `OFF` | Register an opt-in CTest test that refreshes `bin-matrix/` with Docker and runs the focused matrix test |
 
@@ -288,7 +293,7 @@ These CMake options are defined in the top-level `CMakeLists.txt`:
 
 For complete panel-by-panel instructions, keyboard shortcuts, and CI recipes, see **[`docs/USER_GUIDE.md`](docs/USER_GUIDE.md)**.
 
-Launch `peelf_viewer`, then use **File > Open...** (`Ctrl+O`) to inspect an executable or shared library (`.exe`, `.dll`, `.sys`, `.so`, `.elf`, `.dylib`, `.bundle`, including stripped/sectionless `PT_DYNAMIC` ELFs, `SHN_XINDEX`/`PN_XNUM` extended-header binaries, and thin/Universal Mach-Os), **File > Open Crash Dump...** for offline Windows `.dmp` Minidumps, Linux ELF `ET_CORE` dumps, or macOS/iOS Mach-O `MH_CORE` dumps, or **File > Attach to Process...** (`Ctrl+P`) for strictly read-only live process inspection. Use **File > Open Debug Symbols...** to load an explicit `.pdb`, `.debug`, or `.dSYM` bundle (cross-platform MSF 7.00/CodeView `.pdb` parsing with RSDS GUID+Age verification works out of the box on Linux & Windows; ELF DWARF v2–v5 + `.gnu_debuglink` / `.note.gnu.build-id` sidecars and Mach-O `__DWARF` + `LC_UUID`-verified `.dSYM` bundles hydrate automatically). Use `Ctrl+K` / `Ctrl+Shift+P` for the Omni-Search Command Palette, `Ctrl+G` for symbolic expression Go-To, **View** to toggle any of the 39 workspace panels, or **View > Reset Layout** to restore default docking; **View > Demangle symbols** toggles Itanium C++, Rust (`v0` + legacy), and MSVC demangling globally. Rendering runs on a Vulkan 2-frames-in-flight (`kMaxFramesInFlight = 2`) swapchain loop with automatic resize/minimize recovery.
+Launch `peelf_viewer`, then use **File > Open...** (`Ctrl+O`) to inspect an executable or shared library (`.exe`, `.dll`, `.sys`, `.so`, `.elf`, `.dylib`, `.bundle`, including stripped/sectionless `PT_DYNAMIC` ELFs, `SHN_XINDEX`/`PN_XNUM` extended-header binaries, and thin/Universal Mach-Os), **File > Open Crash Dump...** for offline Windows `.dmp` Minidumps, Linux ELF `ET_CORE` dumps, or macOS/iOS Mach-O `MH_CORE` dumps, or **File > Attach to Process...** for strictly read-only live process inspection. Use **File > Open Debug Symbols...** to load an explicit `.pdb`, `.debug`, or `.dSYM` bundle (cross-platform MSF 7.00/CodeView `.pdb` parsing with RSDS GUID+Age verification works out of the box on Linux & Windows; ELF DWARF v2–v5 + `.gnu_debuglink` / `.note.gnu.build-id` sidecars and Mach-O `__DWARF` + `LC_UUID`-verified `.dSYM` bundles hydrate automatically). Use `Ctrl+K` / `Ctrl+Shift+P` for the Omni-Search Command Palette, `Ctrl+G` for symbolic expression Go-To, **View** to toggle any of the 40 workspace panels, or **View > Reset Layout** to restore default docking; **View > Demangle symbols** toggles Itanium C++, Rust (`v0` + legacy), and MSVC demangling globally. Rendering runs on a Vulkan 2-frames-in-flight (`kMaxFramesInFlight = 2`) swapchain loop with automatic resize/minimize recovery.
 
 The analysis workspace opens a control-flow preview at the entry point. Select a
 function to view instruction-bearing basic blocks and directed branch edges as
@@ -350,7 +355,7 @@ Additional workspaces cover:
 - **Security Audit** (**PEB / TEB & Flags > Security Audit (BinSkim)** & `--headless`): Evaluates 25 formalized rules (`PE1001..PE1008`, `ELF2001..ELF2008`, `LIVE3001..LIVE3003`, `MACHO4001..MACHO4006`). `PE1005` and `MACHO4004` explicitly distinguish structural `WIN_CERTIFICATE` / `LC_CODE_SIGNATURE` presence (`Note` when unverified offline/cross-OS) from cryptographic signature and publisher trust verification.
 - **Live Process, Crash Dumps & Opt-In Debugger**: VMMap-style `Memory Map` (`/proc/<pid>/smaps` PSS/RSS/Swap & `QueryWorkingSetEx` proportional bars), `Process Internals` (handles/FDs, sockets, tokens/capabilities/Seccomp, thread CPU%), offline `.dmp`, `ET_CORE`, & Mach-O `MH_CORE` crash triage (`WU-39`), and explicit opt-in `IDebugSession` debugging (**Inspect > Start / Attach Debugger (Opt-in)...** with `F5`/`F9`/`F10`/`F11`/`Shift+F11`, software + `DR0..DR7` hardware breakpoints/watchpoints, shadow-filtered memory reads, and clean detach).
 
-Press **`F5`** outside an active paused debugger session (**Navigate > Decompile selection**) to open the **Decompile** panel. **Ghidra** is the primary external provider when configured, falling back automatically to the built-in zero-dependency **Structured Pseudo-C** decompiler (`RetDec`, `Binary Ninja`, and `Annotated assembly` are also selectable).
+Press **`F5`** outside an active debugger session (**Navigate > Decompile selection**) to open the **Decompile** panel. **Ghidra** is the primary external provider when configured, with an explicit **Decompile with Structured Pseudo-C** action available when the provider fails. The built-in zero-dependency **Structured Pseudo-C** decompiler is also selectable (`RetDec`, `Binary Ninja`, and `Annotated assembly` are also selectable).
 
 ### Installing and configuring Ghidra
 
@@ -376,7 +381,7 @@ and the JDK required by that release (tested with **Ghidra 12.2 and JDK 25**).
 Ghidra is an optional external tool, not linked into the C++ application or
 downloaded automatically at startup. No Docker daemon or Ghidra GUI is needed.
 
-In **Decompile > Backend settings**, set the Ghidra root folder and Java
+In **Decompiler > Backend settings**, set the Ghidra root folder and Java
 executable, then **Save settings**. Settings persist in `decompiler.ini` next to
 the viewer executable. On first startup, `GHIDRA_INSTALL_DIR` and `JAVA_HOME`
 supply defaults, and auto-discovery checks `tools` and `out/tools` along parent
@@ -403,9 +408,7 @@ replacement. Without Ghidra, those tests skip while unit and process-runner test
 still run. Processor variants unsupported by the installed Ghidra remain backend
 errors, rather than silently falling back to an unrelated decoder.
 
-Docker is an optional future deployment adapter for server workloads. The desktop
-provider intentionally uses the local installation, avoiding volume mapping and
-container startup overhead.
+The desktop decompiler provider uses a local installation. The repository Docker image is for builds and fixture generation; it is not a selectable decompiler backend.
 
 ## Notes
 

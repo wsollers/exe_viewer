@@ -226,6 +226,7 @@ else()
         target_compile_definitions(peelf_graphviz INTERFACE PEELF_GRAPHVIZ_SOURCE_AVAILABLE=0)
 endif()
 
+if(PEELF_BUILD_VIEWER OR PEELF_BUILD_TESTS)
 # MIT Lua 5.4.7 (embedded sandboxed scripting host — WU-28a)
 FetchContent_Declare(
         lua54_src
@@ -269,7 +270,6 @@ add_library(lua54_static STATIC
         ${lua54_src_SOURCE_DIR}/src/lvm.c
         ${lua54_src_SOURCE_DIR}/src/lzio.c
 )
-add_library(peelf::lua ALIAS lua54_static)
 
 set_target_properties(lua54_static PROPERTIES
         POSITION_INDEPENDENT_CODE ON
@@ -286,4 +286,5 @@ if(MSVC)
         target_compile_options(lua54_static PRIVATE /W0 /FS)
 else()
         target_compile_options(lua54_static PRIVATE -w)
+endif()
 endif()
