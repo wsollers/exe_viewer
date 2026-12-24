@@ -1479,7 +1479,7 @@ TEST(PdbParserTest, ExtractsProcedureParametersAndLocalBuffersFromSLocalRegRelAn
     mod_stream.bytes(make_cv_record(0x113Eu, slocal.data()));
 
     ByteWriter defreg{};
-    defreg.u16(329u); // RCX
+    defreg.u16(330u); // CV_AMD64_RCX
     defreg.u16(0u);
     defreg.u32(0x200u);
     defreg.u16(1u);
@@ -1536,6 +1536,102 @@ TEST(PdbParserTest, ExtractsProcedureParametersAndLocalBuffersFromSLocalRegRelAn
     EXPECT_EQ(fn.locals[0].byte_size, 640u);
     EXPECT_EQ(fn.locals[0].location, "[rbp-0x290]");
     EXPECT_TRUE(fn.locals[0].is_buffer);
+}
+
+TEST(PdbParserTest, NamesCodeViewRegistersForTheTargetMachine) {
+    // Values come from Microsoft's CV_HREG_e in cvconst.h. The same number names a different register
+    // on each machine: 17 is EAX on x86 and W7 on ARM64.
+    struct RegisterCase {
+        std::uint16_t machine;
+        std::uint16_t number;
+        std::string_view name;
+    };
+    constexpr std::array cases{
+        RegisterCase{0x014Cu, 1u, "al"},      RegisterCase{0x014Cu, 8u, "bh"},
+        RegisterCase{0x014Cu, 9u, "ax"},      RegisterCase{0x014Cu, 16u, "di"},
+        RegisterCase{0x014Cu, 17u, "eax"},    RegisterCase{0x014Cu, 18u, "ecx"},
+        RegisterCase{0x014Cu, 19u, "edx"},    RegisterCase{0x014Cu, 20u, "ebx"},
+        RegisterCase{0x014Cu, 21u, "esp"},    RegisterCase{0x014Cu, 22u, "ebp"},
+        RegisterCase{0x014Cu, 23u, "esi"},    RegisterCase{0x014Cu, 24u, "edi"},
+        RegisterCase{0x8664u, 17u, "eax"},    RegisterCase{0x8664u, 154u, "xmm0"},
+        RegisterCase{0x8664u, 161u, "xmm7"},  RegisterCase{0x8664u, 252u, "xmm8"},
+        RegisterCase{0x8664u, 259u, "xmm15"}, RegisterCase{0x8664u, 324u, "sil"},
+        RegisterCase{0x8664u, 327u, "spl"},   RegisterCase{0x8664u, 328u, "rax"},
+        RegisterCase{0x8664u, 329u, "rbx"},   RegisterCase{0x8664u, 330u, "rcx"},
+        RegisterCase{0x8664u, 331u, "rdx"},   RegisterCase{0x8664u, 332u, "rsi"},
+        RegisterCase{0x8664u, 333u, "rdi"},   RegisterCase{0x8664u, 334u, "rbp"},
+        RegisterCase{0x8664u, 335u, "rsp"},   RegisterCase{0x8664u, 336u, "r8"},
+        RegisterCase{0x8664u, 343u, "r15"},   RegisterCase{0x8664u, 344u, "r8b"},
+        RegisterCase{0x8664u, 359u, "r15w"},  RegisterCase{0x8664u, 360u, "r8d"},
+        RegisterCase{0x8664u, 367u, "r15d"},  RegisterCase{0x8664u, 368u, "reg368"},
+        RegisterCase{0x014Cu, 330u, "reg330"},
+        RegisterCase{0xAA64u, 17u, "w7"},     RegisterCase{0xAA64u, 40u, "w30"},
+        RegisterCase{0xAA64u, 50u, "x0"},     RegisterCase{0xAA64u, 78u, "x28"},
+        RegisterCase{0xAA64u, 79u, "fp"},     RegisterCase{0xAA64u, 80u, "lr"},
+        RegisterCase{0xAA64u, 81u, "sp"},     RegisterCase{0xAA64u, 330u, "reg330"},
+        RegisterCase{0x0000u, 17u, "reg17"},
+    };
+
+    for (const RegisterCase& test_case : cases) {
+        SCOPED_TRACE(test_case.name);
+        ByteWriter mod_stream{};
+        mod_stream.u32(4u); // CV_SIGNATURE_C13
+
+        ByteWriter gproc{};
+        for (int i = 0; i < 3; ++i) {
+            gproc.u32(0u);      // pParent, pEnd, pNext
+        }
+        gproc.u32(0x20u);       // len
+        gproc.u32(0u);          // DbgStart
+        gproc.u32(0x20u);       // DbgEnd
+        gproc.u32(0x0074u);     // typind = int32_t
+        gproc.u32(0x200u);      // off
+        gproc.u16(1u);          // seg
+        gproc.u8(0u);           // flags
+        gproc.cstr("probe");
+        mod_stream.bytes(make_cv_record(0x1110u, gproc.data()));
+
+        ByteWriter slocal{};
+        slocal.u32(0x0074u);
+        slocal.u16(0u);
+        slocal.cstr("value");
+        mod_stream.bytes(make_cv_record(0x113Eu, slocal.data()));
+
+        ByteWriter defreg{};
+        defreg.u16(test_case.number);
+        defreg.u16(0u);
+        defreg.u32(0x200u);
+        defreg.u16(1u);
+        defreg.u16(0x20u);
+        mod_stream.bytes(make_cv_record(0x1141u, defreg.data()));
+        mod_stream.bytes(make_cv_record(0x0006u, {})); // S_END
+        const auto mod_bytes = mod_stream.take();
+
+        Msf7Builder msf(4096u);
+        const std::uint32_t sec_stream =
+            msf.add_stream(make_image_section_header(".text", 0x1000u, 0x1000u));
+        const std::uint32_t mod_idx = msf.add_stream(mod_bytes);
+        const std::array<ModInfoSpec, 1> mods{{
+            ModInfoSpec{
+                .stream_index = static_cast<std::uint16_t>(mod_idx),
+                .sym_byte_size = static_cast<std::uint32_t>(mod_bytes.size()),
+                .c13_byte_size = 0u,
+                .module_name = "probe.obj",
+                .obj_file_name = "probe.obj",
+            },
+        }};
+        auto dbi = make_dbi_stream(1u, 0xFFFFu, mods, static_cast<std::uint16_t>(sec_stream));
+        write_u16_at(dbi, 58u, test_case.machine);
+        msf.set_stream(1u, make_pdb_info_stream({0x77u, 0x88u}, 1u));
+        msf.set_stream(2u, make_tpi_stream({}));
+        msf.set_stream(3u, std::move(dbi));
+
+        const auto parsed = peelf::parse_pdb_bytes(msf.build());
+        ASSERT_TRUE(parsed.has_value()) << parsed.error().message;
+        ASSERT_EQ(parsed->symbols.size(), 1u);
+        ASSERT_EQ(parsed->symbols[0].locals.size(), 1u);
+        EXPECT_EQ(parsed->symbols[0].locals[0].location, test_case.name);
+    }
 }
 
 namespace {
