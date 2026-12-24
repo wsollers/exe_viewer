@@ -1610,3 +1610,66 @@ TEST(MachOImageTest, PreservesAbsAndIndrSymbolsAcrossRebaseAndValidatesCodeDirec
 }
 
 } // namespace
+
+TEST(MachOImageTest, HostileSignatureBlobsSharingOneNameStopAtTheSliceSize) {
+    using namespace peelf::macho;
+    constexpr std::uint32_t kIdentifierBytes = 50'000u;
+    const auto build = [](std::uint32_t blobs) {
+        ByteWriter cd(true);
+        for (const std::uint32_t word : {kCsMagicCodeDirectory, 0u, 0x00020400u, 0u, 0u, 52u, 0u, 0u, 0x1000u}) {
+            cd.u32_be(word);
+        }
+        cd.u8(32u);
+        cd.u8(2u);
+        cd.u8(0u);
+        cd.u8(12u);
+        cd.u32_be(0u); // spare2
+        cd.u32_be(0u); // scatterOffset
+        cd.u32_be(0u); // teamOffset
+        cd.cstr(std::string(kIdentifierBytes, 'i'));
+        cd.put_u32(4u, static_cast<std::uint32_t>(cd.size()));
+        cd.put_u32(16u, static_cast<std::uint32_t>(cd.size()));
+
+        ByteWriter sb(true);
+        const std::uint32_t cd_offset = 12u + blobs * 8u;
+        sb.u32_be(kCsMagicEmbeddedSignature);
+        sb.u32_be(cd_offset + static_cast<std::uint32_t>(cd.size()));
+        sb.u32_be(blobs);
+        for (std::uint32_t i = 0u; i < blobs; ++i) {
+            sb.u32_be(kCsSlotCodeDirectory);
+            sb.u32_be(cd_offset);
+        }
+        sb.raw(cd.bytes());
+
+        ByteWriter w(false);
+        for (const std::uint32_t word :
+             {kMhMagic64, kCpuTypeX86_64, kCpuSubtypeX86_64All, kMhDylib, 1u, 16u, 0u, 0u}) {
+            w.u32(word);
+        }
+        w.u32(kLcCodeSignature);
+        w.u32(16u);
+        w.u32(48u);
+        w.u32(static_cast<std::uint32_t>(sb.size()));
+        w.raw(sb.bytes());
+        return w.bytes();
+    };
+    const auto overlap_warnings = [](const peelf::IBinaryImage& img) {
+        return std::ranges::count_if(img.parse_warnings(), [](const std::string& warning) {
+            return warning.find("sub-blobs overlap") != std::string::npos;
+        });
+    };
+
+    const auto one = peelf::parse_image(build(1u));
+    ASSERT_TRUE(one.has_value()) << one.error().message;
+    ASSERT_NE((*one)->macho_code_signature(), nullptr);
+    EXPECT_TRUE((*one)->macho_code_signature()->superblob_valid);
+    EXPECT_EQ((*one)->macho_code_signature()->identifier.size(), kIdentifierBytes);
+    EXPECT_EQ(overlap_warnings(**one), 0);
+
+    const auto many = peelf::parse_image(build(100'000u));
+    ASSERT_TRUE(many.has_value()) << many.error().message;
+    ASSERT_NE((*many)->macho_code_signature(), nullptr);
+    EXPECT_FALSE((*many)->macho_code_signature()->superblob_valid);
+    EXPECT_EQ((*many)->macho_code_signature()->identifier.size(), kIdentifierBytes);
+    EXPECT_EQ(overlap_warnings(**many), 1);
+}

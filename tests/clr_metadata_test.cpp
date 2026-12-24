@@ -899,3 +899,116 @@ TEST(ClrMetadataTest, HeadlessCliClrFlagAndViewerModelPopulateTextJsonCsvAndStru
     EXPECT_TRUE(saw_runtime_prop);
     EXPECT_TRUE(saw_assembly_prop);
 }
+
+namespace {
+
+// Replaces the metadata of the synthetic image with `strings`, `blobs` and one table stream.
+std::vector<std::uint8_t> build_pe_with_metadata(std::span<const std::uint8_t> tables,
+                                                 std::span<const std::uint8_t> strings,
+                                                 std::span<const std::uint8_t> blobs) {
+    std::vector<std::uint8_t> root;
+    append_u32(root, 0x424A5342u);
+    append_u16(root, 1u);
+    append_u16(root, 1u);
+    append_u32(root, 0u);
+    append_u32(root, 12u);
+    const std::string_view version("v4.0.30319\0\0", 12u);
+    root.insert(root.end(), version.begin(), version.end());
+    append_u16(root, 0u);
+    append_u16(root, 3u);
+    constexpr std::uint32_t kHeaderBytes = 32u + 12u + 20u + 16u;
+    std::uint32_t offset = kHeaderBytes;
+    const auto add_stream = [&](std::string_view name, std::span<const std::uint8_t> bytes) {
+        append_u32(root, offset);
+        append_u32(root, static_cast<std::uint32_t>(bytes.size()));
+        root.insert(root.end(), name.begin(), name.end());
+        root.push_back(0u);
+        pad_align4(root);
+        offset += static_cast<std::uint32_t>(bytes.size());
+    };
+    add_stream("#~", tables);
+    add_stream("#Strings", strings);
+    add_stream("#Blob", blobs);
+    for (const auto& bytes : {tables, strings, blobs}) {
+        root.insert(root.end(), bytes.begin(), bytes.end());
+    }
+
+    std::vector<std::uint8_t> pe = build_synthetic_dotnet_pe(true).file_bytes;
+    constexpr std::size_t kTextOff = 0x400u;
+    constexpr std::size_t kSectionHeader = 0x98u + 0xF0u;
+    const auto metadata_rva = static_cast<std::uint32_t>(pe.size() - kTextOff + 0x1000u);
+    pe.insert(pe.end(), root.begin(), root.end());
+    const auto text_size = static_cast<std::uint32_t>(pe.size() - kTextOff);
+    put_u32(pe, kSectionHeader + 8u, text_size);
+    put_u32(pe, kSectionHeader + 16u, text_size);
+    put_u32(pe, kTextOff + 8u, metadata_rva);
+    put_u32(pe, kTextOff + 12u, static_cast<std::uint32_t>(root.size()));
+    return pe;
+}
+
+std::vector<std::uint8_t> tables_header(std::uint64_t valid, std::initializer_list<std::uint32_t> rows) {
+    std::vector<std::uint8_t> out;
+    append_u32(out, 0u);
+    out.insert(out.end(), {2u, 0u, 0u, 1u});
+    append_u64(out, valid);
+    append_u64(out, 0u);
+    for (const std::uint32_t count : rows) {
+        append_u32(out, count);
+    }
+    return out;
+}
+
+} // namespace
+
+TEST(ClrMetadataTest, HostileChainedTypeSpecsHaveBoundedText) {
+    // Each TypeSpec is a generic type whose 32 arguments are all the previous TypeSpec.
+    constexpr std::uint32_t kRows = 12u;
+    BlobHeapBuilder blobs;
+    std::vector<std::uint8_t> tables = tables_header(1ULL << 0x1Bu, {kRows});
+    append_u16(tables, blobs.add(std::array<std::uint8_t, 2>{0x1Du, 0x08u})); // int32[]
+    for (std::uint32_t row = 2u; row <= kRows; ++row) {
+        const auto previous = static_cast<std::uint8_t>(((row - 1u) << 2u) | 2u);
+        std::vector<std::uint8_t> sig{0x15u, 0x12u, previous, 32u};
+        for (int i = 0; i < 32; ++i) {
+            sig.insert(sig.end(), {0x12u, previous});
+        }
+        append_u16(tables, blobs.add(sig));
+    }
+    pad_align4(tables);
+
+    const auto pe = build_pe_with_metadata(tables, StringsHeapBuilder{}.finish(), blobs.finish());
+    const auto img = peelf::parse_image(pe);
+    ASSERT_TRUE(img.has_value()) << img.error().message;
+    const auto md = peelf::parse_clr_metadata(**img, pe);
+    ASSERT_TRUE(md.has_value()) << md.error().message;
+    ASSERT_EQ(md->type_specs.size(), kRows);
+    EXPECT_EQ(md->type_specs[0], "int32[]");
+    EXPECT_TRUE(md->type_specs[1].starts_with("int32[]<int32[], int32[]"));
+    for (const std::string& spec : md->type_specs) {
+        EXPECT_LE(spec.size(), 64u * 1024u);
+    }
+}
+
+TEST(ClrMetadataTest, HostileSharedNamesStopAtTextLimitAndKeepEveryRow) {
+    // 14,000 TypeRefs that all use the same 4 KB name and namespace.
+    constexpr std::uint32_t kRows = 14'000u;
+    StringsHeapBuilder strings;
+    const std::uint16_t name = strings.add(std::string(4000u, 'n'));
+    std::vector<std::uint8_t> tables = tables_header(1ULL << 0x01u, {kRows});
+    for (std::uint32_t row = 0u; row < kRows; ++row) {
+        append_u16(tables, 0u);
+        append_u16(tables, name);
+        append_u16(tables, name);
+    }
+    pad_align4(tables);
+
+    const auto pe = build_pe_with_metadata(tables, strings.finish(), BlobHeapBuilder{}.finish());
+    const auto img = peelf::parse_image(pe);
+    ASSERT_TRUE(img.has_value()) << img.error().message;
+    const auto md = peelf::parse_clr_metadata(**img, pe);
+    ASSERT_TRUE(md.has_value()) << md.error().message;
+    ASSERT_EQ(md->type_refs.size(), kRows);
+    EXPECT_EQ(md->type_refs.front().type_name.size(), 4000u);
+    EXPECT_EQ(md->type_refs.back().type_name, "...");
+    EXPECT_NE(md->status.availability, peelf::Availability::Available);
+}

@@ -765,6 +765,9 @@ void add_dia_types(IDiaSymbol& global, std::vector<DataTypeRecord>& out) {
     DebugSymbolLoadResult result{};
     result.status = DebugSymbolLoadStatus::Loaded;
     result.diagnostic = pdb_path.string();
+    for (const std::string& warning : parsed->warnings) {
+        result.diagnostic += " (" + warning + ")";
+    }
 
     result.symbols.reserve(parsed->symbols.size());
     for (const peelf::PdbSymbol& sym : parsed->symbols) {
