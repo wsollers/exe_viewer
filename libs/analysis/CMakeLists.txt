@@ -13,6 +13,7 @@ peelf_module(peelf_analysis
     src/dissection/binary_dissection.cpp
     src/functions/function_index.cpp
     src/graphs/call_graph_build.cpp
+    src/graphs/call_neighborhood.cpp
     src/graphs/call_graph_cfg.cpp
     src/languages/clr_metadata.cpp
     src/operations/disassembly.cpp

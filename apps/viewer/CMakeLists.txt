@@ -1,3 +1,7 @@
+if(PEELF_BUILD_TESTS)
+  enable_testing()
+endif()
+add_subdirectory("${PROJECT_SOURCE_DIR}/frontends/calls" "${PROJECT_BINARY_DIR}/frontends/calls")
 add_executable(peelf_viewer src/launcher.cpp)
 if(WIN32)
   enable_language(RC)

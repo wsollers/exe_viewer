@@ -420,7 +420,8 @@ SliceScanResult scan_code_slice(
     const ReadVaFn& read_va,
     const IsExecVaFn& is_exec_va,
     const ResolveSlotFn& resolve_slot,
-    std::stop_token stop = {}) {
+    std::stop_token stop = {},
+    std::vector<std::uint64_t>* unresolved = nullptr) {
 
     SliceScanResult status{};
     if (stop.stop_requested()) {
@@ -513,10 +514,12 @@ SliceScanResult scan_code_slice(
         const std::string insn_text =
             insn.op_str[0] != '\0' ? (std::string(insn.mnemonic) + " " + insn.op_str) : std::string(insn.mnemonic);
 
+        bool has_call_target = false;
         const auto emit = [&](std::uint64_t target,
                               ReferenceKind kind,
                               ReferenceConfidence confidence = ReferenceConfidence::Direct,
                               std::string evidence = {}) {
+            has_call_target |= kind == ReferenceKind::Call;
             for (auto it = out_records.rbegin(); it != out_records.rend() && it->source == insn.address; ++it) {
                 if (it->target == target && it->kind == kind) return;
             }
@@ -1171,6 +1174,7 @@ SliceScanResult scan_code_slice(
             emit(*immediate, call ? ReferenceKind::Call : ReferenceKind::Branch, ReferenceConfidence::Direct);
         }
 
+        if (call && !has_call_target && unresolved) unresolved->push_back(insn.address);
         history.push_back(recent);
         if (history.size() > 16u) {
             history.pop_front();
@@ -1180,13 +1184,16 @@ SliceScanResult scan_code_slice(
     return status;
 }
 
-void finalize_snapshot_references(const ReferenceScanSnapshot& snapshot, std::vector<Reference>& refs) {
+void finalize_snapshot_references(const ReferenceScanSnapshot& snapshot, ReferenceScanChunk& chunk) {
+    auto& refs = chunk.references;
     std::erase_if(refs, [&](const Reference& ref) {
         if (ref.kind == ReferenceKind::Data || ref.kind == ReferenceKind::AddressConstant) {
             return !snapshot.virtual_address_to_file_offset(ref.target).has_value();
         }
         if (ref.confidence == ReferenceConfidence::IndirectPointerSlot) {
-            return !snapshot.is_mapped_virtual_address(ref.target);
+            if (snapshot.is_mapped_virtual_address(ref.target)) return false;
+            if (ref.kind == ReferenceKind::Call) chunk.unresolved_calls.push_back(ref.source);
+            return true;
         }
         return false;
     });
@@ -1331,7 +1338,7 @@ void ReferenceIndex::add_code(std::span<const std::uint8_t> bytes,
 
     const auto slice = scan_code_slice(
         bytes, bytes.size(), address, architecture, endian, thumb,
-        history, records_, read_va, is_exec_va, resolve_slot);
+        history, records_, read_va, is_exec_va, resolve_slot, {}, &unresolved_calls_);
 
     scanned_bytes_ += slice.bytes_consumed;
     incomplete_ |= slice.decode_incomplete || (slice.bytes_consumed < bytes.size());
@@ -1341,6 +1348,9 @@ void ReferenceIndex::add_code(std::span<const std::uint8_t> bytes,
 
 void ReferenceIndex::reset_for_progressive_scan(std::size_t total_executable_bytes, bool scanning) {
     records_.clear();
+    unresolved_calls_.clear();
+    calls_by_source_.clear();
+    calls_by_target_.clear();
     by_target_.clear();
     by_source_.clear();
     lookup_dirty_ = false;
@@ -1354,6 +1364,10 @@ void ReferenceIndex::reset_for_progressive_scan(std::size_t total_executable_byt
 void ReferenceIndex::append_chunk(ReferenceScanChunk&& chunk) {
     ReferenceScanChunk owned = std::move(chunk);
     scanned_bytes_ += owned.bytes_scanned;
+    if (!owned.unresolved_calls.empty()) {
+        unresolved_calls_.insert(unresolved_calls_.end(), owned.unresolved_calls.begin(), owned.unresolved_calls.end());
+        lookup_dirty_ = true;
+    }
     if (!owned.references.empty()) {
         records_.insert(records_.end(),
                         std::make_move_iterator(owned.references.begin()),
@@ -1403,6 +1417,39 @@ void ReferenceIndex::ensure_lookup_indices() const {
     std::ranges::sort(by_target_);
     std::ranges::sort(by_source_);
     lookup_dirty_ = false;
+}
+
+void ReferenceIndex::visit_calls(std::uint64_t start, std::uint64_t size, bool incoming,
+                                 const std::function<bool(CallSite)>& visitor) const {
+    // Avoid sorting every data reference just to answer a call query, and
+    // avoid constructing call indexes for clients that only need data xrefs.
+    if (call_lookup_revision_ != revision_) {
+        calls_by_source_.clear();
+        calls_by_target_.clear();
+        for (std::size_t idx = 0; idx < records_.size(); ++idx) {
+            if (records_[idx].kind != ReferenceKind::Call) continue;
+            calls_by_source_.emplace_back(records_[idx].source, idx);
+            calls_by_target_.emplace_back(records_[idx].target, idx);
+        }
+        std::ranges::sort(unresolved_calls_);
+        std::ranges::sort(calls_by_source_);
+        std::ranges::sort(calls_by_target_);
+        call_lookup_revision_ = revision_;
+    }
+    const auto& index = incoming ? calls_by_target_ : calls_by_source_;
+    auto known = std::ranges::lower_bound(index, std::pair{start, std::size_t{0}});
+    auto unknown = incoming ? unresolved_calls_.end() : std::ranges::lower_bound(unresolved_calls_, start);
+    while (true) {
+        if (unknown != unresolved_calls_.end() && (known == index.end() || *unknown < known->first)) {
+            if (*unknown - start >= size || !visitor({*unknown, std::nullopt, {}})) return;
+            ++unknown;
+        } else {
+            if (known == index.end() || known->first - start >= size) return;
+            const auto& ref = records_[known->second];
+            if (!visitor({ref.source, ref.target, ref.confidence})) return;
+            ++known;
+        }
+    }
 }
 
 std::vector<const Reference*> ReferenceIndex::incoming(std::uint64_t address, std::uint64_t size) const {
@@ -1581,13 +1628,14 @@ std::optional<ReferenceScanChunk> ReferenceScanJob::step(std::stop_token stop) {
         read_va,
         is_exec_va,
         resolve_slot,
-        stop);
+        stop,
+        &chunk.unresolved_calls);
 
     if (res.cancelled || stop.stop_requested()) {
         return std::nullopt;
     }
 
-    finalize_snapshot_references(*snapshot_, chunk.references);
+    finalize_snapshot_references(*snapshot_, chunk);
     if (stop.stop_requested()) {
         return std::nullopt;
     }

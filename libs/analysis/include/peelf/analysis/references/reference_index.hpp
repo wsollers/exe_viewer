@@ -9,6 +9,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <span>
 #include <stop_token>
 #include <string>
@@ -71,12 +72,19 @@ private:
     std::function<void()> on_changed_{};
 };
 
+struct CallSite {
+    std::uint64_t address{};
+    std::optional<std::uint64_t> target{};
+    ReferenceConfidence confidence{};
+};
+
 struct ReferenceScanChunk {
     std::vector<Reference> references;
     std::size_t bytes_scanned = 0;
     bool decode_incomplete = false;
     bool finished = false;
     bool incomplete = false;
+    std::vector<std::uint64_t> unresolved_calls{};
 };
 
 class ReferenceIndex {
@@ -100,6 +108,10 @@ public:
     void set_scanning(bool scanning) noexcept;
     void mark_failed_incomplete() noexcept;
 
+    // Address-ordered call sites only. An unresolved target is never indexed as address zero.
+    // Returning false from the visitor ends the walk.
+    void visit_calls(std::uint64_t start, std::uint64_t size, bool incoming,
+                     const std::function<bool(CallSite)>& visitor) const;
     [[nodiscard]] std::span<const Reference> records() const noexcept { return records_; }
     [[nodiscard]] std::vector<const Reference*> incoming(std::uint64_t address, std::uint64_t size = 1) const;
     [[nodiscard]] std::vector<const Reference*> outgoing(std::uint64_t address, std::uint64_t size = 1) const;
@@ -115,6 +127,9 @@ private:
     void ensure_lookup_indices() const;
 
     std::vector<Reference> records_;
+    mutable std::vector<std::uint64_t> unresolved_calls_;
+    mutable std::uint64_t call_lookup_revision_{};
+    mutable std::vector<std::pair<std::uint64_t, std::size_t>> calls_by_target_, calls_by_source_;
     std::size_t total_executable_bytes_ = 0;
     std::size_t scanned_bytes_ = 0;
     bool is_scanning_ = false;

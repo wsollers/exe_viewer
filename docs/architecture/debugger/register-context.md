@@ -45,13 +45,10 @@ load address and symbol index for a name. Preserve the address if no name is
 available. SP is a stack location. A captured base register is only a candidate
 frame pointer until the unwind rules or instruction analysis establish its role.
 
-The current Callers / Callees panel is scoped to the analyzed graph. A useful
-extension would center the graph on a selected instruction, stack frame or
-handler and expand each direction by one additional hop on demand. Keep the
-observed stack distinct from static calls. Provide separate actions to visit
-the call instruction and the destination, keep unresolved edges visible, and
-bound expansion for recursion and large fan-outs. An exception transfer needs
-its own edge kind and supporting metadata.
+[Call neighborhood](../operations/call-neighborhood.md) follows the current selection.
+Its diagram and evidence list keep static calls, captured frames and scoped
+exception metadata distinct. A paused context supplies PC, SP and the candidate
+frame register. Use a call site to inspect the instruction that led to a callee.
 
 ## Verification
 

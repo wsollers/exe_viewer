@@ -14,6 +14,7 @@
 #include <gtest/gtest.h>
 
 #include <peelf/analysis/graphs/call_graph.hpp>
+#include <peelf/analysis/graphs/call_neighborhood.hpp>
 #include <peelf/reports/graphs/graphviz.hpp>
 #include <peelf/cli/headless_cli.hpp>
 #include <cstdlib>
@@ -22,6 +23,155 @@
 #include <peelf/symbols/discovery/debug_symbols.hpp>
 #include <peelf/gui/workspace/panel_helpers.hpp>
 #include <peelf/images/common/binary_image.hpp>
+
+namespace {
+viewer::FunctionEntry test_function(std::string name, std::uint64_t va, std::uint64_t size,
+                                    viewer::FunctionOrigin origin = viewer::FunctionOrigin::SymbolTable) {
+    viewer::FunctionEntry fn{};
+    fn.name = std::move(name);
+    fn.virtual_address = va;
+    fn.size = size;
+    fn.origin = origin;
+    return fn;
+}
+
+viewer::Reference test_reference(std::uint64_t source, std::uint64_t target, viewer::ReferenceKind kind) {
+    viewer::Reference ref{};
+    ref.source = source;
+    ref.target = target;
+    ref.kind = kind;
+    return ref;
+}
+} // namespace
+
+TEST(CallNeighborhood, TwoHopsPreserveSitesAndDoNotCrossIntoSiblings) {
+    using namespace viewer;
+    std::vector<FunctionEntry> functions;
+    for (std::uint64_t start : {100u, 200u, 300u, 400u, 500u, 600u}) {
+        functions.push_back(test_function("alias", start, 50));
+    }
+    ReferenceIndex refs;
+    ReferenceScanChunk chunk;
+    for (const auto& [from, to] : std::vector<std::pair<unsigned, unsigned>>{
+            {104, 200}, {214, 300}, {217, 300}, {217, 300}, {221, 600},
+            {303, 405}, {420, 500}, {610, 400}, {305, 300}}) {
+        chunk.references.push_back(test_reference(from, to, ReferenceKind::Call));
+    }
+    chunk.references.push_back(test_reference(311, 600, ReferenceKind::Branch));
+    chunk.finished = true;
+    refs.append_chunk(std::move(chunk));
+    const auto one = call_neighborhood({functions, refs}, 322, {.depth = 1});
+    ASSERT_EQ(one.center, 300u);
+    EXPECT_EQ(one.nodes.size(), 3u);
+    EXPECT_EQ(one.links.size(), 4u);
+    const auto graph = call_neighborhood({functions, refs}, 322);
+    EXPECT_FALSE(graph.truncated);
+    EXPECT_EQ(graph.nodes.size(), 5u);
+    EXPECT_FALSE(graph.nodes.contains(600));
+    EXPECT_EQ(graph.links.size(), 6u);
+    EXPECT_EQ(std::ranges::count(graph.links, true, &CallLink::cycle), 1);
+    EXPECT_EQ(std::ranges::count(graph.links, 2u, &CallLink::depth), 2);
+    EXPECT_TRUE(std::ranges::any_of(graph.links, [](const auto& e) {
+        return e.site == 303 && e.to == 400 && e.target == 405 && !e.incoming;
+    }));
+    EXPECT_TRUE(std::ranges::any_of(graph.links, [](const auto& e) {
+        return e.site == 104 && e.from == 100 && e.depth == 2 && e.incoming;
+    }));
+}
+
+TEST(CallNeighborhood, RegisterCallsHaveNoFabricatedTargetAndSlotsStayData) {
+    using namespace viewer;
+    const std::array functions{test_function("entry", 0x1000, 8)};
+    ReferenceIndex refs;
+    const std::array<std::uint8_t, 8> bytes{0xff, 0xd0, 0xff, 0x15, 0x08, 0x00, 0x00, 0x00};
+    refs.add_code(bytes, 0x1000, peelf::Architecture::X86_64, peelf::Endianness::Little);
+    const auto graph = call_neighborhood({functions, refs}, 0x1000);
+    ASSERT_EQ(graph.links.size(), 2u);
+    EXPECT_EQ(graph.links[0].evidence, CallEvidence::Unresolved);
+    EXPECT_FALSE(graph.links[0].to);
+    EXPECT_EQ(graph.links[1].evidence, CallEvidence::PointerSlot);
+    EXPECT_EQ(graph.links[1].target, 0x1010u);
+    EXPECT_FALSE(graph.nodes.contains(0));
+    EXPECT_TRUE(refs.incoming(0).empty());
+    refs.reset_for_progressive_scan(1024);
+    const auto empty = call_neighborhood({functions, refs}, 0x1000);
+    EXPECT_TRUE(empty.links.empty());
+    EXPECT_TRUE(empty.incomplete_scan);
+}
+
+TEST(CallNeighborhood, StackAndScopedExceptionEvidenceRemainDistinct) {
+    using namespace viewer;
+    const std::array functions{
+        test_function("caller", 100, 100),
+        test_function("inner", 200, 50, FunctionOrigin::CallTargetDiscovery)};
+    ReferenceIndex refs;
+    const std::array<std::uint64_t, 2> stack{201, 200};
+    const std::array lines{SourceLineMapping{.virtual_address = 203, .file_name = "inner.cpp", .line = 8}};
+    std::array<peelf::HandlerEntry, 3> handlers{};
+    handlers[0].category = peelf::HandlerCategory::PeUnwindException;
+    handlers[0].handler_address = 700;
+    handlers[0].scope_start = 200;
+    handlers[0].scope_end = 250;
+    handlers[1].category = peelf::HandlerCategory::VehHandler;
+    handlers[1].handler_address = 800;
+    handlers[2] = handlers[0];
+    handlers[2].category = peelf::HandlerCategory::ElfEhFramePersonality;
+    handlers[2].handler_address = 900;
+    handlers[2].pointer_encoded = true;
+    const auto graph = call_neighborhood({functions, refs, nullptr, lines, handlers, stack}, 201);
+    ASSERT_EQ(graph.links.size(), 2u);
+    EXPECT_TRUE(graph.nodes.at(100).on_stack);
+    EXPECT_TRUE(graph.nodes.at(200).on_stack);
+    EXPECT_EQ(graph.nodes.at(200).source, "inner.cpp:8");
+    EXPECT_TRUE(graph.nodes.at(700).handler);
+    EXPECT_EQ(graph.links.front().evidence, CallEvidence::Stack);
+    EXPECT_EQ(graph.links.back().evidence, CallEvidence::Handler);
+    EXPECT_FALSE(graph.links.front().site);
+    EXPECT_FALSE(graph.links.back().site);
+}
+
+TEST(CallNeighborhood, NewChunksInvalidateBothDirectionsAndMarkMutualRecursion) {
+    using namespace viewer;
+    ReferenceIndex refs;
+    ReferenceScanChunk initial;
+    initial.references.push_back(test_reference(10, 20, ReferenceKind::Call));
+    refs.append_chunk(std::move(initial));
+    const CallInputs input{{}, refs};
+    const auto before = call_neighborhood(input, 10);
+    ASSERT_EQ(before.links.size(), 1u);
+    EXPECT_FALSE(before.links.front().cycle);
+    ReferenceScanChunk more;
+    more.finished = true;
+    more.references.push_back(test_reference(20, 10, ReferenceKind::Call));
+    refs.append_chunk(std::move(more));
+    const auto after = call_neighborhood(input, 10);
+    ASSERT_EQ(after.links.size(), 2u);
+    EXPECT_TRUE(after.links.front().cycle);
+    EXPECT_TRUE(after.links.back().cycle);
+    EXPECT_EQ(before.links.size(), 1u);
+}
+
+TEST(CallNeighborhood, BoundsCancellationAndMaxAddressAreExplicit) {
+    using namespace viewer;
+    ReferenceIndex refs;
+    constexpr auto top = std::numeric_limits<std::uint64_t>::max();
+    ReferenceScanChunk chunk;
+    chunk.references = {test_reference(top, 1, ReferenceKind::Call),
+                        test_reference(top, 2, ReferenceKind::Call)};
+    refs.append_chunk(std::move(chunk));
+    const CallInputs input{{}, refs};
+    const auto limited = call_neighborhood(input, top, {.nodes = 2});
+    EXPECT_TRUE(limited.truncated);
+    EXPECT_EQ(limited.nodes.size(), 2u);
+    EXPECT_EQ(limited.links.size(), 1u);
+    EXPECT_TRUE(call_neighborhood(input, top, {.links = 0}).truncated);
+    EXPECT_TRUE(call_neighborhood(input, top, {.fanout = 1}).truncated);
+    std::stop_source stop;
+    stop.request_stop();
+    const auto cancelled = call_neighborhood(input, top, {}, stop.get_token());
+    EXPECT_TRUE(cancelled.cancelled);
+    EXPECT_TRUE(cancelled.nodes.empty());
+}
 
 TEST(CallGraphRelations, SeparatesDirectionsDeduplicatesAndPreservesRecursion) {
     viewer::CallGraph graph;
