@@ -13,7 +13,7 @@
 #include <utility>
 #include <vector>
 
-#include <peelf/analysis/decode/disassembler.hpp>
+#include "decoded_cfg.hpp"
 #include <peelf/foundation/endian_reader.hpp>
 
 namespace viewer {
@@ -822,10 +822,20 @@ CallGraph build_function_cfg_call_graph(std::span<const std::uint8_t> function_b
 
     const std::vector<Instruction> instructions =
         disassembler.disassemble(function_bytes.data(), function_bytes.size(), virtual_address);
-    if (instructions.empty()) {
-        return graph;
-    }
+    return detail::decoded_cfg(std::move(graph), function_bytes, virtual_address, file_offset,
+                               thumb_mode, reachable_only, read_virtual_bytes, instructions);
+}
 
+CallGraph detail::decoded_cfg(CallGraph graph, std::span<const std::uint8_t> function_bytes,
+                      std::uint64_t virtual_address, std::optional<std::uint64_t> file_offset,
+                      bool thumb_mode, bool reachable_only, const GraphByteReader& read_virtual_bytes,
+                      const std::vector<Instruction>& instructions) {
+    if (instructions.empty() ||
+        function_bytes.size() > std::numeric_limits<std::uint64_t>::max() - virtual_address ||
+        (file_offset && function_bytes.size() > std::numeric_limits<std::uint64_t>::max() - *file_offset))
+        return graph;
+    const auto architecture = graph.architecture;
+    const auto endianness = graph.endianness;
     std::map<std::uint64_t, std::size_t> instruction_by_address;
     for (std::size_t index = 0; index < instructions.size(); ++index) {
         instruction_by_address.emplace(instructions[index].address, index);
