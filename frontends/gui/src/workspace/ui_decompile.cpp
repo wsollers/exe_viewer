@@ -556,6 +556,7 @@ void UiApp::request_decompile(bool force_reanalyze) {
                 }
                 request.image_bytes = std::move(*snapshot);
             }
+            request.layout = describe_image_layout(*image, symbol_index_);
         }
         resolved_cache_key = cache_key;
     } else if (model_.is_live_process()) {
@@ -589,6 +590,10 @@ void UiApp::request_decompile(bool force_reanalyze) {
             thumb_mode_,
             true);
         request.image_bytes = std::move(*bytes);
+#ifdef _WIN32
+        // Code without an image still follows the calling convention of its system.
+        request.layout.format = peelf::Format::PE;
+#endif
         resolved_root = SymbolRecord{
             .name = fn_name,
             .virtual_address = selected_va,
@@ -788,12 +793,13 @@ void UiApp::render_decompiler() {
     if (!ImGui::Begin("Decompiler",&show_decompiler_)) { ImGui::End(); return; }
     const bool job_busy = decompile_controller_.is_busy();
     ImGui::BeginDisabled(job_busy);
-    static constexpr std::array<const char*, 5> kDecompilerProviderItems = {
+    static constexpr std::array<const char*, 6> kDecompilerProviderItems = {
         "Ghidra",
         "Binary Ninja HLIL",
         "Annotated assembly",
         "Structured Pseudo-C (built-in)",
         "RetDec CLI",
+        "Ghidra engine (bundled)",
     };
     ImGui::SetNextItemWidth(-1);
     ImGui::Combo("##provider",
@@ -854,6 +860,8 @@ void UiApp::render_decompiler() {
             ImGui::SetNextItemWidth(-1);
             ImGui::InputTextWithHint("##retdec", "retdec-decompiler", decompiler_retdec_, sizeof(decompiler_retdec_));
             ImGui::InputInt("Timeout (seconds)", &decompiler_timeout_);
+        } else if (decompiler_provider_ == static_cast<int>(DecompilerProvider::GhidraEngine)) {
+            ImGui::TextWrapped("Included with this program. It needs no Java and no Ghidra installation.");
         }
         if (ImGui::Button("Save settings")) {
             DecompilerSettings settings{};

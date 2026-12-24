@@ -8,6 +8,7 @@ peelf_module(peelf_analysis
     src/decompile/decompiler.cpp
     src/decompile/decompiler_symbols.cpp
     src/decompile/ghidra_decompiler.cpp
+    src/decompile/ghidra_engine_decompiler.cpp
     src/decompile/structured_decompiler.cpp
     src/disassembly/linear_disassembly.cpp
     src/dissection/binary_dissection.cpp

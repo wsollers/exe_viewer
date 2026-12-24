@@ -379,6 +379,10 @@ void execute(DecompileItemResult& result, const Request& request, const Budget& 
     prepare_types(input, snapshot);
     if (budget.interrupted(result)) return;
     if (needs_image) {
+        input.layout = viewer::describe_image_layout(snapshot.image(), snapshot.symbol_index());
+        for (auto& symbol : input.symbols) {
+            if (!symbol.demangled_name.empty()) symbol.name = symbol.demangled_name;
+        }
         const auto raw = snapshot.raw_bytes();
         input.image_bytes.assign(raw.begin(), raw.end());
         if (budget.interrupted(result)) return;

@@ -46,6 +46,28 @@ struct DecompiledUnit {
     std::vector<DataTypeRecord> types{};
     DecompileCacheSource cache_source = DecompileCacheSource::FreshAnalysis;
 };
+// Where the bytes of an image are in memory, for decompilers that do not parse the file.
+struct DecompileMemoryRegion {
+    std::uint64_t address{};
+    std::uint64_t memory_size{};
+    std::uint64_t file_offset{};
+    std::uint64_t file_size{}; // Memory beyond this is zero.
+    bool writable = false;
+    bool executable = false;
+};
+// The loader stores the address of an external function or variable at this address.
+struct DecompileImportSlot {
+    std::uint64_t address{};
+    std::string name{};
+    bool data = false;
+};
+struct DecompileImageLayout {
+    peelf::Format format = peelf::Format::Unknown;
+    std::vector<DecompileMemoryRegion> regions{};
+    std::vector<DecompileImportSlot> import_slots{};
+};
+[[nodiscard]] DecompileImageLayout describe_image_layout(const peelf::IBinaryImage& image, const SymbolIndex& symbols);
+
 struct DecompileRequest {
     std::uint64_t address{};
     peelf::Architecture architecture = peelf::Architecture::Unknown;
@@ -61,6 +83,7 @@ struct DecompileRequest {
     std::uint64_t symbol_revision = 0;
     bool force_reanalyze = false;
     std::optional<DecompilerFunctionOverride> function_override{};
+    DecompileImageLayout layout{}; // Describes image_bytes. Only the bundled Ghidra engine needs it.
 };
 
 [[nodiscard]] std::string rewrite_decompiler_c_tokens(
@@ -105,6 +128,7 @@ enum class DecompilerProvider {
     AnnotatedCode = 2,
     StructuredPseudoC = 3,
     RetDec = 4,
+    GhidraEngine = 5,
 };
 
 enum class BinaryNinjaEdition : std::uint8_t {

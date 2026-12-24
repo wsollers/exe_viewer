@@ -1,6 +1,7 @@
 #include <peelf/analysis/decompile/decompiler.hpp>
 #include <peelf/projects/project_io.hpp>
 #include <peelf/foundation/sha256.hpp>
+#include <peelf/images/common/binary_image.hpp>
 #include <algorithm>
 #include <atomic>
 #include <cctype>
@@ -12,6 +13,7 @@
 #include <iomanip>
 #include <mutex>
 #include <optional>
+#include <span>
 #include <sstream>
 #include <thread>
 #include <utility>
@@ -405,7 +407,7 @@ peelf::Result<DecompilerSettings> read_decompiler_settings(const std::filesystem
     if (!(in >> magic >> version >> provider)) {
         return peelf::make_error("Invalid decompiler settings");
     }
-    if (magic != "PEELF_DECOMPILER" || (version != 1 && version != 2) || provider < 0 || provider > 4) {
+    if (magic != "PEELF_DECOMPILER" || (version != 1 && version != 2) || provider < 0 || provider > 5) {
         return peelf::make_error("Invalid decompiler settings");
     }
     if (version == 1) {
@@ -497,6 +499,32 @@ peelf::Result<void> save_decompiler_settings(const std::filesystem::path& path, 
         << "binary_ninja_home=" << std::quoted(peelf::storage::native_path_to_utf8(settings.binary_ninja_home).value_or("")) << '\n';
     return write_analysis_file(path, out.str());
 }
+namespace {
+// Ghidra moves an ELF image whose lowest PT_LOAD is at address zero (position-independent
+// programs and shared libraries) to 0x100000, or 0x10000 for 32-bit. Every address this
+// program sends and expects back is relative to the file's own base, so keep that base.
+[[nodiscard]] bool is_zero_based_elf(std::span<const std::uint8_t> bytes) {
+    const auto image = peelf::parse_image(bytes);
+    if (!image || (*image)->format() != peelf::Format::ELF) return false;
+    constexpr std::uint32_t pt_load = 1;
+    constexpr std::uint64_t page_size = 0x1000;
+    std::optional<std::uint64_t> lowest;
+    for (const peelf::Segment& segment : (*image)->segments()) {
+        if (segment.type != pt_load) continue;
+        lowest = std::min(lowest.value_or(segment.virtual_address), segment.virtual_address);
+    }
+    return lowest && *lowest < page_size;
+}
+
+void append_import_arguments(std::vector<std::string>& args, const std::filesystem::path& input,
+                             std::span<const std::uint8_t> bytes) {
+    args.insert(args.end(), {"-import", peelf::storage::native_path_to_utf8(input).value_or("")});
+    if (is_zero_based_elf(bytes)) {
+        args.insert(args.end(), {"-loader", "ElfLoader", "-loader-imagebase", "0"});
+    }
+}
+} // namespace
+
 std::filesystem::path GhidraDecompiler::effective_cache_directory() const {
     return !settings_.cache_directory.empty() ? settings_.cache_directory
                                               : default_ghidra_cache_directory();
@@ -589,13 +617,14 @@ DecompiledUnit GhidraDecompiler::decompile(const DecompileRequest& request, std:
         }
         auto args = build_common_jvm_prefix(scratch_dir);
         const std::vector<std::string> tail{
-            "-import", peelf::storage::native_path_to_utf8(input).value_or(""), "-scriptPath", peelf::storage::native_path_to_utf8(scripts_).value_or(""),
+            "-scriptPath", peelf::storage::native_path_to_utf8(scripts_).value_or(""),
             "-preScript", "PeelfDecompile.java", "prepare", peelf::storage::native_path_to_utf8(output).value_or(""),
             std::to_string(request.address), request.thumb ? "true" : "false", peelf::storage::native_path_to_utf8(metadata).value_or(""),
             "-postScript", "PeelfDecompile.java", "export", peelf::storage::native_path_to_utf8(output).value_or(""),
             std::to_string(request.address), request.thumb ? "true" : "false", peelf::storage::native_path_to_utf8(metadata).value_or(""),
             "-analysisTimeoutPerFile", std::to_string(settings_.timeout_seconds),
             "-max-cpu", "2", "-deleteProject"};
+        append_import_arguments(args, input, request.image_bytes);
         args.insert(args.end(), tail.begin(), tail.end());
         auto [proc, unit] = run_and_parse(args);
         unit.cache_source = DecompileCacheSource::FreshAnalysis;
@@ -608,7 +637,7 @@ DecompiledUnit GhidraDecompiler::decompile(const DecompileRequest& request, std:
     const std::string symbols_sha =
         compute_decompiler_symbols_digest(request.symbols, request.types);
     const std::string ws_material = std::format(
-        "peelf-ghidra-ws-v1|{}|{}|{}|{}|{}",
+        "peelf-ghidra-ws-v2|{}|{}|{}|{}|{}",
         binary_sha,
         request.patch_revision,
         static_cast<int>(request.architecture),
@@ -708,13 +737,14 @@ DecompiledUnit GhidraDecompiler::decompile(const DecompileRequest& request, std:
 
     auto cold_args = build_common_jvm_prefix(project_dir);
     const std::vector<std::string> cold_tail{
-        "-import", peelf::storage::native_path_to_utf8(input).value_or(""), "-scriptPath", peelf::storage::native_path_to_utf8(scripts_).value_or(""),
+        "-scriptPath", peelf::storage::native_path_to_utf8(scripts_).value_or(""),
         "-preScript", "PeelfDecompile.java", "prepare", peelf::storage::native_path_to_utf8(output).value_or(""),
         std::to_string(request.address), request.thumb ? "true" : "false", peelf::storage::native_path_to_utf8(metadata).value_or(""),
         "-postScript", "PeelfDecompile.java", "export", peelf::storage::native_path_to_utf8(output).value_or(""),
         std::to_string(request.address), request.thumb ? "true" : "false", peelf::storage::native_path_to_utf8(metadata).value_or(""),
         "-analysisTimeoutPerFile", std::to_string(settings_.timeout_seconds),
         "-max-cpu", "2"};
+    append_import_arguments(cold_args, input, request.image_bytes);
     cold_args.insert(cold_args.end(), cold_tail.begin(), cold_tail.end());
 
     auto [cold_proc, cold_unit] = run_and_parse(cold_args);

@@ -1570,6 +1570,7 @@ std::string compute_decompiler_settings_fingerprint(const DecompilerSettings& se
             break;
         case DecompilerProvider::AnnotatedCode:
         case DecompilerProvider::StructuredPseudoC:
+        case DecompilerProvider::GhidraEngine:
             break;
     }
     return hasher.finalize_hex();

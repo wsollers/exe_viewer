@@ -1,6 +1,7 @@
 include(CheckIPOSupported)
 
-function(peelf_apply_project_warnings target)
+# Warnings without sanitizer or fuzzer instrumentation.
+function(peelf_apply_warning_options target)
   if(MSVC)
     target_compile_options(${target} PRIVATE /W4 /wd4324 /permissive- /Zc:__cplusplus /FS)
     target_compile_definitions(${target} PRIVATE _ENABLE_EXTENDED_ALIGNED_STORAGE)
@@ -12,6 +13,12 @@ function(peelf_apply_project_warnings target)
     if(PEELF_WARNINGS_AS_ERRORS)
       target_compile_options(${target} PRIVATE -Werror)
     endif()
+  endif()
+endfunction()
+
+function(peelf_apply_project_warnings target)
+  peelf_apply_warning_options(${target})
+  if(NOT MSVC)
     if(PEELF_ENABLE_FUZZERS)
       target_compile_options(${target} PRIVATE
         -fsanitize=fuzzer-no-link,address,undefined

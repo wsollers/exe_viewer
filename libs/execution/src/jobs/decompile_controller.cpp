@@ -1,6 +1,8 @@
 #include <peelf/execution/jobs/decompile_controller.hpp>
 
+#include <peelf/analysis/decompile/ghidra_engine_decompiler.hpp>
 #include <peelf/analysis/decompile/structured_decompiler.hpp>
+#include <peelf/platform/runtime_paths.hpp>
 
 #include <exception>
 #include <new>
@@ -51,6 +53,11 @@ DecompiledUnit execute_decompile_job(const DecompileJobSpec& spec, std::stop_tok
         case DecompilerProvider::RetDec:
             return RetDecDecompiler(spec.settings.retdec, runner, spec.settings.timeout_seconds)
                 .decompile(spec.request, stop_token);
+        case DecompilerProvider::GhidraEngine: {
+            const GhidraEngineDecompiler engine(
+                GhidraEngineDecompiler::bundled(current_executable_directory()), runner);
+            return GhidraEngineWithFallback(engine).decompile(spec.request, stop_token);
+        }
         case DecompilerProvider::AnnotatedCode:
             return AnnotatedCodeDecompiler{}.decompile(spec.request, stop_token);
     }

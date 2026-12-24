@@ -421,7 +421,8 @@ const CallGraph& BinaryDissectionSession::cached_function_cfg(const SymbolRecord
 }
 
 peelf::Result<DecompiledFunctionItem> BinaryDissectionSession::decompile_function(
-    std::string_view query) const {
+    std::string_view query,
+    const peelf::operations::DecompileBinding* provider) const {
     auto sym_res = resolve_symbol(query, true);
     if (!sym_res.has_value()) return std::unexpected(sym_res.error());
     const SymbolRecord& sym = *sym_res;
@@ -434,7 +435,8 @@ peelf::Result<DecompiledFunctionItem> BinaryDissectionSession::decompile_functio
             .decode_mode = sym.thumb ? ops::DecodeMode::Thumb : ops::DecodeMode::Default}};
     // Existing CLI output uses the entire 64 KiB function window.
     request.limits.instructions = 65536;
-    auto result = ops::decompile_function(request);
+    if (provider != nullptr) request.options.provider = provider->info.id;
+    auto result = ops::decompile_function(request, {}, provider);
     if (!result.value) {
         return peelf::make_error(std::format("Decompilation failed for '{}': {}",
             sym.display_name(true), result.error ? result.error->message : "no structured output"));
@@ -462,6 +464,7 @@ peelf::Result<DecompiledFunctionItem> BinaryDissectionSession::decompile_functio
         .source_line = src_span.line_start,
         .provider = unit.provider,
         .pseudo_c = std::move(pseudo_c),
+        .diagnostic = unit.diagnostic,
     };
 }
 

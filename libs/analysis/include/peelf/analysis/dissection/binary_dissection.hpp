@@ -27,6 +27,10 @@
 #include <unordered_map>
 #include <vector>
 
+namespace peelf::operations {
+struct DecompileBinding;
+}
+
 namespace viewer {
 
 struct ResolvedSourceSpan {
@@ -192,6 +196,7 @@ struct DecompiledFunctionItem {
     std::uint32_t source_line = 0;
     std::string provider{};
     std::string pseudo_c{};
+    std::string diagnostic{};
 };
 
 struct HeadlessDecompileReport {
@@ -290,7 +295,8 @@ public:
     void hydrate_call_graph_source_lines(CallGraph& graph) const;
 
     [[nodiscard]] peelf::Result<DecompiledFunctionItem> decompile_function(
-        std::string_view query) const;
+        std::string_view query,
+        const peelf::operations::DecompileBinding* provider = nullptr) const;
 
     [[nodiscard]] peelf::Result<XrefsTargetResult> harvest_xrefs(
         std::string_view query,
