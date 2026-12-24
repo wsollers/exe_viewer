@@ -9,6 +9,7 @@ Implemented for the machine and process views of [System Monitor](../../SYSTEM_M
 | Source and subscription | [`IFrameSource`](../../../libs/monitoring/include/peelf/monitoring/process_sampler.hpp). A live sampler, a [recording and a remote stream](../../../libs/monitoring/include/peelf/monitoring/sources.hpp) implement it. |
 | Rows, filters, groups and formats | [query.hpp](../../../libs/monitoring/include/peelf/monitoring/query.hpp) |
 | Ranges, gaps, pins and growth | [history.hpp](../../../libs/monitoring/include/peelf/monitoring/history.hpp) |
+| Who uses a file, port or object | [resource_use.hpp](../../../libs/runtime/include/peelf/runtime/contracts/resource_use.hpp), one native search per system, and [resource_search.hpp](../../../libs/application/include/peelf/application/operations/monitor/resource_search.hpp) for all interfaces |
 | Recording files | [recording.hpp](../../../libs/monitoring/include/peelf/monitoring/recording.hpp) |
 | Widgets, layouts, details and the runner that all interfaces call | [operations/monitor](../../../libs/application/include/peelf/application/operations/monitor/catalog.hpp) |
 
@@ -23,6 +24,7 @@ Implemented for the machine and process views of [System Monitor](../../SYSTEM_M
 |---|---|
 | Collection | 1 s by default, 250 ms at least. One in flight. Skipped starts are counted. |
 | Details | On request, 2 s at most, two at a time, one per target. A call that hangs returns at its deadline and keeps its place until it ends. |
+| Search | On request, one at a time, 10 s and 10,000 rows. At the limit it returns what it found. On Windows a handle whose name does not arrive within 500 ms is skipped and counted, and its thread is left behind. |
 | Frame | 10,000 rows. More rows mark the frame as cut. |
 | Delivery | One slot for a display, at most 64. A full mailbox drops the oldest frame and reports the number. 64 subscribers for each source. |
 | History | 300 frames or 32 MiB, oldest first. Shared counters are charged once. |
@@ -48,6 +50,7 @@ ssh HOST peelf_viewer monitor --stream | peelf_viewer monitor --connect -
 |---|---|---|
 | ps | `monitor.inventory(options)` once. It takes two samples when a rate is requested. | Snapshot table and export |
 | top | `monitor.subscribe(options)` returns a stream with `next` and `close` | Live ranking, tree and groups |
+| who | `monitor.who(target, options)` | Search field in the panel, `f` in the terminal |
 | monitor | `monitor.query`, `range`, `details`, `pin`, `growth`, `changes`, `export` | Hold, step in time, compare, inspect, record and save layouts |
 
 A script reads the source its host gives it. It cannot choose a file or a machine, start a recording or write a file.

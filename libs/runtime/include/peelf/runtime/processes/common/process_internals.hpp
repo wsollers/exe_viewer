@@ -84,6 +84,7 @@ struct ProcessSocketEntry {
     std::string local_endpoint{};
     std::string remote_endpoint{};
     std::string state{};
+    std::optional<std::uint32_t> uid{};  ///< Account of an internet socket, on Linux.
 
     auto operator<=>(const ProcessSocketEntry&) const = default;
 };
@@ -169,8 +170,10 @@ struct LinuxTaskStatSample {
                                                       std::string_view fdinfo_text,
                                                       bool target_is_directory = false);
 
+/// Connections that no process holds any more have inode 0 and are left out unless asked for.
 [[nodiscard]] std::vector<ProcessSocketEntry> parse_linux_proc_net_inet(std::string_view text,
-                                                                        SocketProtocol proto);
+                                                                        SocketProtocol proto,
+                                                                        bool with_unowned = false);
 [[nodiscard]] std::vector<ProcessSocketEntry> parse_linux_proc_net_unix(std::string_view text);
 [[nodiscard]] std::vector<ProcessSocketEntry> correlate_linux_process_sockets(
     std::span<const ProcessHandleEntry> handles,

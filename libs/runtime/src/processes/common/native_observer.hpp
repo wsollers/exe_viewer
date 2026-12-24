@@ -79,4 +79,11 @@ inline bool selected(const SampleRequest& request, ProcessId pid) {
 Result<std::unique_ptr<IProcessSession>> open_detail(const DetailRequest&, std::stop_token);
 Result<void> collect_native(CounterFrame&, const SampleRequest&, std::stop_token);
 HostCounters collect_host();
+
+using ProcessTable = std::map<ProcessId, const ProcessCounters*>;
+/// Fills everything but scope and read interval. `processes` borrows from `frame`.
+Result<void> collect_uses(ResourceUses& out, const ResourceQuery& query, const CounterFrame& frame,
+                          const ProcessTable& processes, std::stop_token stop);
+/// A row that names its process.
+ResourceUse use_of(const CounterFrame& frame, const ProcessCounters& process);
 } // namespace peelf::sampling

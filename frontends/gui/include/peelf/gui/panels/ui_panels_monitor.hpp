@@ -1,6 +1,7 @@
 #pragma once
 
 #include <peelf/application/operations/monitor/recorder.hpp>
+#include <peelf/application/operations/monitor/resource_search.hpp>
 #include <peelf/application/operations/monitor/session.hpp>
 #include <peelf/gui/panels/ui_panel.hpp>
 #include <peelf/monitoring/sources.hpp>
@@ -9,6 +10,7 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <string>
 
 namespace viewer {
@@ -26,6 +28,9 @@ public:
 
     MonitorPanel(SourceRef local, Open open_process);
 
+    /// Puts the cursor in the field that searches for users of a file or port.
+    void focus_search() noexcept { focus_search_ = true; }
+
 protected:
     void draw_contents() override;
 
@@ -39,6 +44,8 @@ private:
     void draw_playback();
     void draw_recorder();
     void draw_view_controls();
+    void draw_search();
+    void draw_search_results();
     void draw_layout_file();
     void draw_widget(const monitor::Widget& widget);
     void draw_trend(const monitor::Widget& widget);
@@ -57,6 +64,10 @@ private:
     SourceRef source_{};
     std::shared_ptr<peelf::monitoring::ReplaySource> replay_{};
     std::unique_ptr<monitor::MonitorSession> session_{};
+    std::unique_ptr<monitor::BackgroundSearch> search_{};
+    std::array<char, 1024> search_text_{};
+    std::optional<std::size_t> search_row_{};
+    bool focus_search_{};
     std::string problem_{};
     std::array<char, 1024> recording_path_{};
     std::array<char, 1024> output_path_{};

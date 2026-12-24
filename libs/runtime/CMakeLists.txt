@@ -21,13 +21,17 @@ peelf_module(peelf_runtime
     src/processes/common/process_internals_common.cpp
     src/processes/common/process_sample.cpp
     src/processes/common/process_observer.cpp
+    src/processes/common/resource_match.cpp
     src/processes/linux/host_linux.cpp
     src/processes/linux/observer_linux.cpp
     src/processes/linux/process_internals_linux.cpp
     src/processes/linux/process_linux.cpp
+    src/processes/linux/resource_use_linux.cpp
+    src/processes/win32/handle_table.cpp
     src/processes/win32/host_win32.cpp
     src/processes/win32/process_internals_win32.cpp
     src/processes/win32/process_win32.cpp
+    src/processes/win32/resource_use_win32.cpp
     src/snapshots/process_snapshot.cpp
     src/stacks/stack_tls.cpp
     src/timeline/execution_timeline.cpp

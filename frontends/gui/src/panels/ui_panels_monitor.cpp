@@ -142,6 +142,7 @@ void MonitorPanel::open(Choice choice) {
         HistoryLimits{.max_frames = static_cast<std::size_t>(max_frames_)});
     show_filter();
     source_ = std::move(*source);
+    search_ = std::make_unique<monitor::BackgroundSearch>(source_);
     replay_ = std::dynamic_pointer_cast<ReplaySource>(source_);
     if (replay_) {
         replay_->play();
@@ -314,6 +315,90 @@ void MonitorPanel::draw_view_controls() {
         session_->set_tree(tree);
     }
     ImGui::EndDisabled();
+}
+
+void MonitorPanel::draw_search() {
+    if (std::exchange(focus_search_, false)) {
+        ImGui::SetKeyboardFocusHere();
+    }
+    ImGui::SetNextItemWidth(360.0F);
+    const bool entered = ImGui::InputTextWithHint(
+        "##who", "Who uses this file, folder or :port", search_text_.data(), search_text_.size(),
+        ImGuiInputTextFlags_EnterReturnsTrue);
+    if (ImGui::IsItemHovered()) {
+        ImGui::SetTooltip("A path      a file, or a folder with everything below it\n"
+                          ":8080       a port of this machine\n"
+                          "remote:443  a port on the other side\n"
+                          "listening   everything that waits for connections\n"
+                          "Other text  part of a file name, address or registry key");
+    }
+    ImGui::SameLine();
+    if ((ImGui::Button("Find users") || entered) && search_text_[0] != '\0') {
+        search_row_.reset();
+        search_->start(monitor::parse_resource_target(search_text_.data()));
+    }
+    if (search_->running() || search_->result()) {
+        ImGui::SameLine();
+        if (ImGui::Button("Clear")) {
+            search_->clear();
+        }
+    }
+}
+
+void MonitorPanel::draw_search_results() {
+    search_->poll();
+    if (search_->running()) {
+        ImGui::TextDisabled("Searching all processes...");
+        return;
+    }
+    const auto& result = search_->result();
+    if (!result) {
+        return;
+    }
+    if (!*result) {
+        ImGui::TextColored(kWarning, "%s", monitor::problem_text(result->error()).c_str());
+        return;
+    }
+    const auto& uses = **result;
+    text(monitor::found_text(uses));
+    if (const auto gap = monitor::gap_text(uses); !gap.empty()) {
+        ImGui::PushStyleColor(ImGuiCol_Text, kWarning);
+        ImGui::TextWrapped("%s", gap.c_str());
+        ImGui::PopStyleColor();
+    }
+    const auto table = monitor::make_use_table(uses, true);
+    if (table.rows.empty() ||
+        !ImGui::BeginTable("##uses", static_cast<int>(table.columns.size()), kTableFlags,
+                           ImVec2(0.0F, table_height(table.rows.size())))) {
+        return;
+    }
+    headers(table.columns);
+    ImGuiListClipper clipper;
+    clipper.Begin(static_cast<int>(table.rows.size()));
+    while (clipper.Step()) {
+        for (int index = clipper.DisplayStart; index < clipper.DisplayEnd; ++index) {
+            const auto at = static_cast<std::size_t>(index);
+            const auto& use = uses.rows[at];
+            ImGui::TableNextRow();
+            ImGui::PushID(index);
+            for (std::size_t i = 0; i < table.columns.size(); ++i) {
+                ImGui::TableNextColumn();
+                if (i == 0) {
+                    if (ImGui::Selectable("##use", search_row_ == at,
+                                          ImGuiSelectableFlags_SpanAllColumns)) {
+                        search_row_ = at;
+                        if (use.holder == peelf::ResourceUse::Holder::Known && use.creation) {
+                            session_->select(peelf::InstanceInScope{use.pid, *use.creation});
+                        }
+                    }
+                    ImGui::SameLine();
+                }
+                text(printable(table.rows[at][i]));
+            }
+            ImGui::PopID();
+        }
+    }
+    ImGui::EndTable();
 }
 
 void MonitorPanel::draw_rows(const char* id, const QueryResult& result, bool main_table) {
@@ -651,6 +736,7 @@ void MonitorPanel::draw_contents() {
     if (replay_) {
         draw_playback();
     }
+    draw_search();
     draw_view_controls();
     if (ImGui::TreeNode("Sampling, recording and layout files")) {
         draw_sampling();
@@ -671,6 +757,7 @@ void MonitorPanel::draw_contents() {
         ImGui::EndChild();
         return;
     }
+    draw_search_results();
     const auto widgets = session_->layout().widgets;
     for (const auto& id : widgets) {
         if (const auto* widget = monitor::find_widget(id)) {

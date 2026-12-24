@@ -26,12 +26,12 @@ constexpr std::array kDetailKinds{
     peelf::DetailKind::Regions,    peelf::DetailKind::Objects,   peelf::DetailKind::Endpoints,
     peelf::DetailKind::Modules};
 constexpr std::string_view kHelp =
-    "/ filter  Enter inspect  Space hold  Tab view  <> sort  : command  ? keys  q quit";
+    "/ filter  f who uses a file or port  Enter inspect  Tab view  : command  ? keys  q quit";
 constexpr std::string_view kCommands =
     "columns A,B  sort F[:desc]  group F|none  layout NAME  interval 500ms  history N  "
     "record FILE  stop  save FILE";
 constexpr std::string_view kMoreKeys =
-    "Left/Right step in time  d next detail  g group  t tree  p pin to compare with";
+    "Space hold  Left/Right step in time  <> sort  d detail  g group  t tree  p pin";
 
 [[nodiscard]] std::size_t character_size(std::string_view text) noexcept {
     std::size_t size = 1;
@@ -185,7 +185,8 @@ std::vector<KeyPress> KeyDecoder::flush() {
 
 Dashboard::Dashboard(std::shared_ptr<IFrameSource> source, monitor::Layout layout,
                      std::chrono::nanoseconds interval)
-    : source_(std::move(source)), session_(source_, std::move(layout), interval) {
+    : source_(std::move(source)), session_(source_, std::move(layout), interval),
+      search_(source_) {
     if (!std::ranges::contains(session_.layout().widgets, view_) &&
         !session_.layout().widgets.empty()) {
         view_ = session_.layout().widgets.front();
@@ -194,6 +195,7 @@ Dashboard::Dashboard(std::shared_ptr<IFrameSource> source, monitor::Layout layou
 
 bool Dashboard::poll() {
     bool changed = session_.poll();
+    changed = search_.poll() || changed;
     if (recorder_) {
         if (auto text = recorder_->finished()) {
             message_ = printable(*text);
@@ -327,8 +329,15 @@ bool Dashboard::handle(const KeyPress& press) {
         } else if (press.key == Key::Escape) {
             prompt_ = Prompt::None;
         } else if (press.key == Key::Enter) {
-            if (std::exchange(prompt_, Prompt::None) == Prompt::Command) {
+            const auto prompt = std::exchange(prompt_, Prompt::None);
+            if (prompt == Prompt::Command) {
                 run_command(input_);
+            } else if (prompt == Prompt::Search) {
+                if (!input_.empty()) {
+                    searched_ = input_;
+                    result_row_ = 0;
+                    search_.start(monitor::parse_resource_target(input_));
+                }
             } else {
                 const auto changed = session_.set_filter(input_);
                 report(changed);
@@ -340,6 +349,9 @@ bool Dashboard::handle(const KeyPress& press) {
         return true;
     }
     message_.clear();
+    if (!searched_.empty() && handle_results(press)) {
+        return true;
+    }
     const auto page = static_cast<std::ptrdiff_t>(page_);
     const auto move = [&](std::ptrdiff_t rows) {
         if (inspecting_ && (rows == page || rows == -page)) {
@@ -379,6 +391,10 @@ bool Dashboard::handle(const KeyPress& press) {
     if (press.text == "/") {
         prompt_ = Prompt::Filter;
         input_ = monitor::filter_text(session_.layout().table.where);
+    } else if (press.text == "f") {
+        prompt_ = Prompt::Search;
+        input_ = searched_;
+        message_ = "A path, :8080, remote:443, listening, or part of a name or address";
     } else if (press.text == ":") {
         prompt_ = Prompt::Command;
         input_.clear();
@@ -403,6 +419,79 @@ bool Dashboard::handle(const KeyPress& press) {
                                                       : std::nullopt));
     }
     return true;
+}
+
+bool Dashboard::handle_results(const KeyPress& press) {
+    const auto close = [&] {
+        search_.clear();
+        searched_.clear();
+    };
+    const auto& result = search_.result();
+    const auto count = result && *result ? (*result)->rows.size() : 0;
+    const auto last = count > 0 ? count - 1 : 0;
+    switch (press.key) {
+    case Key::Up:       result_row_ -= std::min<std::size_t>(result_row_, 1); return true;
+    case Key::Down:     result_row_ = std::min(result_row_ + 1, last); return true;
+    case Key::PageUp:   result_row_ -= std::min(result_row_, page_); return true;
+    case Key::PageDown: result_row_ = std::min(result_row_ + page_, last); return true;
+    case Key::Home:     result_row_ = 0; return true;
+    case Key::End:      result_row_ = last; return true;
+    case Key::Escape:   close(); return true;
+    case Key::Tab:      close(); return false;
+    case Key::Enter: {
+        if (count == 0) {
+            return true;
+        }
+        const auto use = (*result)->rows[result_row_];
+        if (use.holder != peelf::ResourceUse::Holder::Known || !use.creation) {
+            message_ = "The system does not say which process this is";
+            return true;
+        }
+        close();
+        session_.select(peelf::InstanceInScope{use.pid, *use.creation});
+        return false;  // Goes on to inspect it.
+    }
+    default: return false;
+    }
+}
+
+std::vector<std::string> Dashboard::result_lines(std::size_t height,
+                                                 std::optional<std::size_t>& highlighted) {
+    std::vector<std::string> out;
+    const auto& result = search_.result();
+    if (!result) {
+        out.emplace_back("Searching...");
+        return out;
+    }
+    if (!*result) {
+        out.push_back(monitor::problem_text(result->error()));
+        return out;
+    }
+    const auto& uses = **result;
+    out.push_back(monitor::found_text(uses) + "  (Enter: inspect the process, Esc: close)");
+    if (auto gap = monitor::gap_text(uses); !gap.empty()) {
+        out.push_back(std::move(gap));
+    }
+    if (uses.rows.empty()) {
+        return out;
+    }
+    auto table = monitor::make_use_table(uses, true);
+    const auto used = out.size() + 1;  // With the column names.
+    const auto body = height > used ? height - used : 1;
+    page_ = body;
+    const auto first = std::min(result_row_ >= body ? result_row_ - body + 1 : 0,
+                                table.rows.size() - 1);
+    const auto rows = std::span{table.rows}.subspan(first);
+    const auto shown = rows.first(std::min(rows.size(), body));
+    const auto owner = std::ranges::find(table.columns, "owner") - table.columns.begin();
+    if (std::cmp_less(owner, table.columns.size())) {
+        for (auto& row : shown) {
+            shorten(row[static_cast<std::size_t>(owner)]);
+        }
+    }
+    highlighted = used + result_row_ - first;
+    split_lines(out, format_table(table.columns, shown, OutputFormat::Text));
+    return out;
 }
 
 std::vector<std::string> Dashboard::detail_lines() {
@@ -596,6 +685,9 @@ Screen Dashboard::render(Size size) {
         heading += table.group_by ? "  grouped by " + *table.group_by : table.tree ? "  tree" : "";
         heading += table.where.empty() ? "" : "  filter " + printable(monitor::filter_text(table.where));
     }
+    if (!searched_.empty()) {
+        heading = "Who uses " + printable(searched_);
+    }
     lines.push_back(std::move(heading));
 
     const auto footer = std::size_t{2};
@@ -603,7 +695,8 @@ Screen Dashboard::render(Size size) {
     const auto detail_height = inspecting_ ? std::max<std::size_t>(middle / 2, 1) : 0;
     const auto view_height = middle - detail_height;
     std::optional<std::size_t> highlighted;
-    auto view = view_lines(size.columns, view_height, highlighted);
+    auto view = searched_.empty() ? view_lines(size.columns, view_height, highlighted)
+                                  : result_lines(view_height, highlighted);
     view.resize(view_height);
     if (highlighted && *highlighted < view_height) {
         screen.highlighted = lines.size() + *highlighted;
@@ -619,7 +712,10 @@ Screen Dashboard::render(Size size) {
                     : problem         ? "Out of date: " + monitor::problem_text(*problem)
                                       : std::string{});
     if (prompt_ != Prompt::None) {
-        lines.push_back((prompt_ == Prompt::Filter ? "Filter: " : ":") + printable(input_) + "_");
+        lines.push_back((prompt_ == Prompt::Filter   ? "Filter: "
+                         : prompt_ == Prompt::Search ? "Who uses: "
+                                                     : ":") +
+                        printable(input_) + "_");
     } else {
         lines.emplace_back(kHelp);
     }

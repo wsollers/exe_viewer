@@ -3,8 +3,10 @@
 #include <peelf/application/operations/monitor/catalog.hpp>
 #include <peelf/application/operations/monitor/detail_table.hpp>
 #include <peelf/application/operations/monitor/problem.hpp>
+#include <peelf/application/operations/monitor/resource_search.hpp>
 #include <peelf/application/operations/monitor/run.hpp>
 #include <peelf/lua/scripting.hpp>
+#include <peelf/runtime/processes/common/resource_match.hpp>
 #include <peelf/storage/paths.hpp>
 #include <peelf/tui/monitor_tui.hpp>
 
@@ -56,6 +58,7 @@ constexpr std::string_view kHelp =
   peelf_viewer monitor --record FILE [--overwrite] [--include-owners] [range]
   peelf_viewer monitor --stream [--include-owners] [range]
   peelf_viewer monitor --script FILE.lua [--duration 60s]
+  peelf_viewer who TARGET [search]            Who is using a file, folder or port
 
 Query:
   --fields A,B            Columns (unknown names list the available ones)
@@ -66,6 +69,15 @@ Query:
   --tree                  Order as a family tree
   --scope process|host|core|device|filesystem|interface
   --format text|csv|json|ndjson
+
+Search:
+  TARGET                  A path, :PORT, remote:PORT, listening, or part of a name or address
+  --file P, --port N, --remote-port N, --text T, --listening
+                          The same, for a target that would be read as something else
+  --pid N                 Only this process. Without a target it lists all that the process uses.
+  --kind A,B              file, folder, mapped, program, cwd, root, device, pipe, socket,
+                          registry or object
+  --limit N, --format F   As for a query
 
 Range:
   --interval 1s           Time between samples (ms, s, m or h)
@@ -91,7 +103,8 @@ constexpr auto kOptions = std::to_array<OptionInfo>({
     {"--to", true},      {"--replay", true},     {"--connect", true},  {"--tui", false},
     {"--layout", true},  {"--record", true},     {"--stream", false},  {"--summary", true},
     {"--details", true}, {"--pid", true},        {"--script", true},   {"--overwrite", false},
-    {"--include-owners", false},
+    {"--include-owners", false}, {"--file", true}, {"--port", true},   {"--remote-port", true},
+    {"--text", true},    {"--kind", true},       {"--listening", false},
 });
 
 using Names = std::vector<std::string_view>;
@@ -484,8 +497,83 @@ struct Command {
     return command;
 }
 
+[[nodiscard]] Result<Command> parse_who(std::optional<std::string_view> target,
+                                        const Arguments& args) {
+    using Target = peelf::ResourceQuery::Target;
+    if (const auto allowed = args.only({{"--file", "--port", "--remote-port", "--text", "--listening",
+                                         "--pid", "--kind", "--limit", "--format"}});
+        !allowed) {
+        return std::unexpected(allowed.error());
+    }
+    constexpr std::array<std::string_view, 4> kTargets{"--file", "--port", "--remote-port",
+                                                       "--text"};
+    const auto named =
+        std::ranges::count_if(kTargets, [&](std::string_view name) { return args.has(name); });
+    if (named + (target ? 1 : 0) > 1) {
+        return make_error("Search for one file, folder, port or text at a time");
+    }
+    peelf::ResourceQuery query;
+    if (target) {
+        auto parsed = monitor::parse_resource_target(*target);
+        if (!parsed) {
+            return std::unexpected(parsed.error());
+        }
+        query = *std::move(parsed);
+    }
+    for (const auto& [name, kind] : {std::pair{"--file", Target::Path}, {"--text", Target::Text}}) {
+        if (args.has(name)) {
+            query.target = kind;
+            query.text = std::string{args.get(name)};
+        }
+    }
+    for (const auto& [name, kind] :
+         {std::pair{"--port", Target::LocalPort}, {"--remote-port", Target::RemotePort}}) {
+        if (args.has(name)) {
+            const auto port = monitor::parse_port(args.get(name));
+            if (!port) {
+                return std::unexpected(port.error());
+            }
+            query.target = kind;
+            query.port = *port;
+        }
+    }
+    query.listening = query.listening || args.has("--listening");
+    if (args.has("--kind")) {
+        const auto kinds = monitor::parse_use_kinds(args.get("--kind"));
+        if (!kinds) {
+            return std::unexpected(kinds.error());
+        }
+        query.kinds = *kinds;
+    }
+    if (args.has("--pid")) {
+        const auto pid = parse_count("--pid", args.get("--pid"));
+        if (!pid || !std::in_range<peelf::ProcessId>(*pid)) {
+            return make_error("--pid needs a process number");
+        }
+        query.pid = static_cast<peelf::ProcessId>(*pid);
+    }
+    if (args.has("--limit")) {
+        const auto limit = parse_count("--limit", args.get("--limit"));
+        if (!limit) {
+            return std::unexpected(limit.error());
+        }
+        query.max_rows = static_cast<std::size_t>(*limit);
+    }
+    auto format = args.has("--format") ? mon::parse_output_format(args.get("--format"))
+                                       : Result<mon::OutputFormat>{mon::OutputFormat::Text};
+    const auto valid = peelf::validate(query);
+    if (!format || !valid) {
+        return std::unexpected(!format ? format.error() : valid.error());
+    }
+    return Command{.run = [query = std::move(query), format = *format](
+                              const auto& frames, auto& out, auto& diagnostics, auto stop) {
+        return monitor::run_find_uses(*frames, query, format, out, diagnostics, stop);
+    }};
+}
+
 [[nodiscard]] bool is_command(std::span<const std::string_view> args) {
-    return !args.empty() && (args[0] == "ps" || args[0] == "top" || args[0] == "monitor");
+    return !args.empty() && (args[0] == "ps" || args[0] == "top" || args[0] == "monitor" ||
+                             args[0] == "who");
 }
 
 /// Turns the interrupt request of the operating system into a stop request.
@@ -566,12 +654,17 @@ std::optional<int> try_run_monitor_cli(std::span<const std::string_view> args, s
         diagnostics << "Error: " << monitor::problem_text(error) << '\n';
         return finish(outcome);
     };
-    const auto options = Arguments::parse(args.subspan(1));
+    // Only a search has a target that is not an option.
+    const auto target = args[0] == "who" && args.size() > 1 && !args[1].starts_with("--")
+                            ? std::optional{args[1]}
+                            : std::nullopt;
+    const auto options = Arguments::parse(args.subspan(target ? 2 : 1));
     if (!options) {
         return refuse(options.error(), Outcome::InvalidQuery);
     }
     auto command = args[0] == "ps"    ? parse_ps(*options)
                    : args[0] == "top" ? parse_series(*options, true)
+                   : args[0] == "who" ? parse_who(target, *options)
                                       : parse_monitor(*options);
     if (!command) {
         return refuse(command.error(), Outcome::InvalidQuery);

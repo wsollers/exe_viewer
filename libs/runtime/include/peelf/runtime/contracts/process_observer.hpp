@@ -2,6 +2,7 @@
 
 #include <peelf/runtime/processes/common/process_internals.hpp>
 #include <peelf/runtime/contracts/provenance.hpp>
+#include <peelf/runtime/contracts/resource_use.hpp>
 
 #include <concepts>
 #include <stop_token>
@@ -63,6 +64,10 @@ public:
     virtual ~IProcessObserver() = default;
     [[nodiscard]] virtual Result<CounterFrame> collect(const SampleRequest&, std::stop_token) = 0;
     [[nodiscard]] virtual Result<ProcessDetail> detail(const DetailRequest&, std::stop_token) = 0;
+    /// Searches all processes once. Running out of time returns what was found until then.
+    [[nodiscard]] virtual Result<ResourceUses> find_uses(const ResourceQuery&, std::stop_token) {
+        return make_error("process.unsupported");
+    }
 };
 
 [[nodiscard]] std::unique_ptr<IProcessObserver> create_native_process_observer();

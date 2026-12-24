@@ -787,6 +787,22 @@ peelf_viewer monitor --replay import.peelfrec --from 35s --to 48s --format csv
 peelf_viewer monitor --script watch.lua --duration 60s
 ```
 
+**Who is using this file or port?** `who` searches every process once. The panel has the same search above the table (**View > Who Uses a File or Port...**), and in the terminal dashboard press `f`.
+
+```sh
+peelf_viewer who C:\data\report.xlsx            # who keeps this file open
+peelf_viewer who /mnt/usb                        # everything in use below a folder
+peelf_viewer who :8080                           # who has this port
+peelf_viewer who remote:443                      # who talks to this port elsewhere
+peelf_viewer who listening --format json         # everything that waits for connections
+peelf_viewer who sqlite --kind mapped            # who has loaded this library
+peelf_viewer who --pid 1234                      # everything that one process uses
+```
+
+A target with a slash or backslash, and any name that exists, is a path. Other text is looked for in names, addresses and registry keys, in any letter case. Use `--file`, `--port`, `--remote-port` or `--text` to say which one you mean. The kinds are `file`, `folder`, `mapped` (in the address space, without a handle), `program`, `cwd` (current folder), `root`, `device`, `pipe`, `socket`, `registry` and `object`.
+
+A normal account cannot look into the processes of others. The answer then says how many it could not read, and exits with `3`. Run as administrator or root for a full answer. On Windows, ports always name their process, and a search for one exact file also names processes that you may not open. On Linux, a port whose process is hidden shows the PID `unknown` and the account. The PID `none` marks a connection that only the system still holds. On Linux a deleted file that is still open shows `(deleted)`. On Windows pipes have no name here, because asking for it can block. The search only reads. It never closes a handle or a connection.
+
 Durations need a unit: `ms`, `s`, `m` or `h`. An unknown field name prints the list of fields. The exit code is `0` when complete, `2` for an invalid request, `3` when something was missing or cut, `4` for a failure and `130` after Ctrl+C.
 
 **Another machine.** The remote side needs the same program and nothing that listens:
@@ -805,6 +821,7 @@ Accounts, control groups and services are left out of recordings and streams unl
 | `/` | Filter, for example `name~sql` or `rss_bytes>1GiB` |
 | `<` `>`, `g`, `t` | Sort column, group, family tree |
 | `Space`, Left, Right | Hold, then step through the last samples |
+| `f` | Who uses a file, folder or port. `Enter` inspects the process, `Esc` closes the results. |
 | `p`, `Tab` | Pin the row, switch the view |
 | `:` | Commands: `columns`, `sort`, `group`, `layout`, `interval 500ms`, `history 600`, `record`, `stop`, `save` |
 | `?`, `q` | More keys, quit |
@@ -818,6 +835,7 @@ Accounts, control groups and services are left out of recordings and streams unl
 | `monitor.query(options)`, `monitor.export(options, format)` | The same filters and formats as the commands |
 | `monitor.range(field, {pid=, from=, to=})`, `monitor.growth(field, limit)`, `monitor.changes(limit)` | Minimum, mean, maximum and gaps, the largest changes since the pin, and the processes that started or ended since it |
 | `monitor.pin()`, `monitor.details(pid, kind)` | Keep the newest sample for comparison, read one process |
+| `monitor.who(target, {pid=, kind=, listening=, limit=})` | Who uses a file, folder, port or name. `rows` holds texts, `complete` says whether all could be read and `note` what is missing. |
 | `monitor.fields(scope)`, `monitor.source()` | Available fields, and what is being read |
 
 A script cannot open files or choose another source.

@@ -73,6 +73,7 @@ peelf_viewer top --interval 1s --count 60 --group owner --format ndjson
 peelf_viewer monitor --tui --layout overview
 peelf_viewer monitor --record import.peelfrec --duration 90s --interval 1s
 peelf_viewer monitor --replay import.peelfrec --from 35s --to 48s --format json
+peelf_viewer who :8080 --format json
 ```
 
 - **Shared requests** cover inventory, subscribe, query range, group, rank, select instance, show details, pin, record, replay and export. Expose them through the library, GUI, TUI, CLI and Lua. A saved widget query must run without a display.

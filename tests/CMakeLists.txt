@@ -80,6 +80,7 @@ add_executable(peelf_tests
   unit/json_test.cpp
   unit/monitor_operations_test.cpp
   integration/monitor_interfaces_test.cpp
+  integration/resource_search_test.cpp
   unit/linux_host_test.cpp
   unit/monitoring_history_test.cpp
   unit/monitoring_query_test.cpp

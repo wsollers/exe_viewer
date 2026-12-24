@@ -152,6 +152,13 @@ struct ProcessSampler::Impl {
     std::mutex detail_mutex;
     std::condition_variable_any detail_changed;
     std::list<DetailJob> details; ///< Includes reads whose caller has left.
+    struct SearchJob {
+        std::stop_source cancel{};
+        std::optional<Result<ResourceUses>> value{};
+        bool ended{};
+        std::jthread worker{};
+    };
+    std::shared_ptr<SearchJob> search; ///< Also guarded by `detail_mutex`.
     std::jthread publisher;
 
     Impl(std::unique_ptr<IProcessObserver> source, SamplerLimits bounds)
@@ -172,6 +179,7 @@ struct ProcessSampler::Impl {
     ~Impl() {
         std::lock_guard lock(detail_mutex);
         for (auto& job : details) { job.cancel.request_stop(); }
+        if (search) { search->cancel.request_stop(); }
     }
 
     // A complete inventory can prove disappearance. A capped one cannot.
@@ -401,5 +409,38 @@ Result<ProcessDetail> ProcessSampler::detail(DetailRequest request, std::stop_to
     }
     job->cancel.request_stop();
     return make_error("process.cancelled");
+}
+
+Result<ResourceUses> ProcessSampler::find_uses(ResourceQuery query, std::stop_token stop) {
+    constexpr std::chrono::seconds kGrace{2}; // The provider ends by itself at the limit.
+    auto& owner = *impl_;
+    if (!owner.observer) { return make_error("process.invalid_request"); }
+    if (stop.stop_requested()) { return make_error("process.cancelled"); }
+    const auto deadline = Clock::now() + query.time_limit + kGrace;
+    const auto job = std::make_shared<Impl::SearchJob>();
+    std::shared_ptr<Impl::SearchJob> previous; // Joined after the lock.
+    std::unique_lock lock(owner.detail_mutex);
+    if (owner.search && !owner.search->ended) { return make_error("process.detail_busy"); }
+    previous = std::exchange(owner.search, job);
+    try {
+        job->worker = std::jthread([&owner, job = job.get(), query = std::move(query)] {
+            Result<ResourceUses> value = make_error("process.detail_failed");
+            try { value = owner.observer->find_uses(query, job->cancel.get_token()); }
+            catch (...) { value = make_error("process.detail_failed"); }
+            std::lock_guard guard(owner.detail_mutex);
+            job->value = std::move(value);
+            job->ended = true;
+            owner.detail_changed.notify_all();
+        });
+    } catch (...) {
+        owner.search.reset();
+        return make_error("process.detail_launch_failed");
+    }
+    owner.detail_changed.wait_until(lock, stop, deadline, [&] { return job->ended; });
+    if (!job->ended) {
+        job->cancel.request_stop();
+        return make_error("process.cancelled");
+    }
+    return std::move(*job->value);
 }
 } // namespace peelf

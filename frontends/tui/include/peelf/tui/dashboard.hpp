@@ -1,6 +1,7 @@
 #pragma once
 
 #include <peelf/application/operations/monitor/recorder.hpp>
+#include <peelf/application/operations/monitor/resource_search.hpp>
 #include <peelf/application/operations/monitor/session.hpp>
 
 #include <cstddef>
@@ -57,9 +58,13 @@ public:
     [[nodiscard]] monitor::MonitorSession& session() noexcept { return session_; }
 
 private:
-    enum class Prompt : std::uint8_t { None, Filter, Command };
+    enum class Prompt : std::uint8_t { None, Filter, Command, Search };
 
     void run_command(std::string_view text);
+    /// Keys while search results cover the view. Returns false for keys that mean the same as ever.
+    [[nodiscard]] bool handle_results(const KeyPress& press);
+    [[nodiscard]] std::vector<std::string> result_lines(std::size_t height,
+                                                        std::optional<std::size_t>& highlighted);
     void next_view();
     void next_detail();
     void next_sort(std::ptrdiff_t step);
@@ -71,6 +76,9 @@ private:
     std::shared_ptr<peelf::IFrameSource> source_;
     monitor::MonitorSession session_;
     std::unique_ptr<monitor::BackgroundRecorder> recorder_{};
+    monitor::BackgroundSearch search_;
+    std::string searched_{};  ///< What the results are for. Empty while no results are shown.
+    std::size_t result_row_{};
     std::string view_{"processes"};
     std::size_t first_row_{};
     std::size_t page_{10};

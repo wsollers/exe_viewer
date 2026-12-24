@@ -2,8 +2,10 @@
 
 #include <peelf/application/operations/monitor/detail_table.hpp>
 #include <peelf/application/operations/monitor/problem.hpp>
+#include <peelf/application/operations/monitor/resource_search.hpp>
 #include <peelf/monitoring/history.hpp>
 #include <peelf/monitoring/query.hpp>
+#include <peelf/runtime/processes/common/resource_match.hpp>
 
 extern "C" {
 #include <lauxlib.h>
@@ -430,6 +432,10 @@ struct LuaMonitor::Impl {
     std::uint64_t once_count{};
     Clock::time_point since{};
 
+    /// The source outlives this object, which cancels and awaits its search when it ends.
+    viewer::monitor::BackgroundSearch search{
+        std::shared_ptr<IFrameSource>{std::shared_ptr<IFrameSource>{}, &source}};
+
     // --- Steps. Each sets `result`, or `waiting` when it must be called again. ---
 
     [[nodiscard]] Result<void> start_inventory() {
@@ -790,6 +796,88 @@ struct LuaMonitor::Impl {
         return {};
     }
 
+    /// `who(target, {pid=, kind=, listening=, limit=})`.
+    [[nodiscard]] Result<void> start_who() {
+        ResourceQuery query;
+        if (!absent(arguments[0])) {
+            const auto target = as_text(arguments[0], "target");
+            if (!target) {
+                return std::unexpected(target.error());
+            }
+            auto parsed = viewer::monitor::parse_resource_target(*target);
+            if (!parsed) {
+                return std::unexpected(parsed.error());
+            }
+            query = *std::move(parsed);
+        }
+        auto options = Options::from(arguments[1]);
+        if (!options) {
+            return std::unexpected(options.error());
+        }
+        if (const auto pid = options->take("pid"); !absent(pid)) {
+            const auto value = as_count(pid, "pid", std::numeric_limits<ProcessId>::max());
+            if (!value) {
+                return std::unexpected(value.error());
+            }
+            query.pid = static_cast<ProcessId>(*value);
+        }
+        if (const auto limit = options->take("limit"); !absent(limit)) {
+            const auto value = as_count(limit, "limit", 10'000);
+            if (!value) {
+                return std::unexpected(value.error());
+            }
+            query.max_rows = static_cast<std::size_t>(*value);
+        }
+        if (const auto kind = options->take("kind"); !absent(kind)) {
+            const auto text = as_text(kind, "kind");
+            const auto kinds = text ? viewer::monitor::parse_use_kinds(*text)
+                                    : std::unexpected(text.error());
+            if (!kinds) {
+                return std::unexpected(kinds.error());
+            }
+            query.kinds = *kinds;
+        }
+        const auto listening = as_flag(options->take("listening"), "listening");
+        if (!listening) {
+            return std::unexpected(listening.error());
+        }
+        query.listening = query.listening || *listening;
+        if (const auto valid = options->finish(); !valid) {
+            return valid;
+        }
+        if (const auto valid = validate(query); !valid) {
+            return valid;
+        }
+        search.start(std::move(query));
+        waiting = true;
+        return {};
+    }
+
+    [[nodiscard]] Result<void> continue_who() {
+        if (!search.poll()) {
+            waiting = true;
+            return {};
+        }
+        const auto& found = *search.result();
+        if (!found) {
+            return std::unexpected(found.error());
+        }
+        auto table = viewer::monitor::make_use_table(*found, false);
+        List rows;
+        for (auto& row : table.rows) {
+            Table cells;
+            for (std::size_t i = 0; i < row.size(); ++i) {
+                cells.push_back({std::string{table.columns[i]}, std::move(row[i])});
+            }
+            rows.emplace_back(std::move(cells));
+        }
+        result = Table{{"complete", found->complete()},
+                       {"note", std::move(table.status.detail)},
+                       {"rows", std::move(rows)}};
+        search.clear();
+        return {};
+    }
+
     [[nodiscard]] Result<void> fields() {
         const auto scope = as_scope(arguments[0]);
         if (!scope) {
@@ -924,7 +1012,7 @@ struct LuaMonitor::Impl {
     }
 
     static void install(lua_State* L, Impl* self) {
-        lua_createtable(L, 0, 10);
+        lua_createtable(L, 0, 12);
         set(L, self, "fields", &call<&Impl::fields>);
         set(L, self, "source", &call<&Impl::describe_source>);
         set(L, self, "inventory", &call<&Impl::start_inventory, &Impl::continue_inventory>);
@@ -936,6 +1024,7 @@ struct LuaMonitor::Impl {
         set(L, self, "growth", &call<&Impl::growth>);
         set(L, self, "changes", &call<&Impl::changes>);
         set(L, self, "details", &call<&Impl::details>);
+        set(L, self, "who", &call<&Impl::start_who, &Impl::continue_who>);
         lua_setglobal(L, "monitor");
     }
 };

@@ -507,6 +507,11 @@ void UiApp::render_main_menu() {
             monitor_panel_.set_visible(true);
             activate_panel(monitor_panel_.name().c_str());
         }
+        if (ImGui::MenuItem("Who Uses a File or Port...")) {
+            monitor_panel_.set_visible(true);
+            monitor_panel_.focus_search();
+            activate_panel(monitor_panel_.name().c_str());
+        }
         if (ImGui::MenuItem("Execution Timeline")) {
             timeline_panel_.set_visible(true);
             activate_panel(timeline_panel_.name().c_str());

@@ -238,6 +238,7 @@ Define contracts during WU-51A and prove a shared host and process sample in WU-
 - [x] **SM-01 — Sampling and reports.** Collect time-aligned host, device and process frames on Windows and Linux. Provide ps-style queries, top-style streams, grouped prstat-style summaries, JSON, NDJSON, CSV and Lua.
 - [x] **SM-02 — Interactive utility.** Build a Task Manager workspace and htop/btop-style terminal dashboard. Include linked CPU, memory, storage and network widgets, sortable trees, thread and group views, saved layouts and keyboard navigation.
 - [x] **SM-03a — Investigation.** Bounded history, stepping back in time, pinned comparisons, growth, started and ended processes, replay, and links from a process to its memory, threads, modules, program file and debugger.
+- [x] **SM-06 — Who uses it.** Search open files, folders, mapped files, handles and sockets of all processes by path, port or text, in the CLI, terminal, GUI and Lua. It reports what it could not read.
 - [ ] **SM-03b — Alerts and evidence.** Add alerts with hold time and cooldown, brushing an interval in a graph, and links from recorded stacks to symbols, disassembly and pseudocode.
 - [ ] **SM-05 — More sources.** GPU, power and thermal sensors, disk latency and queue length, scheduler delay, short-lived processes from event tracing, and startup inventory.
 - [ ] **SM-04 — Validation.** Check observer cost, capacity limits, incomplete sources, device and PID reuse, a slow consumer, offline replay and consistent results across all interfaces.

@@ -316,7 +316,8 @@ ProcessHandleEntry build_linux_fd_entry(std::uint64_t fd,
 }
 
 std::vector<ProcessSocketEntry> parse_linux_proc_net_inet(std::string_view text,
-                                                          SocketProtocol proto) {
+                                                          SocketProtocol proto,
+                                                          bool with_unowned) {
     std::vector<ProcessSocketEntry> out;
     const bool is_ipv6 = (proto == SocketProtocol::Tcp6 || proto == SocketProtocol::Udp6);
     const bool is_udp = (proto == SocketProtocol::Udp4 || proto == SocketProtocol::Udp6);
@@ -352,7 +353,7 @@ std::vector<ProcessSocketEntry> parse_linux_proc_net_inet(std::string_view text,
         const auto st = parse_int<std::uint32_t>(cols[3], 16);
         const auto ino = parse_int<std::uint64_t>(cols[9], 10);
         if (!local_ep.has_value() || !remote_ep.has_value() || !st.has_value() ||
-            !ino.has_value() || *ino == 0) {
+            !ino.has_value() || (*ino == 0 && !with_unowned)) {
             continue;
         }
 
@@ -362,6 +363,7 @@ std::vector<ProcessSocketEntry> parse_linux_proc_net_inet(std::string_view text,
         entry.local_endpoint = *local_ep;
         entry.remote_endpoint = *remote_ep;
         entry.state = decode_linux_tcp_state(*st, is_udp);
+        entry.uid = parse_int<std::uint32_t>(cols[7], 10);
         out.push_back(std::move(entry));
     }
     return out;
@@ -403,7 +405,10 @@ std::vector<ProcessSocketEntry> parse_linux_proc_net_unix(std::string_view text)
         ProcessSocketEntry entry{};
         entry.protocol = SocketProtocol::Unix;
         entry.inode = *ino;
-        entry.local_endpoint = (cols.size() >= 8) ? std::string(cols[7]) : std::string("<unnamed>");
+        // The path is the rest of the line, because it may hold spaces.
+        entry.local_endpoint =
+            (cols.size() >= 8) ? std::string(cols[7].data(), line.data() + line.size())
+                               : std::string("<unnamed>");
         entry.remote_endpoint = "-";
         switch (st.value_or(0)) {
             case 0x01: entry.state = "UNCONNECTED"; break;

@@ -6,6 +6,7 @@ peelf_module(peelf_monitor
     src/operations/monitor/inventory.cpp
     src/operations/monitor/problem.cpp
     src/operations/monitor/recorder.cpp
+    src/operations/monitor/resource_search.cpp
     src/operations/monitor/run.cpp
     src/operations/monitor/session.cpp
   PUBLIC peelf_monitoring peelf_storage

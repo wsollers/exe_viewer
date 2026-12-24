@@ -1,5 +1,7 @@
 #include "native_observer.hpp"
 
+#include <peelf/runtime/processes/common/resource_match.hpp>
+
 #include <array>
 #include <utility>
 
@@ -34,7 +36,20 @@ Result<std::unique_ptr<IProcessSession>> open_detail(const DetailRequest&, std::
     return make_error("process.unsupported");
 }
 HostCounters collect_host() { return {}; }
+Result<void> collect_uses(ResourceUses&, const ResourceQuery&, const CounterFrame&,
+                          const ProcessTable&, std::stop_token) {
+    return make_error("process.unsupported");
+}
 #endif
+ResourceUse use_of(const CounterFrame& frame, const ProcessCounters& process) {
+    const auto label = [&](const Label& index) {
+        const auto value = index.value();
+        return value && *value < frame.labels.size() ? frame.labels[*value] : std::string{};
+    };
+    return {.pid = process.pid, .creation = process.creation, .process = process.name,
+            .owner = label(process.owner), .service = label(process.service)};
+}
+
 namespace {
 std::size_t extra(const ThreadInfo& t) {
     return t.name.size() + t.wait_channel.size() + t.status.detail.size() + t.status.source.size();
@@ -228,6 +243,30 @@ public:
             query_process_creation_identity(pid) != request.target.instance.creation.value) {
             return make_error("process.instance_changed");
         }
+        out.read.end_ns = now_ns();
+        return out;
+    }
+
+    Result<ResourceUses> find_uses(const ResourceQuery& query, std::stop_token stop) override {
+        if (auto valid = validate(query); !valid) { return std::unexpected(valid.error()); }
+        ResourceUses out{.scope = local_observation_scope()};
+        out.read.begin_ns = now_ns();
+        // The long interval lets the table name the account and service of every process.
+        const auto frame = collect({.groups = metric_mask(MetricGroup::Identity, MetricGroup::Owner,
+                                                          MetricGroup::Placement),
+                                    .interval = query.time_limit}, stop);
+        if (!frame) { return std::unexpected(frame.error()); }
+        out.source_failed = frame->rows_capped;
+        ProcessTable processes;
+        for (const auto& row : frame->rows) { processes.emplace(row.pid, &row); }
+        if (query.pid && !processes.contains(*query.pid)) {
+            return make_error("There is no process with PID " + std::to_string(*query.pid));
+        }
+        if (auto done = collect_uses(out, query, *frame, processes, stop); !done) {
+            return std::unexpected(done.error());
+        }
+        if (stop.stop_requested()) { return make_error("process.cancelled"); }
+        sort_uses(out.rows);
         out.read.end_ns = now_ns();
         return out;
     }
