@@ -69,3 +69,5 @@ semantics of the [protocol proposal](PROTOCOL.md). It provides no network
 listener, transport codec, credential verification, real authorization,
 background agent, process control or automatic reconnection. Those require
 separate implementation and validation before use with a live endpoint.
+
+[Re-scan changed code](../../CODE_GUIDELINES.md#final-review) before committing any follow-up.

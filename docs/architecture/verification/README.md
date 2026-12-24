@@ -55,9 +55,9 @@ Sweep unique feasible N in 1, 2, 4, 8 and the effective CPU limit after affinity
 
 ## Assignments after contract review
 
-| Editor and exclusive proposed area | Dependency and acceptance | Reviewer |
-|---|---|---|
-| Corpus owner, `tests/fixtures/verification/` | File service and symbol matching approved. Generate license-cleared variants with digests and explicit missing data. | Image and symbol providers |
-| Benchmark owner, `tests/performance/` | Runtime counters and frozen operation catalog. Run scaling cells and publish resource traces with reasons for skips. | Execution owner |
-| Interface verification owner, `tests/integration/parity/` | Typed results and frontend adapters. Compare all five outputs including negative cases and headless installation. | Frontend owners |
-| Integration owner, shared build and CI | Stable release runner and reviewed variance. Separate correctness gates from performance trends. Preserve raw artifacts and require review for changed baselines. | Maintainer |
+| Editor and exclusive proposed area | Dependency and acceptance | Reviewer | Final step |
+|---|---|---|---|
+| Corpus owner, `tests/fixtures/verification/` | File service and symbol matching approved. Generate license-cleared variants with digests and explicit missing data. | Image and symbol providers | [Re-scan changed code](../../CODE_GUIDELINES.md#final-review) |
+| Benchmark owner, `tests/performance/` | Runtime counters and frozen operation catalog. Run scaling cells and publish resource traces with reasons for skips. | Execution owner | [Re-scan changed code](../../CODE_GUIDELINES.md#final-review) |
+| Interface verification owner, `tests/integration/parity/` | Typed results and frontend adapters. Compare all five outputs including negative cases and headless installation. | Frontend owners | [Re-scan changed code](../../CODE_GUIDELINES.md#final-review) |
+| Integration owner, shared build and CI | Stable release runner and reviewed variance. Separate correctness gates from performance trends. Preserve raw artifacts and require review for changed baselines. | Maintainer | [Re-scan changed code](../../CODE_GUIDELINES.md#final-review) |

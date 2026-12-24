@@ -67,8 +67,12 @@ The audit did not include a fresh Linux or macOS build, Windows Release build, f
 The project added substantial functionality while resolving earlier defects. New integration problems kept the overall rating level. The final row is a projection that depends on verification.
 
 1. Restore the default build, resolve the two dissection failures and reconcile the release version.
+   - [Re-scan changed code](docs/CODE_GUIDELINES.md#final-review) before committing.
 2. Protect user work during open, save, recovery and export. Add regression tests that verify existing data survives failure.
+   - [Re-scan changed code](docs/CODE_GUIDELINES.md#final-review) before committing.
 3. Define synchronization and pause ownership for shared sessions. Cover concurrent reads, failed resume and worker exceptions.
+   - [Re-scan changed code](docs/CODE_GUIDELINES.md#final-review) before committing.
 4. Consolidate path handling, debug metadata conversion and parser budgets. Verify the fixes across supported toolchains before reassessing quality.
+   - [Re-scan changed code](docs/CODE_GUIDELINES.md#final-review) before committing.
 
 The detailed audit and validation logs are local artifacts under `out/review-validation/2a97d29-audit/`. The main report is `CPP23-AUDIT.md`. These generated files may be absent from a fresh checkout.

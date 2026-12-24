@@ -96,6 +96,7 @@ Each task changes every caller and deletes what it replaces in the same change. 
 | Reviewer | Snapshot and timeline owner |
 | Verify | `ctest --test-dir <build> --output-on-failure -R "ProcessSampleTest\|ProcessInternalsTest\|ProcessSnapshotTest\|ExecutionTimelineTest\|LiveThreadMonitorTest"` with every rate case from `cases.json` as a C++ test |
 | Must fail | A younger process with the same PID and a larger counter. A GDB remote fake whose numbers equal a live local thread. |
+| Final step | [Re-scan changed code](../../CODE_GUIDELINES.md#final-review) before committing. |
 
 The existing test `ParsesTaskStatTimesAndComputesThreadCpuDeltas` expects 0.0 for a first sample. Change that expectation. It is the defect.
 
@@ -109,6 +110,7 @@ The existing test `ParsesTaskStatTimesAndComputesThreadCpuDeltas` expects 0.0 fo
 | Reviewer | System Monitor owner |
 | Verify | `ctest --test-dir <build> --output-on-failure -R "LinuxProcessObserverTest\|ProcessInternalsTest"` |
 | Must fail | A socket behind the 4,096 descriptor cap reported as complete. An owned child that exits while its directory is pinned and still yields values. |
+| Final step | [Re-scan changed code](../../CODE_GUIDELINES.md#final-review) before committing. |
 
 ### S3 · Windows collector
 
@@ -121,6 +123,7 @@ The existing test `ParsesTaskStatTimesAndComputesThreadCpuDeltas` expects 0.0 fo
 | Reviewer | Linux collector owner for meaning, memory panel owner for labels |
 | Verify | `ctest --test-dir <build> -C Release --output-on-failure -R "Win32ProcessObserverTest\|ProcessSnapshotTest"` and the native plan below |
 | Must fail | 24 MiB committed with only the last 8 MiB touched and a total below 8 MiB. A blocked worker shown as running. |
+| Final step | [Re-scan changed code](../../CODE_GUIDELINES.md#final-review) before committing. |
 
 ### S4 · Snapshot, timeline and recording
 
@@ -133,6 +136,7 @@ The existing test `ParsesTaskStatTimesAndComputesThreadCpuDeltas` expects 0.0 fo
 | Reviewer | Common sampling owner |
 | Verify | `ctest --test-dir <build> --output-on-failure -R "ProcessSnapshotTest\|ExecutionTimelineTest\|LiveSelfProcess"` |
 | Must fail | A summary that says 1 thread beside a list of 2. A session whose identity changed and still produced a complete snapshot. |
+| Final step | [Re-scan changed code](../../CODE_GUIDELINES.md#final-review) before committing. |
 
 ### S5 · Sampler and subscriptions
 
@@ -144,6 +148,7 @@ The existing test `ParsesTaskStatTimesAndComputesThreadCpuDeltas` expects 0.0 fo
 | Reviewer | Execution owner |
 | Verify | `ctest --test-dir <build> --output-on-failure -R "ProcessSamplerTest"`, also in the sanitizer builds |
 | Must fail | Two subscribers causing two collections. A blocked consumer delaying the collector. A late result published after a change of request. |
+| Final step | [Re-scan changed code](../../CODE_GUIDELINES.md#final-review) before committing. |
 
 ### S6 · Interface adapters
 
@@ -155,6 +160,7 @@ The existing test `ParsesTaskStatTimesAndComputesThreadCpuDeltas` expects 0.0 fo
 | Reviewer | Quality owner |
 | Verify | One recording through each interface, compared field by field, with the GUI disabled for the other three |
 | Must fail | An interface that prints 0 for a denied field, or opens a process itself |
+| Final step | [Re-scan changed code](../../CODE_GUIDELINES.md#final-review) before committing. |
 
 **Order.** S1 first. Then S2, S3 and S5 in parallel, S4 as soon as its shared headers are agreed, and S6 last. S1, S3 and S4 all touch `process.hpp`, so those edits go in sequence.
 

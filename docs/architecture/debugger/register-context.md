@@ -57,3 +57,5 @@ The native tests inspect a controlled child, arm and remove one breakpoint while
 paused, verify the observed register values and revision changes, then check that
 the running thread no longer exposes the paused bank. Unit cases cover target
 widths, missing data, reserved registers and non-x86 contexts.
+
+[Re-scan changed code](../../CODE_GUIDELINES.md#final-review) before committing any follow-up.

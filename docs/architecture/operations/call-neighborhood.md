@@ -72,3 +72,5 @@ personality addresses. Unscoped registrations do not create synthetic calls.
 
 Run `ctest --test-dir BUILD -R "CallNeighborhood|ReferenceIndex|CallGraph"`.
 The terminal parity test requires the viewer target and Python 3.
+
+[Re-scan changed code](../../CODE_GUIDELINES.md#final-review) before committing any follow-up.

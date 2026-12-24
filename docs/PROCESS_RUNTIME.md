@@ -57,16 +57,27 @@ Treat kernel observations, process-supplied metadata, on-disk facts and derived 
 ## WU-51A contract and division of work
 
 1. **Runtime inspection owner** defines a typed request for a target instance, field groups, detail level, deadline, size budget and cancellation. Separate immutable attachment metadata from live samples. The session owns OS resources and serializes attach, refresh, detach and control. Recheck identity across multi-source reads. On exit, reuse or loss of identity, stop joining data, invalidate affected baselines and report the reason. Never consult a local PID for a remote target or saved dump.
+   - [Re-scan changed code](CODE_GUIDELINES.md#final-review) before committing.
 2. **Linux and Windows provider owners** implement separate adapters and independent fixtures against that request. Use minimum necessary access. Fast refresh covers identity and inexpensive counters. Defer per-region accounting, object names, stack capture and large tables to explicit detail requests. Passive refresh must never suspend a thread or target, request elevation, or collect environment contents. Redact sensitive command lines and paths in shareable output by default.
+   - [Re-scan changed code](CODE_GUIDELINES.md#final-review) before committing.
 3. **Snapshot and timeline owner** publishes immutable observations. Each value carries its metric, scope, unit, source, capture interval, precision or sampling coverage, availability and diagnostic reason. Preserve measured zero, absent, denied, exited, unsupported, partial, estimated and previously observed values distinctly. Report age and gaps. A live sample spans an interval. A recording cannot assert that an unobserved event never happened.
+   - [Re-scan changed code](CODE_GUIDELINES.md#final-review) before committing.
 4. **Execution owner** bounds concurrent reads across targets, coalesces redundant refreshes and drops late generations. Give independent CPU-heavy aggregation, indexing and comparisons to the shared thread and process pools. Keep target handles and control authority inside the session. Under load, reduce optional detail and publish a gap instead of accumulating polls. Measure latency, allocations, skipped samples and observer CPU alongside analysis throughput.
+   - [Re-scan changed code](CODE_GUIDELINES.md#final-review) before committing.
 5. **Interface owners** consume the same proposed operations for process listing, sampling, watching, comparing and exporting. The core computes rates once. One-core CPU percent is `100 × Δ(user + kernel) / Δmonotonic_time` in common units and can exceed 100. Label any normalized share with its capacity denominator. Reset on source, scope, capacity basis or instance change, a decreasing counter or a nonpositive interval. Serialize full-width counters losslessly. CLI, TUI, GUI and Lua must expose the same evidence, limits and errors.
+   - [Re-scan changed code](CODE_GUIDELINES.md#final-review) before committing.
 6. **Quality owner** independently implements direct native reference reads and verifies the acceptance cases below. Integration owns shared schema versions and build files. Approve the source map, examples, owners, budgets and test fixtures before parallel implementation starts.
+   - [Re-scan changed code](CODE_GUIDELINES.md#final-review) before committing.
 
 ## WU-51C acceptance tests
 
 - [ ] Extend the [existing self test](../tests/system/live_process_self_test.cpp#L55), which checks presence and basic ranges. Sample one retained session while an owned worker waits, runs and exits. Hold and release files, touch and release memory, perform known file I/O and observe a loopback endpoint. Bracket each measurement with native reads. Allow documented sampling skew, tick granularity, delayed reclamation and observer overhead. Require fresh counter movement and stable identity.
+  - [ ] [Re-scan changed code](CODE_GUIDELINES.md#final-review) before committing.
 - [ ] Compare process totals to a trusted direct process read. Exercise large sparse regions with resident pages at the front, middle and tail. Verify exact and estimated modes and forbid invented clean or dirty labels. Pin Linux page-size and tick conversions with fixtures.
+  - [ ] [Re-scan changed code](CODE_GUIDELINES.md#final-review) before committing.
 - [ ] Inject disappearing tasks, synthetic PID and TID reuse, an image change under an unchanged PID, denied fields, capped descriptor tables, malformed or truncated procfs reads and unavailable optional Windows APIs. Verify that partial information survives with correct coverage. Confirm cancellation, detach and process exit release resources.
+  - [ ] [Re-scan changed code](CODE_GUIDELINES.md#final-review) before committing.
 - [ ] Run on native Linux and Windows CI. Include a restricted user, a Linux PID namespace and cgroup limits, and a 32-bit target on 64-bit Windows where available. Record unsupported configurations and explicit skips. Repeat with concurrent analysis and a slow consumer. Verify no changes to target execution state.
+  - [ ] [Re-scan changed code](CODE_GUIDELINES.md#final-review) before committing.
 - [ ] Replay a single versioned capture through library, installed CLI, keyboard TUI, GUI and Lua. Compare normalized records, identity, units, availability and diagnostics. Test headless operation without GUI dependencies. Keep richer scheduler or event traces as optional sources with separate timestamps and loss reporting.
+  - [ ] [Re-scan changed code](CODE_GUIDELINES.md#final-review) before committing.

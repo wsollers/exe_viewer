@@ -347,3 +347,5 @@ The batch status is `Partial`. Any completion order gives the same bytes, becaus
 | Repeats | One warm-up, then at least 10 runs. Report cold file cache separately. |
 | Correctness | Compare each run's hash with the serial reference. A mismatch invalidates the timing. |
 | Decision | Use the fastest setting within the memory budget. Record the batch size below which threads or processes do not help. |
+
+[Re-scan changed code](../../CODE_GUIDELINES.md#final-review) before committing any follow-up.

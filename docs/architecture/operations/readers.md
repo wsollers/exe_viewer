@@ -86,3 +86,5 @@ The sidecar tests simulate an absent SDK and reject conflicting identities.
 This checks provider substitution in the offline operations. The full
 cross-host artifact matrix, live replay and frontend parity have separate
 acceptance criteria.
+
+[Re-scan changed code](../../CODE_GUIDELINES.md#final-review) before committing any follow-up.

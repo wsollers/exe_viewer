@@ -68,3 +68,5 @@ git status --short
 Use a fresh repository-supported build for any behavioral claims. With an appropriate build directory, run `ctest --test-dir <build> --output-on-failure -R "HeadlessDissectionCli|HeadlessGraphCli|ScriptingTest|Decompiler|LinearDisassembly"`. Record the configuration, counts, skips and failures. If a toolchain or provider is unavailable, record the limitation and complete the source-based work. Do not present a prior build's results as current.
 
 Finish with links to the five artifacts, per-interface coverage counts, the three highest-priority gaps and the first implementation task that can start after review. State which questions still require a decision. Leave the wider WU-51A checkpoint open.
+
+- [ ] Before committing, [re-scan changed code](../CODE_GUIDELINES.md#final-review) and record the results.
