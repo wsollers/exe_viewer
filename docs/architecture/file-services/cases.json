@@ -1,0 +1,2408 @@
+{
+ "schema_version": 1,
+ "baseline": "3b22896fad26388b338c9b7d41610468ba1bcc16",
+ "note": "Model fixtures. They show that the design is consistent, not that any C++ code or host behaves this way.",
+ "cases": [
+  {
+   "name": "utf8-path",
+   "proves": "A UTF-8 path reaches the host unchanged and opens the named file.",
+   "host": "posix",
+   "evidence": [
+    {
+     "path": "libs/storage/include/peelf/storage/paths.hpp",
+     "symbol": "path_from_utf8"
+    },
+    {
+     "test": "FileMapping.UnicodePathRoundTrips"
+    }
+   ],
+   "world": {
+    "files": {
+     "/data/Übung 日本.elf": "data"
+    }
+   },
+   "steps": [
+    {
+     "op": "decode_path",
+     "text": "/data/Übung 日本.elf"
+    },
+    {
+     "op": "open",
+     "source": {
+      "path": "/data/Übung 日本.elf"
+     },
+     "limit": 65536,
+     "as": "f"
+    },
+    {
+     "op": "read",
+     "offset": 0,
+     "length": 4,
+     "from": "f"
+    }
+   ],
+   "expect": {
+    "results": [
+     {
+      "units": "2f646174612fc39c62756e6720e697a5e69cac2e656c66"
+     },
+     {
+      "size": 4
+     },
+     {
+      "segments": [
+       {
+        "offset": "0x0",
+        "length": 4,
+        "bytes": "data"
+       }
+      ]
+     }
+    ],
+    "files": {
+     "/data/Übung 日本.elf": "data"
+    },
+    "temporaries": [],
+    "opened": [
+     "file:/data/Übung 日本.elf"
+    ],
+    "live_blocks": 0
+   }
+  },
+  {
+   "name": "utf8-path-windows",
+   "proves": "The same text becomes UTF-16 units on Windows, never code page text.",
+   "host": "windows",
+   "evidence": [
+    {
+     "path": "libs/storage/include/peelf/storage/paths.hpp",
+     "symbol": "path_from_utf8"
+    },
+    {
+     "path": "libs/projects/src/project.cpp",
+     "symbol": "project.source"
+    }
+   ],
+   "steps": [
+    {
+     "op": "decode_path",
+     "text": "C:/Übung.dll"
+    }
+   ],
+   "expect": {
+    "results": [
+     {
+      "units": "43003a002f00dc00620075006e0067002e0064006c006c00"
+     }
+    ],
+    "files": {},
+    "temporaries": [],
+    "opened": [],
+    "live_blocks": 0
+   }
+  },
+  {
+   "name": "sliced-input-string",
+   "proves": "Only the given slice of a longer buffer becomes the path.",
+   "host": "posix",
+   "evidence": [
+    {
+     "path": "libs/storage/include/peelf/storage/paths.hpp",
+     "symbol": "path_from_utf8"
+    },
+    {
+     "test": "StoragePaths.DecodesOnlyTheProvidedUtf8SliceAndUsesGenericSeparators"
+    }
+   ],
+   "steps": [
+    {
+     "op": "decode_path",
+     "text": "/in/a.bin/next-token",
+     "slice": [
+      0,
+      9
+     ]
+    }
+   ],
+   "expect": {
+    "results": [
+     {
+      "units": "2f696e2f612e62696e"
+     }
+    ],
+    "files": {},
+    "temporaries": [],
+    "opened": [],
+    "live_blocks": 0
+   }
+  },
+  {
+   "name": "path-with-embedded-nul",
+   "proves": "Text that cannot name exactly one file is refused with its own code.",
+   "host": "posix",
+   "evidence": [
+    {
+     "path": "libs/storage/include/peelf/storage/paths.hpp",
+     "symbol": "path_from_utf8"
+    }
+   ],
+   "steps": [
+    {
+     "op": "decode_path",
+     "hex": "610062"
+    },
+    {
+     "op": "decode_path",
+     "hex": "2f61e9"
+    },
+    {
+     "op": "decode_path",
+     "text": ""
+    }
+   ],
+   "expect": {
+    "results": [
+     {
+      "error": "embedded_nul"
+     },
+     {
+      "error": "invalid_utf8"
+     },
+     {
+      "error": "empty_path"
+     }
+    ],
+    "files": {},
+    "temporaries": [],
+    "opened": [],
+    "live_blocks": 0
+   }
+  },
+  {
+   "name": "undecodable-posix-name",
+   "proves": "A POSIX name that is not UTF-8 has an escaped label and an exact record.",
+   "host": "posix",
+   "evidence": [
+    {
+     "path": "libs/storage/include/peelf/storage/paths.hpp",
+     "symbol": "path_to_utf8"
+    },
+    {
+     "path": "libs/reports/src/inspection.cpp",
+     "symbol": "binary_path"
+    }
+   ],
+   "steps": [
+    {
+     "op": "describe_path",
+     "units": "2f696e2f636166e92e656c66"
+    },
+    {
+     "op": "restore_path",
+     "flavor": "posix",
+     "units": "2f696e2f636166e92e656c66"
+    },
+    {
+     "op": "describe_path",
+     "units": "2f696e2f706c61696e2e656c66"
+    }
+   ],
+   "expect": {
+    "results": [
+     {
+      "label": "/in/caf\\xe9.elf",
+      "exact": false
+     },
+     {
+      "units": "2f696e2f636166e92e656c66"
+     },
+     {
+      "label": "/in/plain.elf",
+      "exact": true
+     }
+    ],
+    "files": {},
+    "temporaries": [],
+    "opened": [],
+    "live_blocks": 0
+   }
+  },
+  {
+   "name": "undecodable-windows-name",
+   "proves": "An unpaired surrogate is labeled, and its record is not used on another host.",
+   "host": "windows",
+   "evidence": [
+    {
+     "path": "libs/storage/include/peelf/storage/paths.hpp",
+     "symbol": "path_to_utf8"
+    }
+   ],
+   "steps": [
+    {
+     "op": "describe_path",
+     "units": "43003a002f00610000d8"
+    },
+    {
+     "op": "restore_path",
+     "flavor": "windows",
+     "units": "43003a002f00610000d8"
+    },
+    {
+     "op": "restore_path",
+     "flavor": "posix",
+     "units": "2f61"
+    }
+   ],
+   "expect": {
+    "results": [
+     {
+      "label": "C:/a\\ud800",
+      "exact": false
+     },
+     {
+      "units": "43003a002f00610000d8"
+     },
+     {
+      "error": "foreign_path"
+     }
+    ],
+    "files": {},
+    "temporaries": [],
+    "opened": [],
+    "live_blocks": 0
+   }
+  },
+  {
+   "name": "empty-file",
+   "proves": "An empty file is a valid source of zero bytes.",
+   "host": "posix",
+   "evidence": [
+    {
+     "path": "libs/storage/include/peelf/storage/mapping/file_mapping.hpp",
+     "symbol": "MapErrc"
+    },
+    {
+     "test": "FileMapping.AlignmentAndZeroSizeFailuresUnmapWithoutLeakingView"
+    }
+   ],
+   "world": {
+    "files": {
+     "/in/empty": ""
+    }
+   },
+   "steps": [
+    {
+     "op": "open",
+     "source": {
+      "path": "/in/empty"
+     },
+     "limit": 65536,
+     "as": "f"
+    },
+    {
+     "op": "read",
+     "offset": 0,
+     "length": 0,
+     "from": "f"
+    },
+    {
+     "op": "lease",
+     "from": "f",
+     "as": "l"
+    },
+    {
+     "op": "view",
+     "lease": "l",
+     "offset": 0,
+     "length": 0,
+     "as": "v"
+    },
+    {
+     "op": "use",
+     "view": "v"
+    },
+    {
+     "op": "release",
+     "lease": "l"
+    }
+   ],
+   "expect": {
+    "results": [
+     {
+      "size": 0
+     },
+     {
+      "segments": []
+     },
+     {
+      "size": 0
+     },
+     "ok",
+     {
+      "bytes": ""
+     },
+     "ok"
+    ],
+    "files": {
+     "/in/empty": ""
+    },
+    "temporaries": [],
+    "opened": [
+     "file:/in/empty"
+    ],
+    "live_blocks": 0
+   }
+  },
+  {
+   "name": "out-of-range-read",
+   "proves": "A range past the end is an error. It is not shortened and cannot wrap around.",
+   "host": "posix",
+   "evidence": [
+    {
+     "path": "libs/editing/src/patches/patching.cpp",
+     "symbol": "PagedBinaryImage::open"
+    },
+    {
+     "test": "PagedBinaryImage.ReadsAcrossPageBoundariesFromDisk"
+    }
+   ],
+   "world": {
+    "files": {
+     "/in/ten": "0123456789"
+    }
+   },
+   "steps": [
+    {
+     "op": "open",
+     "source": {
+      "path": "/in/ten"
+     },
+     "limit": 65536,
+     "as": "f"
+    },
+    {
+     "op": "read",
+     "offset": 8,
+     "length": 4,
+     "from": "f"
+    },
+    {
+     "op": "read",
+     "offset": "0xffffffffffffffff",
+     "length": 2,
+     "from": "f"
+    },
+    {
+     "op": "read",
+     "offset": 10,
+     "length": 0,
+     "from": "f"
+    },
+    {
+     "op": "read",
+     "offset": 11,
+     "length": 0,
+     "from": "f"
+    },
+    {
+     "op": "read",
+     "offset": 8,
+     "length": 2,
+     "from": "f"
+    }
+   ],
+   "expect": {
+    "results": [
+     {
+      "size": 10
+     },
+     {
+      "error": "out_of_range"
+     },
+     {
+      "error": "out_of_range"
+     },
+     {
+      "segments": []
+     },
+     {
+      "error": "out_of_range"
+     },
+     {
+      "segments": [
+       {
+        "offset": "0x8",
+        "length": 2,
+        "bytes": "89"
+       }
+      ]
+     }
+    ],
+    "files": {
+     "/in/ten": "0123456789"
+    },
+    "temporaries": [],
+    "opened": [
+     "file:/in/ten"
+    ],
+    "live_blocks": 0
+   }
+  },
+  {
+   "name": "directory-and-fifo",
+   "proves": "Only a regular file can be opened, so nothing hangs or allocates a bogus size.",
+   "host": "posix",
+   "evidence": [
+    {
+     "path": "libs/analysis/src/dissection/binary_dissection.cpp",
+     "symbol": "BinaryDissectionSession::open"
+    },
+    {
+     "path": "libs/projects/src/project_io.cpp",
+     "symbol": "read_project_file"
+    }
+   ],
+   "world": {
+    "files": {
+     "/in/folder": {
+      "kind": "directory"
+     },
+     "/in/pipe": {
+      "kind": "fifo"
+     }
+    }
+   },
+   "steps": [
+    {
+     "op": "open",
+     "source": {
+      "path": "/in/folder"
+     },
+     "limit": 65536,
+     "as": "d"
+    },
+    {
+     "op": "open",
+     "source": {
+      "path": "/in/pipe"
+     },
+     "limit": 65536,
+     "as": "p"
+    },
+    {
+     "op": "open",
+     "source": {
+      "path": "/in/missing"
+     },
+     "limit": 65536,
+     "as": "m"
+    }
+   ],
+   "expect": {
+    "results": [
+     {
+      "error": "not_a_regular_file"
+     },
+     {
+      "error": "not_a_regular_file"
+     },
+     {
+      "error": "not_found"
+     }
+    ],
+    "files": {},
+    "temporaries": [],
+    "opened": [
+     "file:/in/folder",
+     "file:/in/pipe",
+     "file:/in/missing"
+    ],
+    "live_blocks": 0
+   }
+  },
+  {
+   "name": "one-reader-two-policies",
+   "proves": "A project reader and an image reader use one service with different limits.",
+   "host": "posix",
+   "evidence": [
+    {
+     "path": "libs/projects/src/project_io.cpp",
+     "symbol": "read_project_file"
+    },
+    {
+     "path": "libs/images/src/dependencies/dependency_tree.cpp",
+     "symbol": "load_or_get_disk_module"
+    }
+   ],
+   "world": {
+    "files": {
+     "/in/big": {
+      "repeat": "41",
+      "length": "0x3000"
+     }
+    }
+   },
+   "steps": [
+    {
+     "op": "open",
+     "source": {
+      "path": "/in/big"
+     },
+     "limit": "0x1000",
+     "as": "project"
+    },
+    {
+     "op": "open",
+     "source": {
+      "path": "/in/big"
+     },
+     "limit": "0x100000",
+     "as": "image"
+    }
+   ],
+   "expect": {
+    "results": [
+     {
+      "error": "too_large",
+      "size": 12288
+     },
+     {
+      "size": 12288
+     }
+    ],
+    "files": {
+     "/in/big": "41 * 12288"
+    },
+    "temporaries": [],
+    "opened": [
+     "file:/in/big",
+     "file:/in/big"
+    ],
+    "live_blocks": 0
+   }
+  },
+  {
+   "name": "relative-path",
+   "proves": "A relative path needs an explicit base. The working folder is never read later.",
+   "host": "posix",
+   "evidence": [
+    {
+     "path": "libs/projects/src/project.cpp",
+     "symbol": "project.source"
+    },
+    {
+     "test": "AnalysisProject.PortableRelativePathResolutionRelocationAndSha256Mismatch"
+    }
+   ],
+   "world": {
+    "files": {
+     "/in/a.bin": "a"
+    }
+   },
+   "steps": [
+    {
+     "op": "open",
+     "source": {
+      "path": "a.bin"
+     },
+     "limit": 65536,
+     "as": "a"
+    },
+    {
+     "op": "open",
+     "source": {
+      "path": "../in/a.bin",
+      "base": "/work"
+     },
+     "limit": 65536,
+     "as": "b"
+    }
+   ],
+   "expect": {
+    "results": [
+     {
+      "error": "relative_without_base"
+     },
+     {
+      "size": 1
+     }
+    ],
+    "files": {
+     "/in/a.bin": "a"
+    },
+    "temporaries": [],
+    "opened": [
+     "file:/in/a.bin"
+    ],
+    "live_blocks": 0
+   }
+  },
+  {
+   "name": "symlink-escapes-root",
+   "proves": "A search root is a limit on the final file. A path the user named may follow links.",
+   "host": "posix",
+   "evidence": [
+    {
+     "path": "libs/images/src/dependencies/dependency_tree.cpp",
+     "symbol": "probe_directory_for_file"
+    }
+   ],
+   "world": {
+    "files": {
+     "/approved/link.so": {
+      "link": "../secret/x.so"
+     },
+     "/secret/x.so": "secret",
+     "/approved/own.so": "own"
+    }
+   },
+   "steps": [
+    {
+     "op": "open",
+     "source": {
+      "path": "link.so",
+      "root": "/approved"
+     },
+     "limit": 65536,
+     "as": "a"
+    },
+    {
+     "op": "open",
+     "source": {
+      "path": "../secret/x.so",
+      "root": "/approved"
+     },
+     "limit": 65536,
+     "as": "b"
+    },
+    {
+     "op": "open",
+     "source": {
+      "path": "/approved/link.so"
+     },
+     "limit": 65536,
+     "as": "c"
+    },
+    {
+     "op": "open",
+     "source": {
+      "path": "own.so",
+      "root": "/approved"
+     },
+     "limit": 65536,
+     "as": "d"
+    }
+   ],
+   "expect": {
+    "results": [
+     {
+      "error": "outside_authority"
+     },
+     {
+      "error": "outside_authority"
+     },
+     {
+      "size": 6
+     },
+     {
+      "size": 3
+     }
+    ],
+    "files": {
+     "/secret/x.so": "secret",
+     "/approved/own.so": "own"
+    },
+    "temporaries": [],
+    "opened": [
+     "file:/secret/x.so",
+     "file:/approved/own.so"
+    ],
+    "live_blocks": 0
+   }
+  },
+  {
+   "name": "source-changes-during-read",
+   "proves": "A file that changes while it is read is an error, not a mix of two versions.",
+   "host": "posix",
+   "evidence": [
+    {
+     "path": "libs/editing/src/patches/patching.cpp",
+     "symbol": "PagedBinaryImage::open"
+    }
+   ],
+   "world": {
+    "files": {
+     "/in/a": "new"
+    }
+   },
+   "faults": [
+    {
+     "at": "change_during_read"
+    }
+   ],
+   "steps": [
+    {
+     "op": "open",
+     "source": {
+      "path": "/in/a"
+     },
+     "limit": 65536,
+     "as": "f"
+    }
+   ],
+   "expect": {
+    "results": [
+     {
+      "error": "source_changed"
+     }
+    ],
+    "files": {
+     "/in/a": "new"
+    },
+    "temporaries": [],
+    "opened": [
+     "file:/in/a"
+    ],
+    "live_blocks": 0
+   }
+  },
+  {
+   "name": "lease-survives-owner-replacement",
+   "proves": "A running job keeps the old bytes when the session loads a new file.",
+   "host": "posix",
+   "evidence": [
+    {
+     "path": "libs/analysis/src/dissection/binary_dissection.cpp",
+     "symbol": "BinaryDissectionSession::open"
+    },
+    {
+     "path": "libs/storage/src/mapping/file_mapping_posix.cpp",
+     "symbol": "PosixFileMappingBackend::open_and_map"
+    }
+   ],
+   "world": {
+    "files": {
+     "/in/a": "first!!"
+    }
+   },
+   "steps": [
+    {
+     "op": "open",
+     "source": {
+      "path": "/in/a"
+     },
+     "limit": 65536,
+     "as": "v1"
+    },
+    {
+     "op": "lease",
+     "from": "v1",
+     "as": "session"
+    },
+    {
+     "op": "share",
+     "from": "session",
+     "as": "job"
+    },
+    {
+     "op": "view",
+     "lease": "job",
+     "offset": 0,
+     "length": 3,
+     "as": "v"
+    },
+    {
+     "op": "external_write",
+     "path": "/in/a",
+     "data": "second!"
+    },
+    {
+     "op": "release",
+     "lease": "session"
+    },
+    {
+     "op": "open",
+     "source": {
+      "path": "/in/a"
+     },
+     "limit": 65536,
+     "as": "v2"
+    },
+    {
+     "op": "lease",
+     "from": "v2",
+     "as": "session2"
+    },
+    {
+     "op": "use",
+     "view": "v"
+    },
+    {
+     "op": "view",
+     "lease": "session2",
+     "offset": 0,
+     "length": 3,
+     "as": "w"
+    },
+    {
+     "op": "use",
+     "view": "w"
+    },
+    {
+     "op": "release",
+     "lease": "job"
+    }
+   ],
+   "expect": {
+    "results": [
+     {
+      "size": 7
+     },
+     {
+      "size": 7
+     },
+     "ok",
+     "ok",
+     "ok",
+     "ok",
+     {
+      "size": 7
+     },
+     {
+      "size": 7
+     },
+     {
+      "bytes": "fir"
+     },
+     "ok",
+     {
+      "bytes": "sec"
+     },
+     "ok"
+    ],
+    "files": {
+     "/in/a": "second!"
+    },
+    "temporaries": [],
+    "opened": [
+     "file:/in/a",
+     "file:/in/a"
+    ],
+    "live_blocks": 1
+   }
+  },
+  {
+   "name": "view-after-last-lease",
+   "proves": "A view is invalid once the last lease on its bytes is gone.",
+   "host": "posix",
+   "evidence": [
+    {
+     "path": "libs/storage/include/peelf/storage/mapping/file_mapping.hpp",
+     "symbol": "FileMapping"
+    }
+   ],
+   "world": {
+    "files": {
+     "/in/a": "hello"
+    }
+   },
+   "steps": [
+    {
+     "op": "open",
+     "source": {
+      "path": "/in/a"
+     },
+     "limit": 65536,
+     "as": "f"
+    },
+    {
+     "op": "lease",
+     "from": "f",
+     "as": "a"
+    },
+    {
+     "op": "share",
+     "from": "a",
+     "as": "b"
+    },
+    {
+     "op": "view",
+     "lease": "a",
+     "offset": 0,
+     "length": 5,
+     "as": "v"
+    },
+    {
+     "op": "release",
+     "lease": "a"
+    },
+    {
+     "op": "use",
+     "view": "v"
+    },
+    {
+     "op": "release",
+     "lease": "b"
+    },
+    {
+     "op": "use",
+     "view": "v"
+    }
+   ],
+   "expect": {
+    "results": [
+     {
+      "size": 5
+     },
+     {
+      "size": 5
+     },
+     "ok",
+     "ok",
+     "ok",
+     {
+      "bytes": "hello"
+     },
+     "ok",
+     {
+      "error": "view_expired"
+     }
+    ],
+    "files": {
+     "/in/a": "hello"
+    },
+    "temporaries": [],
+    "opened": [
+     "file:/in/a"
+    ],
+    "live_blocks": 0
+   }
+  },
+  {
+   "name": "short-write-completes",
+   "proves": "A short write continues until every byte is stored.",
+   "host": "posix",
+   "evidence": [
+    {
+     "path": "libs/storage/src/transactions/atomic_file_writer.cpp",
+     "symbol": "write_bytes_atomically"
+    }
+   ],
+   "world": {
+    "files": {
+     "/out/report.json": "old report"
+    }
+   },
+   "faults": [
+    {
+     "at": "write",
+     "accept": 3
+    },
+    {
+     "at": "write",
+     "accept": 2
+    }
+   ],
+   "steps": [
+    {
+     "op": "stage",
+     "destination": {
+      "path": "/out/report.json"
+     },
+     "publish": "replace_existing",
+     "durability": "visible",
+     "as": "s"
+    },
+    {
+     "op": "write",
+     "to": "s",
+     "data": "new report"
+    },
+    {
+     "op": "prepare",
+     "stage": "s"
+    },
+    {
+     "op": "commit",
+     "stage": "s"
+    }
+   ],
+   "expect": {
+    "results": [
+     "ok",
+     "ok",
+     "ok",
+     {
+      "published": "replaced",
+      "bytes": 10,
+      "durability": "visible"
+     }
+    ],
+    "files": {
+     "/out/report.json": "new report"
+    },
+    "temporaries": [],
+    "opened": [],
+    "live_blocks": 0
+   }
+  },
+  {
+   "name": "write-error-keeps-original",
+   "proves": "After a failed write the output cannot be published by any later call.",
+   "host": "posix",
+   "evidence": [
+    {
+     "path": "libs/storage/src/transactions/atomic_file_writer.cpp",
+     "symbol": "AtomicFileWriter::commit"
+    },
+    {
+     "path": "libs/projects/include/peelf/projects/recent_binaries.hpp",
+     "symbol": "save"
+    }
+   ],
+   "world": {
+    "files": {
+     "/out/report.json": "old report"
+    }
+   },
+   "faults": [
+    {
+     "at": "write",
+     "accept": 4,
+     "then": "error"
+    }
+   ],
+   "steps": [
+    {
+     "op": "stage",
+     "destination": {
+      "path": "/out/report.json"
+     },
+     "publish": "replace_existing",
+     "durability": "visible",
+     "as": "s"
+    },
+    {
+     "op": "write",
+     "to": "s",
+     "data": "new report"
+    },
+    {
+     "op": "prepare",
+     "stage": "s"
+    },
+    {
+     "op": "commit",
+     "stage": "s"
+    }
+   ],
+   "expect": {
+    "results": [
+     "ok",
+     {
+      "error": "write_failed"
+     },
+     {
+      "error": "stage_closed"
+     },
+     {
+      "error": "stage_closed"
+     }
+    ],
+    "files": {
+     "/out/report.json": "old report"
+    },
+    "temporaries": [],
+    "opened": [],
+    "live_blocks": 0
+   }
+  },
+  {
+   "name": "flush-failure",
+   "proves": "A failed flush keeps the original and removes the temporary file.",
+   "host": "posix",
+   "evidence": [
+    {
+     "path": "libs/storage/src/transactions/atomic_file_writer.cpp",
+     "symbol": "AtomicFileWriter::commit"
+    }
+   ],
+   "world": {
+    "files": {
+     "/out/report.json": "old report"
+    }
+   },
+   "faults": [
+    {
+     "at": "flush"
+    }
+   ],
+   "steps": [
+    {
+     "op": "stage",
+     "destination": {
+      "path": "/out/report.json"
+     },
+     "publish": "replace_existing",
+     "durability": "visible",
+     "as": "s"
+    },
+    {
+     "op": "write",
+     "to": "s",
+     "data": "new report"
+    },
+    {
+     "op": "prepare",
+     "stage": "s"
+    },
+    {
+     "op": "commit",
+     "stage": "s"
+    }
+   ],
+   "expect": {
+    "results": [
+     "ok",
+     "ok",
+     {
+      "error": "flush_failed"
+     },
+     {
+      "error": "stage_closed"
+     }
+    ],
+    "files": {
+     "/out/report.json": "old report"
+    },
+    "temporaries": [],
+    "opened": [],
+    "live_blocks": 0
+   }
+  },
+  {
+   "name": "replace-failure",
+   "proves": "A failed replacement keeps the original and removes the temporary file.",
+   "host": "posix",
+   "evidence": [
+    {
+     "path": "libs/storage/src/transactions/atomic_file_writer.cpp",
+     "symbol": "rename"
+    },
+    {
+     "test": "PagedBinaryImage.FailedCommitRestoresPatchesAndHistory"
+    }
+   ],
+   "world": {
+    "files": {
+     "/out/report.json": "old report"
+    }
+   },
+   "faults": [
+    {
+     "at": "replace"
+    }
+   ],
+   "steps": [
+    {
+     "op": "stage",
+     "destination": {
+      "path": "/out/report.json"
+     },
+     "publish": "replace_existing",
+     "durability": "visible",
+     "as": "s"
+    },
+    {
+     "op": "write",
+     "to": "s",
+     "data": "new report"
+    },
+    {
+     "op": "prepare",
+     "stage": "s"
+    },
+    {
+     "op": "commit",
+     "stage": "s"
+    }
+   ],
+   "expect": {
+    "results": [
+     "ok",
+     "ok",
+     "ok",
+     {
+      "error": "replace_failed"
+     }
+    ],
+    "files": {
+     "/out/report.json": "old report"
+    },
+    "temporaries": [],
+    "opened": [],
+    "live_blocks": 0
+   }
+  },
+  {
+   "name": "competing-destination",
+   "proves": "create_new loses to a file that appeared after staging and leaves it untouched.",
+   "host": "posix",
+   "evidence": [
+    {
+     "path": "libs/storage/src/transactions/atomic_file_writer.cpp",
+     "symbol": "AtomicFileWriter::commit"
+    },
+    {
+     "test": "PagedBinaryImage.RefusesToOverwriteExistingOutputByDefault"
+    }
+   ],
+   "steps": [
+    {
+     "op": "stage",
+     "destination": {
+      "path": "/out/report.json"
+     },
+     "publish": "create_new",
+     "durability": "visible",
+     "as": "s"
+    },
+    {
+     "op": "write",
+     "to": "s",
+     "data": "mine"
+    },
+    {
+     "op": "prepare",
+     "stage": "s"
+    },
+    {
+     "op": "external_write",
+     "path": "/out/report.json",
+     "data": "theirs"
+    },
+    {
+     "op": "commit",
+     "stage": "s"
+    }
+   ],
+   "expect": {
+    "results": [
+     "ok",
+     "ok",
+     "ok",
+     "ok",
+     {
+      "error": "already_exists"
+     }
+    ],
+    "files": {
+     "/out/report.json": "theirs"
+    },
+    "temporaries": [],
+    "opened": [],
+    "live_blocks": 0
+   }
+  },
+  {
+   "name": "cancel-before-commit",
+   "proves": "A stop request before publication keeps the original.",
+   "host": "posix",
+   "evidence": [
+    {
+     "path": "libs/reports/src/graphs/call_graph_dot.cpp",
+     "symbol": "render_graph_with_graphviz"
+    }
+   ],
+   "world": {
+    "files": {
+     "/out/report.json": "old report"
+    }
+   },
+   "steps": [
+    {
+     "op": "stage",
+     "destination": {
+      "path": "/out/report.json"
+     },
+     "publish": "replace_existing",
+     "durability": "visible",
+     "as": "s"
+    },
+    {
+     "op": "write",
+     "to": "s",
+     "data": "new report"
+    },
+    {
+     "op": "prepare",
+     "stage": "s"
+    },
+    {
+     "op": "request_stop"
+    },
+    {
+     "op": "commit",
+     "stage": "s"
+    }
+   ],
+   "expect": {
+    "results": [
+     "ok",
+     "ok",
+     "ok",
+     "ok",
+     {
+      "error": "cancelled"
+     }
+    ],
+    "files": {
+     "/out/report.json": "old report"
+    },
+    "temporaries": [],
+    "opened": [],
+    "live_blocks": 0
+   }
+  },
+  {
+   "name": "cancel-after-commit",
+   "proves": "A stop request after publication does not undo or relabel the result.",
+   "host": "posix",
+   "evidence": [
+    {
+     "path": "libs/storage/src/transactions/atomic_file_writer.cpp",
+     "symbol": "AtomicFileWriter::commit"
+    }
+   ],
+   "world": {
+    "files": {
+     "/out/report.json": "old report"
+    }
+   },
+   "steps": [
+    {
+     "op": "stage",
+     "destination": {
+      "path": "/out/report.json"
+     },
+     "publish": "replace_existing",
+     "durability": "visible",
+     "as": "s"
+    },
+    {
+     "op": "write",
+     "to": "s",
+     "data": "new report"
+    },
+    {
+     "op": "prepare",
+     "stage": "s"
+    },
+    {
+     "op": "commit",
+     "stage": "s"
+    },
+    {
+     "op": "request_stop"
+    },
+    {
+     "op": "open",
+     "source": {
+      "path": "/out/report.json"
+     },
+     "limit": 65536,
+     "as": "f"
+    }
+   ],
+   "expect": {
+    "results": [
+     "ok",
+     "ok",
+     "ok",
+     {
+      "published": "replaced",
+      "bytes": 10,
+      "durability": "visible"
+     },
+     "ok",
+     {
+      "error": "cancelled"
+     }
+    ],
+    "files": {
+     "/out/report.json": "new report"
+    },
+    "temporaries": [],
+    "opened": [],
+    "live_blocks": 0
+   }
+  },
+  {
+   "name": "replace-success",
+   "proves": "Replacement swaps the whole file and leaves no temporary file.",
+   "host": "posix",
+   "evidence": [
+    {
+     "path": "libs/storage/src/transactions/atomic_file_writer.cpp",
+     "symbol": "AtomicFileWriter::commit"
+    },
+    {
+     "test": "AnalysisProject.AtomicFileSaveAndReadRoundTrip"
+    }
+   ],
+   "world": {
+    "files": {
+     "/out/report.json": "old report"
+    }
+   },
+   "steps": [
+    {
+     "op": "stage",
+     "destination": {
+      "path": "/out/report.json"
+     },
+     "publish": "replace_existing",
+     "durability": "visible",
+     "as": "s"
+    },
+    {
+     "op": "write",
+     "to": "s",
+     "data": "new "
+    },
+    {
+     "op": "write",
+     "to": "s",
+     "data": "report"
+    },
+    {
+     "op": "prepare",
+     "stage": "s"
+    },
+    {
+     "op": "commit",
+     "stage": "s"
+    }
+   ],
+   "expect": {
+    "results": [
+     "ok",
+     "ok",
+     "ok",
+     "ok",
+     {
+      "published": "replaced",
+      "bytes": 10,
+      "durability": "visible"
+     }
+    ],
+    "files": {
+     "/out/report.json": "new report"
+    },
+    "temporaries": [],
+    "opened": [],
+    "live_blocks": 0
+   }
+  },
+  {
+   "name": "create-new-success",
+   "proves": "create_new publishes when the name is free. Both durability steps succeed.",
+   "host": "posix",
+   "evidence": [
+    {
+     "path": "libs/storage/src/transactions/atomic_file_writer.cpp",
+     "symbol": "AtomicFileWriter::commit"
+    }
+   ],
+   "steps": [
+    {
+     "op": "stage",
+     "destination": {
+      "path": "/out/report.json"
+     },
+     "publish": "create_new",
+     "durability": "durable",
+     "as": "s"
+    },
+    {
+     "op": "write",
+     "to": "s",
+     "data": "mine"
+    },
+    {
+     "op": "prepare",
+     "stage": "s"
+    },
+    {
+     "op": "commit",
+     "stage": "s"
+    }
+   ],
+   "expect": {
+    "results": [
+     "ok",
+     "ok",
+     "ok",
+     {
+      "published": "created",
+      "bytes": 4,
+      "durability": "durable"
+     }
+    ],
+    "files": {
+     "/out/report.json": "mine"
+    },
+    "temporaries": [],
+    "opened": [],
+    "live_blocks": 0
+   }
+  },
+  {
+   "name": "durability-unconfirmed",
+   "proves": "If the folder sync fails after publication, the receipt says so.",
+   "host": "posix",
+   "evidence": [
+    {
+     "path": "libs/storage/src/transactions/atomic_file_writer.cpp",
+     "symbol": "rename"
+    }
+   ],
+   "world": {
+    "files": {
+     "/out/report.json": "old report"
+    }
+   },
+   "faults": [
+    {
+     "at": "sync_directory"
+    }
+   ],
+   "steps": [
+    {
+     "op": "stage",
+     "destination": {
+      "path": "/out/report.json"
+     },
+     "publish": "replace_existing",
+     "durability": "durable",
+     "as": "s"
+    },
+    {
+     "op": "write",
+     "to": "s",
+     "data": "new report"
+    },
+    {
+     "op": "prepare",
+     "stage": "s"
+    },
+    {
+     "op": "commit",
+     "stage": "s"
+    }
+   ],
+   "expect": {
+    "results": [
+     "ok",
+     "ok",
+     "ok",
+     {
+      "published": "replaced",
+      "bytes": 10,
+      "durability": "visible"
+     }
+    ],
+    "files": {
+     "/out/report.json": "new report"
+    },
+    "temporaries": [],
+    "opened": [],
+    "live_blocks": 0
+   }
+  },
+  {
+   "name": "cleanup-failure-reported",
+   "proves": "A temporary file that cannot be removed is named in the error.",
+   "host": "posix",
+   "evidence": [
+    {
+     "path": "libs/storage/src/transactions/atomic_file_writer.cpp",
+     "symbol": "unlink"
+    }
+   ],
+   "world": {
+    "files": {
+     "/out/report.json": "old report"
+    }
+   },
+   "faults": [
+    {
+     "at": "flush"
+    },
+    {
+     "at": "remove_temporary"
+    }
+   ],
+   "steps": [
+    {
+     "op": "stage",
+     "destination": {
+      "path": "/out/report.json"
+     },
+     "publish": "replace_existing",
+     "durability": "visible",
+     "as": "s"
+    },
+    {
+     "op": "write",
+     "to": "s",
+     "data": "new report"
+    },
+    {
+     "op": "prepare",
+     "stage": "s"
+    }
+   ],
+   "expect": {
+    "results": [
+     "ok",
+     "ok",
+     {
+      "error": "flush_failed",
+      "residue": [
+       "/out/.peelf-1.tmp"
+      ]
+     }
+    ],
+    "files": {
+     "/out/report.json": "old report"
+    },
+    "temporaries": [
+     "/out/.peelf-1.tmp"
+    ],
+    "opened": [],
+    "live_blocks": 0
+   }
+  },
+  {
+   "name": "discard-output",
+   "proves": "Discarding an unfinished output changes nothing.",
+   "host": "posix",
+   "evidence": [
+    {
+     "path": "libs/storage/src/transactions/atomic_file_writer.cpp",
+     "symbol": "unlink"
+    }
+   ],
+   "world": {
+    "files": {
+     "/out/report.json": "old report"
+    }
+   },
+   "steps": [
+    {
+     "op": "stage",
+     "destination": {
+      "path": "/out/report.json"
+     },
+     "publish": "replace_existing",
+     "durability": "visible",
+     "as": "s"
+    },
+    {
+     "op": "write",
+     "to": "s",
+     "data": "new report"
+    },
+    {
+     "op": "discard",
+     "stage": "s"
+    }
+   ],
+   "expect": {
+    "results": [
+     "ok",
+     "ok",
+     {
+      "discarded": true
+     }
+    ],
+    "files": {
+     "/out/report.json": "old report"
+    },
+    "temporaries": [],
+    "opened": [],
+    "live_blocks": 0
+   }
+  },
+  {
+   "name": "symlink-destination",
+   "proves": "Saving through a link updates the linked file and keeps the link.",
+   "host": "posix",
+   "evidence": [
+    {
+     "path": "libs/storage/src/transactions/atomic_file_writer.cpp",
+     "symbol": "rename"
+    }
+   ],
+   "world": {
+    "files": {
+     "/home/latest.json": {
+      "link": "/out/report.json"
+     },
+     "/out/report.json": "old report"
+    }
+   },
+   "steps": [
+    {
+     "op": "stage",
+     "destination": {
+      "path": "/home/latest.json"
+     },
+     "publish": "replace_existing",
+     "durability": "visible",
+     "as": "s"
+    },
+    {
+     "op": "write",
+     "to": "s",
+     "data": "new report"
+    },
+    {
+     "op": "prepare",
+     "stage": "s"
+    },
+    {
+     "op": "commit",
+     "stage": "s"
+    }
+   ],
+   "expect": {
+    "results": [
+     "ok",
+     "ok",
+     "ok",
+     {
+      "published": "replaced",
+      "bytes": 10,
+      "durability": "visible"
+     }
+    ],
+    "files": {
+     "/out/report.json": "new report"
+    },
+    "temporaries": [],
+    "opened": [],
+    "live_blocks": 0
+   }
+  },
+  {
+   "name": "two-outputs",
+   "proves": "Two prepared outputs publish in order. The set is not atomic, and the failure is visible.",
+   "host": "posix",
+   "evidence": [
+    {
+     "path": "libs/application/src/operations/batch.cpp",
+     "symbol": "write_effective_to"
+    }
+   ],
+   "world": {
+    "files": {
+     "/out/work.json": "old"
+    }
+   },
+   "faults": [
+    {
+     "at": "replace",
+     "after": 1
+    }
+   ],
+   "steps": [
+    {
+     "op": "stage",
+     "destination": {
+      "path": "/out/patched.bin"
+     },
+     "publish": "create_new",
+     "durability": "visible",
+     "as": "binary"
+    },
+    {
+     "op": "write",
+     "to": "binary",
+     "data": "code"
+    },
+    {
+     "op": "stage",
+     "destination": {
+      "path": "/out/work.json"
+     },
+     "publish": "replace_existing",
+     "durability": "visible",
+     "as": "project"
+    },
+    {
+     "op": "write",
+     "to": "project",
+     "data": "json"
+    },
+    {
+     "op": "prepare",
+     "stage": "binary"
+    },
+    {
+     "op": "prepare",
+     "stage": "project"
+    },
+    {
+     "op": "commit",
+     "stage": "binary"
+    },
+    {
+     "op": "commit",
+     "stage": "project"
+    }
+   ],
+   "expect": {
+    "results": [
+     "ok",
+     "ok",
+     "ok",
+     "ok",
+     "ok",
+     "ok",
+     {
+      "published": "created",
+      "bytes": 4,
+      "durability": "visible"
+     },
+     {
+      "error": "replace_failed"
+     }
+    ],
+    "files": {
+     "/out/patched.bin": "code",
+     "/out/work.json": "old"
+    },
+    "temporaries": [],
+    "opened": [],
+    "live_blocks": 0
+   }
+  },
+  {
+   "name": "external-tool-output",
+   "proves": "A tool writes in a private workspace. Its result is staged, so a sibling file is untouched.",
+   "host": "posix",
+   "evidence": [
+    {
+     "path": "libs/application/src/operations/batch.cpp",
+     "symbol": "sidecar_dot"
+    },
+    {
+     "test": "HeadlessGraphCli.RendersWithRunnerCleansSidecarAndFailsClearlyWhenDotMissing"
+    }
+   ],
+   "world": {
+    "files": {
+     "/out/g.svg": "old",
+     "/out/g.svg.dot": "user file"
+    }
+   },
+   "steps": [
+    {
+     "op": "workspace",
+     "as": "w"
+    },
+    {
+     "op": "tool_output",
+     "workspace": "w",
+     "leaf": "g.svg",
+     "data": "<svg/>"
+    },
+    {
+     "op": "workspace_read",
+     "workspace": "w",
+     "leaf": "g.svg",
+     "limit": 100
+    },
+    {
+     "op": "stage",
+     "destination": {
+      "path": "/out/g.svg"
+     },
+     "publish": "replace_existing",
+     "durability": "visible",
+     "as": "s"
+    },
+    {
+     "op": "write",
+     "to": "s",
+     "data": "<svg/>"
+    },
+    {
+     "op": "prepare",
+     "stage": "s"
+    },
+    {
+     "op": "commit",
+     "stage": "s"
+    },
+    {
+     "op": "workspace_close",
+     "workspace": "w"
+    }
+   ],
+   "expect": {
+    "results": [
+     "ok",
+     "ok",
+     {
+      "bytes": "<svg/>"
+     },
+     "ok",
+     "ok",
+     "ok",
+     {
+      "published": "replaced",
+      "bytes": 6,
+      "durability": "visible"
+     },
+     {
+      "closed": true
+     }
+    ],
+    "files": {
+     "/out/g.svg": "<svg/>",
+     "/out/g.svg.dot": "user file"
+    },
+    "temporaries": [],
+    "opened": [],
+    "live_blocks": 0
+   }
+  },
+  {
+   "name": "external-tool-fails",
+   "proves": "Partial tool output stays in the workspace and is removed with it.",
+   "host": "posix",
+   "evidence": [
+    {
+     "path": "libs/reports/src/graphs/call_graph_dot.cpp",
+     "symbol": "render_graph_with_graphviz"
+    }
+   ],
+   "world": {
+    "files": {
+     "/out/g.svg": "old"
+    }
+   },
+   "steps": [
+    {
+     "op": "workspace",
+     "as": "w"
+    },
+    {
+     "op": "tool_output",
+     "workspace": "w",
+     "leaf": "g.svg",
+     "data": "<sv"
+    },
+    {
+     "op": "workspace_close",
+     "workspace": "w"
+    }
+   ],
+   "expect": {
+    "results": [
+     "ok",
+     "ok",
+     {
+      "closed": true
+     }
+    ],
+    "files": {
+     "/out/g.svg": "old"
+    },
+    "temporaries": [],
+    "opened": [],
+    "live_blocks": 0
+   }
+  },
+  {
+   "name": "workspace-limits",
+   "proves": "Workspace names cannot leave the workspace, and tool output has a limit.",
+   "host": "posix",
+   "evidence": [
+    {
+     "path": "frontends/gui/src/workspace/ui_app_graph.cpp",
+     "symbol": "read_binary_file"
+    },
+    {
+     "path": "frontends/gui/src/workspace/ui_app_graph.cpp",
+     "symbol": "ScopedGraphvizTempDir"
+    }
+   ],
+   "faults": [
+    {
+     "at": "remove_temporary"
+    }
+   ],
+   "steps": [
+    {
+     "op": "workspace",
+     "as": "w"
+    },
+    {
+     "op": "tool_output",
+     "workspace": "w",
+     "leaf": "big",
+     "data": "0123456789"
+    },
+    {
+     "op": "workspace_read",
+     "workspace": "w",
+     "leaf": "../x",
+     "limit": 100
+    },
+    {
+     "op": "workspace_read",
+     "workspace": "w",
+     "leaf": "none",
+     "limit": 100
+    },
+    {
+     "op": "workspace_read",
+     "workspace": "w",
+     "leaf": "big",
+     "limit": 4
+    },
+    {
+     "op": "workspace_close",
+     "workspace": "w"
+    }
+   ],
+   "expect": {
+    "results": [
+     "ok",
+     "ok",
+     {
+      "error": "invalid_leaf"
+     },
+     {
+      "error": "not_found"
+     },
+     {
+      "error": "too_large",
+      "size": 10
+     },
+     {
+      "closed": true,
+      "residue": [
+       "/tmp/.peelf-1.tmp"
+      ]
+     }
+    ],
+    "files": {},
+    "temporaries": [
+     "/tmp/.peelf-1.tmp"
+    ],
+    "opened": [],
+    "live_blocks": 0
+   }
+  },
+  {
+   "name": "walkthrough-windows-on-linux",
+   "proves": "The captured memory of the module has a hole where the page was not captured. The captured copy of the file is a separate source. The decoy is never opened.",
+   "walkthrough": "windows-on-linux",
+   "context": {
+    "capture": "capture:win-ledger",
+    "pid": 4312,
+    "module": "ledger.dll",
+    "base": "0x180000000",
+    "identity": "6F1C2B7A-0D3E-4B52-9A41-7C5E2D90AB13",
+    "age": 2,
+    "artifact": "artifact:ledger-dll-captured",
+    "decoy": "artifact:host-decoy-ledger",
+    "missing": "0x3000",
+    "memory": "artifact:ledger-dll-memory"
+   },
+   "host": "posix",
+   "evidence": [
+    {
+     "path": "libs/application/src/sessions/binary_model_live.cpp",
+     "symbol": "load_live_module_backing_bytes"
+    }
+   ],
+   "world": {
+    "artifacts": {
+     "artifact:ledger-dll-memory": {
+      "size": "0x6000",
+      "pages": {
+       "0x0": "a0",
+       "0x1000": "a1",
+       "0x2000": "a2",
+       "0x4000": "a4",
+       "0x5000": "a5"
+      }
+     },
+     "artifact:ledger-dll-captured": {
+      "size": "0x5400",
+      "pages": {
+       "0x0": "c0",
+       "0x1000": "c1",
+       "0x2000": "c2",
+       "0x3000": "c3",
+       "0x4000": "c4",
+       "0x5000": "c5"
+      }
+     }
+    },
+    "decoys": {
+     "artifact:host-decoy-ledger": "ee"
+    }
+   },
+   "steps": [
+    {
+     "op": "open",
+     "source": "artifact:ledger-dll-memory",
+     "limit": "0x100000",
+     "as": "m"
+    },
+    {
+     "op": "read",
+     "offset": "0x2ff0",
+     "length": "0x1020",
+     "from": "m"
+    },
+    {
+     "op": "lease",
+     "from": "m",
+     "as": "whole"
+    },
+    {
+     "op": "open",
+     "source": "artifact:ledger-dll-captured",
+     "limit": "0x100000",
+     "as": "copy"
+    },
+    {
+     "op": "read",
+     "offset": "0x2400",
+     "length": "0x400",
+     "from": "copy"
+    },
+    {
+     "op": "open",
+     "source": "artifact:not-registered",
+     "limit": 65536,
+     "as": "x"
+    }
+   ],
+   "expect": {
+    "results": [
+     {
+      "size": 24576
+     },
+     {
+      "segments": [
+       {
+        "offset": "0x2ff0",
+        "length": 16,
+        "bytes": "hex:a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2"
+       },
+       {
+        "offset": "0x3000",
+        "length": 4096,
+        "hole": "not_captured"
+       },
+       {
+        "offset": "0x4000",
+        "length": 16,
+        "bytes": "hex:a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4"
+       }
+      ]
+     },
+     {
+      "error": "incomplete"
+     },
+     {
+      "size": 21504
+     },
+     {
+      "segments": [
+       {
+        "offset": "0x2400",
+        "length": 1024,
+        "bytes": "c2 * 1024"
+       }
+      ]
+     },
+     {
+      "error": "unknown_artifact"
+     }
+    ],
+    "files": {},
+    "temporaries": [],
+    "opened": [
+     "artifact:ledger-dll-memory",
+     "artifact:ledger-dll-captured",
+     "artifact:not-registered"
+    ],
+    "live_blocks": 0
+   }
+  },
+  {
+   "name": "walkthrough-elf-on-windows",
+   "proves": "The captured memory of the module has a hole where the page was not captured. The captured copy of the file is a separate source. The decoy is never opened.",
+   "walkthrough": "elf-on-windows",
+   "context": {
+    "capture": "capture:linux-meter",
+    "pid": 977,
+    "module": "libmeter.so.2",
+    "base": "0x7f3a10000000",
+    "identity": "9b1f0c5d7e2a4438b6c1d0e9f8a7362514c0ffee",
+    "artifact": "artifact:libmeter-captured",
+    "decoy": "artifact:host-decoy-libmeter",
+    "missing": "0x5000",
+    "memory": "artifact:libmeter-memory"
+   },
+   "host": "windows",
+   "evidence": [
+    {
+     "path": "libs/runtime/src/dumps/crash_dump_elf_core.cpp",
+     "symbol": "try_read_from_nt_file"
+    },
+    {
+     "path": "libs/runtime/src/dumps/crash_dump_elf_core.cpp",
+     "symbol": "fill_n"
+    }
+   ],
+   "world": {
+    "artifacts": {
+     "artifact:libmeter-memory": {
+      "size": "0xb000",
+      "pages": {
+       "0x0": "b0",
+       "0x1000": "b1",
+       "0x2000": "b2",
+       "0x3000": "b3",
+       "0x4000": "b4",
+       "0x6000": "b6",
+       "0x7000": "b7",
+       "0x8000": "b8",
+       "0x9000": "b9",
+       "0xa000": "ba"
+      }
+     },
+     "artifact:libmeter-captured": {
+      "size": "0xb000",
+      "pages": {
+       "0x0": "d0",
+       "0x1000": "d1",
+       "0x2000": "d2",
+       "0x3000": "d3",
+       "0x4000": "d4",
+       "0x5000": "d5",
+       "0x6000": "d6",
+       "0x7000": "d7",
+       "0x8000": "d8",
+       "0x9000": "d9",
+       "0xa000": "da"
+      }
+     }
+    },
+    "decoys": {
+     "artifact:host-decoy-libmeter": "ee"
+    }
+   },
+   "steps": [
+    {
+     "op": "open",
+     "source": "artifact:libmeter-memory",
+     "limit": "0x100000",
+     "as": "m"
+    },
+    {
+     "op": "read",
+     "offset": "0x4ff0",
+     "length": "0x1020",
+     "from": "m"
+    },
+    {
+     "op": "lease",
+     "from": "m",
+     "as": "whole"
+    },
+    {
+     "op": "open",
+     "source": "artifact:libmeter-captured",
+     "limit": "0x100000",
+     "as": "copy"
+    },
+    {
+     "op": "read",
+     "offset": "0x5000",
+     "length": "0x1000",
+     "from": "copy"
+    },
+    {
+     "op": "open",
+     "source": "artifact:not-registered",
+     "limit": 65536,
+     "as": "x"
+    }
+   ],
+   "expect": {
+    "results": [
+     {
+      "size": 45056
+     },
+     {
+      "segments": [
+       {
+        "offset": "0x4ff0",
+        "length": 16,
+        "bytes": "hex:b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4"
+       },
+       {
+        "offset": "0x5000",
+        "length": 4096,
+        "hole": "not_captured"
+       },
+       {
+        "offset": "0x6000",
+        "length": 16,
+        "bytes": "hex:b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6"
+       }
+      ]
+     },
+     {
+      "error": "incomplete"
+     },
+     {
+      "size": 45056
+     },
+     {
+      "segments": [
+       {
+        "offset": "0x5000",
+        "length": 4096,
+        "bytes": "d5 * 4096"
+       }
+      ]
+     },
+     {
+      "error": "unknown_artifact"
+     }
+    ],
+    "files": {},
+    "temporaries": [],
+    "opened": [
+     "artifact:libmeter-memory",
+     "artifact:libmeter-captured",
+     "artifact:not-registered"
+    ],
+    "live_blocks": 0
+   }
+  }
+ ]
+}
