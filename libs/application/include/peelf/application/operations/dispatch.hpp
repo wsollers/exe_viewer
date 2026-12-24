@@ -2,6 +2,7 @@
 #pragma once
 
 #include <peelf/analysis/operations/decompile.hpp>
+#include <peelf/analysis/operations/readers.hpp>
 #include <peelf/execution/scheduler/batch_executor.hpp>
 #include <peelf/reports/operations/export.hpp>
 #include <peelf/storage/bytes.hpp>
@@ -32,6 +33,7 @@ struct OfflineServices {
     std::reference_wrapper<const storage::IOutputStore> output;
     std::optional<DecompileBinding> provider{};
     execution::TaskCost task_cost{.memory_bytes = 8ULL << 20, .result_bytes = 4ULL << 20};
+    ReaderCatalog readers{};
 };
 
 // Typed, synchronous calls. No frontend state, global result table or implicit file discovery.

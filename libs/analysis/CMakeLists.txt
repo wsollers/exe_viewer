@@ -19,6 +19,7 @@ peelf_module(peelf_analysis
     src/operations/decompile.cpp
     src/operations/disassembly.cpp
     src/operations/function_resolver.cpp
+    src/operations/readers.cpp
     src/operations/snapshot.cpp
     src/references/reference_index.cpp
     src/signatures/signatures.cpp
