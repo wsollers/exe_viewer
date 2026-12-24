@@ -101,7 +101,7 @@ Never send a target path as something to open, a host path as identity, or a pro
 | Live process inspection | Same OS as the target, or a remote session | Dump or recording only |
 | View of the local system | Any, on request | Supplied files only |
 | Case-sensitive folder import | Linux, or Windows with a manifest or archive | Case collisions cannot be collected from a plain folder |
-| Debug files from a server | None. Out of scope. | Listed folders |
+| Debug files from a server | None by default. Only when the user asks, see [WU-60](../../ROADMAP_DESIGN.md#wu-60--symbol-server-downloads). | Listed folders |
 
 ## Needs from other units
 

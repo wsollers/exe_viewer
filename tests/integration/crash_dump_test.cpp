@@ -1,5 +1,9 @@
 #include <gtest/gtest.h>
 
+#include "../debug_elf_builder.hpp"
+#include "../test_temp_dir.hpp"
+
+#include <peelf/analysis/debuginfo/process_symbols.hpp>
 #include <peelf/application/sessions/binary_model.hpp>
 
 #include <peelf/images/common/binary_image.hpp>
@@ -12,7 +16,11 @@
 #include <peelf/analysis/audit/security_audit.hpp>
 #include <peelf/runtime/stacks/stack_tls.hpp>
 #include <peelf/storage/bytes.hpp>
+#include <peelf/storage/output.hpp>
+#include <peelf/symbols/discovery/module_symbols.hpp>
+#include <peelf/symbols/servers/symbol_server.hpp>
 
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <cstring>
@@ -224,7 +232,8 @@ std::vector<std::uint8_t> build_synthetic_amd64_minidump() {
     write_u32_le_at(mod_ent, 20u, mod_name_rva);
     write_u32_le_at(mod_ent, 12u, 0x9876u);
     write_u32_le_at(mod_ent, 16u, 0x12345678u);
-    write_u32_le_at(mod_ent, 76u, 24u);
+    constexpr std::string_view kPdbPath = "C:\\build\\crash_demo.pdb";
+    write_u32_le_at(mod_ent, 76u, static_cast<std::uint32_t>(24u + kPdbPath.size() + 1u));
     write_u32_le_at(mod_ent, 80u, mod_rva + 112u);
     dmp.insert(dmp.end(), mod_ent.begin(), mod_ent.end());
     set_dir(2u, 4u, 4u + 108u, mod_rva);
@@ -232,6 +241,8 @@ std::vector<std::uint8_t> build_synthetic_amd64_minidump() {
     for (std::uint8_t i = 0; i < 16; ++i)
         dmp.push_back(i);
     append_u32_le(dmp, 7u);
+    dmp.insert(dmp.end(), kPdbPath.begin(), kPdbPath.end());
+    dmp.push_back(0u);
 
     // Stream 3: MemoryInfoListStream (type 16: 16-byte header + 3 * 48-byte entries)
     const auto meminfo_rva = static_cast<std::uint32_t>(dmp.size());
@@ -431,11 +442,14 @@ struct ElfCoreCodeMapping {
     std::string_view path{"/usr/bin/demo_core"};
     std::size_t captured_size{0x300u};
     std::uint64_t memory_size{0x1000u};
+    std::vector<std::uint8_t> contents{};         ///< Written at the start of the mapping.
+    std::uint64_t omitted_size{0u};               ///< Mapped after it, but not in the core file.
+    std::uint64_t fault_address{0x400120u};
 };
 
-std::vector<std::uint8_t> build_synthetic_elf64_le_core(ElfCoreCodeMapping mapping = {}) {
+std::vector<std::uint8_t> build_synthetic_elf64_le_core(const ElfCoreCodeMapping& mapping = {}) {
     constexpr std::uint64_t kCodeVa   = 0x0000000000400000ULL;
-    constexpr std::uint64_t kFaultRip = 0x0000000000400120ULL;
+    const std::uint64_t kFaultRip = mapping.fault_address;
     constexpr std::uint64_t kRetVa    = 0x0000000000400180ULL;
     constexpr std::uint64_t kStackVa  = 0x00007FFFFFFFE000ULL;
     constexpr std::uint64_t kRsp      = kStackVa + 0x100ULL;
@@ -486,7 +500,8 @@ std::vector<std::uint8_t> build_synthetic_elf64_le_core(ElfCoreCodeMapping mappi
 
     // 4. NT_FILE (code and libc mappings)
     std::vector<std::uint8_t> nt_file;
-    append_u64_le(nt_file, 2ULL);      // count
+    const bool omitted = mapping.omitted_size != 0u;
+    append_u64_le(nt_file, omitted ? 3ULL : 2ULL); // count
     append_u64_le(nt_file, 4096ULL);   // page_size
     // Entry 0
     append_u64_le(nt_file, kCodeVa);
@@ -496,10 +511,19 @@ std::vector<std::uint8_t> build_synthetic_elf64_le_core(ElfCoreCodeMapping mappi
     append_u64_le(nt_file, 0x00007F0000100000ULL);
     append_u64_le(nt_file, 0x00007F0000280000ULL);
     append_u64_le(nt_file, 0ULL);
+    if (omitted) {
+        append_u64_le(nt_file, kCodeVa + mapping.memory_size);
+        append_u64_le(nt_file, kCodeVa + mapping.memory_size + mapping.omitted_size);
+        append_u64_le(nt_file, mapping.memory_size / 4096u);
+    }
     const std::string_view f0 = mapping.path;
     const std::string_view f1 = "/lib/x86_64-linux-gnu/libc.so.6";
     nt_file.insert(nt_file.end(), f0.begin(), f0.end()); nt_file.push_back(0u);
     nt_file.insert(nt_file.end(), f1.begin(), f1.end()); nt_file.push_back(0u);
+    if (omitted) {
+        nt_file.insert(nt_file.end(), f0.begin(), f0.end());
+        nt_file.push_back(0u);
+    }
     append_elf_note_le(notes, "CORE", 0x46494C45u /*NT_FILE*/, nt_file);
 
     // 5. NT_SIGINFO (128 bytes: SIGSEGV=11, si_code=1, si_addr at +16 on 64-bit)
@@ -517,6 +541,7 @@ std::vector<std::uint8_t> build_synthetic_elf64_le_core(ElfCoreCodeMapping mappi
     code_seg[0x122u] = 0x00u; // mov rax, [rax]
     code_seg[0x180u] = 0xC3u; // ret
     code_seg.resize(mapping.captured_size, 0x90u);
+    std::ranges::copy(mapping.contents, code_seg.begin());
 
     std::vector<std::uint8_t> stack_seg(0x300u, 0u);
     write_u64_le_at(stack_seg, static_cast<std::size_t>(kRbp - kStackVa), kOuterRbp);
@@ -927,6 +952,201 @@ TEST(CrashDumpTest, ElfCoreMissingHeaderCannotVerifyItsOwnBackingFile) {
         EXPECT_EQ(identity.verdict, peelf::IdentityVerdict::Unproven) << identity.summary;
         EXPECT_FALSE(peelf::load_live_module_image(session, module, *regions));
         EXPECT_TRUE(identity.live_identifier.empty());
+    }
+}
+
+TEST(CrashDumpTest, MinidumpRecordsTheNameOfThePdb) {
+    auto opened = peelf::open_crash_dump_bytes(build_synthetic_amd64_minidump(), "crash_demo.dmp");
+    ASSERT_TRUE(opened) << opened.error().message;
+    const auto modules = (*opened)->modules();
+    const auto regions = (*opened)->memory_regions();
+    const auto threads = (*opened)->threads();
+    ASSERT_TRUE(modules && regions && threads);
+    const auto targets = viewer::symbol_targets(**opened, *modules, *regions, *threads,
+                                                viewer::SymbolScope::CallStacks);
+    ASSERT_EQ(targets.size(), 1u);
+    const auto key = peelf::symbol_file_key(targets[0].identity);
+    ASSERT_TRUE(key);
+    EXPECT_EQ(key->parts, (std::vector<std::string>{"crash_demo.pdb",
+                                                    "0302010005040706" "08090A0B0C0D0E0F" "7",
+                                                    "crash_demo.pdb"}));
+}
+
+TEST(CrashDumpTest, StackSearchKeepsOnlyAddressesInsideKnownFunctions) {
+    constexpr std::uint64_t image = 0x00007FF610000000u;
+    constexpr std::uint64_t stack = 0x000000990010F000u;
+    auto dump = build_synthetic_amd64_minidump();
+    // Without the program's code and frame pointers, only a search of the stack is left.
+    std::vector<std::uint8_t> marker;
+    append_u64_le(marker, stack + 0xE0u);
+    append_u64_le(marker, image + 0x240u);
+    const auto frame = std::ranges::search(dump, marker);
+    ASSERT_FALSE(frame.empty());
+    const auto at = static_cast<std::size_t>(frame.begin() - dump.begin());
+    std::vector<std::uint8_t> frame_register;
+    append_u64_le(frame_register, stack + 0xA0u);
+    const auto saved = std::ranges::search(dump, frame_register);
+    ASSERT_FALSE(saved.empty());
+    write_u64_le_at(dump, static_cast<std::size_t>(saved.begin() - dump.begin()), 0u);
+    write_u64_le_at(dump, at, 0u);
+    write_u64_le_at(dump, at + 8u, image + 0x1810u);  // data
+    write_u64_le_at(dump, at + 16u, image + 0x1240u); // a function
+    std::vector<std::uint8_t> range;
+    append_u64_le(range, image);
+    append_u64_le(range, make_minimal_mapped_pe64(image).size());
+    const auto memory = std::ranges::search(dump, range);
+    ASSERT_FALSE(memory.empty());
+    write_u64_le_at(dump, static_cast<std::size_t>(memory.begin() - dump.begin()), 0x10000u);
+
+    auto opened = peelf::open_crash_dump_bytes(dump, "small.dmp");
+    ASSERT_TRUE(opened) << opened.error().message;
+    const auto modules = (*opened)->modules();
+    const auto regions = (*opened)->memory_regions();
+    const auto threads = (*opened)->threads();
+    ASSERT_TRUE(modules && regions && threads);
+    const auto labels = [&](std::span<const viewer::ModuleSymbols> symbols) {
+        std::vector<std::string> found;
+        for (const auto& thread :
+             viewer::named_call_stacks(**opened, *modules, *regions, *threads, symbols)) {
+            for (const auto& entry : thread.frames) {
+                found.push_back(entry.label + (entry.guess ? " (guess)" : ""));
+            }
+        }
+        return found;
+    };
+    EXPECT_EQ(labels({}), (std::vector<std::string>{"crash_demo.exe+0x214",
+                                                    "crash_demo.exe+0x1810 (guess)",
+                                                    "crash_demo.exe+0x1240 (guess)"}));
+    const std::vector<viewer::ModuleSymbols> symbols{
+        {.name = "crash_demo.exe",
+         .base_address = image,
+         .size = 0x2000u,
+         .symbols = {{.name = "crash", .virtual_address = image + 0x200u, .function = true},
+                     {.name = "caller", .virtual_address = image + 0x1200u, .function = true},
+                     {.name = "table", .virtual_address = image + 0x1800u, .function = false}}}};
+    EXPECT_EQ(labels(symbols),
+              (std::vector<std::string>{"crash_demo.exe!crash+0x14",
+                                        "crash_demo.exe!caller+0x40 (guess)"}));
+}
+
+namespace {
+
+const std::vector<std::uint8_t> kDemoBuildId{0x11u, 0x22u, 0x33u, 0x44u, 0x55u, 0x66u, 0x77u, 0x88u};
+
+/// Like the core files that gdb writes: the program's code pages are not in the file.
+std::vector<std::uint8_t> core_without_code_pages() {
+    return build_synthetic_elf64_le_core(
+        {.captured_size = 0x1000u,
+         .contents = peelf_test::make_debug_elf({.build_id = kDemoBuildId}),
+         .omitted_size = 0x2000u,
+         .fault_address = 0x401234u});
+}
+
+std::vector<std::uint8_t> demo_debug_file(std::vector<std::uint8_t> build_id) {
+    return peelf_test::make_debug_elf({.build_id = std::move(build_id),
+                                       .functions = {{"_ZN4demo5crashEi", 0x1200u, 0x80u}}});
+}
+
+} // namespace
+
+TEST(CrashDumpTest, ElfCoreFindsCodeInMappingsThatItLeavesOut) {
+    auto opened = peelf::open_elf_core_bytes(core_without_code_pages());
+    ASSERT_TRUE(opened) << opened.error().message;
+    const auto regions = (*opened)->memory_regions();
+    ASSERT_TRUE(regions);
+    const auto code =
+        std::ranges::find(*regions, 0x401000u, &peelf::MemoryRegion::start_address);
+    ASSERT_NE(code, regions->end());
+    EXPECT_TRUE(code->protection.executable);
+    EXPECT_FALSE(code->protection.writable);
+    // libc.so.6 has no headers in this core file, so nothing is claimed about it.
+    const auto unknown =
+        std::ranges::find(*regions, 0x7F0000100000u, &peelf::MemoryRegion::start_address);
+    ASSERT_NE(unknown, regions->end());
+    EXPECT_FALSE(unknown->protection.executable);
+}
+
+TEST(CrashDumpTest, FetchedSymbolsNameTheCallStackOfTheRightProgramOnly) {
+    const ScopedTempDumpFile core("named.core", core_without_code_pages());
+    const ScopedTempDumpFile debug("named.debug", demo_debug_file(kDemoBuildId));
+    viewer::BinaryModel model;
+    ASSERT_TRUE(model.load_file(core.path().string())) << model.last_diagnostic();
+    const auto targets = model.symbol_download_targets(viewer::SymbolScope::CallStacks);
+    ASSERT_FALSE(targets.empty());
+    EXPECT_EQ(targets[0].identity.elf_build_id_hex, "1122334455667788");
+    EXPECT_EQ(targets[0].base_address, 0x400000u);
+    EXPECT_GE(model.symbol_download_targets(viewer::SymbolScope::AllModules).size(),
+              targets.size());
+
+    auto symbols =
+        viewer::load_module_symbols(debug.path(), targets[0].identity, targets[0].base_address);
+    ASSERT_TRUE(symbols) << symbols.error().message;
+    viewer::ModuleSymbols found{.name = targets[0].name,
+                                .identity = targets[0].identity,
+                                .base_address = targets[0].base_address,
+                                .size = targets[0].size,
+                                .fetch = {.status = peelf::SymbolFetchStatus::Downloaded,
+                                          .path = debug.path()},
+                                .symbols = std::move(*symbols)};
+
+    // The program was replaced while the download ran.
+    auto stale = found;
+    stale.identity.elf_build_id_hex = "8877665544332211";
+    model.apply_module_symbols({stale});
+    EXPECT_TRUE(model.module_symbols().empty());
+
+    model.apply_module_symbols({found});
+    ASSERT_EQ(model.module_symbols().size(), 1u);
+    const auto name = model.resolve_address_symbol(0x401234u);
+    EXPECT_NE(name.find("demo::crash"), std::string::npos) << name;
+    EXPECT_NE(name.find("+0x34"), std::string::npos) << name;
+}
+
+TEST(CrashDumpTest, HeadlessReportNamesCallStacksFromASymbolFolder) {
+    const ScopedTempDumpFile core("report.core", core_without_code_pages());
+    const peelf_test::ScopedTempDir folder("dump_symbols");
+    const auto run = [&](std::string_view format) {
+        std::ostringstream out;
+        std::ostringstream err;
+        const auto core_path = core.path().string();
+        const auto symbols = folder.path().string();
+        const std::vector<std::string_view> args{"--headless", core_path, "--symbol-root", symbols,
+                                                 "--format",   format};
+        const auto status = peelf::try_run_headless_or_help_cli(args, out, err);
+        EXPECT_EQ(status, 0) << err.str();
+        return out.str();
+    };
+    // A file of another build with the right name is not used.
+    const auto path = folder.path() / "demo_core.debug";
+    ASSERT_TRUE(peelf::storage::save_file(path, demo_debug_file({1u, 2u, 3u, 4u}),
+                                          peelf::storage::report_output));
+    EXPECT_EQ(run("json").find("demo::crash"), std::string::npos);
+
+    ASSERT_TRUE(peelf::storage::save_file(path, demo_debug_file(kDemoBuildId),
+                                          peelf::storage::report_output));
+    const auto json = run("json");
+    EXPECT_NE(json.find("\"call_stacks\""), std::string::npos) << json;
+    EXPECT_NE(json.find("demo::crash(int)+0x34"), std::string::npos) << json;
+    const auto text = run("text");
+    EXPECT_NE(text.find("[Call Stack of Thread 9002]"), std::string::npos) << text;
+    EXPECT_NE(text.find("demo::crash(int)+0x34"), std::string::npos) << text;
+}
+
+TEST(CrashDumpTest, SymbolDownloadOptionsAreChecked) {
+    const ScopedTempDumpFile core("options.core", core_without_code_pages());
+    const auto path = core.path().string();
+    for (const auto& options : std::vector<std::vector<std::string_view>>{
+             {"--symbol-cache", "x"},
+             {"--symbol-server", "microsoft=https://a.example"},
+             {"--download-symbols=some"},
+             {"--download-symbols", "--symbol-server", "ftp://a.example"},
+             {"--download-symbols", "--symbol-server"}}) {
+        std::vector<std::string_view> args{"--headless", path};
+        args.insert(args.end(), options.begin(), options.end());
+        std::ostringstream out;
+        std::ostringstream err;
+        EXPECT_EQ(peelf::try_run_headless_or_help_cli(args, out, err), 1) << options[0];
+        EXPECT_FALSE(err.str().empty());
     }
 }
 

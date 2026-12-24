@@ -7,9 +7,11 @@
 
 #include <cstdint>
 #include <filesystem>
+#include <memory>
 #include <optional>
 #include <span>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace peelf {
@@ -99,6 +101,8 @@ struct DwarfSectionViews {
     std::vector<std::uint8_t> debug_line_str{};
     std::vector<std::uint8_t> debug_str_offsets{};
     std::vector<std::uint8_t> debug_addr{};
+    /// Entries that dwz moved out because several programs share them. May be missing.
+    std::shared_ptr<const DwarfSectionViews> supplementary{};
 };
 
 /// Extracts `.note.gnu.build-id` and `.gnu_debuglink` metadata from an ELF image.
@@ -124,9 +128,23 @@ struct DwarfSectionViews {
 /// `.debug_str_offsets`, `.debug_addr`, and `.debug_line` from raw section buffers.
 [[nodiscard]] Result<DwarfDebugData> parse_dwarf_sections(const DwarfSectionViews& views);
 
+/// Copies the debug sections out of `image`, expanding compressed ones.
+[[nodiscard]] DwarfSectionViews read_dwarf_sections(const IBinaryImage& image,
+                                                    std::span<const std::uint8_t> file_bytes);
+
+/// Lower-case build ID of the shared file named by `.gnu_debugaltlink`. Empty if there is none.
+[[nodiscard]] std::string supplementary_build_id(const IBinaryImage& debug_image,
+                                                 std::span<const std::uint8_t> debug_file_bytes);
+
+/// Finds the shared file by its build ID, beside `debug_path`. The path recorded in the debug file
+/// is never used, because that file may come from anywhere. Returns null when it is not there.
+[[nodiscard]] std::shared_ptr<const DwarfSectionViews>
+load_supplementary_debug_file(const std::filesystem::path& debug_path, std::string_view build_id);
+
 /// Parses DWARF v2..v5 debug info directly from a parsed ELF, MinGW PE, or Mach-O / `.dSYM` image
 /// and its backing raw file bytes (either an unstripped binary or a separate debug companion).
-[[nodiscard]] Result<DwarfDebugData> parse_dwarf_image(const IBinaryImage& image,
-                                                       std::span<const std::uint8_t> file_bytes);
+[[nodiscard]] Result<DwarfDebugData>
+parse_dwarf_image(const IBinaryImage& image, std::span<const std::uint8_t> file_bytes,
+                  std::shared_ptr<const DwarfSectionViews> supplementary = {});
 
 } // namespace peelf

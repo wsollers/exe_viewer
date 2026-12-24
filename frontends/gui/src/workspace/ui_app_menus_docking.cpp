@@ -422,6 +422,10 @@ void UiApp::render_main_menu() {
         if (ImGui::MenuItem("Open Debug Symbols...", nullptr, false, model_.image() != nullptr)) {
             if (on_open_debug_symbols_) { on_open_debug_symbols_(); }
         }
+        if (ImGui::MenuItem("Download Symbols...", nullptr, false,
+                            model_.image() != nullptr || model_.is_live_process())) {
+            open_symbol_download();
+        }
         if (ImGui::MenuItem("Save Patched As...",
                             nullptr,
                             false,
@@ -1105,6 +1109,9 @@ void UiApp::enqueue_palette_action(const PaletteAction& action) {
                         if (model_.image() != nullptr && on_open_debug_symbols_) {
                             on_open_debug_symbols_();
                         }
+                        break;
+                    case PaletteCommandId::DownloadSymbols:
+                        open_symbol_download();
                         break;
                     case PaletteCommandId::SaveProject:
                         if (model_.has_file() && on_analysis_file_) {

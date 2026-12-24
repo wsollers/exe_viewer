@@ -21,6 +21,8 @@ struct ImageIdentity {
     std::optional<std::uint32_t> pe_checksum{};
     std::string codeview_guid_hex{};
     std::optional<std::uint32_t> codeview_age{};
+    /// File name of the PDB, without the folder it was built in. Not proof of identity.
+    std::string codeview_pdb_name{};
 
     // ELF build identifiers
     std::string elf_build_id_hex{};
@@ -36,6 +38,9 @@ struct ImageIdentity {
     auto operator<=>(const ImageIdentity&) const = default;
     [[nodiscard]] std::string primary_identifier() const;
 };
+/// Last part of the PDB path that a linker recorded.
+[[nodiscard]] std::string recorded_pdb_name(std::string_view recorded_path);
+
 struct IdentityComparison {
     IdentityVerdict verdict{IdentityVerdict::Unproven};
     std::vector<IdentityEvidence> evidence{};

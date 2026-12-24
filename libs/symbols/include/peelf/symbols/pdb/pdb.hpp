@@ -27,6 +27,8 @@ struct PdbIdentity {
 };
 
 [[nodiscard]] IdentityVerdict compare_pdb_identity(const PdbIdentity&,const IBinaryImage&);
+/// For a module known only by what a crash dump recorded about it.
+[[nodiscard]] IdentityVerdict compare_pdb_identity(const PdbIdentity&, const ImageIdentity&);
 
 enum class PdbAggregateKind : std::uint8_t {
     Struct,

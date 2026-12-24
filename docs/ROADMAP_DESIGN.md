@@ -441,3 +441,21 @@ Both units follow the [operation contract](MODULAR_ARCHITECTURE.md#2-define-the-
   - A lookup benchmark on a large generated map, plus a manual contrast check with the shipped light theme.
 - **Done when**: opening a PE or ELF shows its headers and tables tinted, hovering any covered header byte names its field and value, and patch editing behaves as it did before.
 - [ ] Before committing, [re-scan changed code](CODE_GUIDELINES.md#final-review) and record the results.
+
+---
+
+## 5. Symbols From Servers (`WU-60`)
+
+### `WU-60` — Symbol Server Downloads
+- **Goal**: readable names, types and lines for system files, on Windows and Linux, and in minidumps and core files.
+- **Ownership**: `SymbolStore` and the debug file readers in `libs/symbols`, `IDownloader` in `libs/platform`, call stacks in `libs/analysis`, the background task in `libs/application`, and presentation in `frontends`.
+- **Design**:
+  1. **Identity**: the key comes from `ImageIdentity`, never from a path. Microsoft's layout is `<pdb>/<GUID><age>/<pdb>`. debuginfod's is `buildid/<id>/debuginfo`. PDB names and build IDs come from untrusted files, so a name that is not a plain file name, or that Windows treats as a device, gives no key.
+  2. **Lookup order**: the user's folders, the cache, then each server of the right kind. Every candidate must match the module's identity. A wrong or damaged file is reported and the next place is tried. A server that does not answer is asked once per run.
+  3. **Linux debug files**: distributions compress sections (`SHF_COMPRESSED`, zlib or zstd) and move shared types to another file (`dwz`, `.gnu_debugaltlink`). Expanded sizes are bounded and grown in steps, because the header's size is untrusted. The shared file is found by build ID only. Its recorded path is ignored. Without it, functions keep their names and some types have none.
+  4. **Processes and dumps**: a module is a target when a thread has it on its stack, or always with `all`. Names for all modules label addresses and call stacks. Full debug information is loaded for the module that is shown. Symbols for a module that was replaced meanwhile are dropped.
+  5. **Core files**: `gdb` leaves out unchanged code pages, so the core does not say that they are executable. The module's program headers in the core do.
+  6. **Consent**: the window says what is sent to which server before the download starts. See the [decision](decisions/2026-12-24-symbol-downloads-on-request.md).
+- **Limits**: 512 MiB for each file, 10 minutes for each download, four downloads at a time and 256 threads for each report.
+- **Out of scope**: source files and executables from debuginfod, compressed `.pd_` files, authenticated servers, and Mach-O, for which Apple offers no server.
+- **Verification**: `symbol_server_test.cpp` and `crash_dump_test.cpp` use generated files, an in-memory server and a loopback HTTP server. They need no network.

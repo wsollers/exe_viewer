@@ -153,8 +153,8 @@ The GUI needs its graphics dependencies and bundled resources. Static inspection
 3. **Graphviz (`dot`) — Graph Layout**:
    - Interactive `Flow Graph` cards render natively in ImGui. Installing `graphviz` (`dot` on `PATH`) additionally enables Graphviz coordinate layout. The current graph toolbar does not expose image export.
 4. **Symbol Discovery Paths, Cross-Platform PDB, `.dSYM` & `debuginfod`**:
-   - **Cross-Platform PDB (`peelf/symbols/pdb/pdb.hpp` + Optional Windows DIA)**: Built-in MSF 7.00 & CodeView parsing loads `.pdb` public/module symbols, C13 source file:line mappings, and TPI structs/unions/enums/bitfields natively on **both Linux and Windows** without external SDKs; use `--pdb-provider dia` to request the Windows DIA reader explicitly. Pre-populated local symbol caches in `_NT_SYMBOL_PATH` or sibling `.pdb` files can also be selected via **File > Open Debug Symbols...**.
-   - **Linux Split Debug / `debuginfod`**: The DWARF loader automatically searches `.gnu_debuglink` (sibling directory, `.debug/`, and `/usr/lib/debug/...`) and `.note.gnu.build-id` (`/usr/lib/debug/.build-id/xx/yyyy....debug`, plus `$HOME/.cache/debuginfod_client/<buildid>/debuginfo`).
+   - **Cross-Platform PDB (`peelf/symbols/pdb/pdb.hpp` + Optional Windows DIA)**: Built-in MSF 7.00 & CodeView parsing loads `.pdb` public/module symbols, C13 source file:line mappings, and TPI structs/unions/enums/bitfields natively on **both Linux and Windows** without external SDKs; use `--pdb-provider dia` to request the Windows DIA reader explicitly. `.pdb` files from a local symbol cache or beside the program can also be selected via **File > Open Debug Symbols...**.
+   - **Linux Split Debug**: The DWARF loader looks beside the program for the files named by `.gnu_debuglink` and `.note.gnu.build-id`. To fetch files that are not there from Microsoft or a Linux distribution, see [Downloading debug symbols](#downloading-debug-symbols).
    - **macOS / Apple `.dSYM` Bundles**: Embedded `__DWARF,__debug_*` sections and companion `<binary>.dSYM/Contents/Resources/DWARF/<name>` bundles (matching thin or Universal slices via 16-byte `LC_UUID`) are discovered automatically, or you can pass either a `.dSYM` bundle directory or inner DWARF file to **File > Open Debug Symbols...**.
 
 ---
@@ -319,8 +319,9 @@ On Windows and Linux hosts without external libraries, the built-in DWARF v2–v
 - `.debug_info`, `.debug_abbrev`, `.debug_str`, `.debug_line_str`, `.debug_str_offsets` / `__debug_str_offs` (`DW_FORM_strx*`), `.debug_addr` (`DW_FORM_addrx*`), `.debug_line` (source file + line numbers), `.debug_ranges`, and DWARF v5 `.debug_rnglists` (`DW_RLE_*`).
 - Recovering function boundaries (`DW_TAG_subprogram`), variables, formal parameters, source file:line mappings, and composite `DW_TAG_structure_type` / `DW_TAG_union_type` layouts.
 - **Automatic Split-Debug & `.dSYM` Bundle Discovery (`WU-05`, `WU-39`)**:
-  - `.gnu_debuglink` — locates sibling `<file>.debug`, `<dir>/.debug/<file>.debug`, or `/usr/lib/debug/<dir>/<file>.debug` and verifies its IEEE **CRC32** checksum.
-  - `.note.gnu.build-id` — resolves `/usr/lib/debug/.build-id/<ab>/<cdef...>.debug` and cached `debuginfod` paths.
+  - `.gnu_debuglink` — looks beside the program and in its `.debug` folder and verifies the **CRC32** checksum.
+  - `.note.gnu.build-id` — looks for `<build ID>.debug` in the same places. `--symbol-root` adds folders. The viewer does not search `/usr/lib/debug` by itself.
+  - Sections compressed with zlib or zstd are expanded. Types that `dwz` moved to a shared file are read when that file is in the same folder or cache.
   - **macOS `.dSYM` Bundles (`LC_UUID`)** — searches `<binary>.dSYM/Contents/Resources/DWARF/<name>` and sibling `.dSYM` bundles, selects the matching architecture slice on Universal `.dSYM` companions, and enforces 16-byte **`LC_UUID`** identity verification (you can also pass either a `.dSYM` bundle directory or inner DWARF file to **File > Open Debug Symbols...**).
 
 ### 3.4 `.NET / CLR` ECMA-335 Metadata & CIL Bytecode Inspector (`WU-47`)
@@ -541,6 +542,36 @@ peelf_viewer --headless crash.dmp --module-root copies --format json
 | `--module-root` | Offer a folder of same-named copies for the selected dump module. A sysroot can also supply its recorded path. Only a verified, unambiguous copy supplies file metadata. Memory reads still report gaps. |
 
 Repeat search, module, symbol and target library folders as needed. In the GUI, use **Dependencies → Target sysroot** and **Re-scan**. The system directory checkbox enables target defaults. The **Target lookup** details and JSON `dependencies.predictions` list attempted names in order. A predicted import does not prove a module was loaded. Check `observation` and, for a dump with supplied copies, `module_resolution`. A shared-cache or API-set answer requires no host file access.
+
+### Downloading debug symbols
+
+The viewer can fetch the debug file that belongs to a program, a running process or a crash dump. It never does this by itself, because the request tells the server which file you are looking at.
+
+- **In the window:** choose **File > Download Symbols...**. The window names the servers and what they will be told. Press **Download** to start. For a process or dump, choose the modules on the call stacks or all modules.
+- **On the command line:** add `--download-symbols`.
+
+~~~sh
+peelf_viewer --headless crash.dmp --download-symbols --format text
+peelf_viewer --headless core.1234 --download-symbols=all --format json
+peelf_viewer --headless /usr/bin/ls --download-symbols --symbol-server debuginfod=https://debuginfod.ubuntu.com
+~~~
+
+| Target | Server | What is sent |
+|---|---|---|
+| Windows programs, DLLs and minidumps | Microsoft, `https://msdl.microsoft.com/download/symbols` | PDB file name, GUID and age |
+| Linux programs, libraries and core files | `https://debuginfod.elfutils.org`, which forwards to many distributions | Build ID |
+
+| Option | Meaning |
+|---|---|
+| `--download-symbols[=all]` | Allow downloads for this run. For a dump, `all` covers every module instead of those on the call stacks. |
+| `--symbol-server <kind=url>` | Ask this server instead of the default. Kinds are `microsoft` and `debuginfod`. Repeat it to ask several in order. |
+| `--symbol-cache <dir>` | Keep downloaded files in this folder. |
+
+`_NT_SYMBOL_PATH` and `DEBUGINFOD_URLS` replace the default servers, as they do in other debuggers. Files are kept in `%LOCALAPPDATA%\peelf_viewer\symbols` on Windows and `~/.cache/peelf_viewer/symbols` on Linux. `PEELF_CACHE_DIR` moves that folder. Both kinds of file work on both systems.
+
+A file is used only if its GUID and age or its build ID matches the module, also when it comes from the cache. For a dump, the report adds **Symbol Downloads** and a named **Call Stack** for each thread. A frame marked **(guess)** was found by searching the stack for code addresses and can be left over from an older call. This is common in small minidumps, which contain no code. `--symbol-root <dir>` names call stacks from your own files without a server. Your own programs are on no public server, so use it for them. A core file must contain the first page of each library, which Linux and `gdb` include by default.
+
+Downloads use `curl`, which Windows 10 and later include. On Linux install `curl`. Set `PEELF_CURL` to use another copy.
 
 ### Reading the tree
 

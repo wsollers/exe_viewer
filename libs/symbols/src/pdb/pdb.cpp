@@ -2566,6 +2566,19 @@ IdentityVerdict compare_pdb_identity(const PdbIdentity& id, const IBinaryImage& 
     return any ? IdentityVerdict::Mismatched : IdentityVerdict::Unproven;
 }
 
+IdentityVerdict compare_pdb_identity(const PdbIdentity& id, const ImageIdentity& module) {
+    if (module.codeview_guid_hex.empty()) {
+        return IdentityVerdict::Unproven;
+    }
+    std::string guid;
+    for (const std::uint8_t byte : id.guid) {
+        guid += std::format("{:02x}", byte);
+    }
+    const bool same = guid == module.codeview_guid_hex &&
+                      (id.info_age == module.codeview_age || id.dbi_age == module.codeview_age);
+    return same ? IdentityVerdict::Verified : IdentityVerdict::Mismatched;
+}
+
 Result<PdbIdentity> read_pdb_identity(std::span<const std::uint8_t> bytes) {
     auto msf = MsfMemoryReader::open(bytes);
     if (!msf) {

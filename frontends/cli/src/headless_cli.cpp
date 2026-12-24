@@ -1,4 +1,7 @@
 #include <peelf/cli/headless_cli.hpp>
+
+#include "symbol_download_arguments.hpp"
+
 #include <peelf/analysis/decompile/ghidra_engine_decompiler.hpp>
 #include <peelf/analysis/dissection/binary_dissection.hpp>
 #include <peelf/analysis/operations/decompile.hpp>
@@ -40,6 +43,7 @@ void print_help_usage(std::ostream& stdout_stream) {
         << "  --pdb-provider <native|dia>  Portable reader by default, DIA on request\n"
         << "  --module-root <dir>          Verified dump module copies (repeatable)\n"
         << "  --symbol-root <dir>          Verified PDB or DWARF files (repeatable)\n"
+        << peelf::cli::SymbolDownloadArguments::kHelp
         << "  --sysroot <dir>              Map a supplied folder as target / or C:/\n"
         << "  --loader-profile glibc       Search target glibc default folders\n"
         << "  --system-folder <target>     PE system directory in target view\n"
@@ -218,6 +222,7 @@ std::optional<int> try_run_headless_or_help_cli(
 
     if (has_graph_flag) {
         HeadlessOptions gopts{};
+        peelf::cli::SymbolDownloadArguments downloads;
         bool has_positional_binary = false;
         bool saw_graph_kind = false;
 
@@ -293,6 +298,8 @@ std::optional<int> try_run_headless_or_help_cli(
                     return 1;
                 }
                 gopts.debug_file_paths.emplace_back(peelf::storage::argument_path(*val));
+            } else if (peelf::cli::SymbolDownloadArguments::owns(flag)) {
+                if (!downloads.accept(flag, inline_val, require_next, stderr_stream)) return 1;
             } else if (flag == "--graph-depth") {
                 auto val = require_next(flag);
                 if (!val.has_value()) return 1;
@@ -368,6 +375,10 @@ std::optional<int> try_run_headless_or_help_cli(
             return 1;
         }
 
+        if (!downloads.finish(stderr_stream)) return 1;
+        peelf::cli::add_downloaded_debug_file(downloads.options(), gopts.binary_path,
+                                              gopts.debug_file_paths, stderr_stream);
+
         if (auto res = export_headless_graph(gopts, stdout_stream); !res.has_value()) {
             stderr_stream << "Error: " << res.error().message << "\n";
             return 1;
@@ -380,6 +391,7 @@ std::optional<int> try_run_headless_or_help_cli(
         bool has_positional_binary = false;
         std::optional<std::string> slice_selector{};
         std::vector<std::filesystem::path> debug_files{};
+        peelf::cli::SymbolDownloadArguments downloads;
         std::optional<std::filesystem::path> symbols_file{};
         std::optional<std::filesystem::path> output_path{};
         std::optional<std::string> raw_format{};
@@ -477,6 +489,8 @@ std::optional<int> try_run_headless_or_help_cli(
                     return 1;
                 }
                 debug_files.emplace_back(peelf::storage::argument_path(*val));
+            } else if (peelf::cli::SymbolDownloadArguments::owns(flag)) {
+                if (!downloads.accept(flag, inline_val, require_next, stderr_stream)) return 1;
             } else if (flag == "--slice") {
                 auto val = require_next(flag);
                 if (!val.has_value()) return 1;
@@ -566,6 +580,9 @@ std::optional<int> try_run_headless_or_help_cli(
             }
         }
 
+        if (!downloads.finish(stderr_stream)) return 1;
+        peelf::cli::add_downloaded_debug_file(downloads.options(), binary_path, debug_files,
+                                              stderr_stream);
         auto session = BinaryDissectionSession::open(binary_path, slice_selector, debug_files);
         if (!session.has_value()) {
             stderr_stream << "Error: " << session.error().message << "\n";
