@@ -1,11 +1,11 @@
 #include "fuzz_targets.hpp"
 
-#include <peelf/binary_image.hpp>
-#include <peelf/clr_metadata.hpp>
-#include <peelf/executable_settings.hpp>
-#include <peelf/rtti.hpp>
-#include <peelf/security_audit.hpp>
-#include <peelf/signatures.hpp>
+#include <peelf/images/common/binary_image.hpp>
+#include <peelf/analysis/languages/clr_metadata.hpp>
+#include <peelf/runtime/internals/executable_settings.hpp>
+#include <peelf/analysis/types/rtti.hpp>
+#include <peelf/analysis/audit/security_audit.hpp>
+#include <peelf/analysis/signatures/signatures.hpp>
 
 #include <algorithm>
 #include <array>

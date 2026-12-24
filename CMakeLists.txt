@@ -14,7 +14,7 @@ option(PEELF_BUILD_GUI "Build the optional GUI module" ON)
 set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 option(PEELF_ENABLE_GRAPHVIZ "Fetch optional Graphviz source and enable Graphviz-backed graph rendering hooks" OFF)
 option(PEELF_ENABLE_ASMTK "Fetch and build AsmJit plus AsmTK for optional assembly-to-bytes providers" ON)
-include(third_party/dependencies.cmake)
+
 
 set(CMAKE_CXX_STANDARD 23)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -39,16 +39,16 @@ if(PEELF_ENABLE_FUZZERS AND NOT CMAKE_CXX_COMPILER_ID MATCHES "Clang")
     "PEELF_ENABLE_FUZZERS=ON requires a Clang compiler for libFuzzer + SanitizerCoverage instrumentation (detected '${CMAKE_CXX_COMPILER_ID}').")
 endif()
 
-include(cmake/ProjectOptions.cmake)  # <-- Add here, once
+include(cmake/ProjectOptions.cmake)
 
 if(WIN32)
   set(_peelf_default_shared OFF)
 else()
   set(_peelf_default_shared ON)
 endif()
-option(PEELF_BUILD_VIEWER "Build the GUI viewer application" ON)
-option(PEELF_BUILD_SHARED "Build peelf_core as a shared library" ${_peelf_default_shared})
+option(PEELF_BUILD_SHARED "Build domain libraries as shared libraries" ${_peelf_default_shared})
 option(PEELF_BUILD_TESTS "Build unit tests (GoogleTest)" ON)
+option(PEELF_BUILD_ANALYSIS "Build runtime, analysis and application layers above the file and symbol libraries" ON)
 option(PEELF_ENABLE_CLANG_TIDY "Run clang-tidy on peelf targets during build (Ninja/Makefile generators only)" OFF)
 option(PEELF_ENABLE_BIN_MATRIX_DOCKER_TEST "Register the Docker-backed bin-matrix refresh test with CTest" OFF)
 option(PEELF_ENABLE_BINARY_NINJA_SDK "Experimental opt-in check for local Binary Ninja C++ SDK headers/core library (never required)" OFF)
@@ -98,13 +98,27 @@ list(APPEND CMAKE_MODULE_PATH "${CMAKE_CURRENT_SOURCE_DIR}/cmake")
 
 include(GNUInstallDirs)
 
+if(PEELF_BUILD_ANALYSIS)
+  include(third_party/dependencies.cmake)
+elseif(PEELF_BUILD_VIEWER OR PEELF_BUILD_TESTS OR PEELF_ENABLE_FUZZERS)
+  message(FATAL_ERROR "Viewer, tests and fuzzers require PEELF_BUILD_ANALYSIS. Disable them for a file and symbol library build.")
+endif()
+include(cmake/Modules.cmake)
+if(WIN32 AND PEELF_BUILD_SHARED)
+  set(CMAKE_RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/apps/viewer")
+endif()
+add_subdirectory(libs)
+if(PEELF_BUILD_VIEWER OR PEELF_BUILD_TESTS)
+  add_subdirectory(frontends/lua)
+  add_subdirectory(frontends/cli)
+  add_subdirectory(frontends/gui)
+endif()
 
-
-add_subdirectory(libs/peelf_core)
 
 if(PEELF_BUILD_VIEWER)
   add_subdirectory(apps/viewer)
 endif()
+peelf_check_dependencies()
 
 # ---------------------------------------------------------------------------
 # Unit tests (GoogleTest). Successful test runs are a gating requirement for
@@ -178,7 +192,8 @@ if(PEELF_ENABLE_CLANG_TIDY)
     find_program(PEELF_CLANG_TIDY_EXE NAMES clang-tidy-18 clang-tidy)
     if(PEELF_CLANG_TIDY_EXE)
         message(STATUS "clang-tidy enabled: ${PEELF_CLANG_TIDY_EXE}")
-        foreach(_tgt peelf_core peelf_gui peelf_viewer)
+        get_property(_modules GLOBAL PROPERTY PEELF_MODULES)
+        foreach(_tgt IN ITEMS ${_modules} peelf_gui peelf_viewer peelf_tests)
             if(TARGET ${_tgt})
                 set_target_properties(${_tgt} PROPERTIES CXX_CLANG_TIDY "${PEELF_CLANG_TIDY_EXE}")
             endif()
@@ -192,9 +207,9 @@ find_program(PEELF_RUN_CLANG_TIDY_EXE NAMES run-clang-tidy-18 run-clang-tidy)
 if(PEELF_RUN_CLANG_TIDY_EXE AND CMAKE_EXPORT_COMPILE_COMMANDS)
     add_custom_target(clang-tidy
         COMMAND ${PEELF_RUN_CLANG_TIDY_EXE} -p ${CMAKE_BINARY_DIR} -quiet
-                libs/peelf_core apps/viewer
+                libs frontends apps/viewer
         WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
-        COMMENT "clang-tidy: checking first-party sources under libs/peelf_core and apps/viewer"
+        COMMENT "clang-tidy: checking first-party sources under libs, frontends and apps/viewer"
         VERBATIM)
 endif()
 
@@ -203,12 +218,15 @@ endif()
 find_program(PEELF_CLANG_FORMAT_EXE NAMES clang-format)
 if(PEELF_CLANG_FORMAT_EXE)
     file(GLOB_RECURSE PEELF_FORMAT_SOURCES CONFIGURE_DEPENDS
-        ${CMAKE_SOURCE_DIR}/libs/peelf_core/*.cpp
-        ${CMAKE_SOURCE_DIR}/libs/peelf_core/*.hpp
-        ${CMAKE_SOURCE_DIR}/libs/peelf_core/*.h
+        ${CMAKE_SOURCE_DIR}/libs/*.cpp
+        ${CMAKE_SOURCE_DIR}/libs/*.hpp
+        ${CMAKE_SOURCE_DIR}/libs/*.h
         ${CMAKE_SOURCE_DIR}/apps/viewer/*.cpp
         ${CMAKE_SOURCE_DIR}/apps/viewer/*.hpp
         ${CMAKE_SOURCE_DIR}/apps/viewer/*.h
+        ${CMAKE_SOURCE_DIR}/frontends/*.cpp
+        ${CMAKE_SOURCE_DIR}/frontends/*.hpp
+        ${CMAKE_SOURCE_DIR}/frontends/*.h
         ${CMAKE_SOURCE_DIR}/tests/*.cpp
         ${CMAKE_SOURCE_DIR}/tests/fuzz/*.hpp)
     add_custom_target(format

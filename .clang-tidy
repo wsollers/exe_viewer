@@ -2,9 +2,9 @@
 #
 # Selects high-signal, zero-noise C++ Core Guidelines, bugprone, and move/copy
 # performance checks enforced as errors in CI across first-party sources under
-# `libs/peelf_core` and `apps/viewer`.
+# `libs`, `frontends` and `apps/viewer`.
 #
-# HeaderFilterRegex is scoped strictly to first-party `libs/peelf_core` and
+# HeaderFilterRegex is scoped strictly to first-party `libs`, `frontends` and
 # `apps/viewer` headers so FetchContent / third-party `_deps/` headers are never
 # diagnosed.
 
@@ -62,7 +62,7 @@ Checks: >
   performance-unnecessary-copy-initialization
 
 WarningsAsErrors: '*'
-HeaderFilterRegex: '[\\/](libs[\\/]peelf_core|apps[\\/]viewer)[\\/]'
+HeaderFilterRegex: '[\\/](libs|frontends|apps[\\/]viewer)[\\/]'
 FormatStyle: file
 
 CheckOptions:

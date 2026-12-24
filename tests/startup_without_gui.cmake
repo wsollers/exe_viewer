@@ -1,8 +1,11 @@
 # A fresh directory proves that the launcher has no load-time GUI dependency.
 file(MAKE_DIRECTORY "${TEST_DIR}")
 file(COPY "${LAUNCHER}" DESTINATION "${TEST_DIR}")
-if(DEFINED CORE_DLL AND EXISTS "${CORE_DLL}")
-  file(COPY "${CORE_DLL}" DESTINATION "${TEST_DIR}")
+if(WIN32 AND SHARED_MODULES)
+  get_filename_component(_bin "${LAUNCHER}" DIRECTORY)
+  file(GLOB _modules "${_bin}/peelf_*.dll")
+  list(FILTER _modules EXCLUDE REGEX "peelf_gui[.]dll$")
+  file(COPY ${_modules} DESTINATION "${TEST_DIR}")
 endif()
 get_filename_component(name "${LAUNCHER}" NAME)
 foreach(argument IN ITEMS "--headless" "")

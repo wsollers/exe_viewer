@@ -1,5 +1,7 @@
 # PE / ELF Explorer — Development Plan & ToDo
 
+> **WU-51 direct cutover.** Use the [repository structure](docs/architecture/REPOSITORY_STRUCTURE.md) and [design checkpoint](docs/MODULAR_ARCHITECTURE.md#wu-51a-design-checkpoint). Move each source to its final owner before repairing includes, targets and callers. No transitional aliases, wrappers or duplicate implementations. Preserve product behavior and validate the complete build after the move. Earlier completed tasks record historical paths and results.
+
 A roadmap to take `peelf_explorer` from an initial scaffold to a full cross-format
 binary viewer (PE/ELF, exe/dll/so) with header/section/import-export inspection,
 raw-byte view, disassembly, and decompilation — while paying down existing tech debt
@@ -203,29 +205,68 @@ Full data structures, capability defaults, security rules, and sandboxing contra
 - [x] **WU-50** - **Headless Static Release Preset (`clang18-headless-release`), External `--debug-file` Hydration, Batch `--graph`, Native `--decompile`, `--xrefs`, `--trace-to`, `--dissect` (`peelf_dissection/1`), & `--clr`/`--rtti` SARIF Signals.** *(Depends on: `WU-49`)*
   - Added `clang18-headless-release` CMake preset (`PEELF_BUILD_GUI=OFF`, `PEELF_BUILD_SHARED=OFF`, `-ffunction-sections -fdata-sections -Wl,--gc-sections,-s`) producing a self-contained ~9.0 MiB stripped `peelf_viewer` binary (only standard C/C++ runtime `.so`s) and compact `cmake --install` prefix.
   - Extended `peelf/dwarf.hpp` (`DW_TAG_formal_parameter`/`DW_TAG_variable`/`DW_AT_location`) and `peelf/pdb.hpp` (`S_LOCAL`/`S_REGREL32`/`S_BPREL32` + `S_DEFRANGE_*`) to recover function parameter & local stack-buffer types/sizes/offsets, added repeatable `--debug-file <path>`, hydrated `source_file`/`source_line` in `--graph-format json`, added `peelf_graph_batch/1` (`--symbols-file` + multi-symbol/multi-kind `--graph`), exposed `--decompile` (`peelf_decompile/1` & C text), `--xrefs` (`peelf_xrefs/1`), `--trace-to` (`peelf_trace/1` with CFG dominator guards), `--dissect` (`peelf_dissection/1`), and `--clr` (`CLR5001..5003`) + `--rtti` (`RTTI6001..6003`) SARIF 2.1.0 serialization (`tests/headless_dissection_test.cpp`, 664 registered CTests).
-- [ ] **WU-51** — **Explain What I Clicked: Plain-English Instruction & Header-Field Explanations.** *(Depends on: `WU-50`)*
-  - Selecting an instruction shows what it does, which registers and flags it reads and writes, and what it is likely there for; selecting a header field shows what the field means and what its current value implies. Works offline from in-tree text. Full spec: [`docs/ROADMAP_DESIGN.md` §4](docs/ROADMAP_DESIGN.md#wu-51--explain-what-i-clicked).
-- [ ] **WU-52** — **Structure-Coloured Hex View.** *(Depends on: `WU-51`)*
-  - Tint each byte in `Hex View` by the header, table or field that owns it, with the field name, decoded value and explanation on hover. Full spec: [`docs/ROADMAP_DESIGN.md` §4](docs/ROADMAP_DESIGN.md#wu-52--structure-coloured-hex-view).
-- [ ] **WU-53** — **Pending Wave 7 Work Unit (`v1.1.0` Release Gate).** *(Depends on: `WU-52`)*
+- [ ] **WU-51 — Modular architecture, multicore execution and scriptable operations.** Depends on WU-50. Follow the [migration sequence](docs/MODULAR_ARCHITECTURE.md#4-wu-51-migration-sequence).
+  - [ ] **WU-51A · Architecture and organization first.** Complete the operation inventory, source-to-target map, dependency graph, module contracts, ownership and review assignments, parallel work packages, integration order and benchmark plan. Assign one editor per shared contract and verify the final source map against the working tree.
+    - [ ] Approve [shared services and pluggable providers](docs/SHARED_SERVICES.md). Inventory duplicate path, text, file, mapping, temporary output and host wrappers. Define independent provider contracts for Linux and Win32 processes, PE/ELF/Mach-O images and portable PDB/DIA/DWARF symbols, with explicit ownership, selection and failure rules.
+    - [ ] Require [Windows analysis on Linux and Linux analysis on Windows](docs/SHARED_SERVICES.md#windows-and-linux-cross-host-analysis). Separate host services from target OS, ABI, architecture, path rules and dependency roots. Define offline analysis, recorded sessions and explicit live connections separately.
+    - [ ] Approve the [Linux and Windows process sampling contract](docs/PROCESS_RUNTIME.md). Assign native collectors, identity and sampling, snapshot integration and independent validation. Freeze field meanings, sources, rights, capture intervals, cost limits and failure states before splitting implementation.
+    - [ ] Specify [System Monitor](docs/SYSTEM_MONITOR.md) as a built-in utility. Assign host and device providers, shared sampling, history, queries, widget definitions, interface adapters and replay tests. Agree on the headless launch route and sample budget.
+    - [ ] Define the [lightweight remote agent](docs/REMOTE_AGENT.md) and viewer provider for Windows and Linux. Approve target-side permissions, data boundaries, transport, version negotiation, failure recovery, resource budgets and the four-pair test matrix before implementation.
+  - [x] **WU-51 · Source and build cutover.** [Source map](docs/architecture/SOURCE_MAP.tsv), [module ownership](docs/architecture/REPOSITORY_STRUCTURE.md), production targets, direct caller migration and [boundary checks](tests/contracts/module_boundaries.py). The command catalog and execution work remain open.
+  - [ ] **WU-51B · Shared execution runtime.** Implement the [multicore contract](docs/MODULAR_ARCHITECTURE.md#5-multicore-execution-contract) with a single-worker reference path, bounded thread pool, supervised worker processes, shared resource limits, cancellation and deterministic publication.
+    - [ ] Consolidate path and file services and update each caller directly. Add fake storage and clocks. Route dependency mapping and output transactions through the shared contracts. Verify Unicode handling, view lifetime and preservation of existing files on failure.
+  - [ ] **WU-51C · End-to-end demonstration.** Prove open → load symbols → disassemble → decompile a batch → export through the CLI, TUI, GUI and Lua. Compare serial, threaded and multiprocess results. Run non-graphical modes without GUI dependencies.
+    - [ ] Prove [provider substitution and cross-host compatibility](docs/SHARED_SERVICES.md#integration-and-acceptance). Add a test reader without editing dispatch or interfaces. Verify independent catalogs, missing SDKs, symbol mismatches and process replay without a live target.
+    - [ ] Run the same Windows and Linux artifacts on both hosts, including stripped binaries, PDB and DWARF, DLL and shared-library resolution, minidumps and ELF cores. Verify disassembly, decompilation, stacks and recording replay. Fail if offline resolution silently uses host files or live process data.
+    - [ ] Prove repeated live sampling on Linux and Windows against native counters. Resolve stale snapshot totals, Windows wait states and memory accounting, reused IDs and incomplete socket attribution. Replay one capture through every interface and verify equal values, units, evidence and gaps.
+    - [ ] Demonstrate the remote contract with a fake endpoint. Subscribe to host samples, select and inspect a process instance, handle a connection loss and replay a recorded interval without a network connection.
+  - [ ] **WU-51D · Domain migration.** Migrate remaining analysis and session workflows by ownership boundary. Preserve commands and formats. Test permissions, failure, cancellation, recovery and interface parity.
+- [ ] **WU-52 — C++23 best practices and readiness for parallel development.** Depends on WU-51.
+  - [ ] Audit module boundaries against the repository quality gates. Verify ownership, lifetimes, work limits, concurrency, rollback, Unicode, portability and regression coverage.
+  - [ ] Verify the ownership and dependency rules established in WU-51A. Demonstrate that two modules can be developed and validated independently before integration.
+  - [ ] Measure correctness and scaling at 1, 2, 4, 8 and the available CPU limit where supported. Include disassembly, decompilation, indexing, comparison, memory, latency, cancellation and worker failure. Keep benchmark results tied to the tested revision.
+- [ ] **WU-53 — Release verification.** Depends on WU-52. Verify clean installs, interface parity, compatibility, release identity and required build and test gates on Windows and Linux.
 
-## 1k. Wave 8 — Learn From the Binary (`WU-54 .. WU-60`)
+### System Monitor feature backlog
 
-Not started, and in suggested build order. Each unit needs a design section in `docs/ROADMAP_DESIGN.md` before work begins.
+Define contracts during WU-51A and prove a shared host and process sample in WU-51C. Expand the utility after the architecture and quality gates. See the [delivery tests](docs/SYSTEM_MONITOR.md#delivery-and-acceptance).
 
-- [ ] **WU-54** — **Source Beside Assembly.** *(Depends on: `WU-50`)*
+- [ ] **SM-01 — Sampling and reports.** Collect time-aligned host, device and process frames on Windows and Linux. Provide ps-style queries, top-style streams, grouped prstat-style summaries, JSON, NDJSON, CSV and Lua.
+- [ ] **SM-02 — Interactive utility.** Build a Task Manager workspace and htop/btop-style terminal dashboard. Include linked CPU, memory, storage and network widgets, sortable trees, thread and group views, saved layouts and keyboard navigation.
+- [ ] **SM-03 — Investigation.** Add a bounded history, interval selection, pinned comparisons, alerts, resource ownership and replay. Follow captured evidence to matching images, symbols, disassembly and pseudocode.
+- [ ] **SM-04 — Validation.** Check observer cost, capacity limits, incomplete sources, device and PID reuse, a slow consumer, offline replay and consistent results across all interfaces.
+
+### Lightweight remote agent backlog
+
+Follow the [remote agent architecture and acceptance matrix](docs/REMOTE_AGENT.md). Establish shared contracts in WU-51A. Reuse runtime and monitor providers after the architecture and quality gates. Keep monitoring usable with debugging disabled.
+
+- [ ] **RA-01 — Packaging and connections.** Build and package a small, optional, headless `peelf_agent` for Windows and Linux. Add an authenticated viewer provider, explicit local authorization, revocation, capability negotiation and bounded transport. Verify a standalone build without viewer dependencies.
+- [ ] **RA-02 — Monitor.** Stream permitted host and process metrics into System Monitor from either OS. Support shared subscriptions, stable host and process identity, timestamps, lost samples, bounded queues, cancellation and local recording.
+- [ ] **RA-03 — Inspect.** Expose authorized read-only process details, modules, mappings, threads and resources. Preserve redaction, evidence and missing fields. Correlate with matching images and symbols on the viewer.
+- [ ] **RA-04 — Debug.** Add separately authorized native attach to a running fixture, stop inspection, breakpoint and stepping support, continue and detach. Enforce one controller, finite grants, safe disconnect recovery and preservation of existing stops.
+- [ ] **RA-05 — Prove interoperability.** Test Windows and Linux viewers against both agents via GUI, TUI, CLI and Lua. Check permissions, incompatible versions, process reuse, failed detach, forced disconnect, offline replay and measured agent overhead. Publish supported capabilities and limitations per pairing.
+
+## 1k. Wave 8 — Learn From the Binary (`WU-54 .. WU-62`)
+
+Not started, and in suggested build order. Start after the architecture and quality gates (`WU-51`, `WU-52`). Put each feature's logic in the owning library under the [module ownership rules](docs/architecture/REPOSITORY_STRUCTURE.md) and offer it through the [shared operations](docs/MODULAR_ARCHITECTURE.md#2-define-the-contract-before-moving-a-feature), not only the GUI. `WU-54` and `WU-55` have full specs. The others each need a design section in `docs/ROADMAP_DESIGN.md` before work begins.
+
+- [ ] **WU-54** — **Explain What I Clicked: Plain-English Instruction & Header-Field Explanations.** *(Depends on: `WU-52`)*
+  - Selecting an instruction shows what it does, which registers and flags it reads and writes, and what it is likely there for; selecting a header field shows what the field means and what its current value implies. Works offline from in-tree text. Full spec: [`docs/ROADMAP_DESIGN.md` §4](docs/ROADMAP_DESIGN.md#wu-54--explain-what-i-clicked).
+- [ ] **WU-55** — **Structure-Coloured Hex View.** *(Depends on: `WU-54`)*
+  - Tint each byte in `Hex View` by the header, table or field that owns it, with the field name, decoded value and explanation on hover. Full spec: [`docs/ROADMAP_DESIGN.md` §4](docs/ROADMAP_DESIGN.md#wu-55--structure-coloured-hex-view).
+- [ ] **WU-56** — **Source Beside Assembly.** *(Depends on: `WU-52`)*
   - Show the source text next to `Disassembly`, with matching lines highlighted in both. PDB/DWARF line mappings are already loaded, but only `file:line` is displayed. Needs source search paths/path remapping for binaries built on another machine, and a clear notice when the file is missing or does not match the debug information.
-- [ ] **WU-55** — **Safe Function Sandbox.** *(Depends on: `WU-51`)*
+- [ ] **WU-57** — **Safe Function Sandbox.** *(Depends on: `WU-54`)*
   - Step through one function with user-supplied registers, arguments and memory, without running the program. Emulated code must have no access to host files, network, processes or memory; imported calls stop or use explicit stubs; instruction and memory limits apply. Start with a bounded x86-64 integer subset and stop with a clear message on anything unsupported. Do not link Unicorn: it is GPL and this repository is BSD-2-Clause.
-- [ ] **WU-56** — **Recognise Library Functions in Stripped Files.** *(Depends on: `WU-50`)*
+- [ ] **WU-58** — **Recognise Library Functions in Stripped Files.** *(Depends on: `WU-52`)*
   - Label statically linked functions such as `memcpy` and `printf` by matching them against signatures generated from known library builds. Evaluate reusing the relocation-tolerant function fingerprints in `binary_diff`. Show the confidence and signature source for each match, never replace a user-supplied name, and check the licence of any signature data before shipping it.
-- [ ] **WU-57** — **PE Resource Previews.** *(Depends on: `WU-50`)*
+- [ ] **WU-59** — **PE Resource Previews.** *(Depends on: `WU-52`)*
   - Preview icons, bitmaps, dialogs, string tables and text, and export a resource to a file. `Structure` currently lists resources by numeric type/name/language ID and opens them as raw hex. Treat resource data as hostile input: bounded decoding plus fuzz coverage.
-- [ ] **WU-58** — **Symbol Server Downloads.** *(Depends on: `WU-50`)*
+- [ ] **WU-60** — **Symbol Server Downloads.** *(Depends on: `WU-52`)*
   - Fetch matching PDBs from the Microsoft symbol server into a local cache, verified by the existing RSDS GUID+Age check. Off by default, because a request reveals which file is being inspected; keep the offline guarantee covered by `P7-11`.
-- [ ] **WU-59** — **Conditional Breakpoints.** *(Depends on: `WU-50`)*
+- [ ] **WU-61** — **Conditional Breakpoints.** *(Depends on: `WU-52`)*
   - Stop only when an expression over registers, memory or `hit_count` is true. Cover the `ptrace`, Win32 and GDB remote sessions, and pause with a diagnostic if a condition cannot be evaluated.
-- [ ] **WU-60** — **Lua Access to Functions & Cross-References.** *(Depends on: `WU-50`)*
+- [ ] **WU-62** — **Lua Access to Functions & Cross-References.** *(Depends on: `WU-52`)*
   - Add read-only `peelf.functions()`, `peelf.xrefs_to(va)` and `peelf.xrefs_from(va)` over `FunctionIndex` and `ReferenceIndex`, in both the `Scripting` console and `--headless --script`, reporting partial scan coverage and respecting `ScriptLimits`.
 
 ## 2. Key decisions & open questions
@@ -246,33 +287,11 @@ Resolve these before the phases they gate; defaults are the recommended path.
 
 ## 3. Target architecture
 
-Proposed layout (incremental migration, not a big-bang rewrite):
+Follow the [repository layout and dependency direction](docs/architecture/REPOSITORY_STRUCTURE.md), [modular design](docs/MODULAR_ARCHITECTURE.md) and [provider contracts](docs/SHARED_SERVICES.md). The viewer launcher belongs in `apps/viewer`, CLI, GUI and Lua in `frontends`, and reusable functionality under `libs`. The [source map](docs/architecture/SOURCE_MAP.tsv) tracks moves from the audited revision. Module ownership takes precedence over the historical directory names in completed tasks.
 
-```
-libs/peelf_core/
-  include/peelf/
-    error.hpp          # Error + Result<T> = std::expected<T, Error>
-    byte_reader.hpp    # fixed endian-aware reader (no broken vtable)
-    binary_image.hpp   # IBinaryImage interface + shared value types
-    pe/                # PeImage : IBinaryImage
-    elf/               # ElfImage : IBinaryImage
-    mapping/           # FileMapping (cleaned up)
-  src/ …
-apps/viewer/
-  src/
-    app/               # application, main, config
-    render/            # vulkan_manager + imgui glue   (was vulkan/)
-    panels/            # UI panels                      (was ui/)
-    disasm/            # disassembler (spelling fixed)  (was dissassembler/)
-    decompile/         # IDecompiler + backend adapte
-    viewmodel/         # adapts core IBinaryImage -> panel-friendly data
-```
-
-**Shared value types** (in `binary_image.hpp`): `Architecture`, `Endianness`,
-`ImageKind { Executable, SharedLibrary, Object, Core, Unknown }`, `Section`,
-`Segment`, `Symbol`, `ImportEntry`, `ExportEntry`, `RelocationGroup`, `StringRef`.
-`IBinaryImage` exposes these uniformly; PE/ELF-only extras are reachable via the
-concrete type (downcast) or a `format_details()` `std::variant`.
+- [ ] Check that every production translation unit has one owner and tests link those owners. Remove stale include roots, duplicate compilation and obsolete target references.
+- [ ] Verify the final dependency graph, build options, installed resources and lint inputs on both platforms. Retain headless operation without GUI dependencies.
+- [ ] Complete WU-51 through WU-53 using fresh results. Directory placement alone does not establish runtime isolation, feature parity or test success.
 
 ## 4. Cross-cutting conventions
 
@@ -444,7 +463,9 @@ Each item is owned by a Phase-0/6/7 task above.
 | TD-15 | No tests, CI, or lint enforcement | repo-wide | P7-1..P7-3 |
 | TD-16 | Duplicate `Disassembly` ImGui window (`DisassemblyPanel::draw` + `render_disassembly_panel` both `Begin("Disassembly")`); plus a dead reference self-assign | `ui/ui_app.cpp`, `ui/ui_panels_disasm.cpp` | P6-6 |
 
-## 14. Suggested sequencing
+## 14. Original phase sequencing
+
+For current work, start with WU-51 in §1j. The sequence below describes the original implementation phases.
 
 1. **Phase 0** (debt + foundations) — unblocks all.
 2. **Phase 1** (unified model) — the spine everything hangs off.

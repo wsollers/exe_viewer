@@ -1,9 +1,9 @@
 #include "fuzz_targets.hpp"
 
-#include <peelf/binary_image.hpp>
-#include <peelf/demangle.hpp>
-#include <peelf/dwarf.hpp>
-#include <peelf/pdb.hpp>
+#include <peelf/images/common/binary_image.hpp>
+#include <peelf/symbols/demangle/demangle.hpp>
+#include <peelf/symbols/dwarf/dwarf.hpp>
+#include <peelf/symbols/pdb/pdb.hpp>
 
 #include <algorithm>
 #include <cstddef>

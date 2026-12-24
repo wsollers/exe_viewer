@@ -1,12 +1,14 @@
 # PE / ELF Explorer — C++23 Conformance & Next-Gen Roadmap Design
 
-This document is the authoritative, validated architectural specification and dependency-ordered execution plan for the **C++23 / CppCoreGuidelines / Effective Modern C++ Conformance Upgrade (`WU-19a..WU-19d`)** and the **Next-Gen Capability Roadmap (`WU-21..WU-28`)**.
+This document preserves the historical architectural specification and dependency-ordered execution plan for the **C++23 / CppCoreGuidelines / Effective Modern C++ Conformance Upgrade (`WU-19a..WU-19d`)** and the **Next-Gen Capability Roadmap (`WU-21..WU-28`)**.
+
+These waves have been implemented. Historical baseline counts and future-tense requirements below describe the original plan, not the current feature inventory. See the [User Guide](USER_GUIDE.md) and [Architecture](ARCHITECTURE.md) for current behavior, and [ToDo.md](../ToDo.md) for subsequent work.
 
 Each work unit is scoped as a self-contained, single-PR/commit slice on `main` that must compile cleanly under `-Werror` (Clang 18 Debug, Release, and `clang18-asan-ubsan`) and `/W4 /WX /FS` (MSVC 2022 Debug and Release) with **zero regressions across the CTest suite (`326+` tests)** and new focused unit tests for every added behavior.
 
 Related documentation:
 - **[User Guide (`docs/USER_GUIDE.md`)](USER_GUIDE.md)** — Current capabilities, UI workflows, and headless CLI reference
-- **[Architecture (`docs/ARCHITECTURE.md`)](ARCHITECTURE.md)** — Post-`89cf67f` target boundaries and runtime data flows
+- **[Architecture (`docs/ARCHITECTURE.md`)](ARCHITECTURE.md)** — Current target boundaries and runtime data flows
 - **[Development Tracker (`ToDo.md`)](../ToDo.md)** — Master checklist and historical `WU-01..WU-18` log
 
 ---
@@ -345,16 +347,19 @@ flowchart TD
 
 ---
 
-## 4. Wave 7 — Explaining the Binary (`WU-51..WU-52`)
+## 4. Wave 8 — Explaining the Binary (`WU-54..WU-55`)
 
 The viewer already shows most of what is in an executable. These two units explain it, for someone learning how executables work.
 
-File names below describe the tree at `f4b4b1d`. A code reorganisation was in progress when this was written, so follow the new location of each component where it has moved. Both units keep their logic free of ImGui so it can be unit tested.
+Start both after the architecture and quality gates (`WU-51`, `WU-52`). File locations below describe the modular tree at `3433f23`; the [module ownership rules](architecture/REPOSITORY_STRUCTURE.md) take precedence if a component moves again.
 
-### `WU-51` — Explain What I Clicked
-- **Depends on**: `WU-50`
+Both units follow the [operation contract](MODULAR_ARCHITECTURE.md#2-define-the-contract-before-moving-a-feature): the logic lives in `libs/`, takes an explicit address or field rather than a GUI selection, and returns the same result to the CLI, TUI, GUI and Lua. Only presentation lives in `frontends/gui`.
+
+### `WU-54` — Explain What I Clicked
+- **Depends on**: `WU-52`
 - **Goal**: select an instruction or a header field and read, in plain English, what it does and why it is there.
-- **Builds on**: Capstone detail mode (already enabled in `Disassembler::init`), `ViewerSelection`, `build_selection_detail_properties` and `StructureCatalog`.
+- **Builds on**: Capstone detail mode (already enabled in `Disassembler::init`), `StructureCatalog`, `ViewerSelection`, and `build_selection_detail_properties`.
+- **Ownership**: explanation text and logic in `libs/analysis` (`decode` for instructions, `types` for fields). The `Details` section and tooltips in `frontends/gui`.
 - **Design & Requirements**:
   1. **Instruction explanations**:
      - *Summary*: one sentence using the real operands, for example `lea rax, [rbx+8]` gives "Computes the address `rbx + 8` and stores it in `rax`. It does not read memory."
@@ -367,20 +372,24 @@ File names below describe the tree at `f4b4b1d`. A code reorganisation was in pr
   3. **Where it appears**: an **Explain** section in `Details`, updated on selection, and a short hover tooltip on mnemonics in `Disassembly`. A **View > Explanations** toggle hides both. No new dockable panel is needed.
   4. **Content**: write the text for this project and compile it in. It must work offline. Do not copy vendor manuals or other tools' descriptions without a compatible licence.
   5. **Cost**: explain only the selected or hovered item, never a whole listing.
+  6. **Other interfaces**: expose one read-only explain operation that accepts a virtual address or a structure and field name, and returns summary, effects, likely purpose and availability as separate values. Bind it to the CLI and Lua, and to the TUI once that exists.
 - **Out of scope**: AI-generated text, whole-function summaries and translations.
 - **Verification**:
   - Golden tests for the most common x86-64 instructions, including `mov` against `lea`, sign and zero extension, conditional jumps, implicit operands (`push`, `call`, `mul`, `rep movsb`) and partial-register writes.
   - Idiom tests with a near miss for each, such as `xor eax, ebx` not being reported as zeroing.
   - A completeness test that fails if a field in a covered schema has no explanation.
+  - The CLI and Lua return the same normalized result as the GUI for the same input, with the GUI disabled in the build.
   - Every supported architecture returns either effects or an explicit "not available", without crashing on undecodable bytes.
 - **Done when**: with a stripped PE and a stripped ELF open, clicking any covered header field, or any instruction in the tested x86-64 set, shows a correct explanation without network access.
 
 ---
 
-### `WU-52` — Structure-Coloured Hex View
-- **Depends on**: `WU-51` (hover text reuses its field explanations)
+### `WU-55` — Structure-Coloured Hex View
+- **Depends on**: `WU-54` (hover text reuses its field explanations)
 - **Goal**: see at a glance which header, table or field every byte in `Hex View` belongs to.
 - **Builds on**: `HexViewPanel` (which currently colours only selection, unreadable and patched bytes), `StructureCatalog`/`evaluate_structure`, and the file offsets and sizes already on `IBinaryImage`.
+- **Related work**: the [capability audit](CAPABILITY_AUDIT.md) asks for every parsed field to link to its exact byte span, interpretation and parent. This map should be the single source for both.
+- **Ownership**: `ByteOwnershipMap` and its builder in `libs/analysis`, the background job in `libs/execution`, and tinting, legend and hover in `frontends/gui`.
 - **Design & Requirements**:
   1. **Byte ownership map**:
      - Add a `ByteOwnershipMap` of sorted file ranges. Each entry has an offset, size, category, structure name, field name, and a parent for nesting. Lookup returns the most specific owner in `O(log N)`.
@@ -391,9 +400,10 @@ File names below describe the tree at `f4b4b1d`. A code reorganisation was in pr
      - Tint the cell background by category. Adjacent fields alternate between two shades so their edges are visible.
      - Keep the existing text colours. Patch and selection highlighting draw above the tint and must stay readable.
      - Look up only visible rows, so scrolling cost does not depend on file size.
-     - Add palette entries to `theme.ini`, and a legend that names each category so colour is never the only cue.
+     - Add palette entries to `frontends/gui/resources/theme.ini`, and a legend that names each category so colour is never the only cue.
   3. **Interaction**:
-     - Hover shows the path (`Optional Header > AddressOfEntryPoint`), decoded value, and the `WU-51` explanation. For a patched byte, show this below the existing original-versus-patched details.
+     - Expose a read-only operation that returns the owner of an offset, or the owned ranges in an interval, so the CLI and Lua can query the same map.
+     - Hover shows the path (`Optional Header > AddressOfEntryPoint`), decoded value, and the `WU-54` explanation. For a patched byte, show this below the existing original-versus-patched details.
      - Add **Select whole field** to the byte context menu. Clicking a legend item jumps to the next range in that category.
      - A **Colour by structure** toggle in the panel toolbar, on by default and remembered between sessions.
   4. **Updates**: build off the UI thread with cancellation, tied to the file generation and edit revision, so header edits recolour the view and results for an old file are dropped.
@@ -403,5 +413,5 @@ File names below describe the tree at `f4b4b1d`. A code reorganisation was in pr
   - Ownership tests on the existing PE32, PE32+, ELF32 and ELF64 fixtures, including big-endian: known offsets map to the expected field, and ranges stay in bounds.
   - Hostile-input tests for overlapping sections, truncated tables, wrapped offsets and huge entry counts, with the builder added to an existing fuzz harness.
   - Revision tests: a header patch changes the decoded value, and a stale build is discarded.
-  - A lookup benchmark on a large generated map, plus a manual contrast check with the shipped theme.
+  - A lookup benchmark on a large generated map, plus a manual contrast check with the shipped light theme.
 - **Done when**: opening a PE or ELF shows its headers and tables tinted, hovering any covered header byte names its field and value, and patch editing behaves as it did before.
