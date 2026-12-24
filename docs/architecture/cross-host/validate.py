@@ -596,18 +596,19 @@ def check_shape(data):
     return errors
 
 
-def check_source(path, symbol):
+def check_source(path, symbol, at_baseline=False):
+    """The file must exist. Its code may change after the baseline, so symbols are checked only there."""
     file = ROOT / path
     if not file.is_file():
         return [f"cited file does not exist: {path}"]
-    return [] if symbol in read(file) else [f"{symbol!r} does not appear in {path}"]
+    return [] if not at_baseline or symbol in read(file) else [f"{symbol!r} does not appear in {path}"]
 
 
 LINK = re.compile(r"\[([^\]]+)\]\(([^)\s]+)\)")
 
 
 def check_links(name, text, at_baseline=False):
-    """Links must resolve and cite code that is in the file, on the exact line at the baseline."""
+    """Links must resolve. At the baseline, a line link must show the cited code on that line."""
     errors = []
     for label, target in LINK.findall(re.sub(r"```.*?```", "", text, flags=re.S)):
         if re.match(r"[a-z]+:", target):
@@ -621,10 +622,7 @@ def check_links(name, text, at_baseline=False):
             code = re.findall(r"`([^`]+)`", label)
             if not code:
                 errors.append(f"{name}: line link {target} needs a `symbol` label")
-            elif not at_baseline:
-                if code[0] not in read(file):
-                    errors.append(f"{name}: {code[0]!r} does not appear in {path}")
-            elif number > len(lines) or code[0] not in lines[number - 1]:
+            elif at_baseline and (number > len(lines) or code[0] not in lines[number - 1]):
                 errors.append(f"{name}: {code[0]!r} is not at {target}")
         elif anchor and file.suffix == ".md":
             slugs = {re.sub(r"[^\w\- ]", "", h.lower()).strip().replace(" ", "-")
@@ -684,7 +682,7 @@ def validate(data, at_baseline=False):
         if faults:
             errors.append(f"{case['name']}: {sorted(faults)}\n  computed {json.dumps(results['linux'])}")
         for source in case["sources"]:
-            errors += [f"{case['name']}: {e}" for e in check_source(source["path"], source["symbol"])]
+            errors += [f"{case['name']}: {e}" for e in check_source(source["path"], source["symbol"], at_baseline)]
     errors += check_matrix(read(HERE / "matrix.tsv"), {c["name"] for c in data["cases"]}, all_tests())
     for name in ("resolution.md", "handoff.md"):
         errors += check_links(name, read(HERE / name), at_baseline)
@@ -844,7 +842,7 @@ def self_test(data):
         change(broken)
         expect(check_shape(broken), f"fixture: {label}")
     expect(check_source("libs/none.cpp", "x"), "missing source file")
-    expect(check_source("libs/images/src/dependencies/dependency_tree.cpp", "no_such_symbol"), "missing symbol")
+    expect(check_source("libs/images/src/dependencies/dependency_tree.cpp", "no_such_symbol", True), "missing symbol")
     expect(check_links("resolution.md", "[x](nowhere.md)"), "broken link")
     expect(check_links("resolution.md", "[`GraphBuilder`](../../../libs/images/src/dependencies/dependency_tree.cpp#L1)", True),
            "link to the wrong line")
