@@ -120,7 +120,7 @@ DetailTable make_use_table(const ResourceUses& uses, bool compact) {
     for (const auto& use : uses.rows) {
         table.rows.push_back({pid_text(use), use.process, use.owner, use.service,
                               use.type.empty() ? std::string{peelf::to_string(use.kind)} : use.type,
-                              use.target, use.remote, use.state, use.access,
+                              compact && use.target.empty() ? "(no name)" : use.target, use.remote, use.state, use.access,
                               use.handle ? std::format("{}", *use.handle) : std::string{}});
     }
     if (compact) {

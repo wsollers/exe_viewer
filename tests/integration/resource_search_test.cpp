@@ -202,6 +202,14 @@ TEST(ResourceMatchTest, RefusesSearchesWithoutATargetOrWithContradictions) {
     EXPECT_TRUE(validate({.kinds = use_mask({UseKind::Socket})}));
 }
 
+TEST(ResourceMatchTest, SaysWhenAFileHasNoName) {
+    ResourceUses uses;
+    uses.rows.push_back({.pid = 7, .kind = UseKind::File});
+    const auto table = mon::make_use_table(uses, true);
+    ASSERT_EQ(table.rows.size(), 1u);
+    EXPECT_TRUE(std::ranges::contains(table.rows[0], "(no name)"));
+}
+
 TEST(ResourceMatchTest, MatchesFilesFoldersAndText) {
     const ResourceMatcher file{{.target = Target::Path, .text = "x"}, {"/data/log"}, false, false};
     EXPECT_TRUE(file.name(UseKind::File, "/data/log"));
@@ -290,7 +298,7 @@ TEST(ResourceMatchTest, ReadsLinuxTables) {
 
 TEST(ResourceSearchTest, FindsAnOpenFileByPathFolderAndText) {
     const peelf_test::ScopedTempDir dir{"peelf_who"};
-    const auto path = dir / "wanted file é.txt";
+    const auto path = dir / std::filesystem::path{u8"wanted file \u00e9.txt"};
     std::ofstream writer{path};
     std::ofstream{dir / "other.txt"} << "closed again";
     writer << "x" << std::flush;
@@ -304,7 +312,8 @@ TEST(ResourceSearchTest, FindsAnOpenFileByPathFolderAndText) {
     EXPECT_TRUE(rows[0].creation);
     EXPECT_FALSE(rows[0].process.empty());
     EXPECT_FALSE(rows[0].owner.empty());
-    EXPECT_TRUE(rows[0].target.ends_with("wanted file é.txt")) << rows[0].target;
+    EXPECT_FALSE(rows[0].owner.starts_with("S-1-")) << rows[0].owner;
+    EXPECT_TRUE(rows[0].target.ends_with(utf8(path.filename()))) << rows[0].target;
     EXPECT_FALSE(by_path.path_missing);
     EXPECT_GT(by_path.processes, 0u);
     EXPECT_FALSE(by_path.timed_out);

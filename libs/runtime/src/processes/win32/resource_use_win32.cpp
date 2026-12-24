@@ -6,6 +6,7 @@
 #include <peelf/runtime/processes/common/resource_match.hpp>
 
 #include <psapi.h>
+#include <sddl.h>
 
 #include <algorithm>
 #include <array>
@@ -218,6 +219,27 @@ private:
     }
 }
 
+/// `DOMAIN\name` of an account that is given as `S-1-...`, or the same text when it has no name.
+[[nodiscard]] std::string account_name(const std::string& sid) {
+    PSID raw = nullptr;
+    if (::ConvertStringSidToSidW(to_wide(sid).c_str(), &raw) == FALSE) {
+        return sid;
+    }
+    const std::unique_ptr<void, decltype(&::LocalFree)> owned(raw, &::LocalFree);
+    std::array<wchar_t, 256> name{};
+    std::array<wchar_t, 256> domain{};
+    auto name_size = static_cast<DWORD>(name.size());
+    auto domain_size = static_cast<DWORD>(domain.size());
+    SID_NAME_USE use = SidTypeUnknown;
+    if (::LookupAccountSidW(nullptr, raw, name.data(), &name_size, domain.data(), &domain_size,
+                            &use) == FALSE) {
+        return sid;
+    }
+    const auto account = win32::to_utf8(name.data(), name_size);
+    return domain_size == 0 ? account
+                            : win32::to_utf8(domain.data(), domain_size) + "\\" + account;
+}
+
 struct Found {
     ProcessId pid{};
     UseKind kind{};
@@ -364,9 +386,25 @@ public:
         if (work_->matcher.wants_sockets()) {
             search_sockets();
         }
+        name_owners();
     }
 
 private:
+    /// Few accounts own all the processes, so each one is looked up once.
+    void name_owners() {
+        std::map<std::string, std::string> names;
+        for (auto& row : out_.rows) {
+            if (row.owner.empty()) {
+                continue;
+            }
+            const auto [it, added] = names.try_emplace(row.owner, row.owner);
+            if (added && !stop_.stop_requested() && Clock::now() < end_) {
+                it->second = account_name(it->first);
+            }
+            row.owner = it->second;
+        }
+    }
+
     [[nodiscard]] bool selected(ProcessId pid) const noexcept {
         return !query_.pid || *query_.pid == pid;
     }

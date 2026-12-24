@@ -72,7 +72,7 @@ struct ResourceUse {
     ProcessId pid{};
     std::optional<CreationStamp> creation{};  ///< Absent when nothing proves the PID later.
     std::string process{};
-    std::string owner{};    ///< Account identifier. Empty when unknown.
+    std::string owner{};    ///< Account name, or its identifier when it has none. Empty when unknown.
     std::string service{};
     UseKind kind{UseKind::Object};
     std::string type{};     ///< "tcp6", or the system's name for a kind of object.

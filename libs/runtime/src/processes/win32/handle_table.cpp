@@ -259,13 +259,19 @@ std::string plain_path(std::string path) {
 
 std::string final_path(HANDLE file) {
     std::vector<wchar_t> path(512);
-    for (int attempt = 0; attempt < 3; ++attempt) {
-        const DWORD length = ::GetFinalPathNameByHandleW(
-            file, path.data(), static_cast<DWORD>(path.size()), VOLUME_NAME_DOS);
-        if (length < path.size()) {
-            return plain_path(to_utf8(path.data(), length));
+    // A volume without a drive letter still has a device name.
+    for (const DWORD form : {DWORD{VOLUME_NAME_DOS}, DWORD{VOLUME_NAME_NT}}) {
+        for (int attempt = 0; attempt < 3; ++attempt) {
+            const DWORD length = ::GetFinalPathNameByHandleW(
+                file, path.data(), static_cast<DWORD>(path.size()), form);
+            if (length == 0) {
+                break;
+            }
+            if (length < path.size()) {
+                return plain_path(to_utf8(path.data(), length));
+            }
+            path.resize(static_cast<std::size_t>(length) + 1);
         }
-        path.resize(static_cast<std::size_t>(length) + 1);
     }
     return {};
 }
