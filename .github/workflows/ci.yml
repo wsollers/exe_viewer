@@ -96,6 +96,8 @@ jobs:
           test -f "${STAGE_DIR}/share/peelf_explorer/resources/theme.ini"
           test -f "${STAGE_DIR}/share/peelf_explorer/resources/bn_decompile.py"
           test -f "${STAGE_DIR}/share/peelf_explorer/resources/PeelfDecompile.java"
+          test -f "${STAGE_DIR}/share/peelf_explorer/resources/ghidra/LICENSE"
+          "${STAGE_DIR}/bin/peelf_ghidra_engine" --version
           ! env -u LD_LIBRARY_PATH ldd "${STAGE_DIR}/bin/peelf_viewer" | grep -q "not found"
           if [ "${{ matrix.preset }}" = "clang18-release" ]; then
             CPACK_DIR="${RUNNER_TEMP}/peelf-cpack"
@@ -356,7 +358,7 @@ jobs:
           }
           & $exe --headless --summary tests/fixtures/hello.elf | Out-Null
           if ($LASTEXITCODE -ne 0) { throw "Installed --headless --summary failed" }
-          foreach ($rel in @("bin/peelf_gui.dll", "bin/resources/theme.ini", "bin/resources/bn_decompile.py", "bin/resources/PeelfDecompile.java")) {
+          foreach ($rel in @("bin/peelf_gui.dll", "bin/resources/theme.ini", "bin/resources/bn_decompile.py", "bin/resources/PeelfDecompile.java", "bin/peelf_ghidra_engine.exe", "bin/resources/ghidra/LICENSE")) {
             if (-not (Test-Path (Join-Path $stageDir $rel))) {
               throw "Missing installed runtime file: $rel"
             }

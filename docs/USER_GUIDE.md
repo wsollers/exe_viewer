@@ -378,6 +378,8 @@ flowchart LR
     cache -->|Yes| ui["Decompile Panel<br/>(Line <-> VA Sync)"]
     cache -->|No| ghidra["Ghidra Persistent Workspace<br/>(analyzeHeadless + PeelfDecompile)"]
     sel -->|Choose built-in provider| pseudo["Structured Pseudo-C"]
+    cache -->|Bundled engine chosen| engine["Ghidra engine<br/>(helper program, one function)"]
+    engine --> ui
     ghidra --> ui
     pseudo --> ui
 ```
@@ -434,7 +436,9 @@ Select any function or instruction and press **`F5`** (**Navigate > Decompile se
 
 1. **Backend Selection**:
    - **Ghidra** is the primary external provider. Select **Structured Pseudo-C (built-in)** to work without an external decompiler. If a provider fails, inspect its diagnostic and use **Decompile with Structured Pseudo-C**.
-   - Switch backends explicitly in the **Decompiler** toolbar dropdown (`Ghidra`, `Binary Ninja HLIL`, `Annotated assembly`, `Structured Pseudo-C (built-in)`, `RetDec CLI`).
+   - Switch backends explicitly in the **Decompiler** toolbar dropdown (`Ghidra`, `Binary Ninja HLIL`, `Annotated assembly`, `Structured Pseudo-C (built-in)`, `RetDec CLI`, `Ghidra engine (bundled)`).
+   - **Ghidra engine (bundled)** runs Ghidra's native decompiler from a small helper program, `peelf_ghidra_engine`, that ships beside the viewer. It needs neither Java nor a Ghidra installation. It analyzes only the selected function, so most results appear in well under a second. It supports x86, x86-64, ARM, ARM64, MIPS, PowerPC and little-endian RISC-V. If a function needs more than 60 seconds, or the engine cannot read it, the panel shows the built-in result and says why.
+   - A full **Ghidra** installation analyzes the whole program first. It can recover some types and parameters that the bundled engine cannot see from one function.
 2. **Persistent Workspaces & `DecompileCache`**:
    - First-time Ghidra decompilation of a binary creates a keyed headless project in your local cache directory; decompiling additional functions in the same binary reuses the analyzed project (`-noanalysis`) and stores `(binary_revision, backend, function_va)` results in `DecompileCache` for reuse.
    - Staging or undoing a binary patch bumps `edit_revision`, automatically invalidating stale cached pseudo-C so re-pressing `F5` reflects patched instructions.
@@ -1006,6 +1010,7 @@ peelf_viewer --headless [<binary_or_dump>] [options]
 | `--graph-max-nodes <N>` | Maximum nodes emitted in each exported graph (`1..8192`, default `64`) |
 | `--graph-format <dot\|svg\|png\|json>` | Graph export format (alias `--format` in `--graph` mode; defaults to `json` in batch mode, else inferred from `--output` extension or `dot` on `stdout`) |
 | `--decompile <symbol\|0xVA>` | Repeatable headless native `StructuredPseudoC` decompilation (compatible with `--symbols-file`); supports `--format text`/`c` (annotated C with source provenance) and `--format json` (`peelf_decompile/1`), automatically applying DWARF/PDB parameter & stack-buffer variable names/types when present |
+| `--provider <structured\|ghidra-engine>` | Decompiler for `--decompile`. `structured` (default) is the built-in one. `ghidra-engine` is the bundled Ghidra engine. When it cannot finish a function, the output uses the built-in decompiler and a note on stderr gives the reason |
 | `--xrefs <sym\|0xVA\|substr>` | Repeatable cross-reference harvester (`peelf_xrefs/1` JSON or `text`) emitting incoming `xrefs_to` (`call`/`jump`/`data_ref` + vtable slots + PLT/IAT thunk aliases + `source_file`/`source_line`) and outgoing `xrefs_from` (`calls`, `imports`, decoded `strings`, `globals`) for functions, imports, vtables, or string literal substrings |
 | `--trace-to <sink\|0xVA>` | Repeatable entry-to-sink shortest call-chain tracer (`peelf_trace/1` JSON or `text`) from public entry roots (`main`, exports, `.init_array`/TLS callbacks, RTTI vtable methods, or explicit `--from <entry>`) up to `--max-depth <1..16>` (default `8`), summarizing dominating CFG conditional guard instructions (`cmp`/`test` + branch + arm) at every hop |
 | `--from <entry\|0xVA>` | Repeatable explicit entry function selector for `--trace-to` |
@@ -1088,6 +1093,7 @@ peelf_viewer --headless ./sandbox/my_service.stripped \
 
 # 10. Headless native StructuredPseudoC decompilation, xrefs, sink call-chain trace & LLM dissection
 peelf_viewer --headless ./build/my_service --decompile handle_request --format json
+peelf_viewer --headless ./build/my_service --decompile handle_request --provider ghidra-engine
 peelf_viewer --headless ./build/my_service --xrefs popen --format json
 peelf_viewer --headless ./build/my_service --trace-to popen --max-depth 8 --format json
 peelf_viewer --headless ./build/my_service --dissect handle_request --output dissect.json

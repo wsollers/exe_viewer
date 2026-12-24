@@ -16,19 +16,22 @@ constexpr std::uint64_t maximum_members = 65536;
 
 [[nodiscard]] std::string read_file(const std::string& path) {
     std::ifstream file(path, std::ios::binary);
-    if (!file) throw std::runtime_error("Cannot open an input file");
+    if (!file)
+        throw std::runtime_error("Cannot open an input file");
     std::string text{std::istreambuf_iterator<char>(file), {}};
-    if (file.bad()) throw std::runtime_error("Cannot read an input file");
+    if (file.bad())
+        throw std::runtime_error("Cannot read an input file");
     return text;
 }
 
 class Reader {
-public:
+  public:
     explicit Reader(std::string_view text) : text_(text) {}
 
     std::string_view word() {
         const auto begin = text_.find_first_not_of(" \r\n");
-        if (begin == std::string_view::npos) throw std::runtime_error("Truncated decompiler job");
+        if (begin == std::string_view::npos)
+            throw std::runtime_error("Truncated decompiler job");
         text_.remove_prefix(begin);
         const auto end = std::min(text_.find_first_of(" \r\n"), text_.size());
         const auto result = text_.substr(0, end);
@@ -46,22 +49,27 @@ public:
     }
 
     std::uint64_t count(std::string_view keyword, std::uint64_t maximum) {
-        if (word() != keyword) throw std::runtime_error("Unexpected section in decompiler job");
+        if (word() != keyword)
+            throw std::runtime_error("Unexpected section in decompiler job");
         const auto value = number();
-        if (value > maximum) throw std::runtime_error("Too many entries in decompiler job");
+        if (value > maximum)
+            throw std::runtime_error("Too many entries in decompiler job");
         return value;
     }
 
     // Text travels as hexadecimal, so names need no quoting. "-" is the empty string.
     std::string text() {
         const auto token = word();
-        if (token == "-") return {};
-        if (token.size() % 2 != 0) throw std::runtime_error("Invalid text in decompiler job");
+        if (token == "-")
+            return {};
+        if (token.size() % 2 != 0)
+            throw std::runtime_error("Invalid text in decompiler job");
         std::string result;
         result.reserve(token.size() / 2);
         for (std::size_t i = 0; i < token.size(); i += 2) {
             unsigned value{};
-            const auto [end, error] = std::from_chars(token.data() + i, token.data() + i + 2, value, 16);
+            const auto [end, error] =
+                std::from_chars(token.data() + i, token.data() + i + 2, value, 16);
             if (error != std::errc{} || end != token.data() + i + 2)
                 throw std::runtime_error("Invalid text in decompiler job");
             result.push_back(static_cast<char>(value));
@@ -69,7 +77,7 @@ public:
         return result;
     }
 
-private:
+  private:
     std::string_view text_;
 };
 
@@ -78,7 +86,8 @@ private:
 Job read_job(const std::string& job_path, const std::string& image_path) {
     const auto text = read_file(job_path);
     Reader in(text);
-    if (in.count("PEELF_ENGINE", 1) != 1) throw std::runtime_error("Unsupported decompiler job version");
+    if (in.count("PEELF_ENGINE", 1) != 1)
+        throw std::runtime_error("Unsupported decompiler job version");
 
     Job job;
     job.language = in.text();
@@ -98,10 +107,12 @@ Job read_job(const std::string& job_path, const std::string& image_path) {
         region.file_size = in.number();
         region.writable = in.number() != 0;
         region.executable = in.number() != 0;
-        if (region.memory_size == 0) continue;
+        if (region.memory_size == 0)
+            continue;
         region.memory_size = std::min(region.memory_size, UINT64_MAX - region.address);
         region.file_offset = std::min(region.file_offset, image_size);
-        region.file_size = std::min({region.file_size, region.memory_size, image_size - region.file_offset});
+        region.file_size =
+            std::min({region.file_size, region.memory_size, image_size - region.file_offset});
         job.regions.push_back(region);
     }
     std::ranges::stable_sort(job.regions, {}, &Region::address);

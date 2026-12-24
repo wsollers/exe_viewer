@@ -203,7 +203,7 @@ jobs:
           $exe = Get-ChildItem -Path $checkDir -Recurse -Filter "peelf_viewer.exe" | Select-Object -First 1
           if (-not $exe) { throw "Unpacked peelf_viewer.exe missing" }
           $binDir = $exe.DirectoryName
-          foreach ($rel in @("peelf_gui.dll", "resources/theme.ini", "resources/bn_decompile.py", "resources/PeelfDecompile.java")) {
+          foreach ($rel in @("peelf_gui.dll", "resources/theme.ini", "resources/bn_decompile.py", "resources/PeelfDecompile.java", "peelf_ghidra_engine.exe", "resources/ghidra/LICENSE")) {
             if (-not (Test-Path (Join-Path $binDir $rel))) {
               throw "Unpacked archive missing $rel"
             }

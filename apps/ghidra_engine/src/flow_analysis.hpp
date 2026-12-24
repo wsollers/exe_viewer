@@ -19,7 +19,7 @@ namespace ghidra_engine {
 // directly after a call that never returns. The decompiler would run on into it and can
 // then need minutes instead of milliseconds.
 class FlowAnalysis {
-public:
+  public:
     struct Names {
         // The symbol of a function that starts at this address, or null.
         std::function<const std::string*(std::uint64_t)> function;
@@ -30,7 +30,8 @@ public:
     };
 
     FlowAnalysis(const ghidra::Translate& translate, const std::vector<ghidra::TypeOp*>& operations,
-                 ghidra::AddrSpace* code_space, std::uint64_t entry, std::uint64_t size, Names names);
+                 ghidra::AddrSpace* code_space, std::uint64_t entry, std::uint64_t size,
+                 Names names);
 
     // Functions that the analyzed function calls directly. Calls behind a jump table are missing.
     [[nodiscard]] std::set<std::uint64_t> direct_callees();
@@ -42,7 +43,7 @@ public:
     // the name of the import.
     [[nodiscard]] const std::string* import_behind(std::uint64_t function);
 
-private:
+  private:
     struct Operation {
         ghidra::OpCode code{};
         std::optional<ghidra::VarnodeData> output;
@@ -62,12 +63,14 @@ private:
 
     [[nodiscard]] const Instruction* decode(std::uint64_t address);
     void evaluate(const Operation& operation, Values& values) const;
-    [[nodiscard]] std::optional<Value> value_of(const ghidra::VarnodeData& node, const Values& values) const;
+    [[nodiscard]] std::optional<Value> value_of(const ghidra::VarnodeData& node,
+                                                const Values& values) const;
     [[nodiscard]] const std::string* indirect_import(const Instruction& instruction) const;
     [[nodiscard]] bool never_returns(std::uint64_t function, int depth);
     // Whether the function's code ends here: only padding is left before the next function.
     [[nodiscard]] bool code_ends(std::uint64_t function, std::uint64_t address);
-    [[nodiscard]] bool reaches_return(std::uint64_t function, int depth, std::set<std::uint64_t>* callees);
+    [[nodiscard]] bool reaches_return(std::uint64_t function, int depth,
+                                      std::set<std::uint64_t>* callees);
 
     const ghidra::Translate& translate_;
     const std::vector<ghidra::TypeOp*>& behaviors_;

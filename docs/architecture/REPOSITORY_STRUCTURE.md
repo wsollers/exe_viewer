@@ -10,6 +10,7 @@ Do not leave forwarding headers, compatibility targets, duplicate source lists, 
 
 ```text
 apps/viewer/           launcher, branding and provider resources
+apps/ghidra_engine/    helper program with the bundled Ghidra decompiler
 frontends/
   cli/                 headless command binding, help and exit codes
   gui/                 workspace, panels, rendering and graphical resources

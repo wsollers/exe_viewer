@@ -94,6 +94,7 @@ add_executable(peelf_tests
   integration/crash_dump_test.cpp
   system/debugger_test.cpp
   unit/decompiler_test.cpp
+  integration/ghidra_engine_test.cpp
   unit/recent_binaries_test.cpp
   unit/shellcode_converter_test.cpp
   system/subprocess_test.cpp
@@ -201,6 +202,11 @@ target_compile_features(peelf_backend_fixture PRIVATE cxx_std_23)
 add_dependencies(peelf_tests peelf_backend_fixture)
 target_compile_definitions(peelf_tests PRIVATE PEELF_BACKEND_FIXTURE="$<TARGET_FILE:peelf_backend_fixture>")
 
+if(TARGET peelf_ghidra_engine)
+  target_compile_definitions(peelf_tests PRIVATE PEELF_GHIDRA_ENGINE_EXECUTABLE="$<TARGET_FILE:peelf_ghidra_engine>")
+  add_dependencies(peelf_tests peelf_ghidra_engine)
+endif()
+
 # Register every TEST() with CTest so `ctest` discovers and runs them.
 gtest_discover_tests(peelf_tests)
 add_subdirectory(remote_demo)
@@ -267,9 +273,11 @@ if(TARGET peelf_viewer)
     -DBUILD_CONFIG=$<CONFIG>
     -DSTAGE_DIR=${CMAKE_CURRENT_BINARY_DIR}/install-smoke-$<CONFIG>
     -DFIXTURE_BIN=${CMAKE_CURRENT_SOURCE_DIR}/fixtures/hello.elf
+    -DENGINE_FIXTURE_BIN=${CMAKE_SOURCE_DIR}/bin-matrix/elf-linux-x86_64-64-le-callgraph.so
     -DEXPECT_VERSION=${PROJECT_VERSION}
     -DEXPECT_GUI=$<BOOL:${PEELF_BUILD_GUI}>
     -DEXPECT_SHARED_MODULES=$<BOOL:${PEELF_BUILD_SHARED}>
+    -DEXPECT_GHIDRA_ENGINE=$<TARGET_EXISTS:peelf_ghidra_engine>
     -DINSTALL_LIBDIR=${CMAKE_INSTALL_LIBDIR}
     -DINSTALL_DATADIR=${CMAKE_INSTALL_DATADIR}
     -DINSTALL_DOCDIR=${CMAKE_INSTALL_DOCDIR}

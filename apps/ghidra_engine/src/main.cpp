@@ -27,7 +27,8 @@ void limit_memory() {
 #ifndef _WIN32
     constexpr rlim_t maximum = 4ull << 30u;
     rlimit limit{};
-    if (getrlimit(RLIMIT_AS, &limit) == 0 && (limit.rlim_cur == RLIM_INFINITY || limit.rlim_cur > maximum)) {
+    if (getrlimit(RLIMIT_AS, &limit) == 0 &&
+        (limit.rlim_cur == RLIM_INFINITY || limit.rlim_cur > maximum)) {
         limit.rlim_cur = maximum;
         (void)setrlimit(RLIMIT_AS, &limit);
     }
@@ -43,11 +44,14 @@ void limit_memory() {
 [[nodiscard]] std::string encode(const std::vector<ghidra_engine::Line>& lines) {
     std::ostringstream out;
     out << "PEELF_DECOMPILE 3\nready "
-        << std::quoted("Decompiled with Ghidra " PEELF_GHIDRA_VERSION ". Line addresses are approximate.")
-        << '\n' << lines.size() << '\n';
+        << std::quoted("Decompiled with Ghidra " PEELF_GHIDRA_VERSION
+                       ". Line addresses are approximate.")
+        << '\n'
+        << lines.size() << '\n';
     for (const auto& line : lines) {
         out << line.ranges.size();
-        for (const auto& range : line.ranges) out << ' ' << range.address << ' ' << range.size;
+        for (const auto& range : line.ranges)
+            out << ' ' << range.address << ' ' << range.size;
         out << ' ' << std::quoted(line.text) << '\n';
     }
     out << "0\n";
@@ -58,8 +62,10 @@ void limit_memory() {
     try {
         const auto job = ghidra_engine::read_job(arguments[2], arguments[3]);
         const auto lines = ghidra_engine::decompile(job, arguments[1]);
-        if (lines.empty()) return failed("The engine returned no code");
-        if (lines.size() > maximum_lines) return failed("The function exceeds the line limit");
+        if (lines.empty())
+            return failed("The engine returned no code");
+        if (lines.size() > maximum_lines)
+            return failed("The function exceeds the line limit");
         auto text = encode(lines);
         return text.size() > maximum_output ? failed("The output exceeds 4 MiB") : text;
     } catch (const std::bad_alloc&) {
