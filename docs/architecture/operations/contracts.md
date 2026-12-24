@@ -111,7 +111,7 @@ C++ callers use these values directly. JSON is an encoding for files, scripts an
 
 **Today.** `find_local_codeview_pdb` probes the path recorded in a PE. The DWARF search also probes `/usr/lib/debug` on the host. The same request can therefore give different results on two machines. This conflicts with the reproducible offline requirement in [shared services](../../SHARED_SERVICES.md).
 
-**Proposed.** The default for scripted and batch use is to search beside the image only. Host-wide directories need an explicit option. Decision D3 in the [handoff](handoff.md#decisions-needed) covers the effect on existing CLI output.
+**Proposed.** The default for scripted and batch use is to search beside the image only. Host-wide directories need an explicit option. This is accepted as decision D3 in the [handoff](handoff.md#decisions).
 
 ## 5. Symbol identity
 
@@ -123,6 +123,8 @@ C++ callers use these values directly. JSON is an encoding for files, scripts an
 | Mach-O dSYM | UUID, when both files have one | Rejected in the same way |
 | ELF DWARF | None. Build ID, debug-link CRC and architecture are not compared. | Accepted |
 
+The inspection report (`--headless <binary> --debug-file`) has a second loader in `security_audit.cpp` with the same ELF gap.
+
 Observed in OBS-06: a 32-bit x86 debug file loaded for an x86-64 image exits 0 without a warning. Function `first` is reported at `0x401175` instead of `0x40112A`, and its pseudo-C is decoded from unrelated bytes. OBS-07 shows automatic discovery doing the same.
 
 ### Proposed
@@ -133,9 +135,9 @@ Each file gets one verdict.
 |---|---|---|---|
 | `verified` | A strong identifier matches: PDB GUID and age, Mach-O UUID, ELF build ID or debug-link CRC | Load | Load |
 | `mismatched` | A strong identifier differs, or format, architecture, width or byte order differs | Fail with `symbols.identity_mismatch` | Skip, record a diagnostic, try the next candidate |
-| `unproven` | No common identifier exists and basic properties agree | Load, mark `unproven` in the result | Skip unless the caller permits it |
+| `unproven` | No common identifier exists and basic properties agree | Load, mark `unproven` in the result | Load, mark `unproven` in the result |
 
-A build ID decides over a CRC when both exist. Compare the CRC against the bytes of the file actually loaded. An image without a debug link or build ID yields `unproven`, not `mismatched`. `BackingImageIdentity` already carries these identifiers and is the starting point. A failed `symbols.load` leaves the input snapshot usable, so continuing without symbols needs no recovery step.
+A build ID decides over a CRC when both exist. Compare the CRC against the bytes of the file actually loaded. The debug-link CRC describes the separate debug file only, so an unstripped copy of the program is judged by the layout of its executable sections instead. An image without a debug link or build ID yields `unproven`, not `mismatched`. `BackingImageIdentity` already carries these identifiers and is the starting point. A failed `symbols.load` leaves the input snapshot usable, so continuing without symbols needs no recovery step.
 
 ## 6. Addresses and function identity
 
@@ -222,7 +224,7 @@ Validate addresses and sizes with checked arithmetic before reading. A limit rea
 | `export.exists`, `export.failed` | Caller's choice | `AtomicFileWriter` |
 | `internal` | No | Contained exceptions |
 
-**CLI exit codes.** `--decompile` exits 0 on mixed success and 1 when every item fails. Keep that behavior for existing flags. Scripts that need to detect a partial result read `status` in the new document. Decision D4 covers a separate exit code.
+**CLI exit codes.** `--decompile` exits 0 on mixed success and 1 when every item fails. Keep that behavior for existing flags. Scripts that need to detect a partial result read `status` in the new document. Decision D4 keeps the existing exit codes.
 
 ## 10. Compatibility
 
@@ -230,7 +232,7 @@ Validate addresses and sizes with checked arithmetic before reading. A limit rea
 - Adding an optional field keeps the version. Removing a field, changing a meaning or changing a default needs a new version.
 - `peelf_decompile/1` and `peelf_dissection/1` stay as they are. The formatter builds them from operation results. Ordinals and status codes belong to a new schema selected explicitly.
 - Moving a caller deletes its old path in the same change. No forwarding wrapper or second resolver remains.
-- Two behavior changes need release notes and approval before they reach existing flags: rejecting mismatched ELF debug files and refusing duplicate exact names.
+- Three accepted behavior changes need release notes when they reach existing flags: rejecting mismatched ELF debug files (D1), searching only beside the image by default (D3) and refusing duplicate exact names (D5).
 
 ## 11. Who may publish
 

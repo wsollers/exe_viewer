@@ -2,7 +2,7 @@
 
 [Inventory](inventory.json) · [Contracts](contracts.md) · [Examples](examples.json) · [Validator](validate.py)
 
-This package covers one workflow: open a local image, load symbols or continue without them, disassemble a function, decompile a batch, export the results. It changes no production code. The contracts are proposals. No reviewer has approved them.
+This package covers one workflow: open a local image, load symbols or continue without them, disassemble a function, decompile a batch, export the results. It changes no production code. William accepted the five [decisions](#decisions) below on 2026-12-24. The contracts themselves are still proposals, and the role reviews have not happened.
 
 **The wider WU-51A checkpoint stays open.** Shared services, host and target separation, runtime observation, remote sessions and every operation outside this workflow still need their own artifacts.
 
@@ -104,7 +104,7 @@ Owners are the roles in the [migration plan](../../MODULAR_ARCHITECTURE.md#owner
 
 | Task | Owner | Reviewer | File scope | Needs | Acceptance test |
 |---|---|---|---|---|---|
-| **T1** Verify debug file identity | Images and symbols | Disassembly and indexing | `libs/symbols/{include,src}` under `discovery/` and `dwarf/`. New identity test. | D1 | Wrong architecture, CRC and build ID are each rejected for explicit and discovered ELF files. A matching file still loads. PDB and dSYM report the same mismatch status. |
+| **T1** Verify debug file identity | Images and symbols | Disassembly and indexing | `libs/symbols/{include,src}` under `discovery/` and `dwarf/`. The second debug file loader in `security_audit.cpp`. Identity tests. | D1 | Wrong architecture, CRC and build ID are each rejected for explicit and discovered ELF files. A matching file still loads. PDB and dSYM report the same mismatch status. |
 | **T2** Publish operation value types and error codes | Architecture and integration | Execution runtime, Lua maintainer | New `libs/analysis/include/peelf/analysis/operations/` | D2 | A test builds every request and result without a session, GUI or Lua. Round trips through the example JSON. |
 | **T3** Build frozen snapshots | Images and symbols | Execution runtime | `libs/symbols/**/index/`. New `libs/analysis/src/operations/snapshot.cpp`. | T1, T2 | Eight threads look up symbols in one new snapshot under the thread sanitizer. Results equal the serial run. |
 | **T4** Replace all function resolvers | Disassembly and indexing | CLI maintainer | Resolver code in `binary_dissection.cpp`, `batch.cpp`, `decompiler_symbols.cpp`. New resolver file. | T3 | Duplicate exact names return candidates. Entry and containing rules match the contract. Only one resolver remains. |
@@ -148,19 +148,21 @@ T8 can start as soon as T7 lands if a separate engineer is available.
 | `scripting.cpp` | T12 |
 | Operation headers from T2, `inventory.json`, `contracts.md`, `examples.json` | Architecture owner after review |
 
-## Decisions needed
+## Decisions
 
-| ID | Question | Recommendation | Decides |
+William accepted all five recommendations on 2026-12-24. They settle the direction. Each behavior change still arrives through its own reviewed task.
+
+| ID | Question | Decision | Applied by |
 |---|---|---|---|
-| D1 | Should an explicit ELF debug file that does not match stop the command? Existing commands that succeed today with a wrong file would fail. | Yes. The current output is wrong. Load a file with no identifier but mark it `unproven`. | Architecture owner with Images and symbols |
-| D2 | Where do operation types live, and how does Lua reach dispatch? Lua is in layer 6 and may not depend on the application layer. | Types in `peelf_analysis`. The composition root gives the Lua host a dispatch interface, so Lua never links the application layer. | Architecture owner |
-| D3 | May scripted runs search host-wide debug directories by default? | No. Search beside the image and require an option for more. | Architecture owner with a CLI maintainer |
-| D4 | Should a partial batch have its own exit code? | Not for existing flags. Decide it with the new output schema. | CLI maintainer |
-| D5 | Should an exact name with several matches fail in existing commands? | Yes, with candidates. Announce it as a behavior change. | Architecture owner with a CLI maintainer |
+| D1 | Should an ELF debug file that does not match stop the command? | Yes for a file named by the caller. Automatic discovery skips it. A file without an identifier still loads, and operation results mark it `unproven`. | T1, then T2 for the mark |
+| D2 | Where do operation types live, and how does Lua reach dispatch? | Types live in `peelf_analysis`. The composition root gives the Lua host a dispatch interface, so Lua never links the application layer. | T2, T10, T12 |
+| D3 | May scripted runs search host-wide debug directories by default? | No. Search beside the image and require an option for more. | T10, T11 |
+| D4 | Does a partial batch get its own exit code? | Not for existing flags, which keep their exit codes. | T11 |
+| D5 | Should an exact name with several matches fail? | Yes, with the candidates listed. Announce it as a behavior change. | T4 |
 
 ## Review questions
 
-None of these reviews has happened.
+None of these reviews has happened. The decisions above are settled and do not need to be reopened.
 
 **Architecture owner**
 
@@ -178,8 +180,8 @@ None of these reviews has happened.
 
 - Can every request field be supplied by flags or a Lua table without GUI state?
 - Is one selector grammar practical for names, VAs, RVAs and file offsets?
-- Which existing scripts would break if D1, D3 or D5 is accepted?
+- Which existing scripts do D1, D3 and D5 affect, and what should the release notes tell their owners?
 
 ## First task after review
 
-Start with **T1**. It needs only D1, changes one module, and stops the current wrong output. T2 can start at the same time once D2 is settled.
+Start with **T1**. D1 is settled, and the task stops the current wrong output. T2 can start at the same time because D2 is settled.
