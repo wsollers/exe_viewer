@@ -97,11 +97,15 @@ TEST(AutostartTextTest, FindsTheProgramOfAWindowsCommand) {
     const auto path = [&](std::string_view command) {
         return autostart::windows_program(command, find).path;
     };
-    EXPECT_EQ(path(R"("C:\Program Files\App\app.exe" /start)"), R"(C:\Program Files\App\app.exe)");
+    // MSVC cannot show a raw string with quotes inside a macro, so these have names.
+    constexpr std::string_view quoted = R"("C:\Program Files\App\app.exe" /start)";
+    constexpr std::string_view library = R"(rundll32.exe "C:\a b\lib.dll",Entry)";
+    constexpr std::string_view unclosed = R"("C:\never closed.exe)";
+    EXPECT_EQ(path(quoted), R"(C:\Program Files\App\app.exe)");
     EXPECT_EQ(path(R"(C:\Program Files\App\app.exe /start)"), R"(C:\Program Files\App\app.exe)");
     EXPECT_EQ(path(R"(C:\Program Files\App\app /start)"), R"(C:\Program Files\App\app.exe)");
     EXPECT_EQ(path(R"(rundll32.exe shell32.dll,Entry argument)"), R"(C:\Windows\System32\shell32.dll)");
-    EXPECT_EQ(path(R"(rundll32.exe "C:\a b\lib.dll",Entry)"), R"(C:\a b\lib.dll)");
+    EXPECT_EQ(path(library), R"(C:\a b\lib.dll)");
     EXPECT_EQ(path(R"(regsvr32.exe /s /n C:\a b\lib.dll)"), R"(C:\a b\lib.dll)");
     EXPECT_EQ(path(R"(regsvr32.exe /s /i:http://x C:\a b\lib.dll)"),
               R"(C:\Windows\System32\regsvr32.exe)") << "The address says what runs";
@@ -109,7 +113,7 @@ TEST(AutostartTextTest, FindsTheProgramOfAWindowsCommand) {
     const auto missing = autostart::windows_program(R"(C:\Old Things\gone.exe -q)", find);
     EXPECT_FALSE(missing.found);
     EXPECT_EQ(missing.path, R"(C:\Old Things\gone.exe)");
-    EXPECT_EQ(path(R"("C:\never closed.exe)"), R"(C:\never closed.exe)");
+    EXPECT_EQ(path(unclosed), R"(C:\never closed.exe)");
     EXPECT_EQ(path(""), "");
     EXPECT_EQ(path("   "), "");
     EXPECT_EQ(path("rundll32.exe"), R"(C:\Windows\System32\rundll32.exe)");
