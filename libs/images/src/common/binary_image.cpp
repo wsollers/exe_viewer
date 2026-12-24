@@ -534,10 +534,10 @@ Result<std::unique_ptr<IBinaryImage>> parse_image(
 
 Result<std::unique_ptr<IBinaryImage>> parse_rebased_image(
     std::span<const std::uint8_t> file_bytes,
-    std::uint64_t live_base) {
+    std::uint64_t live_base, const BinaryOpenOptions& options) {
     const Format fmt = detect_format(file_bytes);
     if (fmt == Format::MachO) {
-        auto parsed = MachOImage::parse(file_bytes);
+        auto parsed = MachOImage::parse(file_bytes, options);
         if (!parsed) {
             return std::unexpected(parsed.error());
         }
@@ -554,7 +554,7 @@ Result<std::unique_ptr<IBinaryImage>> parse_rebased_image(
 
 Result<std::unique_ptr<IBinaryImage>> parse_mapped_image(
     std::span<const std::uint8_t> mapped_bytes,
-    std::uint64_t live_base) {
+    std::uint64_t live_base, const BinaryOpenOptions& options) {
     switch (detect_format(mapped_bytes)) {
         case Format::ELF:
             return detail::parse_elf_mapped_image_impl(mapped_bytes, live_base);
@@ -572,7 +572,7 @@ Result<std::unique_ptr<IBinaryImage>> parse_mapped_image(
         case Format::MachO: {
             const std::vector<std::uint8_t> norm =
                 normalize_mapped_macho_for_file_parsers(mapped_bytes);
-            auto parsed = MachOImage::parse(norm);
+            auto parsed = MachOImage::parse(norm, options);
             if (!parsed) {
                 return std::unexpected(parsed.error());
             }

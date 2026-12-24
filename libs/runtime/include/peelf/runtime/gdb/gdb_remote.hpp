@@ -607,7 +607,7 @@ struct GdbRemoteOpenOptions {
 };
 
 /// Extended read-only session interface exposing negotiated GDB RSP capabilities,
-/// `TargetProfile` (`BackendKind::GdbRemote`), `ProviderFacts`, and provenance-stamped
+/// `TargetDescriptor` (`BackendKind::GdbRemote`), `ProviderFacts`, and provenance-stamped
 /// collections alongside the standard `IProcessSession` contract.
 class IGdbRemoteSession : public IProcessSession {
 public:
@@ -617,7 +617,7 @@ public:
     [[nodiscard]] bool is_read_only() const noexcept override { return true; }
     [[nodiscard]] bool is_crash_dump() const noexcept override { return false; }
 
-    [[nodiscard]] virtual const TargetProfile& target_profile() const noexcept = 0;
+    [[nodiscard]] virtual const TargetDescriptor& target_profile() const noexcept = 0;
     [[nodiscard]] virtual const ProviderFacts& provider_facts() const noexcept = 0;
     [[nodiscard]] virtual TargetCapabilityMatrix capability_matrix() const = 0;
     [[nodiscard]] virtual const RspCapabilities& rsp_capabilities() const noexcept = 0;

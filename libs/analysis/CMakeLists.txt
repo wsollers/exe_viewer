@@ -1,6 +1,8 @@
 peelf_module(peelf_analysis
   SOURCES
     src/audit/security_audit.cpp
+    src/dependencies/catalog_analysis.cpp
+    src/dependencies/capture_ranges.cpp
     src/bytes/byte_viz.cpp
     src/comparison/binary_diff.cpp
     src/decompile/decompiler.cpp

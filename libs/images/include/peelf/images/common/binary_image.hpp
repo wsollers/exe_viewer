@@ -796,12 +796,12 @@ public:
 // to a live runtime load base (`live_base`), so window offset `off` maps to `live_base + off`.
 [[nodiscard]] Result<std::unique_ptr<IBinaryImage>> parse_rebased_image(
     std::span<const std::uint8_t> file_bytes,
-    std::uint64_t live_base);
+    std::uint64_t live_base, const BinaryOpenOptions& options = {});
 
 // Parse an already memory-mapped PE/ELF image snapshot read from `[live_base, live_base + size)`.
 [[nodiscard]] Result<std::unique_ptr<IBinaryImage>> parse_mapped_image(
     std::span<const std::uint8_t> mapped_bytes,
-    std::uint64_t live_base);
+    std::uint64_t live_base, const BinaryOpenOptions& options = {});
 
 // Normalize an in-memory mapped PE snapshot so file-layout parsers (such as PeParser/PeImage)
 // can inspect headers, sections, exports, and imports directly at their mapped RVA offsets.

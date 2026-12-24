@@ -129,15 +129,15 @@ void draw_capture_stamp_badge(std::string_view collection_label, const peelf::Ca
                        stamp.target_paused ? "paused" : "running");
 }
 
-void draw_backing_identity_banner(const peelf::BackingIdentityMatchResult& match) {
+void draw_backing_identity_banner(const peelf::IdentityComparison& match) {
     if (match.summary.empty()) {
         return;
     }
-    if (match.has_mismatch()) {
+    if (match.mismatched()) {
         ImGui::TextColored(ImVec4(1.00f, 0.36f, 0.36f, 1.0f),
                            "[IDENTITY MISMATCH] %s",
                            match.summary.c_str());
-    } else if (match.comparable && match.matches) {
+    } else if (match.verified()) {
         ImGui::TextColored(ImVec4(0.38f, 0.92f, 0.56f, 1.0f),
                            "[IDENTITY VERIFIED] %s (%s)",
                            match.summary.c_str(),
@@ -165,12 +165,12 @@ CapabilityMatrixPanel::CapabilityMatrixPanel(BinaryModel& model)
     , model_(model) {}
 
 void CapabilityMatrixPanel::draw_contents() {
-    const peelf::TargetProfile& prof = model_.target_profile();
+    const peelf::TargetDescriptor& prof = model_.target_profile();
     const peelf::TargetInstanceId& tid = model_.target_instance_id();
     const peelf::TargetCapabilityMatrix& mat = model_.capability_matrix();
 
     if (ImGui::CollapsingHeader("Target Profile & Instance Identity", ImGuiTreeNodeFlags_DefaultOpen)) {
-        if (ImGui::BeginTable("TargetProfileTable",
+        if (ImGui::BeginTable("TargetDescriptorTable",
                               2,
                               ImGuiTableFlags_BordersInnerH | ImGuiTableFlags_RowBg |
                                   ImGuiTableFlags_Resizable)) {

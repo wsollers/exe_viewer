@@ -452,7 +452,7 @@ namespace viewer {
         // Target capability matrix & per-collection provenance envelope (WU-21).
         [[nodiscard]] peelf::Observed<ResolvedSymbolInfo> resolve_symbol_with_provenance(
             std::uint64_t virtual_address) const;
-        [[nodiscard]] const peelf::TargetProfile& target_profile() const noexcept {
+        [[nodiscard]] const peelf::TargetDescriptor& target_profile() const noexcept {
             return target_profile_;
         }
         [[nodiscard]] const peelf::ProviderFacts& provider_facts() const noexcept {
@@ -465,7 +465,7 @@ namespace viewer {
         [[nodiscard]] const peelf::TargetInstanceId& target_instance_id() const noexcept {
             return target_instance_id_;
         }
-        [[nodiscard]] const peelf::BackingIdentityMatchResult& backing_identity_status() const noexcept {
+        [[nodiscard]] const peelf::IdentityComparison& backing_identity_status() const noexcept {
             return backing_identity_status_;
         }
         [[nodiscard]] const peelf::CaptureStamp& static_image_stamp() const noexcept {
@@ -686,11 +686,11 @@ namespace viewer {
         peelf::CpuBaselines thread_cpu_baselines_{};
 
         peelf::ProviderFacts provider_facts_{peelf::ProviderFacts::detect_host_providers()};
-        peelf::TargetProfile target_profile_{};
+        peelf::TargetDescriptor target_profile_{};
         peelf::TargetCapabilityMatrix capability_matrix_{
-            peelf::capabilities_for(peelf::TargetProfile{}, provider_facts_)};
+            peelf::capabilities_for(peelf::TargetDescriptor{}, provider_facts_)};
         peelf::TargetInstanceId target_instance_id_{};
-        peelf::BackingIdentityMatchResult backing_identity_status_{};
+        peelf::IdentityComparison backing_identity_status_{};
         std::uint64_t next_capture_revision_{0};
         bool in_coordinated_attach_{false};
         peelf::CaptureStamp static_image_stamp_{};

@@ -2417,6 +2417,24 @@ bool has_msf7_signature(std::span<const std::uint8_t> bytes) noexcept {
     return std::equal(kMsf7Magic.begin(), kMsf7Magic.end(), bytes.begin());
 }
 
+IdentityVerdict compare_pdb_identity(const PdbIdentity& id, const IBinaryImage& image) {
+    if (image.format() != Format::PE)
+        return IdentityVerdict::Mismatched;
+    if (const auto* pe = image.pe_header();
+        pe && pe->machine && id.machine && pe->machine != id.machine)
+        return IdentityVerdict::Mismatched;
+    bool any = false;
+    for (const auto& debug : image.pe_debug_directories()) {
+        if (!std::ranges::any_of(debug.codeview_guid, [](auto b) { return b != 0; }))
+            continue;
+        any = true;
+        if (std::ranges::equal(id.guid, debug.codeview_guid) &&
+            (id.info_age == debug.codeview_age || id.dbi_age == debug.codeview_age))
+            return IdentityVerdict::Verified;
+    }
+    return any ? IdentityVerdict::Mismatched : IdentityVerdict::Unproven;
+}
+
 Result<PdbIdentity> read_pdb_identity(std::span<const std::uint8_t> bytes) {
     auto msf = MsfMemoryReader::open(bytes);
     if (!msf) {
@@ -2438,8 +2456,10 @@ Result<PdbIdentity> read_pdb_identity(std::span<const std::uint8_t> bytes) {
     std::copy_n(s1_hdr->data() + 12u, 16u, id.guid.data());
 
     if (msf->has_stream(3u) && msf->stream_size(3u) >= 12u) {
-        if (auto s3_hdr = msf->read_stream_prefix(3u, 12u); s3_hdr.has_value()) {
+        if (auto s3_hdr = msf->read_stream_prefix(3u, msf->stream_size(3u) >= 60u ? 60u : 12u);
+            s3_hdr.has_value()) {
             id.dbi_age = load_u32_le(*s3_hdr, 8u);
+            if(s3_hdr->size()>=60u)id.machine=load_u16_le(*s3_hdr,58u);
         }
     }
 
@@ -2449,7 +2469,10 @@ Result<PdbIdentity> read_pdb_identity(std::span<const std::uint8_t> bytes) {
 Result<PdbIdentity> read_pdb_identity(const std::filesystem::path& path) {
     auto ref = storage::NativeSource::local(path);
     if (!ref) return std::unexpected(storage::to_error(ref.error()));
-    auto file = storage::NativeByteReader{}.open(*ref, storage::ReadPolicy{kMaxPdbFileBytes});
+    return read_pdb_identity(*ref);
+}
+Result<PdbIdentity> read_pdb_identity(const storage::NativeSource& source) {
+    auto file = storage::NativeByteReader{}.open(source, storage::ReadPolicy{kMaxPdbFileBytes});
     if (!file) return std::unexpected(storage::to_error(file.error()));
     const auto file_size = (*file)->revision().size;
     auto read_at = [&](std::uint64_t offset, std::span<std::uint8_t> output) {
@@ -2534,8 +2557,11 @@ Result<PdbIdentity> read_pdb_identity(const std::filesystem::path& path) {
 
     if (dir->streams.size() >= 4u && dir->streams[3u].present &&
         dir->streams[3u].byte_size >= 12u && dir->streams[3u].block_count > 0u) {
-        if (auto s3_hdr = read_prefix_from_file(dir->streams[3u], 12u); s3_hdr.has_value()) {
+        if (auto s3_hdr = read_prefix_from_file(dir->streams[3u],
+                                                dir->streams[3u].byte_size >= 60u ? 60u : 12u);
+            s3_hdr.has_value()) {
             id.dbi_age = load_u32_le(*s3_hdr, 8u);
+            if(s3_hdr->size()>=60u)id.machine=load_u16_le(*s3_hdr,58u);
         }
     }
 
@@ -2631,6 +2657,7 @@ Result<PdbDebugData> parse_pdb_bytes(std::span<const std::uint8_t> bytes,
     const auto opt_dbg_hdr_size = static_cast<std::int32_t>(load_u32_le(dbi, 48u));
     const auto ec_substream_size = static_cast<std::int32_t>(load_u32_le(dbi, 52u));
     result.machine = load_u16_le(dbi, 58u);
+    result.identity.machine=result.machine;
 
     if (mod_info_size < 0 || sec_contr_size < 0 || sec_map_size < 0 || src_info_size < 0 ||
         ts_map_size < 0 || opt_dbg_hdr_size < 0 || ec_substream_size < 0) {

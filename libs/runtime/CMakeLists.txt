@@ -1,6 +1,7 @@
+set(peelf_capabilities_source src/contracts/capability_matrix.cpp)
 peelf_module(peelf_runtime
   SOURCES
-    src/contracts/capability_matrix.cpp
+    ${peelf_capabilities_source}
     src/contracts/provenance.cpp
     src/debugger/debugger_common.cpp
     src/debugger/linux/debugger_linux.cpp
@@ -35,6 +36,10 @@ peelf_module(peelf_heatmap
     src/memory/memory_heatmap.cpp
   PUBLIC peelf_runtime peelf_editing
 )
+
+if(WIN32 AND PEELF_DIA_INCLUDE_DIR AND PEELF_DIA_GUIDS_LIBRARY)
+  set_property(SOURCE ${peelf_capabilities_source} APPEND PROPERTY COMPILE_DEFINITIONS PEELF_HAS_DIA=1)
+endif()
 
 if(WIN32)
   target_link_libraries(peelf_runtime PRIVATE ws2_32 advapi32 psapi)

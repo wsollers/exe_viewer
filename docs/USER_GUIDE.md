@@ -153,7 +153,7 @@ The GUI needs its graphics dependencies and bundled resources. Static inspection
 3. **Graphviz (`dot`) — Graph Layout**:
    - Interactive `Flow Graph` cards render natively in ImGui. Installing `graphviz` (`dot` on `PATH`) additionally enables Graphviz coordinate layout. The current graph toolbar does not expose image export.
 4. **Symbol Discovery Paths, Cross-Platform PDB, `.dSYM` & `debuginfod`**:
-   - **Cross-Platform PDB (`peelf/symbols/pdb/pdb.hpp` + Optional Windows DIA)**: Built-in MSF 7.00 & CodeView parsing loads `.pdb` public/module symbols, C13 source file:line mappings, and TPI structs/unions/enums/bitfields natively on **both Linux and Windows** without external SDKs; on Windows, `msdia140.dll` supplements recovery when installed. Pre-populated local symbol caches in `_NT_SYMBOL_PATH` or sibling `.pdb` files can also be selected via **File > Open Debug Symbols...**.
+   - **Cross-Platform PDB (`peelf/symbols/pdb/pdb.hpp` + Optional Windows DIA)**: Built-in MSF 7.00 & CodeView parsing loads `.pdb` public/module symbols, C13 source file:line mappings, and TPI structs/unions/enums/bitfields natively on **both Linux and Windows** without external SDKs; use `--pdb-provider dia` to request the Windows DIA reader explicitly. Pre-populated local symbol caches in `_NT_SYMBOL_PATH` or sibling `.pdb` files can also be selected via **File > Open Debug Symbols...**.
    - **Linux Split Debug / `debuginfod`**: The DWARF loader automatically searches `.gnu_debuglink` (sibling directory, `.debug/`, and `/usr/lib/debug/...`) and `.note.gnu.build-id` (`/usr/lib/debug/.build-id/xx/yyyy....debug`, plus `$HOME/.cache/debuginfod_client/<buildid>/debuginfo`).
    - **macOS / Apple `.dSYM` Bundles**: Embedded `__DWARF,__debug_*` sections and companion `<binary>.dSYM/Contents/Resources/DWARF/<name>` bundles (matching thin or Universal slices via 16-byte `LC_UUID`) are discovered automatically, or you can pass either a `.dSYM` bundle directory or inner DWARF file to **File > Open Debug Symbols...**.
 
@@ -308,7 +308,7 @@ Toggle **View > Demangle symbols** (enabled by default) to decode mangled compil
 1. When opening a PE executable or DLL containing an `IMAGE_DEBUG_DIRECTORY` (`IMAGE_DEBUG_TYPE_CODEVIEW` `RSDS` record), PE / ELF Explorer extracts the embedded **PDB GUID**, **Age**, and `.pdb` path.
 2. Sibling and configured paths are checked automatically, or you can load an explicit `.pdb` via **File > Open Debug Symbols...**.
 3. **PDB Identity Verification & Clean-Room Cross-Platform Parsing (`WU-34`)**: Before merging symbols, the built-in MSF 7.00 & CodeView parser (`peelf/symbols/pdb/pdb.hpp`) decodes the superblock, PDB Info Stream (Stream 1), and DBI Stream (Stream 3) to verify that the **GUID and Age match** the binary's `RSDS` record (rejecting mismatched or corrupt `.pdb` files with an explicit diagnostic), and natively extracts GSI/PSI public symbols (`S_PUB32`), module procedure symbols (`S_GPROC32`/`S_LPROC32`), C13 `DEBUG_S_LINES` source file:line tables, and TPI Stream 2 `LF_STRUCTURE`/`LF_CLASS`/`LF_UNION`/`LF_ENUM`/`LF_BITFIELD` layouts on **both Linux and Windows** without external SDKs.
-4. On Windows hosts where `msdia140.dll` is installed, the DIA bridge can additionally supplement symbol recovery—and all recovered symbols/types rebase automatically onto live ASLR module base addresses when attached to a running process.
+4. The portable PDB reader is the default on both platforms. A Windows build configured for DIA accepts `--pdb-provider dia`. An unavailable provider is reported as an error. The provider does not choose the PDB file.
 
 ### 3.3 Cross-Platform ELF, MinGW & Mach-O DWARF v2–v5 + `.debug` / `.dSYM` Sidecars
 
@@ -481,6 +481,31 @@ Open **Structure View** (**View > Structure View**) to overlay strongly typed la
 
 ## 7. Dependencies
 
+### Resolving files from another machine
+
+**Behavior change.** Dependency predictions use the supplied files. The viewer no longer searches its own system directories, environment or working directory implicitly. This can change which library wins, which imports are missing and whether `--fail-on` returns exit code 2. Windows and Linux both use the portable PDB reader by default.
+
+Run these examples from the folder containing your collected files. They work with the headless inspection command on either host.
+
+~~~sh
+peelf_viewer --headless rootfs/opt/app/bin/meter --sysroot rootfs --loader-profile glibc --target-cwd /opt/app --target-ld-path /opt/lib --symbol-root symbols --format json
+peelf_viewer --headless win/app/ledger.exe --sysroot win --system-folder C:/Windows/System32 --search-root plugins --symbol-root symbols --format json
+peelf_viewer --headless crash.dmp --module-root copies --format json
+~~~
+
+| Option | Meaning |
+|---|---|
+| `--sysroot` | Mount a local folder as the target's `/` or `C:/`. Use a common parent when a loader path climbs from `bin` to `../lib`. Without a sysroot a static file's folder is mounted as `/@image` or `C:/@image`. |
+| `--search-root` | Add an ordered directory for library names. Absolute target paths and ELF names with slashes never retry by basename. |
+| `--target-cwd`, `--target-ld-path` | Set the target's absolute POSIX working directory and one recorded ELF library directory per flag. |
+| `--loader-profile glibc`, `--system-folder` | Enable target glibc default directories or specify the target Windows system directory. Neither grants host access. |
+| `--symbol-root` | Enable verified static sidecar discovery with an additional symbol folder. `--debug-file` selects explicit inputs instead. An explicit mismatch fails. An explicit file with insufficient evidence carries a warning. |
+| `--module-root` | Offer a folder of same-named copies for the selected dump module. A sysroot can also supply its recorded path. Only a verified, unambiguous copy supplies file metadata. Memory reads still report gaps. |
+
+Repeat search, module, symbol and target library folders as needed. In the GUI, use **Dependencies → Target sysroot** and **Re-scan**. The system directory checkbox enables target defaults. The **Target lookup** details and JSON `dependencies.predictions` list attempted names in order. A predicted import does not prove a module was loaded. Check `observation` and, for a dump with supplied copies, `module_resolution`. A shared-cache or API-set answer requires no host file access.
+
+### Reading the tree
+
 Open **Dependencies** (**View > Dependencies**) to audit transitive shared-library trees and symbol bindings across both static disk images and attached live processes:
 
 - **PE Dependency Resolution**:
@@ -488,9 +513,9 @@ Open **Dependencies** (**View > Dependencies**) to audit transitive shared-libra
   - Recognizes Windows **`api-ms-win-*` and `ext-ms-win-*` virtual API-set contracts** (`VirtualApiSet` badge) so virtual OS redirection DLLs are never misreported as missing files on disk.
 - **ELF Dependency Resolution**:
   - Parses `PT_INTERP` dynamic loader path, `DT_NEEDED` libraries, `DT_SONAME`, `DT_RPATH`, and `DT_RUNPATH` (recovering dynamic dependencies even on stripped sectionless `PT_DYNAMIC`-only ELFs).
-  - Expands `$ORIGIN` / `${ORIGIN}`, `$LIB`, and `$PLATFORM` tokens accurately relative to each importing binary's directory, plus custom `--search-root` sysroots and optional `LD_LIBRARY_PATH`.
+  - Expands `$ORIGIN` / `${ORIGIN}`, `$LIB`, and `$PLATFORM` tokens accurately relative to each importing binary's directory, with a target sysroot and optional recorded library folders.
 - **Mach-O Dependency Resolution**:
-  - Parses `LC_LOAD_DYLIB`, `LC_LOAD_WEAK_DYLIB`, `LC_REEXPORT_DYLIB`, `LC_LAZY_LOAD_DYLIB`, `LC_LOAD_UPWARD_DYLIB`, and `LC_RPATH`, expanding `@executable_path`, `@loader_path`, and `@rpath` chains across configured `--search-root` sysroots while honestly classifying Apple system paths (`/usr/lib/...`, `/System/Library/Frameworks/...`) as **`DyldSharedCacheExpected`** rather than false missing-file errors when no extracted shared cache is mounted.
+  - Parses `LC_LOAD_DYLIB`, `LC_LOAD_WEAK_DYLIB`, `LC_REEXPORT_DYLIB`, `LC_LAZY_LOAD_DYLIB`, `LC_LOAD_UPWARD_DYLIB`, and `LC_RPATH`, expanding `@executable_path`, `@loader_path`, and `@rpath` chains inside the supplied target view while honestly classifying Apple system paths (`/usr/lib/...`, `/System/Library/Frameworks/...`) as **`DyldSharedCacheExpected`** rather than false missing-file errors when no extracted shared cache is mounted.
 - **Shared Dependencies**: A library that several others use is expanded once, at its shallowest position. Its other entries are marked `[shared]` and `[expanded elsewhere]`.
 - **Triage Filters & Symbol Binding Status**:
   - Adjust **Depth** (`1..12`), add semicolon-separated **Extra Search Roots** (ideal for cross-compiled embedded rootfs directories or app bundles), and toggle **`Missing / Issues only`** to immediately isolate:
@@ -907,7 +932,7 @@ Replace the example binary paths with your own. Save the read-only Lua example a
 ```bash
 # 1. Full JSON audit of a release binary with custom sysroot dependency resolution
 peelf_viewer --headless ./build/my_service \
-  --search-root /opt/my_service/lib \
+  --sysroot /opt/my_service --loader-profile glibc \
   --format json --output audit.json --fail-on error
 
 # 2. Audit a specific Universal Mach-O slice & emit OASIS SARIF 2.1.0 for GitHub Code Scanning

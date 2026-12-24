@@ -1219,6 +1219,13 @@ TEST(PdbParserTest, EndToEndViewerLoadPdbSymbolsLinesStructureCatalogAndRebase) 
     EXPECT_EQ(*discovered, pdb_path);
 
     const viewer::DebugSymbolLoadResult loaded = viewer::load_pdb_debug_symbols(pdb_path, image);
+    EXPECT_EQ(loaded.provider, "symbols.pdb.native");
+    EXPECT_EQ(loaded.identity, peelf::IdentityVerdict::Verified);
+#ifndef PEELF_HAS_DIA
+    const auto unavailable =
+        viewer::load_pdb_debug_symbols(pdb_path, image, viewer::PdbProvider::Dia);
+    EXPECT_EQ(unavailable.status, viewer::DebugSymbolLoadStatus::BackendUnavailable);
+#endif
     ASSERT_EQ(loaded.status, viewer::DebugSymbolLoadStatus::Loaded) << loaded.diagnostic;
 
     // Symbols: `engine_dispatch` merged S_PUB32 + S_GPROC32 (`size = 0x48`, `library = engine_core.lib`),

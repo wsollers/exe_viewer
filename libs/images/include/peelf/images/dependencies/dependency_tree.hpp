@@ -2,11 +2,11 @@
 
 #include <peelf/images/common/binary_image.hpp>
 #include <peelf/foundation/error.hpp>
-#include <peelf/runtime/contracts/process.hpp>
+#include <peelf/images/dependencies/resolution.hpp>
 
 #include <cstddef>
 #include <cstdint>
-#include <filesystem>
+
 #include <optional>
 #include <span>
 #include <string>
@@ -108,10 +108,10 @@ struct DependencyNode {
     std::string requested_name{};
     std::string display_name{};
     std::string soname{};
-    std::filesystem::path resolved_path{};
+    std::string resolved_path{};
     DependencyResolutionStatus status{DependencyResolutionStatus::Unresolved};
     std::string resolution_reason{};
-    std::vector<std::filesystem::path> searched_paths{};
+    std::vector<std::string> searched_paths{};
     std::vector<std::string> origin_assumptions{};
 
     Format format{Format::Unknown};
@@ -136,10 +136,15 @@ struct DependencyEdge {
     std::string requested_name{};
     DependencyEdgeKind kind{DependencyEdgeKind::StandardImport};
     DependencyResolutionStatus resolution_status{DependencyResolutionStatus::Unresolved};
-    std::filesystem::path resolved_path{};
+    std::string resolved_path{};
     std::string resolution_reason{};
-    std::vector<std::filesystem::path> searched_paths{};
+    std::vector<std::string> searched_paths{};
     std::vector<std::string> origin_assumptions{};
+    std::vector<CandidateTrace> trace{};
+    std::optional<ArtifactId> artifact{};
+    std::string content_sha256{};
+    std::optional<std::size_t> slice_index{};
+    std::string observation{"not_observed"};
     std::vector<ImportedSymbolBinding> symbol_bindings{};
 };
 
@@ -180,18 +185,6 @@ struct DependencyGraph {
     DependencySummary summary{};
 };
 
-struct DependencyResolveOptions {
-    std::uint32_t max_depth{8};
-    std::filesystem::path root_path{};
-    std::vector<std::filesystem::path> search_roots{};
-    std::vector<std::filesystem::path> ld_library_paths{};
-    std::filesystem::path sysroot{};
-    bool use_env_ld_library_path{false};
-    bool include_default_system_dirs{true};
-    std::string elf_lib_token{};
-    std::string elf_platform_token{};
-};
-
 /// Returns true if `dll_name` names a Windows API Set virtual contract DLL
 /// (`api-ms-win-*` or `ext-ms-win-*`, case-insensitive, with or without `.dll`).
 [[nodiscard]] bool is_windows_api_set_dll(std::string_view dll_name) noexcept;
@@ -201,7 +194,7 @@ struct DependencyResolveOptions {
 /// assumptions used to `assumptions_out`.
 [[nodiscard]] std::string expand_elf_dynamic_tokens(
     std::string_view raw_path,
-    const std::filesystem::path& origin_dir,
+    const std::string& origin_dir,
     std::string_view lib_token,
     std::string_view platform_token,
     std::vector<std::string>* assumptions_out = nullptr);
@@ -213,26 +206,13 @@ struct DependencyResolveOptions {
 
 /// Expands Mach-O `@executable_path` and `@loader_path` prefixes in a dylib install name
 /// or `LC_RPATH` entry and appends any fallback assumptions used to `assumptions_out`.
-[[nodiscard]] std::string expand_macho_loader_tokens(
-    std::string_view raw_path,
-    const std::filesystem::path& executable_dir,
-    const std::filesystem::path& loader_dir,
-    std::vector<std::string>* assumptions_out = nullptr);
+[[nodiscard]] std::string
+expand_macho_loader_tokens(std::string_view raw_path, const std::string& executable_dir,
+                           const std::string& loader_dir,
+                           std::vector<std::string>* assumptions_out = nullptr);
 
-/// Splits a `:` or `;` separated search-root string into non-empty filesystem paths.
-[[nodiscard]] std::vector<std::filesystem::path> parse_search_roots_list(std::string_view text);
-
-/// Builds a recursive, cycle-guarded, depth-bounded dependency graph & tree for a
-/// parsed root `IBinaryImage` (static file or live attached `IProcessSession`).
-[[nodiscard]] DependencyGraph build_dependency_graph(
-    const IBinaryImage& root_image,
-    const DependencyResolveOptions& options = {},
-    IProcessSession* live_session = nullptr);
-
-/// Convenience overload parsing `binary_path` from disk first.
-[[nodiscard]] Result<DependencyGraph> build_dependency_graph_from_file(
-    const std::filesystem::path& binary_path,
-    DependencyResolveOptions options = {},
-    IProcessSession* live_session = nullptr);
+[[nodiscard]] Result<DependencyGraph>
+build_dependency_graph(const IBinaryImage& root_image, const DependencyPlan& plan,
+                       const TargetView& view, IArtifactProbe& probe, std::stop_token stop = {});
 
 } // namespace peelf

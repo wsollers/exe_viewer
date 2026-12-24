@@ -426,14 +426,14 @@ TEST(CapabilityProvenanceTest, UnknownAndContradictoryProfilesDefaultToUnsupport
 
     // Completely unspecified profile -> every operation is Unsupported.
     const peelf::TargetCapabilityMatrix empty_mat =
-        peelf::capabilities_for(peelf::TargetProfile{}, facts);
+        peelf::capabilities_for(peelf::TargetDescriptor{}, facts);
     for (const peelf::Capability& cap : empty_mat.entries()) {
         EXPECT_EQ(cap.state, peelf::SupportState::Unsupported)
             << peelf::to_string(cap.operation);
     }
 
     // Contradictory PE + Big-Endian -> Unsupported across the board.
-    const peelf::TargetProfile bad_pe{
+    const peelf::TargetDescriptor bad_pe{
         .format = peelf::Format::PE,
         .architecture = peelf::Architecture::X86_64,
         .endianness = peelf::Endianness::Big,
@@ -448,7 +448,7 @@ TEST(CapabilityProvenanceTest, UnknownAndContradictoryProfilesDefaultToUnsupport
     }
 
     // Contradictory X86_64 + 32-bit address width -> Unsupported.
-    const peelf::TargetProfile bad_width{
+    const peelf::TargetDescriptor bad_width{
         .format = peelf::Format::ELF,
         .architecture = peelf::Architecture::X86_64,
         .endianness = peelf::Endianness::Little,
@@ -467,7 +467,7 @@ TEST(CapabilityProvenanceTest, UnknownAndContradictoryProfilesDefaultToUnsupport
     const std::vector<std::uint8_t> generic_elf = make_synthetic_elf64_with_build_id({}, 0u);
     auto parsed = peelf::parse_image(generic_elf);
     ASSERT_TRUE(parsed.has_value());
-    const peelf::TargetProfile derived = peelf::derive_target_profile(
+    const peelf::TargetDescriptor derived = peelf::derive_target_descriptor(
         parsed->get(), nullptr, false, false);
     EXPECT_EQ(derived.format, peelf::Format::ELF);
     EXPECT_EQ(derived.os, peelf::OsKind::Unknown);
@@ -483,7 +483,7 @@ TEST(CapabilityProvenanceTest, UnknownAndContradictoryProfilesDefaultToUnsupport
 }
 
 TEST(CapabilityProvenanceTest, ValidatedSupportSeparatedFromProviderAvailability) {
-    const peelf::TargetProfile win_pe_live{
+    const peelf::TargetDescriptor win_pe_live{
         .format = peelf::Format::PE,
         .architecture = peelf::Architecture::X86_64,
         .endianness = peelf::Endianness::Little,
@@ -570,7 +570,7 @@ TEST(CapabilityProvenanceTest, TargetInstanceCreationIdentityCatchesPidReuse) {
     EXPECT_FALSE(first_proc.same_instance(unknown_creation_proc));
 }
 
-TEST(CapabilityProvenanceTest, BackingImageIdentityDetectsElfBuildIdAndPeRsdsMismatch) {
+TEST(CapabilityProvenanceTest, ImageIdentityDetectsElfBuildIdAndPeRsdsMismatch) {
     // 1. PE RSDS GUID+Age verification
     const std::array<std::uint8_t, 16> guid_a{
         0x10, 0x32, 0x54, 0x76, 0x98, 0xBA, 0xDC, 0xFE,
@@ -586,17 +586,17 @@ TEST(CapabilityProvenanceTest, BackingImageIdentityDetectsElfBuildIdAndPeRsdsMis
     ASSERT_TRUE(img_pe_a.has_value());
     ASSERT_TRUE(img_pe_b.has_value());
 
-    const peelf::BackingImageIdentity id_pe_a =
-        peelf::extract_backing_image_identity(**img_pe_a, pe_a);
-    const peelf::BackingImageIdentity id_pe_b =
-        peelf::extract_backing_image_identity(**img_pe_b, pe_b);
+    const peelf::ImageIdentity id_pe_a =
+        peelf::extract_image_identity(**img_pe_a, pe_a);
+    const peelf::ImageIdentity id_pe_b =
+        peelf::extract_image_identity(**img_pe_b, pe_b);
     EXPECT_FALSE(id_pe_a.codeview_guid_hex.empty());
-    EXPECT_TRUE(peelf::verify_backing_image_identity(id_pe_a, id_pe_a).matches);
-    const peelf::BackingIdentityMatchResult pe_mismatch =
-        peelf::verify_backing_image_identity(id_pe_a, id_pe_b);
-    EXPECT_TRUE(pe_mismatch.comparable);
-    EXPECT_FALSE(pe_mismatch.matches);
-    EXPECT_TRUE(pe_mismatch.has_mismatch());
+    EXPECT_TRUE(peelf::compare_image_identity(id_pe_a, id_pe_a).verified());
+    const peelf::IdentityComparison pe_mismatch =
+        peelf::compare_image_identity(id_pe_a, id_pe_b);
+    EXPECT_TRUE(pe_mismatch.verdict!=peelf::IdentityVerdict::Unproven);
+    EXPECT_FALSE(pe_mismatch.verified());
+    EXPECT_TRUE(pe_mismatch.mismatched());
 
     // 2. Live ELF module vs rebuilt mismatched on-disk file
     ScopedTempDir tmp;
@@ -630,20 +630,20 @@ TEST(CapabilityProvenanceTest, BackingImageIdentityDetectsElfBuildIdAndPeRsdsMis
     constexpr std::uint64_t kLiveBase = 0x7F0000000000ull;
     mock_sess->set_mapped_module(kLiveBase, disk_path, live_elf);
 
-    // `compare_module_disk_to_live` flags Partial status + backing_identity.has_mismatch()
+    // `compare_module_disk_to_live` flags Partial status + backing_identity.mismatched()
     const auto mods = mock_sess->modules();
     ASSERT_TRUE(mods.has_value());
     auto diff_res = peelf::compare_module_disk_to_live(disk_elf, *mock_sess, (*mods)[0]);
     ASSERT_TRUE(diff_res.has_value());
-    EXPECT_TRUE(diff_res->backing_identity.has_mismatch());
+    EXPECT_TRUE(diff_res->backing_identity.mismatched());
     EXPECT_EQ(diff_res->status.availability, peelf::Availability::Partial);
     EXPECT_EQ(diff_res->live_capture_stamp.availability, peelf::CaptureAvailability::Partial);
 
     // `BinaryModel::attach_session` detects the build-ID mismatch and refuses to silently trust
-    // the mismatched on-disk file, exposing `backing_identity_status().has_mismatch() == true`.
+    // the mismatched on-disk file, exposing `backing_identity_status().mismatched() == true`.
     viewer::BinaryModel model;
     ASSERT_TRUE(model.attach_session(std::move(mock_sess)).has_value());
-    EXPECT_TRUE(model.backing_identity_status().has_mismatch());
+    EXPECT_TRUE(model.backing_identity_status().mismatched());
     const auto sym_obs = model.resolve_symbol_with_provenance(kLiveBase + 0x1000u);
     ASSERT_TRUE(sym_obs.has_value());
     EXPECT_EQ(sym_obs.stamp.availability, peelf::CaptureAvailability::Partial);
@@ -678,8 +678,8 @@ TEST(CapabilityProvenanceTest, PerCollectionStampsTrackStaleTransitionsAndMixedE
 
     viewer::BinaryModel model;
     ASSERT_TRUE(model.attach_session(std::move(mock_sess)).has_value());
-    EXPECT_FALSE(model.backing_identity_status().has_mismatch());
-    EXPECT_TRUE(model.backing_identity_status().matches);
+    EXPECT_FALSE(model.backing_identity_status().mismatched());
+    EXPECT_TRUE(model.backing_identity_status().verified());
 
     // Collections have distinct revisions and Process Internals starts Unavailable (not faked).
     const std::uint64_t initial_map_rev = model.memory_map_stamp().snapshot_revision;
@@ -786,17 +786,16 @@ TEST(CapabilityProvenanceTest, MachOUuidSliceEndiannessAndEmptyIdentityNonceHard
     static_assert(!noexcept(peelf::CaptureStamp::unavailable_for(peelf::TargetInstanceId{})));
 
     // 2. Empty hashes/build-IDs/paths MUST NOT compare identical when `dump_nonce == 0`
-    peelf::BackingImageIdentity empty_a{};
+    peelf::ImageIdentity empty_a{};
     empty_a.format = peelf::Format::ELF;
     empty_a.architecture = peelf::Architecture::X86_64;
-    peelf::BackingImageIdentity empty_b = empty_a;
-    EXPECT_FALSE(empty_a.same_identity(empty_b));
-
-    empty_a.dump_nonce = 77u;
-    empty_b.dump_nonce = 77u;
-    EXPECT_TRUE(empty_a.same_identity(empty_b));
-    empty_b.dump_nonce = 78u;
-    EXPECT_FALSE(empty_a.same_identity(empty_b));
+    peelf::ImageIdentity empty_b = empty_a;
+    EXPECT_EQ(peelf::compare_image_identity(empty_a,empty_b).verdict, peelf::IdentityVerdict::Unproven);
+    empty_a.file_sha256="a";
+    empty_b.file_sha256="a";
+    EXPECT_TRUE(peelf::compare_image_identity(empty_a,empty_b).verified());
+    empty_b.file_sha256="b";
+    EXPECT_TRUE(peelf::compare_image_identity(empty_a,empty_b).mismatched());
 
     peelf::TargetInstanceId dump_id_a{};
     dump_id_a.backend = peelf::BackendKind::CrashDumpElfCore;
@@ -863,34 +862,34 @@ TEST(CapabilityProvenanceTest, MachOUuidSliceEndiannessAndEmptyIdentityNonceHard
     ASSERT_TRUE(img_arm64e_v1.has_value()) << img_arm64e_v1.error().message;
     ASSERT_TRUE(img_x86_64_v1.has_value()) << img_x86_64_v1.error().message;
 
-    const auto id_arm64_v1 = peelf::extract_backing_image_identity(**img_arm64_v1, arm64_v1);
-    const auto id_arm64_v2 = peelf::extract_backing_image_identity(**img_arm64_v2, arm64_v2);
-    const auto id_arm64e_v1 = peelf::extract_backing_image_identity(**img_arm64e_v1, arm64e_v1);
-    const auto id_x86_64_v1 = peelf::extract_backing_image_identity(**img_x86_64_v1, x86_64_v1);
+    const auto id_arm64_v1 = peelf::extract_image_identity(**img_arm64_v1, arm64_v1);
+    const auto id_arm64_v2 = peelf::extract_image_identity(**img_arm64_v2, arm64_v2);
+    const auto id_arm64e_v1 = peelf::extract_image_identity(**img_arm64e_v1, arm64e_v1);
+    const auto id_x86_64_v1 = peelf::extract_image_identity(**img_x86_64_v1, x86_64_v1);
 
     // Same Mach-O slice + UUID matches
-    const auto same_ver = peelf::verify_backing_image_identity(id_arm64_v1, id_arm64_v1);
-    EXPECT_TRUE(same_ver.matches);
+    const auto same_ver = peelf::compare_image_identity(id_arm64_v1, id_arm64_v1);
+    EXPECT_TRUE(same_ver.verified());
 
     // Distinct Mach-O LC_UUID MUST fail verification
-    const auto uuid_mismatch = peelf::verify_backing_image_identity(id_arm64_v1, id_arm64_v2);
-    EXPECT_FALSE(uuid_mismatch.matches);
+    const auto uuid_mismatch = peelf::compare_image_identity(id_arm64_v1, id_arm64_v2);
+    EXPECT_FALSE(uuid_mismatch.verified());
     ASSERT_FALSE(uuid_mismatch.mismatches.empty());
     EXPECT_NE(uuid_mismatch.mismatches.front().find("UUID"), std::string::npos);
 
     // Distinct Universal Mach-O slices (`ARM64` vs `X86_64`, and `arm64` vs `arm64e` subtype) MUST fail
-    const auto arch_slice_mismatch = peelf::verify_backing_image_identity(id_arm64_v1, id_x86_64_v1);
-    EXPECT_FALSE(arch_slice_mismatch.matches);
-    const auto subtype_slice_mismatch = peelf::verify_backing_image_identity(id_arm64_v1, id_arm64e_v1);
-    EXPECT_FALSE(subtype_slice_mismatch.matches);
+    const auto arch_slice_mismatch = peelf::compare_image_identity(id_arm64_v1, id_x86_64_v1);
+    EXPECT_FALSE(arch_slice_mismatch.verified());
+    const auto subtype_slice_mismatch = peelf::compare_image_identity(id_arm64_v1, id_arm64e_v1);
+    EXPECT_FALSE(subtype_slice_mismatch.verified());
 
     // Distinct endianness MUST fail verification
-    peelf::BackingImageIdentity flipped_endian = id_arm64_v1;
+    peelf::ImageIdentity flipped_endian = id_arm64_v1;
     flipped_endian.endianness = peelf::Endianness::Big;
-    EXPECT_FALSE(peelf::verify_backing_image_identity(id_arm64_v1, flipped_endian).matches);
+    EXPECT_FALSE(peelf::compare_image_identity(id_arm64_v1, flipped_endian).verified());
 }
 
-TEST(CapabilityProvenanceTest, DeriveTargetProfilePreserves32BitSessionAddressWidth) {
+TEST(CapabilityProvenanceTest, DeriveTargetDescriptorPreserves32BitSessionAddressWidth) {
     peelf::ProcessInfo x86_info{};
     x86_info.pid = 3201u;
     x86_info.name = "legacy32.exe";
@@ -900,7 +899,7 @@ TEST(CapabilityProvenanceTest, DeriveTargetProfilePreserves32BitSessionAddressWi
 
     MockLiveProcessSession x86_session(x86_info);
 
-    const peelf::TargetProfile live_prof = peelf::derive_target_profile(
+    const peelf::TargetDescriptor live_prof = peelf::derive_target_descriptor(
         /*image=*/nullptr,
         &x86_session,
         /*active_debugger=*/false,
@@ -909,7 +908,7 @@ TEST(CapabilityProvenanceTest, DeriveTargetProfilePreserves32BitSessionAddressWi
     EXPECT_EQ(live_prof.address_width, peelf::AddressWidth::Bits32);
     EXPECT_EQ(live_prof.pointer_byte_size() * 8u, 32u);
 
-    const peelf::TargetProfile dbg_prof = peelf::derive_target_profile(
+    const peelf::TargetDescriptor dbg_prof = peelf::derive_target_descriptor(
         /*image=*/nullptr,
         &x86_session,
         /*active_debugger=*/true,
@@ -918,7 +917,7 @@ TEST(CapabilityProvenanceTest, DeriveTargetProfilePreserves32BitSessionAddressWi
     EXPECT_EQ(dbg_prof.address_width, peelf::AddressWidth::Bits32);
     EXPECT_EQ(dbg_prof.pointer_byte_size() * 8u, 32u);
 
-    const peelf::TargetProfile rsp_prof = peelf::derive_target_profile(
+    const peelf::TargetDescriptor rsp_prof = peelf::derive_target_descriptor(
         /*image=*/nullptr,
         &x86_session,
         /*active_debugger=*/true,

@@ -2,7 +2,7 @@
 // Clean-room cross-platform MSF 7.00 & CodeView PDB debug symbol/type/line parser.
 #pragma once
 
-#include <peelf/images/common/binary_image.hpp>
+#include <peelf/images/common/image_identity.hpp>
 #include <peelf/foundation/error.hpp>
 
 #include <array>
@@ -14,6 +14,7 @@
 #include <vector>
 
 namespace peelf {
+namespace storage {class NativeSource;}
 
 struct PdbIdentity {
     std::uint32_t version = 0;
@@ -21,7 +22,10 @@ struct PdbIdentity {
     std::array<std::uint8_t, 16> guid{};
     std::uint32_t info_age = 0;
     std::optional<std::uint32_t> dbi_age{};
+    std::uint16_t machine{};
 };
+
+[[nodiscard]] IdentityVerdict compare_pdb_identity(const PdbIdentity&,const IBinaryImage&);
 
 enum class PdbAggregateKind : std::uint8_t {
     Struct,
@@ -121,6 +125,7 @@ struct PdbDebugData {
 /// Reads MSF 7.00 Stream 1 (`PdbInfo`) and optional Stream 3 (`DBI`) GUID + Age identity
 /// from disk, reading only the MSF directory and header blocks.
 [[nodiscard]] Result<PdbIdentity> read_pdb_identity(const std::filesystem::path& path);
+[[nodiscard]] Result<PdbIdentity> read_pdb_identity(const storage::NativeSource& source);
 
 /// Parses an MSF 7.00 PDB buffer (Stream 1 Info + `/names`, Stream 2 CodeView TPI types,
 /// Stream 3 DBI + `IMAGE_SECTION_HEADER`/OMAP + global/public/module CodeView symbols

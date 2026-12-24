@@ -1,6 +1,7 @@
 peelf_module(peelf_storage
   SOURCES
     src/paths.cpp
+    src/catalog.cpp
     src/bytes.cpp
     src/output.cpp
     src/workspace.cpp

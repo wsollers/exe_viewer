@@ -1,11 +1,14 @@
-#include <peelf/symbols/discovery/debug_symbols.hpp>
 #include <peelf/platform/runtime_paths.hpp>
+#include <peelf/storage/catalog.hpp>
+#include <peelf/symbols/discovery/debug_symbols.hpp>
+#include <set>
 
 #include <peelf/symbols/dwarf/dwarf.hpp>
 #include <peelf/symbols/pdb/pdb.hpp>
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cctype>
 #include <filesystem>
 #include <peelf/storage/bytes.hpp>
@@ -54,34 +57,6 @@ namespace {
            bytes.starts_with("Microsoft C/C++ program database");
 }
 
-[[nodiscard]] bool pdb_matches_codeview_entry(const std::filesystem::path& pdb_path,
-                                              const peelf::PeDebugDirectory& debug) {
-    if (!has_native_pdb_signature(pdb_path)) {
-        return false;
-    }
-    const bool has_rsds_guid = std::ranges::any_of(
-        debug.codeview_guid, [](std::uint8_t b) { return b != 0u; });
-    if (!has_rsds_guid) {
-        return true;
-    }
-    const auto pdb_id = peelf::read_pdb_identity(pdb_path);
-    if (!pdb_id.has_value()) {
-        return false;
-    }
-    if (!std::ranges::equal(pdb_id->guid, debug.codeview_guid)) {
-        return false;
-    }
-    if (debug.codeview_age != 0u) {
-        const bool age_matches =
-            (pdb_id->info_age == debug.codeview_age) ||
-            (pdb_id->dbi_age.has_value() && *pdb_id->dbi_age == debug.codeview_age);
-        if (!age_matches) {
-            return false;
-        }
-    }
-    return true;
-}
-
 [[nodiscard]] constexpr std::optional<std::uint64_t> checked_add_rva(
     std::uint64_t image_base,
     std::uint64_t rva) noexcept {
@@ -89,57 +64,6 @@ namespace {
         return std::nullopt;
     }
     return image_base + rva;
-}
-
-[[nodiscard]] std::string format_guid_hex(std::span<const std::uint8_t> guid) {
-    std::string out;
-    out.reserve(guid.size() * 2u);
-    constexpr std::string_view kHex = "0123456789ABCDEF";
-    for (const std::uint8_t b : guid) {
-        out.push_back(kHex[(b >> 4u) & 0x0Fu]);
-        out.push_back(kHex[b & 0x0Fu]);
-    }
-    return out;
-}
-
-[[nodiscard]] std::optional<std::string> validate_pdb_matches_image_codeview(
-    const std::filesystem::path& pdb_path,
-    const peelf::IBinaryImage& image) {
-    bool has_codeview_rsds = false;
-    const peelf::PeDebugDirectory* first_rsds = nullptr;
-    for (const peelf::PeDebugDirectory& debug : image.pe_debug_directories()) {
-        const bool has_rsds_guid = std::ranges::any_of(
-            debug.codeview_guid, [](std::uint8_t b) { return b != 0u; });
-        if (debug.codeview_signature != 0x5344'5352u && !has_rsds_guid) {
-            continue;
-        }
-        has_codeview_rsds = true;
-        if (first_rsds == nullptr) {
-            first_rsds = &debug;
-        }
-        if (pdb_matches_codeview_entry(pdb_path, debug)) {
-            return std::nullopt;
-        }
-    }
-
-    if (!has_codeview_rsds) {
-        return std::nullopt;
-    }
-
-    std::string diag = "PDB GUID/Age does not match PE CodeView RSDS debug directory: " + peelf::storage::path_label(pdb_path).text;
-    if (first_rsds != nullptr) {
-        diag += " (expected GUID=" + format_guid_hex(first_rsds->codeview_guid) +
-                ", age=" + std::to_string(first_rsds->codeview_age);
-        if (const auto pdb_id = peelf::read_pdb_identity(pdb_path); pdb_id.has_value()) {
-            diag += "; actual GUID=" + format_guid_hex(pdb_id->guid) +
-                    ", info_age=" + std::to_string(pdb_id->info_age);
-            if (pdb_id->dbi_age.has_value()) {
-                diag += ", dbi_age=" + std::to_string(*pdb_id->dbi_age);
-            }
-        }
-        diag.push_back(')');
-    }
-    return diag;
 }
 
 [[nodiscard]] std::string format_macho_uuid_canonical(std::span<const std::uint8_t, 16> uuid) {
@@ -500,7 +424,7 @@ private:
     }
 
     const auto get_class_object =
-        reinterpret_cast<DllGetClassObjectFn>(GetProcAddress(loaded.get(), "DllGetClassObject"));
+        std::bit_cast<DllGetClassObjectFn>(GetProcAddress(loaded.get(), "DllGetClassObject"));
     if (get_class_object == nullptr) {
         diagnostic = last_error_message("GetProcAddress(DllGetClassObject)");
         return false;
@@ -754,6 +678,13 @@ void add_dia_types(IDiaSymbol& global, std::vector<DataTypeRecord>& out) {
     }
 
     DebugSymbolLoadResult result{};
+    result.provider = "symbols.pdb.native";
+    result.identity = peelf::compare_pdb_identity(parsed->identity, image);
+    if (result.identity == peelf::IdentityVerdict::Mismatched) {
+        result.status = DebugSymbolLoadStatus::IdentityMismatch;
+        result.diagnostic = "PDB GUID/age or CPU does not match PE CodeView RSDS";
+        return result;
+    }
     result.status = DebugSymbolLoadStatus::Loaded;
     result.diagnostic = peelf::storage::path_label(pdb_path).text;
     for (const std::string& warning : parsed->warnings) {
@@ -834,36 +765,52 @@ const char* to_string(DebugSymbolLoadStatus status) noexcept {
     return "unknown";
 }
 
-std::optional<std::filesystem::path> find_local_codeview_pdb(const peelf::IBinaryImage& image,
-                                                            const std::filesystem::path& image_path) {
-    for (const peelf::PeDebugDirectory& debug : image.pe_debug_directories()) {
-        if (debug.codeview_pdb_path.empty()) {
+std::optional<std::filesystem::path>
+find_local_codeview_pdb(const peelf::IBinaryImage& image, const std::filesystem::path& image_path,
+                        std::span<const std::filesystem::path> symbol_roots,
+                        const std::filesystem::path& sysroot) {
+    using namespace peelf;
+    if (image.pe_debug_directories().empty())
+        return std::nullopt;
+    storage::ArtifactCatalog catalog(PathFlavor::Windows);
+    TargetView view{PathFlavor::Windows, &catalog};
+    view.drives["c:"] = "";
+    if (!sysroot.empty() && !catalog.mount("/", sysroot))
+        return std::nullopt;
+    if (auto local = storage::NativeSource::local(image_path); local)
+        (void)catalog.mount("/@image", local->path().parent_path());
+    std::vector<std::string> roots{"c:/@image"};
+    for (const auto& root : symbol_roots) {
+        auto key = "/@symbols" + std::to_string(roots.size());
+        if (catalog.mount(key, root))
+            roots.push_back("c:" + key);
+    }
+    std::set<ArtifactId> seen;
+    for (const auto& debug : image.pe_debug_directories()) {
+        const auto& path = debug.codeview_pdb_path;
+        if (path.empty())
             continue;
-        }
-
-        std::filesystem::path pdb_path(debug.codeview_pdb_path);
-        if (pdb_path.is_absolute() && std::filesystem::exists(pdb_path) &&
-            pdb_matches_codeview_entry(pdb_path, debug)) {
-            return pdb_path;
-        }
-
-        const std::string_view raw_cv_path = debug.codeview_pdb_path;
-        const std::size_t sep = raw_cv_path.find_last_of("/\\");
-        const std::string_view leaf =
-            (sep == std::string_view::npos) ? raw_cv_path : raw_cv_path.substr(sep + 1u);
-        if (!leaf.empty()) {
-            std::filesystem::path sibling = image_path.parent_path() / leaf;
-            if (std::filesystem::exists(sibling) &&
-                pdb_matches_codeview_entry(sibling, debug)) {
-                return sibling;
-            }
+        auto leaf = target_leaf(target_key(path, view.flavor));
+        std::vector<std::string> candidates{path};
+        for (const auto& root : roots)
+            candidates.push_back(root + "/" + leaf);
+        for (const auto& candidate : candidates) {
+            auto item = view.lookup(candidate);
+            if (!item.artifact || !seen.insert(*item.artifact).second)
+                continue;
+            auto source = catalog.source(*item.artifact);
+            if (!source)
+                continue;
+            auto id = read_pdb_identity(*source);
+            if (id && compare_pdb_identity(*id, image) == IdentityVerdict::Verified)
+                return source->path();
         }
     }
     return std::nullopt;
 }
 
 DebugSymbolLoadResult load_pdb_debug_symbols(const std::filesystem::path& pdb_path,
-                                             const peelf::IBinaryImage& image) {
+                                             const peelf::IBinaryImage& image,PdbProvider provider) {
     if (!has_pdb_extension(pdb_path) && !has_native_pdb_signature(pdb_path)) {
         return DebugSymbolLoadResult{
             .status = DebugSymbolLoadStatus::UnsupportedFormat,
@@ -885,20 +832,26 @@ DebugSymbolLoadResult load_pdb_debug_symbols(const std::filesystem::path& pdb_pa
             .diagnostic = "File does not have a recognized native PDB/MSF signature",
         };
     }
-    if (const auto mismatch = validate_pdb_matches_image_codeview(pdb_path, image);
-        mismatch.has_value()) {
-        return DebugSymbolLoadResult{
-            .status = DebugSymbolLoadStatus::IdentityMismatch,
-            .symbols = {},
-            .diagnostic = *mismatch,
-        };
-    }
-
+    const auto id = peelf::read_pdb_identity(pdb_path);
+    if (!id)
+        return {.status = DebugSymbolLoadStatus::BackendError, .diagnostic = id.error().message};
+    const auto verdict = peelf::compare_pdb_identity(*id, image);
+    if (verdict == peelf::IdentityVerdict::Mismatched)
+        return {.status = DebugSymbolLoadStatus::IdentityMismatch,
+                .diagnostic = "PDB GUID/age or CPU does not match PE CodeView RSDS",
+                .identity = verdict};
+    if (provider == PdbProvider::Portable)
+        return load_pdb_via_peelf_parser(pdb_path, image);
+    auto unavailable = []() -> DebugSymbolLoadResult {
+        return {.status = DebugSymbolLoadStatus::BackendUnavailable,
+                .diagnostic = "Requested DIA provider unavailable",
+                .provider = "symbols.pdb.dia"};
+    };
 #if defined(_WIN32) && defined(PEELF_HAS_DIA)
     const HRESULT init_result = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
     const bool should_uninitialize = SUCCEEDED(init_result);
     if (FAILED(init_result) && init_result != RPC_E_CHANGED_MODE) {
-        return load_pdb_via_peelf_parser(pdb_path, image);
+        return unavailable();
     }
 
     // Declare COM and DIA DLL guards strictly BEFORE ComPtr interfaces so
@@ -912,27 +865,29 @@ DebugSymbolLoadResult load_pdb_debug_symbols(const std::filesystem::path& pdb_pa
 
     std::string source_diagnostic;
     if (!create_dia_source(source, dia_module, source_diagnostic)) {
-        return load_pdb_via_peelf_parser(pdb_path, image);
+        return unavailable();
     }
 
     const std::wstring wide_path = to_wstring(pdb_path);
     HRESULT hr = source->loadDataFromPdb(wide_path.c_str());
     if (FAILED(hr)) {
-        return load_pdb_via_peelf_parser(pdb_path, image);
+        return unavailable();
     }
 
     hr = source->openSession(session.put());
     if (FAILED(hr) || !session) {
-        return load_pdb_via_peelf_parser(pdb_path, image);
+        return unavailable();
     }
 
     hr = session->get_globalScope(global.put());
     if (FAILED(hr) || !global) {
-        return load_pdb_via_peelf_parser(pdb_path, image);
+        return unavailable();
     }
 
     const std::uint64_t image_base = resolve_pe_image_base(image);
     DebugSymbolLoadResult result;
+    result.identity = verdict;
+    result.provider = "symbols.pdb.dia";
     add_dia_children(*global.get(), SymTagFunction, image_base, true, result.symbols);
     add_dia_children(*global.get(), SymTagPublicSymbol, image_base, false, result.symbols);
     add_dia_children(*global.get(), SymTagData, image_base, false, result.symbols);
@@ -972,7 +927,7 @@ DebugSymbolLoadResult load_pdb_debug_symbols(const std::filesystem::path& pdb_pa
     result.diagnostic = peelf::storage::path_label(pdb_path).text;
     return result;
 #else
-    return load_pdb_via_peelf_parser(pdb_path, image);
+    return unavailable();
 #endif
 }
 
@@ -1014,13 +969,13 @@ DebugSymbolLoadResult load_dwarf_debug_symbols_from_image(
             .diagnostic = *uuid_mismatch,
         };
     }
-    if (const auto mismatch = peelf::find_debug_file_mismatch(
-            dwarf_source_image, dwarf_source_bytes, target_image);
-        mismatch.has_value()) {
-        return DebugSymbolLoadResult{
-            .status = DebugSymbolLoadStatus::IdentityMismatch,
-            .diagnostic = "Debug file does not belong to this image: " + *mismatch,
-        };
+    const auto identity =
+        peelf::compare_debug_identity(dwarf_source_image, dwarf_source_bytes, target_image);
+    if (identity.mismatched()) {
+        return DebugSymbolLoadResult{.status = DebugSymbolLoadStatus::IdentityMismatch,
+                                     .diagnostic = "Debug file does not belong to this image: " +
+                                                   identity.summary,
+                                     .identity = identity.verdict};
     }
 
     auto parsed = peelf::parse_dwarf_image(dwarf_source_image, dwarf_source_bytes);
@@ -1182,6 +1137,8 @@ DebugSymbolLoadResult load_dwarf_debug_symbols_from_image(
         return a.line < b.line;
     });
 
+    result.identity = identity.verdict;
+    result.provider = "symbols.dwarf";
     return result;
 }
 

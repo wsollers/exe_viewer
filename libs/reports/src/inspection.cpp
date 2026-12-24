@@ -57,6 +57,81 @@ std::string format_headless_report_json(const HeadlessAnalysisReport& report) {
     out += "{\n";
     out += "  \"schema_version\": 1,\n";
 
+    auto target_text = [&](std::string_view name) {
+        if (storage::native_path_from_utf8(name)) {
+            append_json_escaped(out, name);
+        } else {
+            std::string escaped;
+            for (char c : name)
+                escaped += std::format("\\x{:02x}", static_cast<unsigned char>(c));
+            append_json_escaped(out, escaped);
+        }
+    };
+    auto trace_json = [&](const std::vector<CandidateTrace>& candidates) {
+        out += '[';
+        bool comma = false;
+        for (const auto& candidate : candidates) {
+            if (comma)
+                out += ',';
+            comma = true;
+            out += "{\"step\":";
+            append_json_escaped(out, candidate.step);
+            out += ",\"path\":";
+            target_text(candidate.path.bytes);
+            out += ",\"outcome\":";
+            append_json_escaped(out, to_string(candidate.outcome));
+            if (candidate.artifact) {
+                out += ",\"artifact\":";
+                append_json_escaped(out, candidate.artifact->text());
+            }
+            out += ",\"evidence\":[";
+            for (std::size_t i = 0; i < candidate.evidence.size(); ++i) {
+                const auto& item = candidate.evidence[i];
+                if (i)
+                    out += ',';
+                out += "{\"identifier\":";
+                append_json_escaped(out, item.field);
+                out += ",\"candidate\":";
+                append_json_escaped(out, item.candidate);
+                out += ",\"recorded\":";
+                append_json_escaped(out, item.recorded);
+                out += item.equal ? ",\"equal\":true}" : ",\"equal\":false}";
+            }
+            out += "]}";
+        }
+        out += ']';
+    };
+    if (report.module_resolution) {
+        const auto& resolved = *report.module_resolution;
+        out += "  \"module_resolution\":{\"status\":";
+        switch (resolved.status) {
+        case ResolutionStatus::Resolved:
+            out += "\"verified\"";
+            break;
+        case ResolutionStatus::NotFound:
+            out += "\"not_found\"";
+            break;
+        case ResolutionStatus::Ambiguous:
+            out += "\"ambiguous\"";
+            break;
+        case ResolutionStatus::Mismatched:
+            out += "\"mismatched\"";
+            break;
+        case ResolutionStatus::Unproven:
+            out += "\"unproven\"";
+            break;
+        }
+        if (resolved.selected) {
+            out += ",\"origin\":\"DiskFile\",\"artifact\":";
+            append_json_escaped(out, resolved.selected->id.text());
+            out += ",\"sha256\":";
+            append_json_escaped(out, resolved.selected->identity.file_sha256);
+            out += std::format(",\"length\":{}", resolved.selected->length);
+        }
+        out += ",\"candidates\":";
+        trace_json(resolved.candidates);
+        out += "},\n";
+    }
     // Binary / dump identity
     out += "  \"binary\": {\n";
     const auto label = storage::path_label(report.binary_path);
@@ -114,6 +189,22 @@ std::string format_headless_report_json(const HeadlessAnalysisReport& report) {
     out += "    "; key("endianness"); append_json_escaped(out, to_string(report.target_profile.endianness)); out += ",\n";
     out += std::format("    \"address_width_bits\": {},\n",
                        report.target_profile.address_width == AddressWidth::Bits64 ? 64 : 32);
+    auto basis = [](FactBasis value) {
+        switch (value) {
+        case FactBasis::Declared:
+            return "declared";
+        case FactBasis::Inferred:
+            return "inferred";
+        case FactBasis::UserSupplied:
+            return "supplied";
+        default:
+            return "unknown";
+        }
+    };
+    out +=
+        std::format("    \"basis\":{{\"layout\":\"{}\",\"os\":\"{}\",\"abi\":\"{}\"}},\n",
+                    basis(report.target_profile.layout_basis),
+                    basis(report.target_profile.os_basis), basis(report.target_profile.abi_basis));
     out += "    "; key("abi"); append_json_escaped(out, to_string(report.target_profile.abi)); out += ",\n";
     out += "    "; key("os"); append_json_escaped(out, to_string(report.target_profile.os)); out += ",\n";
     out += "    "; key("backend"); append_json_escaped(out, to_string(report.target_profile.backend)); out += ",\n";
@@ -235,13 +326,38 @@ std::string format_headless_report_json(const HeadlessAnalysisReport& report) {
         const DependencyNode& n = report.dependencies.nodes[i];
         out += (i == 0u) ? "\n" : ",\n";
         out += "      { ";
-        key("requested_name"); append_json_escaped(out, n.requested_name); out += ", ";
+        key("requested_name"); target_text(n.requested_name); out += ", ";
         key("status"); append_json_escaped(out, to_string(n.status)); out += ", ";
-        key("resolved_path"); append_json_escaped(out, storage::path_label(n.resolved_path).text); out += ", ";
-        key("resolution_reason"); append_json_escaped(out, n.resolution_reason);
+        key("resolved_path");
+        target_text(n.resolved_path);
+        out += ", ";
+        key("resolution_reason");
+        target_text(n.resolution_reason);
         out += std::format(", \"unresolved_symbol_count\": {} }}", n.unresolved_symbols.size());
     }
     if (!report.dependencies.nodes.empty()) out += "\n    ";
+    out += "],\n    \"predictions\":[";
+    for (std::size_t i = 0; i < report.dependencies.edges.size(); ++i) {
+        const auto& edge = report.dependencies.edges[i];
+        if (i)
+            out += ',';
+        out += std::format("\n      {{\"from\":{},\"to\":{},\"name\":", edge.parent_node_id,
+                           edge.child_node_id);
+        target_text(edge.requested_name);
+        out += ",\"observation\":";
+        append_json_escaped(out, edge.observation);
+        if (edge.artifact) {
+            out += ",\"artifact\":";
+            append_json_escaped(out, edge.artifact->text());
+            out += ",\"sha256\":";
+            append_json_escaped(out, edge.content_sha256);
+            if (edge.slice_index)
+                out += std::format(",\"slice_index\":{}", *edge.slice_index);
+        }
+        out += ",\"candidates\":";
+        trace_json(edge.trace);
+        out += '}';
+    }
     out += "]\n  },\n";
 
     // Symbols with demangled names (`WU-05` + `--debug-file` hydration)
@@ -743,6 +859,12 @@ std::string format_headless_report_json(const HeadlessAnalysisReport& report) {
         for (std::size_t i = 0; i < report.debug_files_loaded.size(); ++i) {
             out += (i == 0u) ? "\n      " : ",\n      ";
             append_json_escaped(out, report.debug_files_loaded[i]);
+        }
+        out += "],\n    \"providers\":[";
+        for (std::size_t i = 0; i < report.debug_providers.size(); ++i) {
+            if (i)
+                out += ',';
+            append_json_escaped(out, report.debug_providers[i]);
         }
         if (!report.debug_file_warnings.empty()) {
             out += "\n    ],\n    \"warnings\": [";

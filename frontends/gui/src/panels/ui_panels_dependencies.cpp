@@ -1,3 +1,4 @@
+#include <peelf/analysis/dependencies/catalog_analysis.hpp>
 #include <peelf/gui/panels/ui_panels_dependencies.hpp>
 #include <peelf/storage/paths.hpp>
 
@@ -96,10 +97,13 @@ void DependenciesPanel::rescan() {
         return;
     }
 
-    peelf::DependencyResolveOptions opts;
+    peelf::DependencyInputs opts;
     opts.max_depth = static_cast<std::uint32_t>(std::clamp(max_depth_, 1, 16));
-    opts.include_default_system_dirs = include_system_dirs_;
-    opts.use_env_ld_library_path = use_env_ld_path_;
+    opts.sysroot = peelf::storage::selected_path(sysroot_.data());
+    if (include_system_dirs_) {
+        opts.loader = peelf::LoaderProfile::Glibc;
+        opts.system_folder = "c:/Windows/System32";
+    }
     opts.search_roots = peelf::parse_search_roots_list(extra_search_roots_.data());
 
     if (model_.is_live_process()) {
@@ -112,7 +116,18 @@ void DependenciesPanel::rescan() {
         opts.root_path = peelf::storage::selected_path(model_.file_info().path);
     }
 
-    graph_ = peelf::build_dependency_graph(*model_.image(), opts, model_.process_session());
+    if (auto* session = model_.process_session()) {
+        opts.recorded_root = true;
+        if (auto modules = session->modules())
+            peelf::record_modules(opts, *modules);
+    }
+    auto graph = peelf::analyze_dependencies(*model_.image(), opts);
+    error_ = graph ? "" : graph.error().message;
+    if (!graph) {
+        graph_.reset();
+        return;
+    }
+    graph_ = std::move(*graph);
     selected_node_id_ = 0;
     selected_edge_index_.reset();
     if (graph_ && !graph_->root_tree.children.empty()) {
@@ -148,7 +163,7 @@ bool DependenciesPanel::subtree_matches_filter(const peelf::DependencyTreeItem& 
     bool self_text_ok = query.empty() ||
                         icontains_dep(item.requested_name, query) ||
                         icontains_dep(node.display_name, query) ||
-                        icontains_dep(peelf::storage::path_label(node.resolved_path).text, query) ||
+                        icontains_dep(node.resolved_path, query) ||
                         icontains_dep(node.soname, query) ||
                         icontains_dep(node.macho_install_name, query);
     if (!self_text_ok && item.edge_index.has_value() && *item.edge_index < graph_->edges.size()) {
@@ -256,7 +271,7 @@ void DependenciesPanel::draw_tree_item(const peelf::DependencyTreeItem& item,
         ImGui::BeginTooltip();
         ImGui::Text("Requested: %s", item.requested_name.c_str());
         if (!node.resolved_path.empty()) {
-            ImGui::Text("Resolved:  %s", peelf::storage::path_label(node.resolved_path).text.c_str());
+            ImGui::Text("Resolved:  %s", node.resolved_path.c_str());
         }
         const std::string& reason =
             (item.edge_index.has_value() && *item.edge_index < graph_->edges.size())
@@ -348,7 +363,7 @@ void DependenciesPanel::draw_selected_details() {
                        std::string(peelf::to_string(edge ? edge->resolution_status : node.status)).c_str());
 
     if (!node.resolved_path.empty()) {
-        ImGui::TextWrapped("Path: %s", peelf::storage::path_label(node.resolved_path).text.c_str());
+        ImGui::TextWrapped("Path: %s", node.resolved_path.c_str());
     }
     if (node.format != peelf::Format::Unknown) {
         ImGui::Text("Target: %s | %s-bit %s (%s) | Exports: %zu",
@@ -394,12 +409,18 @@ void DependenciesPanel::draw_selected_details() {
         }
     }
 
+    if (edge && !edge->trace.empty() && ImGui::TreeNode("Target lookup")) {
+        for (const auto& item : edge->trace)
+            ImGui::TextWrapped("%s  %s  %s", item.step.c_str(), item.path.bytes.c_str(),
+                               peelf::to_string(item.outcome).data());
+        ImGui::TreePop();
+    }
     const auto& searched = edge ? edge->searched_paths : node.searched_paths;
     if (!searched.empty() && ImGui::TreeNode("Searched Candidate Paths",
                                              "Searched Candidate Paths (%zu)",
                                              searched.size())) {
         for (std::size_t i = 0; i < searched.size(); ++i) {
-            ImGui::Text("%zu. %s", i + 1, peelf::storage::path_label(searched[i]).text.c_str());
+            ImGui::Text("%zu. %s", i + 1, searched[i].c_str());
         }
         ImGui::TreePop();
     }
@@ -549,7 +570,9 @@ void DependenciesPanel::draw_contents() {
     ImGui::SameLine();
     ImGui::Checkbox("System dirs", &include_system_dirs_);
     ImGui::SameLine();
-    ImGui::Checkbox("LD_LIBRARY_PATH", &use_env_ld_path_);
+    ImGui::InputTextWithHint("##TargetRoot", "Target sysroot", sysroot_.data(), sysroot_.size());
+    if (!error_.empty())
+        ImGui::TextWrapped("%s", error_.c_str());
     ImGui::SameLine();
     ImGui::SetNextItemWidth(70.0f);
     ImGui::SliderInt("Depth", &max_depth_, 1, 12);

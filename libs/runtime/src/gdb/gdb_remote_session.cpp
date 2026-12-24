@@ -352,7 +352,7 @@ public:
         };
     }
 
-    [[nodiscard]] const TargetProfile& target_profile() const noexcept override {
+    [[nodiscard]] const TargetDescriptor& target_profile() const noexcept override {
         return target_profile_;
     }
 
@@ -892,7 +892,7 @@ private:
     mutable std::mutex mutex_{};
     RspClient client_;
     ProcessInfo process_info_{};
-    TargetProfile target_profile_{};
+    TargetDescriptor target_profile_{};
     ProviderFacts provider_facts_{};
     RspTargetDescription target_desc_{};
     RspThreadIdMapper tid_mapper_{};

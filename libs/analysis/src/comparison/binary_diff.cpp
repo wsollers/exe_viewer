@@ -2513,7 +2513,7 @@ Result<LiveModuleIntegrityReport> compare_module_disk_to_live(
 
     LiveModuleIntegrityReport report;
     report.module_name = live_module.name;
-    report.disk_path = live_module.path.string();
+    report.disk_path = storage::path_label(live_module.path).text;
     report.static_preferred_base = disk_image.image_base();
     report.live_base_address = live_module.base_address;
     report.aslr_load_bias = static_cast<std::int64_t>(
@@ -3031,7 +3031,7 @@ Result<LiveModuleIntegrityReport> compare_module_disk_to_live(
         report.live_capture_stamp.availability = CaptureAvailability::Unavailable;
         report.status = SubsystemStatus::unavailable(
             "live_module_diff", "Unable to read mapped sections from live process memory");
-    } else if (report.backing_identity.has_mismatch()) {
+    } else if (report.backing_identity.mismatched()) {
         report.live_capture_stamp.availability = CaptureAvailability::Partial;
         report.status = SubsystemStatus::partial(
             "live_module_diff",

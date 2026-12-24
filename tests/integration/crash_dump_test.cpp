@@ -222,8 +222,16 @@ std::vector<std::uint8_t> build_synthetic_amd64_minidump() {
     write_u64_le_at(mod_ent, 0u, kImageBase);
     write_u32_le_at(mod_ent, 8u, 0x2000u);
     write_u32_le_at(mod_ent, 20u, mod_name_rva);
+    write_u32_le_at(mod_ent, 12u, 0x9876u);
+    write_u32_le_at(mod_ent, 16u, 0x12345678u);
+    write_u32_le_at(mod_ent, 76u, 24u);
+    write_u32_le_at(mod_ent, 80u, mod_rva + 112u);
     dmp.insert(dmp.end(), mod_ent.begin(), mod_ent.end());
     set_dir(2u, 4u, 4u + 108u, mod_rva);
+    append_u32_le(dmp, 0x53445352u);
+    for (std::uint8_t i = 0; i < 16; ++i)
+        dmp.push_back(i);
+    append_u32_le(dmp, 7u);
 
     // Stream 3: MemoryInfoListStream (type 16: 16-byte header + 3 * 48-byte entries)
     const auto meminfo_rva = static_cast<std::uint32_t>(dmp.size());
@@ -705,6 +713,12 @@ TEST(CrashDumpTest, ParsesAmd64WindowsMinidumpStreamsStackAndHandles) {
     ASSERT_TRUE(mods.has_value());
     ASSERT_EQ(mods->size(), 1u);
     EXPECT_EQ((*mods)[0].name, "crash_demo.exe");
+    const auto& recorded = mods->front().recorded_identity;
+    EXPECT_EQ(recorded.origin, peelf::IdentityOrigin::CaptureRecord);
+    EXPECT_EQ(recorded.codeview_guid_hex, "000102030405060708090a0b0c0d0e0f");
+    EXPECT_EQ(recorded.codeview_age, 7u);
+    EXPECT_EQ(recorded.pe_time_date_stamp, 0x12345678u);
+    EXPECT_EQ(recorded.pe_checksum, 0x9876u);
     EXPECT_EQ((*mods)[0].base_address, 0x00007FF610000000ULL);
 
     const auto regs = sess.memory_regions();
@@ -887,7 +901,7 @@ TEST(CrashDumpTest, ElfCoreMissingHeaderCannotVerifyItsOwnBackingFile) {
     ASSERT_TRUE(decoy);
     const auto parsed = peelf::parse_image(decoy->bytes());
     ASSERT_TRUE(parsed.has_value()) << parsed.error().message;
-    ASSERT_FALSE(peelf::extract_backing_image_identity(**parsed).elf_build_id_hex.empty());
+    ASSERT_FALSE(peelf::extract_image_identity(**parsed).elf_build_id_hex.empty());
 
     for (const bool mapping_only : {false, true}) {
         SCOPED_TRACE(mapping_only);
@@ -910,7 +924,8 @@ TEST(CrashDumpTest, ElfCoreMissingHeaderCannotVerifyItsOwnBackingFile) {
         EXPECT_FALSE(session.read_memory(module.base_address, magic));
         const auto identity = peelf::verify_live_module_backing_identity(
             **parsed, decoy->bytes(), session, module, *regions);
-        EXPECT_FALSE(identity.comparable) << identity.summary;
+        EXPECT_EQ(identity.verdict, peelf::IdentityVerdict::Unproven) << identity.summary;
+        EXPECT_FALSE(peelf::load_live_module_image(session, module, *regions));
         EXPECT_TRUE(identity.live_identifier.empty());
     }
 }

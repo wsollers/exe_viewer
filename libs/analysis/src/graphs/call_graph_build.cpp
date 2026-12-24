@@ -334,7 +334,9 @@ using peelf::format_hex;
                                                   std::uint64_t target,
                                                   std::string id) {
     const bool external = record.external || record.source == SymbolSource::Import;
-    std::string label = record.name;
+    // Portable CodeView publics can contain decorated MSVC names. Keep the original in
+    // GraphSymbolRef for exact lookup and use its display spelling in the diagram.
+    std::string label = record.name.starts_with('?') ? record.display_name() : record.name;
     if (record.virtual_address && target > *record.virtual_address) {
         label += "+" + format_hex(target - *record.virtual_address);
     }

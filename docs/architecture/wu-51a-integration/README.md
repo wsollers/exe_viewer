@@ -10,7 +10,7 @@ Three agents wrote the first three packages in parallel. This page records what 
 
 | Task | Implemented behavior | Remaining boundary |
 |---|---|---|
-| [R1](../cross-host/handoff.md) | ELF core memory reads stop at the first missing byte. A short read returns its captured prefix. Missing headers cannot verify a local file against itself. | Module discovery and explicit file-backed analysis have separate resolution work. |
+| [R1](../cross-host/handoff.md) | ELF core memory reads stop at the first missing byte. A short read returns its captured prefix. Missing headers cannot verify a local file against itself. | R2 to R4 add target identities and explicit module copies without filling capture gaps. |
 | [S1](../process-sampling/sampling.md) | Scoped creation evidence identifies process and thread observations. The picker, thread list and timeline share the same counter arithmetic. Snapshots reject inconsistent keys. Remote connections carry separate capture identities. | Without a verified boot ID, comparisons stay inside one observer run. Pinning all Linux sources and collecting fresh snapshot totals remain separate tasks. |
 | [T2](../operations/handoff.md) | Analysis owns the request, result, limits, error and diagnostic types. Tests construct the offline operations and round-trip the example projections. | Storage supplies the final `SourceRef` type. Execution, production serialization and dispatch follow in later waves. |
 
@@ -23,7 +23,7 @@ ctest --test-dir <build> --output-on-failure -R "CrashDumpTest|ProcessSampleTest
 
 ## File services implementation
 
-[M1 to M4](../file-services/handoff.md#implementation-status) supply `ArtifactId`, `RecordedPath`, checked native paths, owned input, staged publication and private workspaces. The file-services owner implemented the recommended link policy. `image.open` takes `SourceRef`. Directory listing and catalog registration remain with cross-host integration.
+[M1 to M4](../file-services/handoff.md#implementation-status) supply `ArtifactId`, `RecordedPath`, checked native paths, owned input, staged publication and private workspaces. The file-services owner implemented the recommended link policy. `image.open` takes `SourceRef`. [R4](../cross-host/handoff.md#implementation) adds approved directory listing and catalog registration.
 
 ## Most serious findings at the design baseline
 

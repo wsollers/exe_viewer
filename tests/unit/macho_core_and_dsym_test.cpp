@@ -883,7 +883,7 @@ TEST(MachOCoreAndDsymTest, ParsesX8664MachOCoreSegmentsRegistersModulesBinaryMod
     // Verify capability matrix coherence for `MachOCore` / `Darwin`
     const auto regions = sess.memory_regions();
     ASSERT_TRUE(regions.has_value());
-    const peelf::TargetProfile profile = peelf::derive_target_profile(nullptr, &sess);
+    const peelf::TargetDescriptor profile = peelf::derive_target_descriptor(nullptr, &sess);
     EXPECT_EQ(profile.backend, peelf::BackendKind::CrashDumpMachOCore);
     EXPECT_EQ(profile.os, peelf::OsKind::Darwin);
     const peelf::TargetCapabilityMatrix caps = peelf::capabilities_for(profile);

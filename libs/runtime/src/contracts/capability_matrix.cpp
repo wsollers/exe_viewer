@@ -208,7 +208,7 @@ enum class IsaTier : std::uint8_t {
     return false;
 }
 
-[[nodiscard]] constexpr bool is_pe_abi_os_coherent(const TargetProfile& p) noexcept {
+[[nodiscard]] constexpr bool is_pe_abi_os_coherent(const TargetDescriptor& p) noexcept {
     if (p.endianness != Endianness::Little) {
         return false;
     }
@@ -221,7 +221,7 @@ enum class IsaTier : std::uint8_t {
     return p.abi == AbiKind::PeWindows64 || p.abi == AbiKind::Unknown;
 }
 
-[[nodiscard]] constexpr bool is_elf_abi_os_coherent(const TargetProfile& p) noexcept {
+[[nodiscard]] constexpr bool is_elf_abi_os_coherent(const TargetDescriptor& p) noexcept {
     if (p.os == OsKind::Windows) {
         return false;
     }
@@ -237,7 +237,7 @@ enum class IsaTier : std::uint8_t {
     return true;
 }
 
-[[nodiscard]] constexpr SupportState pe_static_support(const TargetProfile& p) noexcept {
+[[nodiscard]] constexpr SupportState pe_static_support(const TargetDescriptor& p) noexcept {
     if (!is_pe_abi_os_coherent(p)) {
         return SupportState::Unsupported;
     }
@@ -272,7 +272,7 @@ enum class IsaTier : std::uint8_t {
 }
 
 [[nodiscard]] constexpr SupportState elf_static_support(
-    const TargetProfile& p,
+    const TargetDescriptor& p,
     IsaTier isa_tier) noexcept {
     if (!is_elf_abi_os_coherent(p) || isa_tier == IsaTier::Invalid) {
         return SupportState::Unsupported;
@@ -283,7 +283,7 @@ enum class IsaTier : std::uint8_t {
 }
 
 [[nodiscard]] constexpr SupportState macho_static_support(
-    const TargetProfile& p,
+    const TargetDescriptor& p,
     IsaTier isa_tier) noexcept {
     if (p.os == OsKind::Windows ||
         p.abi == AbiKind::PeWindows32 ||
@@ -296,148 +296,6 @@ enum class IsaTier : std::uint8_t {
                : SupportState::SupportedExperimental;
 }
 
-[[nodiscard]] std::uint32_t read_note_u32(
-    std::span<const std::uint8_t> desc,
-    std::size_t offset,
-    Endianness endian) noexcept {
-    if (offset + 4u > desc.size()) {
-        return 0xFFFF'FFFFu;
-    }
-    if (endian == Endianness::Big) {
-        return (static_cast<std::uint32_t>(desc[offset]) << 24u) |
-               (static_cast<std::uint32_t>(desc[offset + 1u]) << 16u) |
-               (static_cast<std::uint32_t>(desc[offset + 2u]) << 8u) |
-               static_cast<std::uint32_t>(desc[offset + 3u]);
-    }
-    return static_cast<std::uint32_t>(desc[offset]) |
-           (static_cast<std::uint32_t>(desc[offset + 1u]) << 8u) |
-           (static_cast<std::uint32_t>(desc[offset + 2u]) << 16u) |
-           (static_cast<std::uint32_t>(desc[offset + 3u]) << 24u);
-}
-
-void classify_elf_abi_and_os(const IBinaryImage& image, TargetProfile& profile) {
-    const ElfHeader* ehdr = image.elf_header();
-    const std::uint8_t os_abi = ehdr != nullptr ? ehdr->os_abi : 0u;
-    profile.raw_elf_os_abi = os_abi;
-
-    switch (os_abi) {
-        case 3u: // ELFOSABI_GNU / ELFOSABI_LINUX
-            profile.os = OsKind::Linux;
-            profile.abi = AbiKind::GnuLinux;
-            return;
-        case 9u: // ELFOSABI_FREEBSD
-            profile.os = OsKind::FreeBsd;
-            profile.abi = AbiKind::FreeBsd;
-            return;
-        case 12u: // ELFOSABI_OPENBSD
-            profile.os = OsKind::OpenBsd;
-            profile.abi = AbiKind::OpenBsd;
-            return;
-        case 2u: // ELFOSABI_NETBSD
-            profile.os = OsKind::NetBsd;
-            profile.abi = AbiKind::NetBsd;
-            return;
-        case 6u: // ELFOSABI_SOLARIS
-            profile.os = OsKind::Solaris;
-            profile.abi = AbiKind::Solaris;
-            return;
-        case 64u: // ELFOSABI_ARM_AEABI
-            profile.os = OsKind::Unknown;
-            profile.abi = AbiKind::ArmEabi;
-            break;
-        case 255u: // ELFOSABI_STANDALONE
-            profile.os = OsKind::BareMetal;
-            profile.abi = AbiKind::Standalone;
-            return;
-        default:
-            break;
-    }
-
-    // Inspect ELF notes for explicit OS tags (.note.ABI-tag, FreeBSD/OpenBSD/NetBSD/Android notes).
-    // Never infer OsKind::Linux when EI_OSABI == ELFOSABI_NONE (0) and no OS note is present!
-    for (const ElfNote& note : image.elf_notes()) {
-        if ((note.name == "Android" || note.name.starts_with("Android")) && note.type == 1u) {
-            profile.os = OsKind::Android;
-            profile.abi = profile.architecture == Architecture::ARM ? AbiKind::ArmEabi : AbiKind::GnuLinux;
-            return;
-        }
-        if (note.name == "FreeBSD" || note.name.starts_with("FreeBSD")) {
-            profile.os = OsKind::FreeBsd;
-            profile.abi = AbiKind::FreeBsd;
-            return;
-        }
-        if (note.name == "OpenBSD" || note.name.starts_with("OpenBSD")) {
-            profile.os = OsKind::OpenBsd;
-            profile.abi = AbiKind::OpenBsd;
-            return;
-        }
-        if (note.name == "NetBSD" || note.name.starts_with("NetBSD")) {
-            profile.os = OsKind::NetBsd;
-            profile.abi = AbiKind::NetBsd;
-            return;
-        }
-        // NT_GNU_ABI_TAG == 1, owner "GNU": descriptor[0..3] = OS (0=Linux, 1=Hurd, 2=Solaris, 3=FreeBSD, 4=NetBSD)
-        if ((note.name == "GNU" || note.name.starts_with("GNU")) &&
-            note.type == 1u &&
-            note.descriptor.size() >= 16u) {
-            const std::uint32_t gnu_os = read_note_u32(note.descriptor, 0u, image.endianness());
-            switch (gnu_os) {
-                case 0u:
-                    profile.os = OsKind::Linux;
-                    profile.abi = AbiKind::GnuLinux;
-                    return;
-                case 2u:
-                    profile.os = OsKind::Solaris;
-                    profile.abi = AbiKind::Solaris;
-                    return;
-                case 3u:
-                    profile.os = OsKind::FreeBsd;
-                    profile.abi = AbiKind::FreeBsd;
-                    return;
-                case 4u:
-                    profile.os = OsKind::NetBsd;
-                    profile.abi = AbiKind::NetBsd;
-                    return;
-                default:
-                    break;
-            }
-        }
-    }
-
-    // Also inspect PT_INTERP when explicitly pointing to a known dynamic loader ABI,
-    // while keeping bare/freestanding ELFOSABI_NONE files at OsKind::Unknown.
-    const std::string_view interp = image.elf_interpreter();
-    if (!interp.empty()) {
-        if (interp.find("ld-linux") != std::string_view::npos ||
-            interp.find("ld-musl") != std::string_view::npos) {
-            profile.os = OsKind::Linux;
-            profile.abi = AbiKind::GnuLinux;
-            return;
-        }
-        if (interp.find("/system/bin/linker") != std::string_view::npos) {
-            profile.os = OsKind::Android;
-            profile.abi = profile.architecture == Architecture::ARM ? AbiKind::ArmEabi : AbiKind::GnuLinux;
-            return;
-        }
-        if (interp.find("ld-elf.so") != std::string_view::npos &&
-            interp.find("freebsd") != std::string_view::npos) {
-            profile.os = OsKind::FreeBsd;
-            profile.abi = AbiKind::FreeBsd;
-            return;
-        }
-    }
-
-    profile.os = OsKind::Unknown;
-    if (profile.abi == AbiKind::Unknown) {
-        if (profile.architecture == Architecture::ARM) {
-            profile.abi = AbiKind::ArmEabi;
-        } else if (profile.architecture == Architecture::ARM64) {
-            profile.abi = AbiKind::AArch64SysV;
-        } else if (os_abi == 0u) {
-            profile.abi = AbiKind::SysV;
-        }
-    }
-}
 
 } // namespace
 
@@ -463,7 +321,9 @@ ProviderFacts ProviderFacts::detect_host_providers(
 
 #ifdef _WIN32
     facts.host_os = OsKind::Windows;
+#ifdef PEELF_HAS_DIA
     facts.dia_sdk_available = true;
+#endif
     facts.native_process_attach_available = true;
     facts.native_debugger_available = true;
 #elif defined(__linux__)
@@ -523,7 +383,7 @@ TargetCapabilityMatrix::TargetCapabilityMatrix() {
 }
 
 TargetCapabilityMatrix::TargetCapabilityMatrix(
-    TargetProfile profile,
+    TargetDescriptor profile,
     ProviderFacts facts,
     std::array<Capability, kOperationCount> entries)
     : profile_(profile)
@@ -581,41 +441,12 @@ namespace {
 
 } // namespace
 
-TargetProfile derive_target_profile(
+TargetDescriptor derive_target_descriptor(
     const IBinaryImage* image,
     const IProcessSession* session,
     bool active_debugger,
     bool remote_gdb_rsp) {
-    TargetProfile p;
-
-    if (image != nullptr) {
-        p.format = image->format();
-        p.image_kind = image->kind();
-        p.architecture = image->architecture();
-        p.endianness = image->endianness();
-        p.address_width = image->is_64bit() ? AddressWidth::Bits64 : AddressWidth::Bits32;
-
-        if (p.format == Format::PE) {
-            // PE Subsystem == 1 (NATIVE) may represent kernel/boot drivers; user-mode PE targets Windows.
-            const PeHeader* pe = image->pe_header();
-            if (pe != nullptr && (pe->subsystem >= 10u && pe->subsystem <= 13u)) {
-                p.os = OsKind::BareMetal; // EFI application / driver / ROM
-            } else {
-                p.os = OsKind::Windows;
-            }
-            p.abi = p.address_width == AddressWidth::Bits64 ? AbiKind::PeWindows64 : AbiKind::PeWindows32;
-        } else if (p.format == Format::ELF) {
-            classify_elf_abi_and_os(*image, p);
-        } else if (p.format == Format::MachO) {
-            if (p.architecture == Architecture::ARM64) {
-                p.abi = AbiKind::AArch64SysV;
-            } else if (p.architecture == Architecture::ARM) {
-                p.abi = AbiKind::ArmEabi;
-            } else {
-                p.abi = AbiKind::SysV;
-            }
-        }
-    }
+    auto p = image ? describe_image(*image) : TargetDescriptor{};
 
     if (session != nullptr) {
         if (session->is_crash_dump()) {
@@ -671,7 +502,7 @@ TargetProfile derive_target_profile(
             }
         } else if (const auto* gdb = dynamic_cast<const IGdbRemoteSession*>(session);
                    gdb != nullptr) {
-            const TargetProfile& gp = gdb->target_profile();
+            const TargetDescriptor& gp = gdb->target_profile();
             p.backend = BackendKind::GdbRemote;
             if (p.architecture == Architecture::Unknown) {
                 p.architecture = gp.architecture;
@@ -737,11 +568,19 @@ TargetProfile derive_target_profile(
         }
     }
 
+    if (session) {
+        if (!image && p.architecture != Architecture::Unknown)
+            p.layout_basis = FactBasis::Declared;
+        if (p.os != OsKind::Unknown && p.os_basis == FactBasis::Unknown)
+            p.os_basis = FactBasis::Declared;
+        if (p.abi != AbiKind::Unknown && p.abi_basis == FactBasis::Unknown)
+            p.abi_basis = FactBasis::Inferred;
+    }
     return p;
 }
 
 TargetCapabilityMatrix capabilities_for(
-    const TargetProfile& profile,
+    const TargetDescriptor& profile,
     const ProviderFacts& facts) {
     std::array<Capability, kOperationCount> entries{};
     for (std::size_t i = 0u; i < kOperationCount; ++i) {

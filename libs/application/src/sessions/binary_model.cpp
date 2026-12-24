@@ -510,7 +510,7 @@ namespace {
             const auto* gdb_ro = dynamic_cast<const peelf::IGdbRemoteSession*>(underlying_session);
             const auto* gdb_dbg =
                 dynamic_cast<const peelf::IGdbRemoteDebugSession*>(debug_session_.get());
-            target_profile_ = peelf::derive_target_profile(
+            target_profile_ = peelf::derive_target_descriptor(
                 image_.get(),
                 underlying_session,
                 dbg_active,
@@ -664,7 +664,7 @@ namespace {
                 if (auto editable = peelf::PagedBinaryImage::open(*native, bytes_)) {
                     editable_image_ = std::move(*editable);
                 }
-                const peelf::BackingImageIdentity bid = peelf::extract_backing_image_identity(
+                const peelf::ImageIdentity bid = peelf::extract_image_identity(
                     *image_, bytes_);
                 target_instance_id_ = peelf::TargetInstanceId{
                     .backend = peelf::BackendKind::StaticFile,
@@ -704,7 +704,7 @@ namespace {
                 if (auto editable = peelf::PagedBinaryImage::open(*native, bytes_)) {
                     editable_image_ = std::move(*editable);
                 }
-                const peelf::BackingImageIdentity bid = peelf::extract_backing_image_identity(
+                const peelf::ImageIdentity bid = peelf::extract_image_identity(
                     *image_, bytes_);
                 target_instance_id_ = peelf::TargetInstanceId{
                     .backend = peelf::BackendKind::StaticFile,
@@ -1009,7 +1009,7 @@ namespace {
         }
 
         ++content_generation_;
-        const peelf::BackingImageIdentity bid = peelf::extract_backing_image_identity(*image_, parse_span);
+        const peelf::ImageIdentity bid = peelf::extract_image_identity(*image_, parse_span);
         target_instance_id_ = peelf::TargetInstanceId{
             .backend = peelf::BackendKind::StaticFile,
             .image_sha256 = content_sha256(),

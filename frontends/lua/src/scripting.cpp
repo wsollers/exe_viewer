@@ -1043,7 +1043,7 @@ void prepare_target_info_noexcept(ScriptRuntimeState* rt) noexcept {
         info.image_base = 0u;
         info.entry_point = 0u;
     } else {
-        const TargetProfile& prof = rt->capabilities.profile();
+        const TargetDescriptor& prof = rt->capabilities.profile();
         info.format = to_string(prof.format);
         info.kind = to_string(prof.image_kind);
         info.arch = to_string(prof.architecture);
@@ -2701,7 +2701,7 @@ ScriptExecutionResult LuaScriptingEngine::execute(
     if (context.capabilities.has_value()) {
         rt.capabilities = *context.capabilities;
     } else {
-        const TargetProfile profile = derive_target_profile(
+        const TargetDescriptor profile = derive_target_descriptor(
             context.image, active_session, false, context.remote_gdb_rsp);
         rt.capabilities = capabilities_for(profile, ProviderFacts::detect_host_providers());
     }

@@ -4,9 +4,9 @@
 
 **One rule drives this contract.** Which file answers "what did the target load" depends on the target, the files the analyst supplied and the request. It never depends on the machine running the viewer.
 
-**Status.** The baseline is `3b22896fad26388b338c9b7d41610468ba1bcc16`. The [handoff](handoff.md#validation) records Linux probes and tests from that review. Rows marked R1 describe the updated ELF core reader. Links follow the current source. Proposed resolution and file overlay policies remain designs.
+**Status.** See the [implementation record](handoff.md#implementation) for current behavior. Section 1 describes the design baseline `3b22896fad26388b338c9b7d41610468ba1bcc16` with the R1 correction. Its links and observations are historical. The interface sketches document the design intent. The implementation record links the actual interfaces.
 
-## 1. Today
+## 1. Design baseline
 
 ### Target facts
 

@@ -307,7 +307,7 @@ struct LiveModuleIntegrityReport {
     ProvenanceTag disk_provenance{ProvenanceTag::DiskFile};
     ProvenanceTag live_provenance{ProvenanceTag::LiveMemory};
     CaptureStamp live_capture_stamp{};
-    BackingIdentityMatchResult backing_identity{};
+    IdentityComparison backing_identity{};
 
     std::size_t normalized_relocation_count{0};
     std::size_t normalized_loader_slot_count{0};

@@ -57,7 +57,7 @@ struct ProcessStateSnapshot {
     bool paused_during_capture{false};
 
     Observed<std::vector<ModuleInfo>> modules{};
-    std::vector<std::pair<std::uint64_t, BackingImageIdentity>> module_identities{};
+    std::vector<std::pair<std::uint64_t, ImageIdentity>> module_identities{};
     Observed<std::vector<MemoryRegion>> regions{};
     Observed<std::vector<ThreadSnapshot>> threads{};
     Observed<std::vector<ProcessHandleEntry>> handles{};

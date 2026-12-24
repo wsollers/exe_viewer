@@ -1,6 +1,8 @@
 #include <peelf/analysis/audit/security_audit.hpp>
+#include <peelf/analysis/dependencies/catalog_analysis.hpp>
 #include <peelf/storage/output.hpp>
 #include <peelf/storage/workspace.hpp>
+#include <peelf/symbols/discovery/debug_symbols.hpp>
 
 #include <peelf/symbols/demangle/demangle.hpp>
 #include <peelf/symbols/dwarf/dwarf.hpp>
@@ -2331,7 +2333,7 @@ std::vector<HeadlessExtractedString> extract_headless_strings(
 
 [[nodiscard]] Result<void> hydrate_headless_report_debug_files(
     HeadlessAnalysisReport& report,
-    std::span<const std::filesystem::path> debug_files) {
+    std::span<const std::filesystem::path> debug_files,bool use_dia,bool explicit_files) {
     if (debug_files.empty()) {
         return {};
     }
@@ -2367,21 +2369,31 @@ std::vector<HeadlessExtractedString> extract_headless_strings(
             }
         }
 
-        if (is_pdb) {
-            // Verify RSDS GUID/Age match if PE carries non-zero RSDS debug directory
-            for (const PeDebugDirectory& cv : img.pe_debug_directories()) {
-                const bool has_guid = std::ranges::any_of(cv.codeview_guid, [](std::uint8_t b) { return b != 0u; });
-                if (!has_guid) continue;
-                const auto pdb_id = read_pdb_identity(dbg_path);
-                if (!pdb_id.has_value()) {
-                    return std::unexpected(pdb_id.error());
-                }
-                if (!std::ranges::equal(pdb_id->guid, cv.codeview_guid)) {
-                    return make_error(std::format(
-                        "PDB GUID mismatch for '--debug-file {}'", peelf::storage::path_label(dbg_path).text));
-                }
-                break;
+        if (is_pdb && use_dia) {
+            const auto result =
+                viewer::load_pdb_debug_symbols(dbg_path, img, viewer::PdbProvider::Dia);
+            if (result.status != viewer::DebugSymbolLoadStatus::Loaded)
+                return make_error(result.diagnostic);
+            if (result.identity != IdentityVerdict::Verified) {
+                if (!explicit_files)
+                    continue;
+                report.debug_file_warnings.push_back("Explicit PDB identity unproven");
             }
+            for (const auto& entry : result.symbols) {
+                Symbol symbol;
+                symbol.name = entry.name;
+                symbol.virtual_address = entry.virtual_address;
+                symbol.size = entry.size;
+                symbol.type = entry.function ? 2u : 1u;
+                report.hydrated_debug_symbols.push_back(std::move(symbol));
+            }
+            report.debug_line_count += result.lines.size();
+            report.debug_files_loaded.push_back(storage::path_label(dbg_path).text);
+            report.debug_providers.push_back(result.provider + "/" +
+                                             std::to_string(result.provider_version));
+            continue;
+        }
+        if (is_pdb) {
             auto parsed = parse_pdb_file(dbg_path, img.sections(), target_base);
             if (!parsed.has_value()) {
                 return make_error(std::format(
@@ -2389,8 +2401,17 @@ std::vector<HeadlessExtractedString> extract_headless_strings(
                     peelf::storage::path_label(dbg_path).text,
                     parsed.error().message));
             }
+            const auto verdict = compare_pdb_identity(parsed->identity, img);
+            if (!explicit_files && verdict != IdentityVerdict::Verified)
+                continue;
+            if (verdict == IdentityVerdict::Mismatched)
+                return make_error("PDB GUID/age or machine mismatch for --debug-file");
+            if (verdict == IdentityVerdict::Unproven)
+                report.debug_file_warnings.push_back("Explicit PDB identity unproven");
             for (const PdbSymbol& ps : parsed->symbols) {
-                if (ps.name.empty() || ps.relative_address == 0u) continue;
+                if (ps.name.empty() || ps.relative_address == 0u ||
+                    ps.relative_address > UINT64_MAX - target_base)
+                    continue;
                 Symbol sym{};
                 sym.name = ps.name;
                 sym.virtual_address = target_base + ps.relative_address;
@@ -2400,9 +2421,11 @@ std::vector<HeadlessExtractedString> extract_headless_strings(
                 report.hydrated_debug_symbols.push_back(std::move(sym));
             }
             report.debug_line_count += parsed->lines.size();
-            report.debug_files_loaded.push_back(dbg_path.generic_string());
+            report.debug_providers.emplace_back("symbols.pdb.native/1");
+            report.debug_files_loaded.push_back(storage::path_label(dbg_path).text);
             for (const std::string& warning : parsed->warnings) {
-                report.debug_file_warnings.push_back(dbg_path.generic_string() + ": " + warning);
+                report.debug_file_warnings.push_back(storage::path_label(dbg_path).text + ": " +
+                                                     warning);
             }
             continue;
         }
@@ -2452,11 +2475,14 @@ std::vector<HeadlessExtractedString> extract_headless_strings(
             return make_error(std::format(
                 "Mach-O LC_UUID mismatch for '--debug-file {}'", peelf::storage::path_label(eff_path).text));
         }
-        if (const auto mismatch = find_debug_file_mismatch(**dbg_img, dbg_bytes, img);
-            mismatch.has_value()) {
-            return make_error(std::format(
-                "Debug file '{}' does not belong to this image: {}", peelf::storage::path_label(eff_path).text, *mismatch));
-        }
+        const auto comparison = compare_debug_identity(**dbg_img, dbg_bytes, img);
+        if (!explicit_files && !comparison.verified())
+            continue;
+        if (comparison.mismatched())
+            return make_error(std::format("Debug file '{}' does not belong to this image: {}",
+                                          storage::path_label(eff_path).text, comparison.summary));
+        if (!comparison.verified())
+            report.debug_file_warnings.push_back("Explicit DWARF identity unproven");
         auto dwarf = parse_dwarf_image(**dbg_img, dbg_bytes);
         if (!dwarf.has_value()) {
             return make_error(std::format(
@@ -2484,7 +2510,8 @@ std::vector<HeadlessExtractedString> extract_headless_strings(
             report.hydrated_debug_symbols.push_back(std::move(sym));
         }
         report.debug_line_count += dwarf->lines.size();
-        report.debug_files_loaded.push_back(eff_path.generic_string());
+        report.debug_providers.emplace_back("symbols.dwarf/1");
+        report.debug_files_loaded.push_back(storage::path_label(eff_path).text);
     }
     return {};
 }
@@ -2540,6 +2567,7 @@ Result<HeadlessAnalysisReport> analyze_binary_headless(const HeadlessCliOptions&
         // Opportunistically hydrate the faulting or main module image when mapped/backed.
         const auto regs = report.crash_dump->memory_regions();
         const auto mods = report.crash_dump->modules();
+        std::size_t chosen_module{};
         if (regs.has_value() && mods.has_value() && !mods->empty()) {
             std::size_t chosen_idx = 0u;
             const auto& csum = report.crash_dump->crash_summary();
@@ -2566,7 +2594,29 @@ Result<HeadlessAnalysisReport> analyze_binary_headless(const HeadlessCliOptions&
                     }
                 }
             }
-            if (auto loaded_mod = load_live_module_image(*report.crash_dump, (*mods)[chosen_idx], *regs)) {
+            chosen_module = chosen_idx;
+            if (!options.module_roots.empty() || !options.sysroot.empty()) {
+                const auto& mod = (*mods)[chosen_idx];
+                const auto flavor = csum.kind == CrashDumpKind::WindowsMinidump
+                                        ? PathFlavor::Windows
+                                        : PathFlavor::Posix;
+                auto identity = captured_module_identity(*report.crash_dump, mod, *regs);
+                ObservedModule observed{
+                    {flavor, mod.path.empty() ? mod.name : storage::record_path(mod.path).bytes},
+                    std::move(identity),
+                    mod.base_address,
+                    mod.size,
+                    report.sha256};
+                auto resolved =
+                    resolve_module_files(observed, options.sysroot, options.module_roots);
+                if (!resolved)
+                    return std::unexpected(resolved.error());
+                report.module_resolution = std::move(*resolved);
+            }
+            if (report.module_resolution && report.module_resolution->selected) {
+                report.image = report.module_resolution->selected->image;
+            } else if (auto loaded_mod =
+                           load_live_module_image(*report.crash_dump, (*mods)[chosen_idx], *regs)) {
                 report.image = std::move(*loaded_mod);
             }
         }
@@ -2574,18 +2624,33 @@ Result<HeadlessAnalysisReport> analyze_binary_headless(const HeadlessCliOptions&
         const ProcessInternalsSnapshot internals = report.crash_dump->crash_internals();
         const ProcessSecurityProfile* sec_ptr =
             internals.security.has_value() ? &(*internals.security.value) : nullptr;
+        if (report.image && !options.debug_file_paths.empty()) {
+            auto loaded = hydrate_headless_report_debug_files(report, options.debug_file_paths,
+                                                              options.use_dia, true);
+            if (!loaded)
+                return std::unexpected(loaded.error());
+        }
         if (report.image != nullptr) {
-            DependencyResolveOptions dep_opts;
-            dep_opts.root_path = options.binary_path;
+            DependencyInputs dep_opts;
+            dep_opts.root_path = (*mods)[chosen_module].path;
+            record_modules(dep_opts, *mods);
             dep_opts.search_roots = options.search_roots;
-            report.dependencies = build_dependency_graph(*report.image, dep_opts);
+            dep_opts.sysroot = options.sysroot;
+            dep_opts.loader = options.loader;
+            dep_opts.cwd = options.target_cwd;
+            dep_opts.system_folder = options.system_folder;
+            dep_opts.ld_library_paths = options.target_ld_paths;
+            auto graph = analyze_dependencies(*report.image, dep_opts);
+            if (!graph)
+                return std::unexpected(graph.error());
+            report.dependencies = std::move(*graph);
             report.security = audit_security(*report.image, {}, report.crash_dump.get(), sec_ptr);
         } else {
             report.security = audit_live_process_security(*report.crash_dump, sec_ptr);
         }
 
         report.primary_provenance = ProvenanceTag::CrashDump;
-        report.target_profile = derive_target_profile(
+        report.target_profile = derive_target_descriptor(
             report.image.get(),
             report.crash_dump.get(),
             false,
@@ -2597,7 +2662,7 @@ Result<HeadlessAnalysisReport> analyze_binary_headless(const HeadlessCliOptions&
             auto tid = session_target_id(*report.crash_dump);
             tid.image_sha256 = report.sha256;
             if (report.image != nullptr) {
-                const BackingImageIdentity bid = extract_backing_image_identity(
+                const ImageIdentity bid = extract_image_identity(
                     *report.image);
                 tid.build_id_or_pdb_guid = bid.primary_identifier();
             }
@@ -2686,7 +2751,7 @@ Result<HeadlessAnalysisReport> analyze_binary_headless(const HeadlessCliOptions&
         report.selected_slice_arch = std::string(to_string(report.image->architecture()));
     }
     report.primary_provenance = ProvenanceTag::DiskFile;
-    report.target_profile = derive_target_profile(
+    report.target_profile = derive_target_descriptor(
         report.image.get(),
         nullptr,
         false,
@@ -2695,7 +2760,7 @@ Result<HeadlessAnalysisReport> analyze_binary_headless(const HeadlessCliOptions&
         report.target_profile,
         ProviderFacts::detect_host_providers());
     {
-        const BackingImageIdentity bid = extract_backing_image_identity(
+        const ImageIdentity bid = extract_image_identity(
             *report.image,
             raw_bytes);
         TargetInstanceId tid;
@@ -2709,10 +2774,18 @@ Result<HeadlessAnalysisReport> analyze_binary_headless(const HeadlessCliOptions&
             CaptureAvailability::Complete);
     }
 
-    DependencyResolveOptions dep_opts;
+    DependencyInputs dep_opts;
     dep_opts.root_path = options.binary_path;
     dep_opts.search_roots = options.search_roots;
-    report.dependencies = build_dependency_graph(*report.image, dep_opts);
+    dep_opts.sysroot = options.sysroot;
+    dep_opts.loader = options.loader;
+    dep_opts.cwd = options.target_cwd;
+    dep_opts.system_folder = options.system_folder;
+    dep_opts.ld_library_paths = options.target_ld_paths;
+    auto graph = analyze_dependencies(*report.image, dep_opts);
+    if (!graph)
+        return std::unexpected(graph.error());
+    report.dependencies = std::move(*graph);
 
     report.security = audit_security(*report.image, raw_bytes);
     report.executable_settings = extract_executable_settings(
@@ -2748,8 +2821,18 @@ Result<HeadlessAnalysisReport> analyze_binary_headless(const HeadlessCliOptions&
         }
     }
 
-    if (!options.debug_file_paths.empty()) {
-        if (auto dbg_res = hydrate_headless_report_debug_files(report, options.debug_file_paths);
+    auto debug_files = options.debug_file_paths;
+    if (debug_files.empty() && !options.symbol_roots.empty()) {
+        if (auto pdb = viewer::find_local_codeview_pdb(*report.image, options.binary_path,
+                                                       options.symbol_roots, options.sysroot))
+            debug_files.push_back(*pdb);
+        if (auto dwarf =
+                find_separate_debug_file(options.binary_path, *report.image, options.symbol_roots))
+            debug_files.push_back(*dwarf);
+    }
+    if (!debug_files.empty()) {
+        if (auto dbg_res = hydrate_headless_report_debug_files(report, debug_files, options.use_dia,
+                                                               !options.debug_file_paths.empty());
             !dbg_res.has_value()) {
             return std::unexpected(dbg_res.error());
         }

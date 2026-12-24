@@ -1450,7 +1450,7 @@ private:
             return owner_.target_layout_locked();
         }
 
-        [[nodiscard]] const TargetProfile& target_profile() const noexcept override {
+        [[nodiscard]] const TargetDescriptor& target_profile() const noexcept override {
             return owner_.target_profile_;
         }
 
@@ -3375,7 +3375,7 @@ private:
     DebugRemoteProcessSession remote_view_;
     RspVContCapabilities vcont_{};
     ProcessInfo process_info_{};
-    TargetProfile target_profile_{};
+    TargetDescriptor target_profile_{};
     ProviderFacts provider_facts_{};
     RspTargetDescription target_desc_{};
     RspThreadIdMapper tid_mapper_{};

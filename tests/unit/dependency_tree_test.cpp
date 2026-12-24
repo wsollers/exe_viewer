@@ -1,4 +1,8 @@
+#include <peelf/analysis/dependencies/capture_ranges.hpp>
+#include <peelf/symbols/discovery/source_lookup.hpp>
 #include <gtest/gtest.h>
+#include <peelf/analysis/dependencies/catalog_analysis.hpp>
+#include <peelf/storage/paths.hpp>
 
 #include "test_temp_dir.hpp"
 
@@ -513,14 +517,14 @@ TEST(DependencyTreeTest, ResolvesUnicodeRootAndOriginDependency) {
         .needed = {"lib\xC3\xA9.so"},
     }));
 
-    peelf::DependencyResolveOptions opts;
-    opts.include_default_system_dirs = false;
-    auto graph = peelf::build_dependency_graph_from_file(main_path, opts);
+    peelf::DependencyInputs opts;
+    auto graph = peelf::analyze_dependencies_from_file(main_path, opts);
     ASSERT_TRUE(graph.has_value()) << graph.error().message;
     ASSERT_EQ(graph->nodes.size(), 2u);
     EXPECT_EQ(graph->nodes[0].display_name, "\xF0\x9F\x94\x8D.elf");
     EXPECT_EQ(graph->nodes[1].display_name, "lib\xC3\xA9.so");
-    EXPECT_EQ(graph->nodes[1].resolved_path, lib_path);
+    EXPECT_EQ(graph->nodes[1].resolved_path,
+              "/@image/" + peelf::storage::record_path(lib_path.filename()).bytes);
     EXPECT_EQ(graph->summary.resolved_count, 1u);
 }
 
@@ -565,9 +569,9 @@ TEST(DependencyTreeTest, ElfOriginRunpathDiamondAndMissingDependencyProvenance) 
         },
     }));
 
-    peelf::DependencyResolveOptions opts;
-    opts.include_default_system_dirs = false;
-    auto graph_res = peelf::build_dependency_graph_from_file(main_path, opts);
+    peelf::DependencyInputs opts;
+    opts.sysroot = scratch;
+    auto graph_res = peelf::analyze_dependencies_from_file(main_path, opts);
     ASSERT_TRUE(graph_res.has_value()) << graph_res.error().message;
     const auto& g = *graph_res;
 
@@ -592,7 +596,7 @@ TEST(DependencyTreeTest, ElfOriginRunpathDiamondAndMissingDependencyProvenance) 
     ASSERT_NE(miss_it, g.edges.end());
     EXPECT_EQ(miss_it->resolution_status, peelf::DependencyResolutionStatus::Unresolved);
     ASSERT_FALSE(miss_it->searched_paths.empty());
-    EXPECT_NE(miss_it->searched_paths.front().generic_string().find("libmissing.so"), std::string::npos);
+    EXPECT_NE(miss_it->searched_paths.front().find("libmissing.so"), std::string::npos);
     ASSERT_FALSE(miss_it->origin_assumptions.empty());
     EXPECT_NE(miss_it->origin_assumptions.front().find("$ORIGIN = "), std::string::npos);
 
@@ -635,9 +639,8 @@ TEST(DependencyTreeTest, ElfCycleGuardAndMissingExportedSymbolDetection) {
         },
     }));
 
-    peelf::DependencyResolveOptions opts;
-    opts.include_default_system_dirs = false;
-    auto graph_res = peelf::build_dependency_graph_from_file(scratch / "libalpha.so", opts);
+    peelf::DependencyInputs opts;
+    auto graph_res = peelf::analyze_dependencies_from_file(scratch / "libalpha.so", opts);
     ASSERT_TRUE(graph_res.has_value()) << graph_res.error().message;
     const auto& g = *graph_res;
 
@@ -673,10 +676,9 @@ TEST(DependencyTreeTest, DetectsElf32VsElf64ArchitectureMismatch) {
         .needed = {"libwrong.so"},
     }));
 
-    peelf::DependencyResolveOptions opts;
-    opts.include_default_system_dirs = false;
+    peelf::DependencyInputs opts;
     opts.search_roots = {scratch / "lib32"};
-    auto graph_res = peelf::build_dependency_graph_from_file(main64, opts);
+    auto graph_res = peelf::analyze_dependencies_from_file(main64, opts);
     ASSERT_TRUE(graph_res.has_value()) << graph_res.error().message;
     const auto& g = *graph_res;
 
@@ -731,9 +733,8 @@ TEST(DependencyTreeTest, PeVirtualApiSetForwardedExportsDelayLoadAndMissingExpor
         {},
         false));
 
-    peelf::DependencyResolveOptions opts;
-    opts.include_default_system_dirs = false;
-    auto graph_res = peelf::build_dependency_graph_from_file(app_exe, opts);
+    peelf::DependencyInputs opts;
+    auto graph_res = peelf::analyze_dependencies_from_file(app_exe, opts);
     ASSERT_TRUE(graph_res.has_value()) << graph_res.error().message;
     const auto& g = *graph_res;
 
@@ -786,13 +787,18 @@ TEST(DependencyTreeTest, LiveProcessDependencyResolutionMarksLoadedModules) {
     ASSERT_TRUE(live_img.has_value()) << live_img.error().message;
     ASSERT_NE(*live_img, nullptr);
 
-    peelf::DependencyResolveOptions opts;
+    peelf::DependencyInputs opts;
     opts.max_depth = 2;
     opts.root_path = mods->front().path;
-    const auto g = peelf::build_dependency_graph(**live_img, opts, session->get());
+    peelf::record_modules(opts, *mods);
+    const auto graph = peelf::analyze_dependencies(**live_img, opts);
+    ASSERT_TRUE(graph);
+    const auto& g = *graph;
 
     EXPECT_GT(g.summary.direct_dependencies, 0u);
-    EXPECT_GT(g.summary.resolved_live_count, 0u);
+    EXPECT_TRUE(std::ranges::any_of(
+        g.edges, [](const auto& edge) { return edge.observation == "unproven"; }));
+    EXPECT_EQ(g.summary.resolved_live_count, 0u);
 }
 #endif
 
@@ -847,12 +853,12 @@ TEST(DependencyTreeTest, ShortestDepthBfsDiamondExpansionAndNonThrowingDirectory
         },
     }));
 
-    peelf::DependencyResolveOptions opts;
+    peelf::DependencyInputs opts;
+    opts.sysroot = scratch;
     opts.max_depth = 2u;
-    opts.include_default_system_dirs = false;
     opts.search_roots = {broken_dir};
 
-    auto graph_res = peelf::build_dependency_graph_from_file(main_path, opts);
+    auto graph_res = peelf::analyze_dependencies_from_file(main_path, opts);
     fs::permissions(locked_subdir, fs::perms::owner_all, ec);
 
     ASSERT_TRUE(graph_res.has_value()) << graph_res.error().message;
@@ -884,7 +890,7 @@ TEST(DependencyTreeTest, ShortestDepthBfsDiamondExpansionAndNonThrowingDirectory
     EXPECT_EQ(shared_item.children[0].depth, 2u);
 }
 
-TEST(DependencyTreeTest, ElfPtInterpResolvesViaSearchRootWithoutHostSystemDirs) {
+TEST(DependencyTreeTest, ElfPtInterpResolvesViaSysrootWithoutHostSystemDirs) {
     peelf_test::ScopedTempDir temp_dir("peelf_wu44_elf_interp_search_root");
     const fs::path& scratch = temp_dir.path();
 
@@ -898,11 +904,10 @@ TEST(DependencyTreeTest, ElfPtInterpResolvesViaSearchRootWithoutHostSystemDirs) 
         .interpreter = "/lib64/ld-linux-x86-64.so.2",
     }));
 
-    peelf::DependencyResolveOptions opts;
-    opts.include_default_system_dirs = false;
-    opts.search_roots = {scratch};
+    peelf::DependencyInputs opts;
+    opts.sysroot = scratch;
 
-    auto graph_res = peelf::build_dependency_graph_from_file(app_path, opts);
+    auto graph_res = peelf::analyze_dependencies_from_file(app_path, opts);
     ASSERT_TRUE(graph_res.has_value()) << graph_res.error().message;
     const peelf::DependencyGraph& g = *graph_res;
 
@@ -959,9 +964,8 @@ TEST(DependencyTreeTest, SharedDependenciesAreExpandedOnceSoTheTreeStaysLinear) 
         .needed = layer_names(0u),
     }));
 
-    peelf::DependencyResolveOptions opts;
-    opts.include_default_system_dirs = false;
-    const auto graph_res = peelf::build_dependency_graph_from_file(main_path, opts);
+    peelf::DependencyInputs opts;
+    const auto graph_res = peelf::analyze_dependencies_from_file(main_path, opts);
     ASSERT_TRUE(graph_res.has_value()) << graph_res.error().message;
     const peelf::DependencyGraph& g = *graph_res;
 
@@ -1009,10 +1013,9 @@ TEST(DependencyTreeTest, SharedDependencyIsExpandedAtItsShallowestPosition) {
         .needed = {"liba.so", "libb.so"},
     }));
 
-    peelf::DependencyResolveOptions opts;
+    peelf::DependencyInputs opts;
     opts.max_depth = 3u;
-    opts.include_default_system_dirs = false;
-    const auto graph_res = peelf::build_dependency_graph_from_file(main_path, opts);
+    const auto graph_res = peelf::analyze_dependencies_from_file(main_path, opts);
     ASSERT_TRUE(graph_res.has_value()) << graph_res.error().message;
     const auto& root = graph_res->root_tree;
 
@@ -1048,9 +1051,8 @@ TEST(DependencyTreeTest, CycleBetweenTwoDirectDependenciesIsStillCounted) {
         .needed = {"liba.so", "libb.so"},
     }));
 
-    peelf::DependencyResolveOptions opts;
-    opts.include_default_system_dirs = false;
-    const auto graph_res = peelf::build_dependency_graph_from_file(main_path, opts);
+    peelf::DependencyInputs opts;
+    const auto graph_res = peelf::analyze_dependencies_from_file(main_path, opts);
     ASSERT_TRUE(graph_res.has_value()) << graph_res.error().message;
     EXPECT_EQ(graph_res->summary.cycle_edges, 1u);
 }
@@ -1066,11 +1068,211 @@ TEST(DependencyTreeTest, OpensBinariesInNonAsciiDirectories) {
         .needed = {"libdep.so"},
     }));
 
-    peelf::DependencyResolveOptions opts;
-    opts.include_default_system_dirs = false;
+    peelf::DependencyInputs opts;
     opts.search_roots = {dir};
-    const auto graph_res = peelf::build_dependency_graph_from_file(main_path, opts);
+    const auto graph_res = peelf::analyze_dependencies_from_file(main_path, opts);
     ASSERT_TRUE(graph_res.has_value()) << graph_res.error().message;
     ASSERT_EQ(graph_res->nodes.size(), 2u);
     EXPECT_EQ(graph_res->nodes[1].status, peelf::DependencyResolutionStatus::ResolvedOnDisk);
 }
+
+namespace {
+using namespace peelf;
+using Outcome = CandidateOutcome;
+TargetEntry artifact(std::string_view text) {
+    return {Outcome::Selected, ArtifactId::parse(text).value()};
+}
+class RecordingProbe final : public IArtifactProbe {
+  public:
+    std::vector<ArtifactId> opened;
+    std::map<ArtifactId, ArtifactFacts> data;
+    Result<ArtifactFacts> probe(const ArtifactId& id, const BinaryOpenOptions&,
+                                std::stop_token) override {
+        opened.push_back(id);
+        if (auto it = data.find(id); it != data.end())
+            return it->second;
+        return make_error("Missing artifact");
+    }
+};
+TEST(CrossHost, WindowsRulesDoNotUseHostSyntax) {
+    TargetView view{PathFlavor::Windows};
+    view.drives = {{"c:", ""}, {"s:", "/folder"}, {"//server/share", "/folder"}};
+    auto entry = artifact("artifact:pe");
+    view.add("/Folder/File.dll", entry);
+    for (const auto* path :
+         {R"(\\?\C:\Folder\file.DLL.)", "S:/file.dll ", R"(\\server\share\File.dll)",
+          R"(\\?\UNC\server\share\File.DLL)", "c:/x/../folder/file.dll"})
+        EXPECT_EQ(view.lookup(path).artifact, entry.artifact) << path;
+    EXPECT_EQ(view.lookup(R"(\\other\share\file.dll)").outcome, Outcome::Unmapped);
+    EXPECT_EQ(view.lookup(R"(\Device\Harddisk1\file.dll)").outcome, Outcome::Unmapped);
+    EXPECT_EQ(view.lookup("c:file.dll").outcome, Outcome::NeedsBase);
+    EXPECT_EQ(view.lookup("c:/../file.dll").outcome, Outcome::OutsideRoot);
+    view.add("/folder/FILE.DLL", artifact("artifact:second"));
+    EXPECT_EQ(view.lookup("c:/Folder/File.dll").outcome, Outcome::Ambiguous);
+}
+TEST(CrossHost, PosixLinksRestartAtTargetRootAndDotDotFollowsLinks) {
+    TargetView view;
+    view.add("/a/b/file", artifact("artifact:x"));
+    view.add("/a/leaf", artifact("artifact:leaf"));
+    view.add("/alias", {Outcome::Link, {}, "/a/b"});
+    view.add("/cycle", {Outcome::Link, {}, "cycle"});
+    view.add("/escape", {Outcome::Link, {}, "../a"});
+    EXPECT_EQ(view.lookup("/alias/../leaf").outcome, Outcome::Selected);
+    EXPECT_EQ(view.lookup("/alias/FILE").outcome, Outcome::Absent);
+    EXPECT_EQ(view.lookup("/cycle").outcome, Outcome::LinkCycle);
+    EXPECT_EQ(view.lookup("/escape").outcome, Outcome::OutsideRoot);
+    EXPECT_EQ(view.lookup("a/leaf").outcome, Outcome::NeedsBase);
+    view.cwd = "/a";
+    EXPECT_EQ(view.lookup("b/file").outcome, Outcome::Selected);
+}
+TEST(CrossHost, VerifiedCopiesNeedIdenticalContents) {
+    TargetView view;
+    RecordingProbe probe;
+    ObservedModule module{{PathFlavor::Posix, "/missing/libx.so"}, {}};
+    module.identity.format = Format::ELF;
+    module.identity.elf_build_id_hex = "ab";
+    for (const auto* prefix : {"a", "b"}) {
+        auto entry = artifact(std::string("artifact:") + prefix);
+        view.add(std::string("/") + prefix + "/libx.so", entry);
+        auto identity = module.identity;
+        identity.file_sha256 = "abc";
+        probe.data.emplace(*entry.artifact, ArtifactFacts{*entry.artifact, identity, {}});
+    }
+    auto result = resolve_observed(module, view, probe);
+    ASSERT_TRUE(result && result->selected);
+    EXPECT_EQ(result->candidates.size(), 3u);
+    EXPECT_EQ(result->candidates.back().outcome, Outcome::Duplicate);
+    probe.data.rbegin()->second.identity.file_sha256 = "def";
+    auto conflict = resolve_observed(module, view, probe);
+    ASSERT_TRUE(conflict);
+    EXPECT_FALSE(conflict->selected);
+    EXPECT_EQ(conflict->status, ResolutionStatus::Ambiguous);
+    module.identity.elf_build_id_hex.clear();
+    EXPECT_EQ(resolve_observed(module, view, probe)->status, ResolutionStatus::Unproven);
+    module.identity.elf_build_id_hex = "ef";
+    EXPECT_EQ(resolve_observed(module, view, probe)->status, ResolutionStatus::Mismatched);
+    std::stop_source stop;
+    stop.request_stop();
+    EXPECT_FALSE(resolve_observed(module, view, probe, {}, stop.get_token()));
+}
+TEST(CrossHost, ElfRequesterRpathWinsAndSlashNeverRetriesByName) {
+    peelf_test::ScopedTempDir temp("cross_elf");
+    auto dir = temp.path();
+    write_bytes(dir / "app", build_synthetic_elf(
+                                 {.rpath = "/A",
+                                  .needed = {"libmid.so", "sub/libother.so", "/abs/libother.so"}}));
+    write_bytes(dir / "A" / "libmid.so",
+                build_synthetic_elf({.rpath = "/B", .needed = {"libleaf.so"}}));
+    for (const auto* base : {"A", "B"})
+        write_bytes(dir / base / "libleaf.so", build_synthetic_elf({.soname = "libleaf.so"}));
+    write_bytes(dir / "libother.so", build_synthetic_elf({.soname = "libother.so"}));
+    DependencyInputs in;
+    in.sysroot = dir;
+    in.search_roots = {dir};
+    auto graph = analyze_dependencies_from_file(dir / "app", in);
+    ASSERT_TRUE(graph) << graph.error().message;
+    ASSERT_EQ(graph->edges.size(), 4u);
+    EXPECT_EQ(graph->edges.back().resolved_path, "/B/libleaf.so");
+    EXPECT_EQ(graph->summary.missing_libraries, 2u);
+    for (auto i : {1u, 2u}) {
+        ASSERT_EQ(graph->edges[i].trace.size(), 1u);
+        EXPECT_EQ(graph->edges[i].trace[0].outcome, i == 1 ? Outcome::NeedsBase : Outcome::Absent);
+    }
+}
+TEST(CrossHost, ModuleFilesRequireAnApprovedMappingAndStrongIdentity) {
+    peelf_test::ScopedTempDir temp("cross_module");
+    const auto bytes = build_synthetic_elf({.soname = "libx.so"});
+    write_bytes(temp.path() / "libx.so", bytes);
+    auto parsed = parse_image(bytes);
+    ASSERT_TRUE(parsed);
+    ObservedModule module{{PathFlavor::Posix, "/lib/libx.so"},
+                          extract_image_identity(**parsed, bytes)};
+    ASSERT_EQ(resolve_module_files(module, {}, {})->status, ResolutionStatus::NotFound);
+    std::array folders{temp.path()};
+    auto found = resolve_module_files(module, {}, folders);
+    ASSERT_TRUE(found && found->selected);
+    EXPECT_EQ(found->status, ResolutionStatus::Resolved);
+    module.identity.file_sha256 = "different";
+    EXPECT_EQ(resolve_module_files(module, {}, folders)->status, ResolutionStatus::Mismatched);
+    module.identity = {};
+    EXPECT_EQ(resolve_module_files(module, {}, folders)->status, ResolutionStatus::Unproven);
+}
+TEST(CrossHost, ApiSetDoesNotProbeAndApplicationWins) {
+    auto bytes = build_synthetic_pe64({{.dll_name = "api-ms-test.dll", .funcs = {{"fn", 0}}},
+                                       {.dll_name = "core.dll", .funcs = {{"fn", 0}}}},
+                                      {}, false);
+    auto image = parse_image(bytes);
+    ASSERT_TRUE(image);
+    TargetView view{PathFlavor::Windows};
+    view.drives["c:"] = "";
+    RecordingProbe probe;
+    DependencyPlan plan;
+    plan.root_path = "c:/app/app.exe";
+    plan.search_roots = {"c:/more"};
+    for (const auto* folder : {"app", "more"}) {
+        auto entry = artifact(std::string("artifact:") + folder);
+        view.add(std::string("/") + folder + "/CORE.dll", entry);
+        auto dll =
+            parse_image(build_synthetic_pe64({}, {{.name = "fn", .ordinal = 1, .rva = 0x1010}}));
+        ASSERT_TRUE(dll);
+        probe.data.emplace(*entry.artifact, ArtifactFacts{*entry.artifact, {}, std::move(*dll)});
+    }
+    auto graph = build_dependency_graph(**image, plan, view, probe);
+    ASSERT_TRUE(graph);
+    EXPECT_EQ(graph->summary.virtual_api_sets, 1u);
+    ASSERT_EQ(probe.opened.size(), 1u);
+    EXPECT_EQ(probe.opened.front().text(), "artifact:app");
+    plan.api_sets["api-ms-test.dll"] = "core.dll";
+    auto mapped = build_dependency_graph(**image, plan, view, probe);
+    ASSERT_TRUE(mapped);
+    EXPECT_EQ(mapped->summary.virtual_api_sets, 0u);
+    EXPECT_EQ(mapped->summary.missing_libraries, 0u);
+}
+} // namespace
+
+namespace {
+TEST(CrossHost, SourceRemappingIsSeparateAndUsesLongestMatchingPrefix){
+    TargetView view;
+    auto item=artifact("artifact:source");
+    view.add("/src/meter/Meter.cpp",item);
+    std::array rules{SourcePrefix{{PathFlavor::Windows,"C:/build"},"/wrong"},
+        SourcePrefix{{PathFlavor::Windows,"C:/build/meter"},"/src/meter"}};
+    RecordedPath recorded{PathFlavor::Windows,R"(c:\build\meter\Meter.cpp)"};
+    auto selected=resolve_source(recorded,rules,view,"sha256:a",{{*item.artifact,"sha256:a"}});
+    EXPECT_EQ(selected.identity,IdentityVerdict::Verified);
+    EXPECT_EQ(selected.candidate.artifact,item.artifact);
+    EXPECT_FALSE(view.lookup(recorded.bytes).artifact);
+    EXPECT_FALSE(resolve_source(recorded,rules,view,"sha256:a",{{*item.artifact,"sha256:b"}}).candidate.artifact);
+}
+TEST(CrossHost, FileEvidenceNeverReplacesCapturedBytesOrWritableHoles){
+    auto bytes=build_synthetic_elf({.soname="libx.so"});
+    auto parsed=parse_image(bytes);
+    ASSERT_TRUE(parsed);
+    const auto base = (*parsed)->image_base();
+    ObservedModule mod{{PathFlavor::Posix, "/libx.so"},
+                       extract_image_identity(**parsed, bytes),
+                       base,
+                       bytes.size(),
+                       "capture:1"};
+    Resolution overlay{ResolutionStatus::Resolved,
+                       ArtifactFacts{*artifact("artifact:file").artifact, mod.identity,
+                                     std::move(*parsed), bytes.size()}};
+    MemorySample sample{{1, 0, 0, 2}, {1, 0, 0, 1}, 2};
+    std::array regions{MemoryRegion{
+        .start_address = base, .end_address = base + 4, .protection = {.readable = true}}};
+    auto plain = describe_capture(mod, base, sample, regions);
+    ASSERT_TRUE(plain);
+    EXPECT_TRUE(plain->file_backed.empty());
+    auto result = describe_capture(mod, base, sample, regions, &overlay);
+    ASSERT_TRUE(result);
+    ASSERT_EQ(result->observed.size(), 3u);
+    EXPECT_TRUE(result->partial);
+    EXPECT_FALSE(result->observed[1].captured);
+    ASSERT_EQ(result->file_backed.size(), 1u);
+    EXPECT_EQ(result->file_backed.front().file_offset, 1u);
+    EXPECT_EQ(result->file_backed.front().bytes, (std::vector<std::uint8_t>{'E', 'L'}));
+    regions.front().protection.writable = true;
+    EXPECT_TRUE(describe_capture(mod, base, sample, regions, &overlay)->file_backed.empty());
+    EXPECT_FALSE(describe_capture(mod, UINT64_MAX - 1, sample, regions, &overlay));
+}
+} // namespace

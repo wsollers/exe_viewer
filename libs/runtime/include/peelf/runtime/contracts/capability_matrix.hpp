@@ -12,101 +12,8 @@
 #include <string>
 #include <string_view>
 
+#include <peelf/foundation/target_descriptor.hpp>
 namespace peelf {
-
-/// ABI classification for a binary image or live session.
-enum class AbiKind : std::uint8_t {
-    Unknown = 0,
-    PeWindows32,
-    PeWindows64,
-    SysV,
-    GnuLinux,
-    ArmEabi,
-    AArch64SysV,
-    FreeBsd,
-    OpenBsd,
-    NetBsd,
-    Solaris,
-    Standalone,
-};
-
-[[nodiscard]] constexpr std::string_view to_string(AbiKind abi) noexcept {
-    switch (abi) {
-        case AbiKind::Unknown:     return "Unknown";
-        case AbiKind::PeWindows32: return "PeWindows32";
-        case AbiKind::PeWindows64: return "PeWindows64";
-        case AbiKind::SysV:        return "SysV";
-        case AbiKind::GnuLinux:    return "GnuLinux";
-        case AbiKind::ArmEabi:     return "ArmEabi";
-        case AbiKind::AArch64SysV: return "AArch64SysV";
-        case AbiKind::FreeBsd:     return "FreeBsd";
-        case AbiKind::OpenBsd:     return "OpenBsd";
-        case AbiKind::NetBsd:      return "NetBsd";
-        case AbiKind::Solaris:     return "Solaris";
-        case AbiKind::Standalone:  return "Standalone";
-    }
-    return "Unknown";
-}
-
-/// Operating system classification. Never inferred merely from `Format::ELF` without
-/// explicit `EI_OSABI`, `.note.ABI-tag`, crash-dump metadata, or a live OS session.
-enum class OsKind : std::uint8_t {
-    Unknown = 0,
-    Windows,
-    Linux,
-    Darwin,
-    FreeBsd,
-    OpenBsd,
-    NetBsd,
-    Solaris,
-    Android,
-    BareMetal,
-};
-
-[[nodiscard]] constexpr std::string_view to_string(OsKind os) noexcept {
-    switch (os) {
-        case OsKind::Unknown:   return "Unknown";
-        case OsKind::Windows:   return "Windows";
-        case OsKind::Linux:     return "Linux";
-        case OsKind::Darwin:    return "Darwin";
-        case OsKind::FreeBsd:   return "FreeBsd";
-        case OsKind::OpenBsd:   return "OpenBsd";
-        case OsKind::NetBsd:    return "NetBsd";
-        case OsKind::Solaris:   return "Solaris";
-        case OsKind::Android:   return "Android";
-        case OsKind::BareMetal: return "BareMetal";
-    }
-    return "Unknown";
-}
-
-/// Complete target profile tuple `(Format, ImageKind, Architecture, Endianness,
-/// AddressWidth, AbiKind, OsKind, BackendKind)`.
-struct TargetProfile {
-    Format format{Format::Unknown};
-    ImageKind image_kind{ImageKind::Unknown};
-    Architecture architecture{Architecture::Unknown};
-    Endianness endianness{Endianness::Little};
-    AddressWidth address_width{AddressWidth::Bits64};
-    AbiKind abi{AbiKind::Unknown};
-    OsKind os{OsKind::Unknown};
-    BackendKind backend{BackendKind::StaticFile};
-    std::uint8_t raw_elf_os_abi{0};
-
-    [[nodiscard]] constexpr std::uint8_t pointer_byte_size() const noexcept {
-        return address_width == AddressWidth::Bits64 ? 8u : 4u;
-    }
-
-    [[nodiscard]] constexpr bool is_completely_specified() const noexcept {
-        return format != Format::Unknown &&
-               architecture != Architecture::Unknown &&
-               abi != AbiKind::Unknown &&
-               os != OsKind::Unknown &&
-               backend != BackendKind::Unknown;
-    }
-
-    auto operator<=>(const TargetProfile&) const = default;
-};
-
 /// Runtime availability of host/external tool providers, kept strictly distinct from
 /// whether `peelf` has validated support for the target tuple.
 struct ProviderFacts {
@@ -197,7 +104,7 @@ inline constexpr std::size_t kOperationCount = 26u;
     return "ImageParsing";
 }
 
-/// Validation level for a `(TargetProfile, Operation)` pair.
+/// Validation level for a `(TargetDescriptor, Operation)` pair.
 enum class SupportState : std::uint8_t {
     Unsupported = 0,
     Partial,
@@ -243,15 +150,15 @@ struct Capability {
 };
 
 /// Single source of truth for what operations are validated, partial, experimental, or
-/// unsupported on a `TargetProfile`, alongside runtime `ProviderFacts`.
+/// unsupported on a `TargetDescriptor`, alongside runtime `ProviderFacts`.
 class TargetCapabilityMatrix {
 public:
     TargetCapabilityMatrix();
-    TargetCapabilityMatrix(TargetProfile profile,
+    TargetCapabilityMatrix(TargetDescriptor profile,
                            ProviderFacts facts,
                            std::array<Capability, kOperationCount> entries);
 
-    [[nodiscard]] const TargetProfile& profile() const noexcept { return profile_; }
+    [[nodiscard]] const TargetDescriptor& profile() const noexcept { return profile_; }
     [[nodiscard]] const ProviderFacts& provider_facts() const noexcept { return facts_; }
 
     [[nodiscard]] const Capability& get(Operation op) const noexcept;
@@ -264,14 +171,14 @@ public:
     [[nodiscard]] std::size_t missing_provider_count() const noexcept;
 
 private:
-    TargetProfile profile_{};
+    TargetDescriptor profile_{};
     ProviderFacts facts_{};
     std::array<Capability, kOperationCount> entries_{};
 };
 
-/// Derive an honest `TargetProfile` from a parsed `IBinaryImage` and/or `IProcessSession`.
+/// Derive an honest `TargetDescriptor` from a parsed `IBinaryImage` and/or `IProcessSession`.
 /// Never assumes `OsKind::Linux` merely because `image->format() == Format::ELF`.
-[[nodiscard]] TargetProfile derive_target_profile(
+[[nodiscard]] TargetDescriptor derive_target_descriptor(
     const IBinaryImage* image,
     const IProcessSession* session = nullptr,
     bool active_debugger = false,
@@ -281,11 +188,11 @@ private:
 /// Unknown or contradictory `(Format, Architecture, Endianness, AddressWidth, AbiKind, OsKind, BackendKind)`
 /// combinations default strictly to `SupportState::Unsupported`.
 [[nodiscard]] TargetCapabilityMatrix capabilities_for(
-    const TargetProfile& profile,
+    const TargetDescriptor& profile,
     const ProviderFacts& facts = {});
 
 [[nodiscard]] inline TargetCapabilityMatrix compute_target_capabilities(
-    const TargetProfile& profile,
+    const TargetDescriptor& profile,
     const ProviderFacts& facts = {}) {
     return capabilities_for(profile, facts);
 }

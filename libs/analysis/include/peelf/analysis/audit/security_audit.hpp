@@ -163,6 +163,12 @@ struct HeadlessCliOptions {
     std::optional<std::filesystem::path> output_path{};
     std::optional<std::string> slice_selector{};
     std::vector<std::filesystem::path> search_roots{};
+    std::filesystem::path sysroot{};
+    std::vector<std::filesystem::path> module_roots{}, symbol_roots{};
+    bool use_dia{false};
+    LoaderProfile loader{};
+    std::string target_cwd{}, system_folder{};
+    std::vector<std::string> target_ld_paths{};
     std::vector<std::filesystem::path> rule_paths{};
     std::vector<std::filesystem::path> debug_file_paths{};
     HeadlessExportFormat format{HeadlessExportFormat::Json};
@@ -182,9 +188,11 @@ struct HeadlessAnalysisReport {
     BinaryContainerInfo container_info{};
     std::size_t selected_slice_index{0};
     std::string selected_slice_arch{};
-    std::unique_ptr<IBinaryImage> image{};
+    std::shared_ptr<const IBinaryImage> image{};
+    std::optional<Resolution> module_resolution{};
+    std::vector<std::string> debug_providers{};
     std::unique_ptr<ICrashDumpSession> crash_dump{};
-    TargetProfile target_profile{};
+    TargetDescriptor target_profile{};
     TargetCapabilityMatrix capabilities{};
     CaptureStamp analysis_stamp{};
     ProvenanceTag primary_provenance{ProvenanceTag::DiskFile};

@@ -15,40 +15,6 @@
 
 namespace peelf {
 
-/// Execution or inspection backend hosting the current target.
-enum class BackendKind : std::uint8_t {
-    StaticFile = 0,
-    LiveNativeReadOnly,
-    CrashDumpMinidump,
-    CrashDumpElfCore,
-    CrashDumpMachOCore,
-    ActiveDebugger,
-    RemoteGdbRsp,
-    Unknown,
-    GdbRemote = RemoteGdbRsp,
-};
-
-using TargetSessionKind = BackendKind;
-
-[[nodiscard]] constexpr std::string_view to_string(BackendKind kind) noexcept {
-    switch (kind) {
-        case BackendKind::StaticFile:         return "StaticFile";
-        case BackendKind::LiveNativeReadOnly: return "LiveNativeReadOnly";
-        case BackendKind::CrashDumpMinidump:  return "CrashDumpMinidump";
-        case BackendKind::CrashDumpElfCore:   return "CrashDumpElfCore";
-        case BackendKind::CrashDumpMachOCore: return "CrashDumpMachOCore";
-        case BackendKind::ActiveDebugger:     return "ActiveDebugger";
-        case BackendKind::RemoteGdbRsp:       return "RemoteGdbRsp";
-        case BackendKind::Unknown:            return "Unknown";
-    }
-    return "Unknown";
-}
-
-[[nodiscard]] constexpr bool is_crash_dump_backend(BackendKind kind) noexcept {
-    return kind == BackendKind::CrashDumpMinidump ||
-           kind == BackendKind::CrashDumpElfCore ||
-           kind == BackendKind::CrashDumpMachOCore;
-}
 
 /// First-class provenance tag recording where a displayed or serialized fact came from.
 enum class ProvenanceTag : std::uint8_t {
@@ -406,112 +372,6 @@ struct Observed {
     }
 };
 
-/// Build/link identity extracted from an on-disk or memory-mapped binary image.
-struct BackingImageIdentity {
-    Format format{Format::Unknown};
-    Architecture architecture{Architecture::Unknown};
-    AddressWidth address_width{AddressWidth::Bits64};
-    Endianness endianness{Endianness::Little};
-
-    // PE build identifiers
-    std::optional<std::uint32_t> pe_time_date_stamp{};
-    std::optional<std::uint32_t> pe_size_of_image{};
-    std::optional<std::uint32_t> pe_checksum{};
-    std::string codeview_guid_hex{};
-    std::optional<std::uint32_t> codeview_age{};
-
-    // ELF build identifiers
-    std::string elf_build_id_hex{};
-    std::optional<std::uint32_t> elf_gnu_debuglink_crc32{};
-
-    // Mach-O build identifier (LC_UUID) & slice CPU metadata
-    std::string macho_uuid_hex{};
-    std::optional<std::uint32_t> macho_cpu_type{};
-    std::optional<std::uint32_t> macho_cpu_subtype{};
-
-    // Optional whole-file hash, backing path, or explicit dump nonce
-    std::string file_sha256{};
-    std::string backing_path{};
-    std::uint64_t dump_nonce{0};
-
-    [[nodiscard]] std::string primary_identifier() const;
-
-    [[nodiscard]] bool same_identity(const BackingImageIdentity& other) const noexcept {
-        if (format == Format::Unknown || other.format == Format::Unknown ||
-            format != other.format || architecture != other.architecture ||
-            address_width != other.address_width || endianness != other.endianness) {
-            return false;
-        }
-        if (macho_cpu_type.has_value() && other.macho_cpu_type.has_value() &&
-            *macho_cpu_type != *other.macho_cpu_type) {
-            return false;
-        }
-        if (macho_cpu_subtype.has_value() && other.macho_cpu_subtype.has_value() &&
-            *macho_cpu_subtype != *other.macho_cpu_subtype) {
-            return false;
-        }
-
-        bool any_explicit_field = false;
-        if (!elf_build_id_hex.empty() || !other.elf_build_id_hex.empty()) {
-            if (elf_build_id_hex != other.elf_build_id_hex) {
-                return false;
-            }
-            any_explicit_field = true;
-        }
-        if (!macho_uuid_hex.empty() || !other.macho_uuid_hex.empty()) {
-            if (macho_uuid_hex != other.macho_uuid_hex) {
-                return false;
-            }
-            any_explicit_field = true;
-        }
-        if (!codeview_guid_hex.empty() || !other.codeview_guid_hex.empty()) {
-            if (codeview_guid_hex != other.codeview_guid_hex ||
-                codeview_age != other.codeview_age) {
-                return false;
-            }
-            any_explicit_field = true;
-        }
-        if (pe_time_date_stamp.has_value() || other.pe_time_date_stamp.has_value()) {
-            if (pe_time_date_stamp != other.pe_time_date_stamp ||
-                pe_size_of_image != other.pe_size_of_image) {
-                return false;
-            }
-            any_explicit_field = true;
-        }
-        if (!file_sha256.empty() || !other.file_sha256.empty()) {
-            if (file_sha256 != other.file_sha256) {
-                return false;
-            }
-            any_explicit_field = true;
-        }
-        if (!backing_path.empty() || !other.backing_path.empty()) {
-            if (backing_path != other.backing_path) {
-                return false;
-            }
-            any_explicit_field = true;
-        }
-
-        if (any_explicit_field) {
-            return dump_nonce == 0u || other.dump_nonce == 0u || dump_nonce == other.dump_nonce;
-        }
-        return dump_nonce != 0u && dump_nonce == other.dump_nonce;
-    }
-};
-
-/// Result of comparing an on-disk backing file's build identity against a live or dump module.
-struct BackingIdentityMatchResult {
-    bool comparable{false};
-    bool matches{true};
-    std::string disk_identifier{};
-    std::string live_identifier{};
-    std::string summary{};
-    std::vector<std::string> mismatches{};
-
-    [[nodiscard]] constexpr bool has_mismatch() const noexcept {
-        return comparable && !matches;
-    }
-};
-
 /// Format a UTC timestamp (`YYYY-MM-DDTHH:MM:SS.mmmZ`) from Unix epoch milliseconds.
 [[nodiscard]] std::string format_utc_iso8601_ms(std::uint64_t unix_epoch_ms);
 
@@ -524,21 +384,12 @@ struct BackingIdentityMatchResult {
 /// (Linux `/proc/<pid>/stat` `starttime`, Windows `GetProcessTimes` `CreationTime`).
 [[nodiscard]] std::optional<std::uint64_t> query_process_creation_identity(ProcessId pid) noexcept;
 
-/// Extract `BackingImageIdentity` from a parsed `IBinaryImage` and optional raw file bytes.
-[[nodiscard]] BackingImageIdentity extract_backing_image_identity(
-    const IBinaryImage& image,
-    std::span<const std::uint8_t> raw_file_bytes = {});
-
-/// Compare on-disk vs. live/mapped `BackingImageIdentity` records and flag build-ID,
-/// RSDS GUID+Age, or PE header mismatches so stale/rebuilt disk binaries are never
-/// silently conflated with live process memory.
-[[nodiscard]] BackingIdentityMatchResult verify_backing_image_identity(
-    const BackingImageIdentity& disk_identity,
-    const BackingImageIdentity& live_identity);
+[[nodiscard]] ImageIdentity captured_module_identity(IProcessSession&, const ModuleInfo&,
+    std::span<const MemoryRegion> regions={});
 
 /// Read a bounded header/note window from `live_module` in `session` and compare its
 /// in-memory build identity against `disk_image`.
-[[nodiscard]] BackingIdentityMatchResult verify_live_module_backing_identity(
+[[nodiscard]] IdentityComparison verify_live_module_backing_identity(
     const IBinaryImage& disk_image,
     std::span<const std::uint8_t> disk_file_bytes,
     IProcessSession& session,

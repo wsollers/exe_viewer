@@ -1,3 +1,4 @@
+#include <peelf/analysis/dependencies/catalog_analysis.hpp>
 // Integration & unit tests for WU-26b:
 // - Mach-O security audit rules (MACHO4001..MACHO4006) with structural vs cryptographic
 //   code-signature provenance separation
@@ -814,6 +815,15 @@ TEST(MachOAuditIntegrationTest, HeadlessCliUniversalSliceSelectionJsonAndSarifPa
         FatSliceInput{s2_arm64e.cpu_type, s2_arm64e.cpu_subtype, build_synthetic_macho64(s2_arm64e)},
     };
     const std::vector<std::uint8_t> fat_bytes = build_universal_fat32(fat_inputs);
+    peelf::BinaryOpenOptions selected;
+    selected.selected_slice_index = 1;
+    const auto rebased = peelf::parse_rebased_image(fat_bytes, 0x180000000ULL, selected);
+    const auto mapped = peelf::parse_mapped_image(fat_bytes, 0x180000000ULL, selected);
+    ASSERT_TRUE(rebased);
+    ASSERT_TRUE(mapped);
+    EXPECT_EQ((*rebased)->container_slice_index(), 1u);
+    EXPECT_EQ((*mapped)->container_slice_index(), 1u);
+    EXPECT_EQ(peelf::describe_image(**mapped).slice_index, 1u);
     const std::filesystem::path fat_path = tmp / "universal_app";
     write_bytes_to_disk(fat_path, fat_bytes);
     const std::string fat_arg = fat_path.string();
@@ -886,7 +896,7 @@ TEST(MachOAuditIntegrationTest, MachOExecutableSettingsAndProvenanceExtraction) 
     auto img = peelf::open_binary_image(bytes);
     ASSERT_TRUE(img.has_value()) << img.error().message;
 
-    const peelf::BackingImageIdentity bid = peelf::extract_backing_image_identity(**img, bytes);
+    const peelf::ImageIdentity bid = peelf::extract_image_identity(**img, bytes);
     EXPECT_EQ(bid.macho_uuid_hex, "aabbccdd11223344556677889900eeff");
     EXPECT_EQ(bid.primary_identifier(), "uuid:aabbccdd11223344556677889900eeff");
 
@@ -992,9 +1002,10 @@ TEST(MachOAuditIntegrationTest, MachODependenciesExpandRpathReexportsAndClassify
     auto app_img = peelf::open_binary_image(app_bytes);
     ASSERT_TRUE(app_img.has_value());
 
-    peelf::DependencyResolveOptions dep_opts{};
+    peelf::DependencyInputs dep_opts{};
     dep_opts.root_path = app_path;
-    const peelf::DependencyGraph graph = peelf::build_dependency_graph(**app_img, dep_opts);
+    dep_opts.sysroot = tmp.path();
+    const peelf::DependencyGraph graph = peelf::analyze_dependencies(**app_img, dep_opts).value();
 
     // System shared-cache paths (/usr/lib/dyld + libSystem + CoreFoundation) must NOT be counted
     // as missing modules on non-macOS/offline hosts; only `@rpath/MissingPlugin.dylib` is missing!

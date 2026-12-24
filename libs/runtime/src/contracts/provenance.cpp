@@ -36,14 +36,6 @@
 namespace peelf {
 namespace {
 
-[[nodiscard]] std::string bytes_to_lower_hex(std::span<const std::uint8_t> bytes) {
-    std::string out;
-    out.reserve(bytes.size() * 2u);
-    for (const std::uint8_t b : bytes) {
-        out += std::format("{:02x}", static_cast<unsigned int>(b));
-    }
-    return out;
-}
 
 // Scope identifiers are opaque, unique per observer run and never OS handles.
 [[nodiscard]] const std::string& observer_id() {
@@ -271,255 +263,27 @@ std::optional<std::uint64_t> query_process_creation_identity(ProcessId pid) noex
 #endif
 }
 
-std::string BackingImageIdentity::primary_identifier() const {
-    if (!elf_build_id_hex.empty()) {
-        return std::format("build-id:{}", elf_build_id_hex);
-    }
-    if (!macho_uuid_hex.empty()) {
-        return std::format("uuid:{}", macho_uuid_hex);
-    }
-    if (!codeview_guid_hex.empty()) {
-        return std::format("rsds:{}:{}", codeview_guid_hex, codeview_age.value_or(0u));
-    }
-    if (pe_time_date_stamp.has_value() && pe_size_of_image.has_value()) {
-        return std::format("pe-ts:{:08x}-sz:{:08x}", *pe_time_date_stamp, *pe_size_of_image);
-    }
-    if (!file_sha256.empty()) {
-        return std::format("sha256:{}", file_sha256.substr(0u, 16u));
-    }
-    return {};
-}
-
-BackingImageIdentity extract_backing_image_identity(
-    const IBinaryImage& image,
-    std::span<const std::uint8_t> raw_file_bytes) {
-    BackingImageIdentity id;
-    id.format = image.format();
-    id.architecture = image.architecture();
-    id.address_width = image.is_64bit() ? AddressWidth::Bits64 : AddressWidth::Bits32;
-    id.endianness = image.endianness();
-
-    if (!raw_file_bytes.empty()) {
-        id.file_sha256 = sha256_hex(raw_file_bytes);
-    }
-
-    if (image.format() == Format::PE) {
-        if (const PeHeader* hdr = image.pe_header(); hdr != nullptr) {
-            id.pe_time_date_stamp = hdr->time_date_stamp;
-            id.pe_size_of_image = hdr->size_of_image;
-            id.pe_checksum = hdr->checksum;
-        }
-        for (const PeDebugDirectory& dbg : image.pe_debug_directories()) {
-            // IMAGE_DEBUG_TYPE_CODEVIEW == 2, 'RSDS' == 0x53445352
-            if (dbg.type == 2u && !dbg.codeview_guid.empty()) {
-                id.codeview_guid_hex = bytes_to_lower_hex(dbg.codeview_guid);
-                id.codeview_age = dbg.codeview_age;
-                break;
-            }
-        }
-    } else if (image.format() == Format::ELF) {
-        for (const ElfNote& note : image.elf_notes()) {
-            // NT_GNU_BUILD_ID == 3, owner == "GNU"
-            if (note.type == 3u &&
-                (note.name == "GNU" || note.name.starts_with("GNU")) &&
-                !note.descriptor.empty()) {
-                id.elf_build_id_hex = bytes_to_lower_hex(note.descriptor);
-                break;
-            }
-        }
-        if (const GnuDebugLink* dlink = image.gnu_debuglink(); dlink != nullptr) {
-            id.elf_gnu_debuglink_crc32 = dlink->crc32;
-        }
-    } else if (image.format() == Format::MachO) {
-        if (const MachOHeader* mhdr = image.macho_header(); mhdr != nullptr) {
-            id.macho_cpu_type = mhdr->cpu_type;
-            id.macho_cpu_subtype = mhdr->cpu_subtype;
-        }
-        if (const auto uuid = image.macho_uuid(); uuid.has_value()) {
-            id.macho_uuid_hex = bytes_to_lower_hex(*uuid);
-        }
-    }
-
-    return id;
-}
-
-BackingIdentityMatchResult verify_backing_image_identity(
-    const BackingImageIdentity& disk_identity,
-    const BackingImageIdentity& live_identity) {
-    BackingIdentityMatchResult out;
-    out.disk_identifier = disk_identity.primary_identifier();
-    out.live_identifier = live_identity.primary_identifier();
-
-    if (disk_identity.format == Format::Unknown || live_identity.format == Format::Unknown) {
-        out.comparable = false;
-        out.matches = true;
-        out.summary = "Backing image identity could not be compared (unparsed format)";
-        return out;
-    }
-
-    if (disk_identity.format != live_identity.format) {
-        out.comparable = true;
-        out.matches = false;
-        out.mismatches.push_back(std::format(
-            "Container format mismatch: disk={} vs live={}",
-            to_string(disk_identity.format),
-            to_string(live_identity.format)));
-    }
-    if (disk_identity.architecture != live_identity.architecture) {
-        out.comparable = true;
-        out.matches = false;
-        out.mismatches.push_back(std::format(
-            "Architecture mismatch: disk={} vs live={}",
-            to_string(disk_identity.architecture),
-            to_string(live_identity.architecture)));
-    }
-    if (disk_identity.address_width != live_identity.address_width) {
-        out.comparable = true;
-        out.matches = false;
-        out.mismatches.push_back(std::format(
-            "Address width mismatch: disk={} vs live={}",
-            to_string(disk_identity.address_width),
-            to_string(live_identity.address_width)));
-    }
-    if (disk_identity.endianness != live_identity.endianness) {
-        out.comparable = true;
-        out.matches = false;
-        out.mismatches.push_back(std::format(
-            "Endianness mismatch: disk={} vs live={}",
-            to_string(disk_identity.endianness),
-            to_string(live_identity.endianness)));
-    }
-
-    if (disk_identity.format == Format::ELF && live_identity.format == Format::ELF) {
-        if (!disk_identity.elf_build_id_hex.empty() && !live_identity.elf_build_id_hex.empty()) {
-            out.comparable = true;
-            if (disk_identity.elf_build_id_hex != live_identity.elf_build_id_hex) {
-                out.matches = false;
-                out.mismatches.push_back(std::format(
-                    "ELF .note.gnu.build-id mismatch: disk={} vs live={}",
-                    disk_identity.elf_build_id_hex,
-                    live_identity.elf_build_id_hex));
-            }
-        }
-    } else if (disk_identity.format == Format::PE && live_identity.format == Format::PE) {
-        if (!disk_identity.codeview_guid_hex.empty() && !live_identity.codeview_guid_hex.empty()) {
-            out.comparable = true;
-            if (disk_identity.codeview_guid_hex != live_identity.codeview_guid_hex ||
-                disk_identity.codeview_age != live_identity.codeview_age) {
-                out.matches = false;
-                out.mismatches.push_back(std::format(
-                    "PE CodeView RSDS mismatch: disk={}:{} vs live={}:{}",
-                    disk_identity.codeview_guid_hex,
-                    disk_identity.codeview_age.value_or(0u),
-                    live_identity.codeview_guid_hex,
-                    live_identity.codeview_age.value_or(0u)));
-            }
-        }
-        if (disk_identity.pe_time_date_stamp.has_value() &&
-            live_identity.pe_time_date_stamp.has_value()) {
-            out.comparable = true;
-            if (*disk_identity.pe_time_date_stamp != *live_identity.pe_time_date_stamp) {
-                out.matches = false;
-                out.mismatches.push_back(std::format(
-                    "PE TimeDateStamp mismatch: disk=0x{:08X} vs live=0x{:08X}",
-                    *disk_identity.pe_time_date_stamp,
-                    *live_identity.pe_time_date_stamp));
-            }
-        }
-        if (disk_identity.pe_size_of_image.has_value() &&
-            live_identity.pe_size_of_image.has_value()) {
-            out.comparable = true;
-            if (*disk_identity.pe_size_of_image != *live_identity.pe_size_of_image) {
-                out.matches = false;
-                out.mismatches.push_back(std::format(
-                    "PE SizeOfImage mismatch: disk=0x{:X} vs live=0x{:X}",
-                    *disk_identity.pe_size_of_image,
-                    *live_identity.pe_size_of_image));
-            }
-        }
-    } else if (disk_identity.format == Format::MachO && live_identity.format == Format::MachO) {
-        if (disk_identity.macho_cpu_type.has_value() && live_identity.macho_cpu_type.has_value()) {
-            const bool cpu_mismatch =
-                *disk_identity.macho_cpu_type != *live_identity.macho_cpu_type;
-            const bool subtype_mismatch =
-                disk_identity.macho_cpu_subtype.has_value() &&
-                live_identity.macho_cpu_subtype.has_value() &&
-                *disk_identity.macho_cpu_subtype != *live_identity.macho_cpu_subtype;
-            if (cpu_mismatch || subtype_mismatch) {
-                out.comparable = true;
-                out.matches = false;
-                out.mismatches.push_back(std::format(
-                    "Mach-O CPU slice mismatch: disk=0x{:08X}/0x{:08X} vs live=0x{:08X}/0x{:08X}",
-                    *disk_identity.macho_cpu_type,
-                    disk_identity.macho_cpu_subtype.value_or(0u),
-                    *live_identity.macho_cpu_type,
-                    live_identity.macho_cpu_subtype.value_or(0u)));
-            }
-        }
-        if (!disk_identity.macho_uuid_hex.empty() && !live_identity.macho_uuid_hex.empty()) {
-            out.comparable = true;
-            if (disk_identity.macho_uuid_hex != live_identity.macho_uuid_hex) {
-                out.matches = false;
-                out.mismatches.push_back(std::format(
-                    "Mach-O LC_UUID mismatch: disk={} vs live={}",
-                    disk_identity.macho_uuid_hex,
-                    live_identity.macho_uuid_hex));
-            }
-        }
-    }
-
-    if (!out.comparable && !disk_identity.file_sha256.empty() && !live_identity.file_sha256.empty()) {
-        out.comparable = true;
-        if (disk_identity.file_sha256 != live_identity.file_sha256) {
-            out.matches = false;
-            out.mismatches.push_back(std::format(
-                "Backing image SHA-256 mismatch: disk={} vs live={}",
-                disk_identity.file_sha256.substr(0u, 16u),
-                live_identity.file_sha256.substr(0u, 16u)));
-        }
-    }
-
-    if (!out.comparable && disk_identity.dump_nonce != 0u && live_identity.dump_nonce != 0u) {
-        out.comparable = true;
-        if (disk_identity.dump_nonce != live_identity.dump_nonce) {
-            out.matches = false;
-            out.mismatches.push_back(std::format(
-                "Dump nonce mismatch: disk=0x{:X} vs live=0x{:X}",
-                disk_identity.dump_nonce,
-                live_identity.dump_nonce));
-        }
-    }
-
-    if (!out.comparable) {
-        out.summary = "No strong build identifier (.note.gnu.build-id / LC_UUID / RSDS / PE header) present in both disk and live images";
-    } else if (out.matches) {
-        out.summary = std::format("Backing image identity verified ({})",
-                                  out.live_identifier.empty() ? "headers match" : out.live_identifier);
-    } else {
-        out.summary = out.mismatches.front();
-    }
-
-    return out;
-}
-
-BackingIdentityMatchResult verify_live_module_backing_identity(
+IdentityComparison verify_live_module_backing_identity(
     const IBinaryImage& disk_image,
     std::span<const std::uint8_t> disk_file_bytes,
     IProcessSession& session,
     const ModuleInfo& live_module,
     std::span<const MemoryRegion> regions) {
-    const BackingImageIdentity disk_id =
-        extract_backing_image_identity(disk_image, disk_file_bytes);
+    const ImageIdentity disk_id = extract_image_identity(disk_image, disk_file_bytes);
 
-    if (live_module.base_address == 0u) {
-        BackingIdentityMatchResult unavail;
-        unavail.comparable = false;
-        unavail.matches = true;
-        unavail.disk_identifier = disk_id.primary_identifier();
-        unavail.summary = "Live module base address is zero";
-        return unavail;
-    }
+    return compare_image_identity(disk_id, captured_module_identity(session, live_module, regions));
+}
 
+ImageIdentity captured_module_identity(IProcessSession& session, const ModuleInfo& live_module,
+                                       std::span<const MemoryRegion> regions) {
+    const auto& recorded = live_module.recorded_identity;
+    if (recorded.origin == IdentityOrigin::CaptureRecord &&
+        (!recorded.codeview_guid_hex.empty() || recorded.pe_time_date_stamp ||
+         !recorded.elf_build_id_hex.empty() || !recorded.macho_uuid_hex.empty() ||
+         !recorded.file_sha256.empty()))
+        return recorded;
+    if (!live_module.base_address)
+        return recorded;
     constexpr std::uint64_t kMaxIdentityProbeBytes = 4ull * 1024ull * 1024ull;
     constexpr std::uint64_t kDefaultProbeBytes = 64ull * 1024ull;
     const auto probe_len = static_cast<std::size_t>(std::min<std::uint64_t>(
@@ -528,27 +292,16 @@ BackingIdentityMatchResult verify_live_module_backing_identity(
 
     const MemorySample sample =
         read_memory_tolerant(session, regions, live_module.base_address, probe_len);
-    if (sample.readable_count < 64u) {
-        BackingIdentityMatchResult unavail;
-        unavail.comparable = false;
-        unavail.matches = true;
-        unavail.disk_identifier = disk_id.primary_identifier();
-        unavail.summary = "Live module header pages are unreadable in target memory";
-        return unavail;
-    }
-
-    auto live_parsed = parse_mapped_image(sample.bytes, live_module.base_address);
-    if (!live_parsed.has_value()) {
-        BackingIdentityMatchResult unavail;
-        unavail.comparable = false;
-        unavail.matches = true;
-        unavail.disk_identifier = disk_id.primary_identifier();
-        unavail.summary = "Live module memory could not be parsed as a PE/ELF header";
-        return unavail;
-    }
-
-    const BackingImageIdentity live_id = extract_backing_image_identity(**live_parsed);
-    return verify_backing_image_identity(disk_id, live_id);
+    if (sample.readable_count < 64)
+        return recorded;
+    const auto prefix = std::ranges::find(sample.valid, 0) - sample.valid.begin();
+    auto live_parsed = parse_mapped_image(
+        std::span{sample.bytes}.first(static_cast<std::size_t>(prefix)), live_module.base_address);
+    if (!live_parsed)
+        return recorded;
+    auto live_id = extract_image_identity(**live_parsed);
+    live_id.origin = IdentityOrigin::CapturedMemory;
+    return live_id;
 }
 
 } // namespace peelf

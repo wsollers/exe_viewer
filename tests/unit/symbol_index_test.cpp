@@ -206,7 +206,7 @@ TEST(DebugSymbols, ConfiguredDiaBackendLoadsBuildPdb) {
     ASSERT_TRUE(matching_image.has_value()) << matching_image.error().message;
 
     const viewer::DebugSymbolLoadResult result =
-        viewer::load_pdb_debug_symbols(pdb_path, **matching_image);
+        viewer::load_pdb_debug_symbols(pdb_path, **matching_image, viewer::PdbProvider::Dia);
     EXPECT_EQ(result.status, viewer::DebugSymbolLoadStatus::Loaded) << result.diagnostic;
     EXPECT_FALSE(result.symbols.empty());
 #else
@@ -239,7 +239,7 @@ TEST(DebugSymbols, ReadsStaticLibraryProvenanceFromFixturePdb) {
     std::ifstream file(PEELF_CALLGRAPH_FIXTURE_EXE,std::ios::binary);
     const std::vector<std::uint8_t> bytes{std::istreambuf_iterator<char>(file),{}};
     auto image=peelf::parse_image(bytes); ASSERT_TRUE(image);
-    const auto pdb=viewer::load_pdb_debug_symbols(PEELF_CALLGRAPH_FIXTURE_PDB,**image);
+    const auto pdb=viewer::load_pdb_debug_symbols(PEELF_CALLGRAPH_FIXTURE_PDB,**image,viewer::PdbProvider::Dia);
     ASSERT_EQ(pdb.status,viewer::DebugSymbolLoadStatus::Loaded)<<pdb.diagnostic;
     EXPECT_TRUE(std::ranges::any_of(pdb.symbols,[](const auto& s){return s.function && !s.library.empty();}));
 #else

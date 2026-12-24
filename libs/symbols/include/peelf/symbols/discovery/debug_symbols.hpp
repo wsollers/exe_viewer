@@ -8,7 +8,7 @@
 #include <string_view>
 #include <vector>
 
-#include <peelf/images/common/binary_image.hpp>
+#include <peelf/images/common/image_identity.hpp>
 
 #include <peelf/symbols/index/symbol_index.hpp>
 #include <peelf/symbols/index/data_types.hpp>
@@ -55,6 +55,7 @@ struct DebugFunctionVariableSet {
     std::vector<DebugVariableRecord> locals{};
 };
 
+enum class PdbProvider : std::uint8_t { Portable, Dia };
 struct DebugSymbolLoadResult {
     DebugSymbolLoadStatus status = DebugSymbolLoadStatus::BackendError;
     std::vector<DebugSymbol> symbols{};
@@ -62,10 +63,15 @@ struct DebugSymbolLoadResult {
     std::vector<SourceLineMapping> lines{};
     std::vector<DebugFunctionVariableSet> function_variables{};
     std::string diagnostic{};
+    peelf::IdentityVerdict identity{peelf::IdentityVerdict::Unproven};
+    std::string provider{};
+    unsigned provider_version{1};
 };
 
-[[nodiscard]] std::optional<std::filesystem::path> find_local_codeview_pdb(const peelf::IBinaryImage& image,
-                                                                           const std::filesystem::path& image_path);
+[[nodiscard]] std::optional<std::filesystem::path>
+find_local_codeview_pdb(const peelf::IBinaryImage& image, const std::filesystem::path& image_path,
+                        std::span<const std::filesystem::path> symbol_roots = {},
+                        const std::filesystem::path& sysroot = {});
 
 [[nodiscard]] std::optional<std::filesystem::path> find_local_elf_debug_file(
     const peelf::IBinaryImage& image,
@@ -76,8 +82,9 @@ struct DebugSymbolLoadResult {
     const peelf::IBinaryImage& image,
     const std::filesystem::path& image_path);
 
-[[nodiscard]] DebugSymbolLoadResult load_pdb_debug_symbols(const std::filesystem::path& pdb_path,
-                                                           const peelf::IBinaryImage& image);
+[[nodiscard]] DebugSymbolLoadResult
+load_pdb_debug_symbols(const std::filesystem::path& pdb_path, const peelf::IBinaryImage& image,
+                       PdbProvider provider = PdbProvider::Portable);
 
 [[nodiscard]] DebugSymbolLoadResult load_dwarf_debug_symbols_from_image(
     const peelf::IBinaryImage& dwarf_source_image,

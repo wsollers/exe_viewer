@@ -2,7 +2,44 @@
 
 [Contract](resolution.md) · [Matrix](matrix.tsv) · [Scenarios](cases.json) · [Validator](validate.py)
 
-This package proposes how a viewer finds a target’s images, libraries and symbols independently of its own machine. R1 implements the captured-memory rule. The broader resolver remains under review and the WU-51A checkpoint stays open.
+## Implementation
+
+The R1 to R9 migration separates observed memory, verified file copies and predicted dependencies. See [user-facing changes and examples](../../USER_GUIDE.md#resolving-files-from-another-machine) and [native regression tests](../../../tests/unit/dependency_tree_test.cpp).
+
+| Work | Result |
+|---|---|
+| R1–R3 | [Target descriptor](../../../libs/foundation/include/peelf/foundation/target_descriptor.hpp), [image evidence](../../../libs/images/src/common/image_identity.cpp), [minidump records](../../../libs/runtime/src/dumps/crash_dump_minidump.cpp). Module paths from dumps or remote sessions never select a local file automatically. A missing identifier cannot verify a build. |
+| R4 | [Target paths](../../../libs/foundation/src/target_view.cpp) walk an in-memory manifest or a [request-scoped catalog](../../../libs/storage/src/catalog.cpp). [The adapter](../../../libs/analysis/src/dependencies/catalog_analysis.cpp) supplies files through approved roots. [Observed lookup](../../../libs/images/src/dependencies/resolution.cpp) compares the mapped name and same-name alternatives. Different verified hashes give an ambiguous answer. |
+| R5–R7 | [The graph builder](../../../libs/images/src/dependencies/dependency_tree.cpp) links to images alone. It takes target policy, copied observations, a view and an artifact probe. It searches PE application directories first, models API sets, checks ELF requester RPATH before ancestors and resolves Mach-O tokens without host paths. [Mapped and rebased parsing](../../../libs/images/src/common/binary_image.cpp) accepts explicit slice selection. |
+| R8–R9 | [PDB](../../../libs/symbols/src/discovery/debug_symbols.cpp) and [DWARF](../../../libs/symbols/src/dwarf/dwarf.cpp) searches use the target view. Discovered files require positive identity. The portable reader is the default. Explicit DIA requests never switch silently to another provider. |
+
+**Boundaries.** The target descriptor retains scalar layout fields alongside their basis. A catalog is local to one analysis and caches each directory on first lookup. Artifact IDs identify target entries in that view. Use the reported hash for byte identity. The command maps a single Windows drive, C. Embedders can supply drive aliases, UNC mappings, API sets and case-sensitive manifests. Supplied module folders are searched by basename without recursively scanning a machine. An observed copy can supply a rebased file image. The memory API continues to return captured data only. [Capture ranges](../../../libs/analysis/src/dependencies/capture_ranges.cpp) let API clients explicitly request separate verified file evidence for holes in read-only regions. They keep observed gaps and partial status intact. [Source lookup](../../../libs/symbols/src/discovery/source_lookup.cpp) applies the longest matching prefix and compares supplied checksums independently of loader and symbol rules. Neither API adds a CLI rendering mode. Recording transport, archive ingestion and a remote agent belong to other work. No claim is made to emulate all loader behavior. See the exclusions in [lookup order](resolution.md#4-lookup-order).
+
+## Validation on 2026-12-24
+
+Local Debug builds from the working tree based on `7b13b69` passed the following CTest runs.
+
+| Host | Passed | Skipped | Failed |
+|---|---:|---:|---:|
+| Windows, MSVC 19.44, GUI enabled | 727 | 18 | 0 |
+| Ubuntu 24.04 under WSL, Clang 18 with libc++, GUI disabled | 748 | 22 | 0 |
+
+Skips include platform-specific fixtures and optional backends such as Ghidra. The Windows GUI was built without a manual interaction test. No sanitizer run was performed.
+
+The [parity test](../../../tests/contracts/cross_host_parity.py) compared target facts, dependency predictions and traces, symbols and selected debug summaries on both hosts. All six fixtures matched. The MSVC pair yielded 428 identical symbols and 932 line entries per host. Debug summaries compare file basenames because the same folder has different host prefixes. This check does not compare complete reports or individual line table records.
+
+To reproduce, run the first command on Windows and the second on Linux from the repository root. Share the same executable, PDB and comparison file across hosts. Substitute local build paths as needed. Omitting `--pdb-image` on both commands runs only the five repository fixtures.
+
+~~~sh
+python tests/contracts/cross_host_parity.py out/cutover/win/apps/viewer/peelf_viewer.exe --pdb-image out/cutover/win/tests/peelf_callgraph_fixture.exe --write out/parity.json
+python3 tests/contracts/cross_host_parity.py build/apps/viewer/peelf_viewer --pdb-image out/cutover/win/tests/peelf_callgraph_fixture.exe --compare out/parity.json
+~~~
+
+A separate Linux experiment built two copies of a leaf library. The viewer and `ld.so` both chose the requesting library's RPATH over its parent's. An absolute symbolic link restarted at the supplied sysroot and host libc stayed unresolved. Eight architecture validators and the module boundary check passed. The cross-host validator covers 38 cases on two simulated hosts and 320 self-checks. Targeted Windows clang-tidy runs passed on 12 translation units covering target views, storage, resolution, capture ranges, identity, provenance and symbols.
+
+## Design history
+
+The following findings, task descriptions and probes describe the original review and the first R1 migration.
 
 **Baseline.** `3b22896fad26388b338c9b7d41610468ba1bcc16`. The work started at `b5c61ff`. While it ran, task T1 of the [operations handoff](../operations/handoff.md) landed and added the ELF debug file check. The coordinator updated finding 5, R9 and the affected matrix rows, moved line references and reran the tests. The probes below ran at `b5c61ff`. T1 does not touch the code they exercise.
 

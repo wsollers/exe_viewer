@@ -2,6 +2,7 @@ peelf_module(peelf_symbols
   SOURCES
     src/demangle/demangle.cpp
     src/discovery/debug_symbols.cpp
+    src/discovery/source_lookup.cpp
     src/dwarf/dwarf.cpp
     src/index/symbol_index.cpp
     src/pdb/pdb.cpp

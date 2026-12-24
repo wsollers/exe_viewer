@@ -126,8 +126,8 @@ std::atomic<std::uint64_t> g_next_snapshot_revision{1u};
     return std::format("module@0x{:X}", mod.base_address);
 }
 
-[[nodiscard]] const BackingImageIdentity* find_module_backing_identity(
-    std::span<const std::pair<std::uint64_t, BackingImageIdentity>> identities,
+[[nodiscard]] const ImageIdentity* find_module_backing_identity(
+    std::span<const std::pair<std::uint64_t, ImageIdentity>> identities,
     std::uint64_t base_address) noexcept {
     for (const auto& entry : identities) {
         if (entry.first == base_address) {
@@ -138,12 +138,12 @@ std::atomic<std::uint64_t> g_next_snapshot_revision{1u};
 }
 
 [[nodiscard]] bool module_backing_identities_conflict(
-    const BackingImageIdentity* before_id,
-    const BackingImageIdentity* after_id) {
+    const ImageIdentity* before_id,
+    const ImageIdentity* after_id) {
     if (before_id == nullptr || after_id == nullptr) {
         return false;
     }
-    return verify_backing_image_identity(*before_id, *after_id).has_mismatch();
+    return compare_image_identity(*before_id, *after_id).mismatched();
 }
 
 [[nodiscard]] CaptureAvailability map_subsystem_availability(Availability avail) noexcept {
@@ -408,7 +408,7 @@ void diff_modules(
     // Pass 1: exact (base_address, normalized_backing_key) match without strong identity conflict.
     for (std::size_t bi = 0u; bi < b_mods.size(); ++bi) {
         const ModuleInfo& bm = b_mods[bi];
-        const BackingImageIdentity* b_id =
+        const ImageIdentity* b_id =
             find_module_backing_identity(before.module_identities, bm.base_address);
         for (std::size_t ai = 0u; ai < a_mods.size(); ++ai) {
             if (a_matched[ai] != 0u) {
@@ -418,7 +418,7 @@ void diff_modules(
             if (bm.base_address != am.base_address || b_keys[bi] != a_keys[ai]) {
                 continue;
             }
-            const BackingImageIdentity* a_id =
+            const ImageIdentity* a_id =
                 find_module_backing_identity(after.module_identities, am.base_address);
             if (module_backing_identities_conflict(b_id, a_id)) {
                 continue;
@@ -472,9 +472,9 @@ void diff_modules(
 
             const ModuleInfo& bm = b_mods[bi];
             const ModuleInfo& am = a_mods[candidate_ai];
-            const BackingImageIdentity* b_id =
+            const ImageIdentity* b_id =
                 find_module_backing_identity(before.module_identities, bm.base_address);
-            const BackingImageIdentity* a_id =
+            const ImageIdentity* a_id =
                 find_module_backing_identity(after.module_identities, am.base_address);
             if (module_backing_identities_conflict(b_id, a_id)) {
                 continue;
@@ -506,12 +506,12 @@ void diff_modules(
         const ModuleInfo& bm = b_mods[bi];
         bool va_reused = false;
         bool id_changed = false;
-        const BackingImageIdentity* b_id =
+        const ImageIdentity* b_id =
             find_module_backing_identity(before.module_identities, bm.base_address);
         for (std::size_t ai = 0u; ai < a_mods.size(); ++ai) {
             if (a_matched[ai] == 0u && a_mods[ai].base_address == bm.base_address) {
                 va_reused = true;
-                const BackingImageIdentity* a_id =
+                const ImageIdentity* a_id =
                     find_module_backing_identity(after.module_identities, a_mods[ai].base_address);
                 if (module_backing_identities_conflict(b_id, a_id)) {
                     id_changed = true;
@@ -548,12 +548,12 @@ void diff_modules(
         const ModuleInfo& am = a_mods[ai];
         bool va_reused = false;
         bool id_changed = false;
-        const BackingImageIdentity* a_id =
+        const ImageIdentity* a_id =
             find_module_backing_identity(after.module_identities, am.base_address);
         for (std::size_t bi = 0u; bi < b_mods.size(); ++bi) {
             if (b_matched[bi] == 0u && b_mods[bi].base_address == am.base_address) {
                 va_reused = true;
-                const BackingImageIdentity* b_id =
+                const ImageIdentity* b_id =
                     find_module_backing_identity(before.module_identities, b_mods[bi].base_address);
                 if (module_backing_identities_conflict(b_id, a_id)) {
                     id_changed = true;
@@ -1417,7 +1417,7 @@ ProcessStateSnapshot capture_process_snapshot(
                     }
                     if (auto live_parsed = parse_mapped_image(hdr_sample.bytes, mod.base_address);
                         live_parsed.has_value() && *live_parsed != nullptr) {
-                        BackingImageIdentity id = extract_backing_image_identity(**live_parsed);
+                        ImageIdentity id = extract_image_identity(**live_parsed);
                         if (id.format != Format::Unknown) {
                             snapshot.module_identities.emplace_back(mod.base_address, std::move(id));
                         }

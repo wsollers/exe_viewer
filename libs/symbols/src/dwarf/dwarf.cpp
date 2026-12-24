@@ -1,3 +1,4 @@
+#include <peelf/storage/catalog.hpp>
 #include <peelf/symbols/dwarf/dwarf.hpp>
 
 #include <peelf/foundation/endian_reader.hpp>
@@ -1934,65 +1935,6 @@ void parse_debug_line_units(const DwarfSectionViews& views, DwarfDebugData& out)
     return out;
 }
 
-[[nodiscard]] bool file_exists_regular(const std::filesystem::path& p) {
-    std::error_code ec;
-    return !p.empty() && std::filesystem::is_regular_file(p, ec) && !ec;
-}
-
-void append_dsym_bundle_candidates(const std::filesystem::path& dsym_bundle_dir,
-                                   const std::filesystem::path& preferred_filename,
-                                   std::vector<std::filesystem::path>& out) {
-    if (dsym_bundle_dir.empty()) {
-        return;
-    }
-    const std::filesystem::path dwarf_dir = dsym_bundle_dir / "Contents" / "Resources" / "DWARF";
-    if (!preferred_filename.empty()) {
-        out.push_back(dwarf_dir / preferred_filename);
-    }
-    std::error_code ec;
-    if (!std::filesystem::is_directory(dwarf_dir, ec) || ec) {
-        return;
-    }
-    std::vector<std::filesystem::path> entries;
-    for (const auto& entry : std::filesystem::directory_iterator(dwarf_dir, ec)) {
-        if (ec) {
-            break;
-        }
-        std::error_code fec;
-        if (!entry.is_regular_file(fec) || fec) {
-            continue;
-        }
-        const std::string fname = entry.path().filename().string();
-        if (fname.empty() || fname.front() == '.') {
-            continue;
-        }
-        if (!preferred_filename.empty() && entry.path().filename() == preferred_filename) {
-            continue;
-        }
-        entries.push_back(entry.path());
-    }
-    std::ranges::sort(entries);
-    for (auto& p : entries) {
-        out.push_back(std::move(p));
-    }
-}
-
-[[nodiscard]] std::optional<storage::ByteLease> read_debug_candidate(const std::filesystem::path& path) {
-    auto file = storage::load_file(path, storage::ReadPolicy{512u << 20});
-    if (!file || file->size() < 28u) return std::nullopt;
-    return std::move(*file);
-}
-
-[[nodiscard]] bool debug_candidate_matches_image(const std::filesystem::path& cand_path,
-                                                 const IBinaryImage& target_image) {
-    const auto bytes = read_debug_candidate(cand_path);
-    if (!bytes.has_value()) {
-        return false;
-    }
-    const auto parsed = open_binary_image(*bytes);
-    return parsed.has_value() && !find_debug_file_mismatch(**parsed, *bytes, target_image).has_value();
-}
-
 [[nodiscard]] consteval std::array<std::uint32_t, 256> make_debug_link_crc_table() noexcept {
     std::array<std::uint32_t, 256> table{};
     for (std::uint32_t i = 0u; i < table.size(); ++i) {
@@ -2039,35 +1981,6 @@ struct CodeSection {
     });
 }
 
-[[nodiscard]] bool macho_dsym_candidate_matches_image(const std::filesystem::path& cand_path,
-                                                      const IBinaryImage& target_image) {
-    const auto bytes = read_debug_candidate(cand_path);
-    if (!bytes.has_value()) {
-        return false;
-    }
-
-    BinaryOpenOptions opts{};
-    if (target_image.architecture() != Architecture::Unknown) {
-        opts.preferred_architecture = target_image.architecture();
-    }
-    auto parsed = open_binary_image(*bytes, opts);
-    if (!parsed) {
-        return false;
-    }
-    if ((*parsed)->format() != Format::MachO || !has_embedded_dwarf(**parsed)) {
-        return false;
-    }
-
-    const auto expected_uuid = target_image.macho_uuid();
-    if (expected_uuid.has_value()) {
-        const auto cand_uuid = (*parsed)->macho_uuid();
-        if (!cand_uuid.has_value() || *cand_uuid != *expected_uuid) {
-            return false;
-        }
-    }
-    return true;
-}
-
 } // namespace
 
 ElfDebugLinkInfo extract_elf_debug_link_info(const IBinaryImage& image) {
@@ -2091,180 +2004,116 @@ ElfDebugLinkInfo extract_elf_debug_link_info(const IBinaryImage& image) {
     return info;
 }
 
-std::optional<std::string> find_debug_file_mismatch(
-    const IBinaryImage& debug_image,
-    std::span<const std::uint8_t> debug_file_bytes,
-    const IBinaryImage& target_image) {
-    if (debug_image.format() != target_image.format()) {
-        return std::format("file format differs (expected {}, found {})",
-                           to_string(target_image.format()), to_string(debug_image.format()));
+IdentityComparison compare_debug_identity(const IBinaryImage& debug_image,
+                                          std::span<const std::uint8_t> bytes,
+                                          const IBinaryImage& target) {
+    auto actual = extract_image_identity(debug_image);
+    auto expected = extract_image_identity(target);
+    // A separate DWARF file is not a loaded PE. Its headers can legitimately differ.
+    if (actual.format == Format::PE) {
+        actual.pe_checksum.reset();
+        actual.pe_time_date_stamp.reset();
+        actual.pe_size_of_image.reset();
+        actual.codeview_guid_hex.clear();
     }
-    if (debug_image.architecture() != target_image.architecture() ||
-        debug_image.is_64bit() != target_image.is_64bit() ||
-        debug_image.endianness() != target_image.endianness()) {
-        const auto describe = [](const IBinaryImage& image) {
-            return std::format("{} {}-bit {}", to_string(image.architecture()),
-                               image.is_64bit() ? 64 : 32, to_string(image.endianness()));
-        };
-        return std::format("architecture differs (expected {}, found {})",
-                           describe(target_image), describe(debug_image));
+    auto result = compare_image_identity(actual, expected);
+    if (result.mismatched() || result.verified())
+        return result;
+    if (&debug_image == &target) {
+        result.verdict = IdentityVerdict::Verified;
+        result.summary = "Embedded DWARF";
+        return result;
     }
-
-    const ElfDebugLinkInfo expected = extract_elf_debug_link_info(target_image);
-    const ElfDebugLinkInfo actual = extract_elf_debug_link_info(debug_image);
-    if (!expected.build_id_hex.empty() && !actual.build_id_hex.empty()) {
-        if (expected.build_id_hex == actual.build_id_hex) {
-            return std::nullopt;
-        }
-        return std::format("build ID differs (expected {}, found {})",
-                           expected.build_id_hex, actual.build_id_hex);
-    }
-    if (!expected.has_debuglink) {
-        return std::nullopt;
-    }
+    const auto link = extract_elf_debug_link_info(target);
+    if (!link.has_debuglink)
+        return result;
     if (contains_code_bytes(debug_image)) {
-        if (code_sections(debug_image) == code_sections(target_image)) {
-            return std::nullopt;
+        if (code_sections(debug_image) == code_sections(target))
+            return result;
+        result.summary = "executable section layout differs";
+    } else {
+        const auto crc = debug_link_crc32(bytes);
+        result.evidence.push_back({"debug link CRC", std::format("{:08x}", crc),
+                                   std::format("{:08x}", link.debuglink_crc32),
+                                   crc == link.debuglink_crc32});
+        if (crc == link.debuglink_crc32) {
+            result.verdict = IdentityVerdict::Verified;
+            result.summary = "Debug link CRC verified";
+            return result;
         }
-        return "executable section layout differs";
+        result.summary = std::format("debug link CRC differs (expected {:08x}, found {:08x})",
+                                     link.debuglink_crc32, crc);
     }
-    const std::uint32_t crc = debug_link_crc32(debug_file_bytes);
-    if (crc == expected.debuglink_crc32) {
-        return std::nullopt;
-    }
-    return std::format("debug link CRC differs (expected {:08x}, found {:08x})",
-                       expected.debuglink_crc32, crc);
+    result.verdict = IdentityVerdict::Mismatched;
+    result.mismatches.push_back(result.summary);
+    return result;
 }
 
-std::optional<std::filesystem::path> find_separate_debug_file(
-    const std::filesystem::path& binary_path,
-    const IBinaryImage& image,
-    std::span<const std::filesystem::path> extra_search_dirs) {
-    std::error_code ec;
-    const auto bin_canon = binary_path.empty()
-        ? std::filesystem::path{}
-        : std::filesystem::weakly_canonical(binary_path, ec);
-    const std::filesystem::path bin_dir = binary_path.parent_path();
-
-    if (image.format() == Format::MachO) {
-        std::filesystem::path fname = binary_path.filename();
-        if (fname.empty() && image.macho_id_dylib() != nullptr &&
-            !image.macho_id_dylib()->name.empty()) {
-            fname = std::filesystem::path(image.macho_id_dylib()->name).filename();
-        }
-
-        std::vector<std::filesystem::path> dsym_candidates;
-        if (!binary_path.empty()) {
-            std::filesystem::path direct_bundle = binary_path;
-            direct_bundle += ".dSYM";
-            append_dsym_bundle_candidates(direct_bundle, fname, dsym_candidates);
-        }
-        if (!bin_dir.empty() && !fname.empty()) {
-            std::filesystem::path sibling_bundle = bin_dir / fname;
-            sibling_bundle += ".dSYM";
-            append_dsym_bundle_candidates(sibling_bundle, fname, dsym_candidates);
-        }
-        for (const auto& extra : extra_search_dirs) {
-            if (extra.empty()) {
-                continue;
-            }
-            if (!fname.empty()) {
-                std::filesystem::path extra_bundle = extra / fname;
-                extra_bundle += ".dSYM";
-                append_dsym_bundle_candidates(extra_bundle, fname, dsym_candidates);
-            }
-            append_dsym_bundle_candidates(extra, fname, dsym_candidates);
-        }
-
-        std::vector<std::filesystem::path> seen_canon;
-        for (const auto& cand : dsym_candidates) {
-            if (!file_exists_regular(cand)) {
-                continue;
-            }
-            std::error_code cec;
-            const auto cand_canon = std::filesystem::weakly_canonical(cand, cec);
-            if (!cec && !bin_canon.empty() && cand_canon == bin_canon) {
-                continue;
-            }
-            if (!cec) {
-                if (std::ranges::find(seen_canon, cand_canon) != seen_canon.end()) {
-                    continue;
-                }
-                seen_canon.push_back(cand_canon);
-            }
-            if (macho_dsym_candidate_matches_image(cand, image)) {
-                return cand;
-            }
-        }
-        return std::nullopt;
-    }
-
-    const ElfDebugLinkInfo link = extract_elf_debug_link_info(image);
-
-    std::vector<std::filesystem::path> candidates;
-
-    // 1. `.gnu_debuglink` candidates
-    if (link.has_debuglink && !link.debuglink_filename.empty()) {
-        const std::filesystem::path link_name = std::filesystem::path(link.debuglink_filename).filename();
-        if (!bin_dir.empty()) {
-            candidates.push_back(bin_dir / link_name);
-            candidates.push_back(bin_dir / ".debug" / link_name);
-            std::filesystem::path rel = bin_dir.relative_path();
-            if (!rel.empty()) {
-                candidates.push_back(std::filesystem::path("/usr/lib/debug") / rel / link_name);
-            }
-        }
-        for (const auto& extra : extra_search_dirs) {
-            if (!extra.empty()) {
-                candidates.push_back(extra / link_name);
-                candidates.push_back(extra / ".debug" / link_name);
-            }
-        }
-    }
-
-    // 2. `.note.gnu.build-id` (`/usr/lib/debug/.build-id/xx/yyyy.debug`)
-    if (link.build_id_hex.size() >= 4) {
-        const std::string prefix = link.build_id_hex.substr(0, 2);
-        const std::string rest = link.build_id_hex.substr(2) + ".debug";
-        for (const auto& extra : extra_search_dirs) {
-            if (!extra.empty()) {
-                candidates.push_back(extra / ".build-id" / prefix / rest);
-            }
-        }
-        if (!bin_dir.empty()) {
-            candidates.push_back(bin_dir / ".build-id" / prefix / rest);
-        }
-        candidates.push_back(std::filesystem::path("/usr/lib/debug/.build-id") / prefix / rest);
-    }
-
-    // 3. Sibling `<binary>.debug` and `<stem>.debug`
+std::optional<std::filesystem::path>
+find_separate_debug_file(const std::filesystem::path& binary_path, const IBinaryImage& image,
+                         std::span<const std::filesystem::path> extra_search_dirs) {
+    const auto flavor = image.format() == Format::PE ? PathFlavor::Windows : PathFlavor::Posix;
+    storage::ArtifactCatalog catalog(flavor);
+    TargetView view{flavor, &catalog};
+    const std::string drive = flavor == PathFlavor::Windows ? "c:" : "";
+    view.drives["c:"] = "";
+    std::vector<std::string> roots;
     if (!binary_path.empty()) {
-        std::filesystem::path appended = binary_path;
-        appended += ".debug";
-        candidates.push_back(std::move(appended));
-
-        std::filesystem::path replaced = binary_path;
-        replaced.replace_extension(".debug");
-        if (replaced != binary_path) {
-            candidates.push_back(std::move(replaced));
+        auto local = storage::NativeSource::local(binary_path);
+        if (local && catalog.mount("/@image", local->path().parent_path()))
+            roots.push_back(drive + "/@image");
+    }
+    for (const auto& extra : extra_search_dirs) {
+        auto key = "/@symbols" + std::to_string(roots.size());
+        if (!extra.empty() && catalog.mount(key, extra))
+            roots.push_back(drive + key);
+    }
+    const auto leaf = storage::record_path(binary_path.filename()).bytes;
+    const auto link = extract_elf_debug_link_info(image);
+    std::vector<std::string> candidates;
+    for (const auto& root : roots) {
+        if (image.format() == Format::MachO) {
+            auto suffix = "/Contents/Resources/DWARF/" + leaf;
+            candidates.push_back(root + "/" + leaf + ".dSYM" + suffix);
+            candidates.push_back(root + suffix);
+        } else if (link.has_debuglink && !link.debuglink_filename.empty()) {
+            const auto name = target_leaf(target_key(link.debuglink_filename, flavor));
+            candidates.push_back(root + "/" + name);
+            candidates.push_back(root + "/.debug/" + name);
         }
     }
-
-    for (const auto& cand : candidates) {
-        if (!file_exists_regular(cand)) {
+    if (link.build_id_hex.size() >= 4)
+        for (const auto& root : roots)
+            candidates.push_back(root + "/.build-id/" + link.build_id_hex.substr(0, 2) + "/" +
+                                 link.build_id_hex.substr(2) + ".debug");
+    if (!leaf.empty() && image.format() != Format::MachO) {
+        candidates.push_back(drive + "/@image/" + leaf + ".debug");
+        candidates.push_back(drive + "/@image/" + storage::record_path(binary_path.stem()).bytes +
+                             ".debug");
+    }
+    BinaryOpenOptions options;
+    if (image.format() == Format::MachO) {
+        options.preferred_architecture = image.architecture();
+        if (auto h = image.macho_header(); h && h->is_arm64e)
+            options.preferred_arch_name = "arm64e";
+    }
+    std::uint64_t budget = 512u << 20;
+    for (const auto& p : candidates) {
+        auto found = view.lookup(p);
+        if (!found.artifact)
             continue;
-        }
-        if (!bin_canon.empty()) {
-            std::error_code cec;
-            if (std::filesystem::weakly_canonical(cand, cec) == bin_canon && !cec) {
-                continue;
-            }
-        }
-        if (debug_candidate_matches_image(cand, image)) {
-            return cand;
-        }
+        auto source = catalog.source(*found.artifact);
+        if (!source || source->path() == binary_path)
+            continue;
+        auto bytes = storage::read_file(catalog, *found.artifact, storage::ReadPolicy{budget}, {});
+        if (!bytes)
+            continue;
+        budget -= bytes->size();
+        auto parsed = open_binary_image(bytes->bytes(), options);
+        if (parsed && has_embedded_dwarf(**parsed) &&
+            compare_debug_identity(**parsed, bytes->bytes(), image).verified())
+            return source->path();
     }
-
     return std::nullopt;
 }
 

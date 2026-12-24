@@ -38,7 +38,7 @@ These are proposed IDs. A dSYM is a source of matching debug data. DIA and the p
 3. **Make offline mode reproducible.** Do not implicitly consult host libraries, process IDs, registry, environment, working directory or network. An explicit local file is an input, subject to target identity checks. Give a missing dump page an unavailable status. If matching disk bytes supplement a capture, preserve their separate origin. Ship a portable baseline and list optional provider differences by operation.
 4. **Keep live access explicit.** The [lightweight remote agent](REMOTE_AGENT.md) runs native collectors and an optional debugger on the observed OS. A Windows or Linux viewer negotiates monitoring, inspection and control separately. Keep the existing GDB provider available for compatible stubs. Reopening a dump or recording never reconnects or issues process-control commands.
 
-**Current gap from source review.** [Dependency options](../libs/images/include/peelf/images/dependencies/dependency_tree.hpp#L179) already include a sysroot and search roots. With default system directories enabled, the [PE resolver](../libs/images/src/dependencies/dependency_tree.cpp#L841) also considers host `SystemRoot`, and [direct ELF paths](../libs/images/src/dependencies/dependency_tree.cpp#L966) can include the original path after the target-root candidate. A sysroot alone therefore cannot guarantee isolation. Introduce a target-only resolution policy and test a missing target dependency with a same-named host decoy. Require zero attempts to open that decoy.
+**Implementation.** The [cross-host resolver](architecture/cross-host/handoff.md#implementation) takes a target view and an artifact probe. The catalog lists approved folders and records links. Neither a recorded name nor a missing target library authorizes a host lookup. See the [CLI examples](USER_GUIDE.md#resolving-files-from-another-machine).
 
 ### Evidence and release checks
 
@@ -74,7 +74,7 @@ Domain contracts depend on foundation values. Concrete adapters depend on their 
 4. **Publish once.** A staged writer owns an exclusive sibling temporary file. Specify overwrite or no-replace, flush requirements, commit and cleanup. Preserve the previous destination on pre-commit failure or cancellation. Report durability separately from successful replacement. The report, patch, project and recording paths should use this same implementation.
 5. **Keep the fast path simple.** Adapt once per open, transaction or bounded read. Use typed values and spans inside decoder and parser loops. No filesystem lookup, provider search or virtual call per parsed byte.
 
-**Path conversion.** [Storage](../libs/storage/include/peelf/storage/paths.hpp) owns native conversions and display labels. [Dependency resolution](../libs/images/src/dependencies/dependency_tree.cpp) opens native paths through the bounded reader. [Storage tests](../tests/unit/storage_test.cpp) cover raw names, Unicode, authority, bounded reads and interrupted writes.
+**Path conversion.** [Storage](../libs/storage/include/peelf/storage/paths.hpp) owns native conversions and display labels. [Dependency resolution](../libs/images/src/dependencies/dependency_tree.cpp) uses artifact IDs. The [catalog adapter](../libs/analysis/src/dependencies/catalog_analysis.cpp) reads candidates through the bounded reader. [Storage tests](../tests/unit/storage_test.cpp) cover raw names, Unicode, authority, bounded reads and interrupted writes.
 
 ## Registration and selection
 

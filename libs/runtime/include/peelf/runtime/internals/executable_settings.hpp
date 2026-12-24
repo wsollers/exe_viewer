@@ -431,7 +431,7 @@ struct ExecutableSettingsReport {
     static constexpr std::uint32_t kSchemaVersion = 1u;
 
     std::uint32_t schema_version{kSchemaVersion};
-    TargetProfile target_profile{};
+    TargetDescriptor target_profile{};
     Observed<DeclaredSettings> declared_in_file;
     Observed<LaunchEnvironmentSettings> launch_environment;
     Observed<ObservedRuntimeConfiguration> observed_runtime;

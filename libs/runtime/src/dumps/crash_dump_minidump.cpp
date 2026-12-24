@@ -1,3 +1,4 @@
+#include <peelf/storage/paths.hpp>
 #include <peelf/runtime/dumps/crash_dump.hpp>
 
 #include <peelf/images/common/image_layout.hpp>
@@ -914,14 +915,35 @@ Result<std::unique_ptr<ICrashDumpSession>> open_minidump_bytes(
             if (mod_name.empty()) {
                 mod_name = std::format("module_{:X}.dll", base_va);
             }
+            ImageIdentity recorded;
+            recorded.origin = IdentityOrigin::CaptureRecord;
+            recorded.format = Format::PE;
+            recorded.architecture = arch;
+            recorded.address_width = layout.address_width;
+            recorded.pe_size_of_image = size_img;
+            recorded.pe_checksum = rd.read_u32(moff + 12u).value_or(0);
+            if (const auto stamp = rd.read_u32(moff + 16u).value_or(0); stamp != 0)
+                recorded.pe_time_date_stamp = stamp;
+            const auto cv_size = rd.read_u32(moff + 76u).value_or(0);
+            const std::size_t cv = rd.read_u32(moff + 80u).value_or(0);
+            if (cv_size >= 24 && checked_range(bytes.size(), cv, cv_size) &&
+                rd.read_u32(cv).value_or(0) == 0x53445352) {
+                for (std::size_t j = 0; j < 16; ++j)
+                    recorded.codeview_guid_hex += std::format("{:02x}", bytes[cv + 4 + j]);
+                if (recorded.codeview_guid_hex.find_first_not_of('0') == std::string::npos)
+                    recorded.codeview_guid_hex.clear();
+                else
+                    recorded.codeview_age = rd.read_u32(cv + 20).value_or(0);
+            }
             modules.push_back(ModuleInfo{
                 .name = std::move(mod_name),
-                .path = std::filesystem::path(mod_path_str),
+                .path = storage::native_path_from_utf8(mod_path_str).value_or(std::filesystem::path{}),
                 .base_address = base_va,
                 .size = size_img,
                 .entry_point = 0u,
                 .format = Format::PE,
                 .is_main_module = modules.empty(),
+                .recorded_identity = std::move(recorded),
             });
         }
     }

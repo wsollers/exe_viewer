@@ -241,20 +241,6 @@ void probe_module_format_and_entry(ModuleInfo& mod, IProcessSession* probe_sessi
         }
     }
 
-    if (mod.format == Format::Unknown && !mod.path.empty()) {
-        std::error_code ec;
-        if (std::filesystem::is_regular_file(mod.path, ec) && !ec) {
-            auto ref = storage::NativeSource::local(mod.path);
-            if (!ref) return;
-            auto source = storage::NativeByteReader{}.open(*ref, storage::image_limit);
-            if (!source) return;
-            auto range = (*source)->read({0, 4}, {});
-            if (range) {
-                auto magic = range->complete();
-                if (magic) mod.format = detect_format(magic->bytes());
-            }
-        }
-    }
 }
 
 }  // namespace
@@ -1554,8 +1540,9 @@ Result<std::unique_ptr<IBinaryImage>> load_live_module_image(
     // Prefer on-disk backing PE/ELF when readable so unmapped sections (such as ELF
     // .symtab/.strtab) and original import lookup tables are preserved and rebased to
     // the module's live runtime base.
-    auto disk_bytes = try_read_disk_file(module.path);
-    if (!disk_bytes && module.is_main_module) {
+    const bool local = !session.is_crash_dump() && !session.is_remote();
+    auto disk_bytes = local ? try_read_disk_file(module.path) : std::nullopt;
+    if (local && !disk_bytes && module.is_main_module) {
         const ProcessInfo& proc_info = session.info();
         if (!proc_info.executable_path.empty() && proc_info.executable_path != module.path) {
             disk_bytes = try_read_disk_file(proc_info.executable_path);
@@ -1575,17 +1562,20 @@ Result<std::unique_ptr<IBinaryImage>> load_live_module_image(
         }
     }
     if (disk_bytes) {
-        auto rebased = parse_rebased_image(*disk_bytes, module.base_address);
+        BinaryOpenOptions selection;
+        if (session.info().architecture != Architecture::Unknown &&
+            detect_format(*disk_bytes) == Format::MachO)
+            selection.preferred_architecture = session.info().architecture;
+        auto rebased = parse_rebased_image(*disk_bytes, module.base_address, selection);
         if (rebased) {
-            const BackingIdentityMatchResult id_check = verify_live_module_backing_identity(
+            const IdentityComparison id_check = verify_live_module_backing_identity(
                 **rebased,
                 *disk_bytes,
                 session,
                 module,
                 regions);
-            // Only use the on-disk backing file when it does not contradict the in-memory
-            // module's build identity (.note.gnu.build-id / RSDS GUID+Age / PE TimeDateStamp).
-            if (!id_check.has_mismatch()) {
+            // A missing build identifier is not a positive match.
+            if (id_check.verified()) {
                 return rebased;
             }
         }

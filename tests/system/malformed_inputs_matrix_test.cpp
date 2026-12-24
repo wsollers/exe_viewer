@@ -1,3 +1,4 @@
+#include <peelf/analysis/dependencies/catalog_analysis.hpp>
 #include <peelf/images/common/binary_image.hpp>
 #include <peelf/runtime/dumps/crash_dump.hpp>
 #include <peelf/images/dependencies/dependency_tree.hpp>
@@ -201,9 +202,8 @@ void exercise_all_binary_queries(std::span<const std::uint8_t> bytes) {
         (void)img.file_offset_to_virtual_address(0u);
         (void)img.virtual_address_to_file_offset(img.entry_point());
         (void)peelf::audit_security(img, bytes);
-        peelf::DependencyResolveOptions dep_opts{};
-        dep_opts.include_default_system_dirs = false;
-        (void)peelf::build_dependency_graph(img, dep_opts);
+        peelf::DependencyInputs dep_opts{};
+        (void)peelf::analyze_dependencies(img, dep_opts);
         (void)peelf::parse_dwarf_image(img, bytes);
     }
 }

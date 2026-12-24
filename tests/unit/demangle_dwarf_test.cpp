@@ -367,8 +367,8 @@ TEST(DebugFileIdentityTest, ComparesUnstrippedCopiesByCodeLayoutInsteadOfDebugLi
     const auto other_program = peelf::parse_image(so_bytes);
     ASSERT_TRUE(target.has_value() && same_program.has_value() && other_program.has_value());
 
-    EXPECT_FALSE(peelf::find_debug_file_mismatch(**same_program, elf_bytes, **target).has_value());
-    EXPECT_TRUE(peelf::find_debug_file_mismatch(**other_program, so_bytes, **target).has_value());
+    EXPECT_FALSE(peelf::compare_debug_identity(**same_program, elf_bytes, **target).mismatched());
+    EXPECT_TRUE(peelf::compare_debug_identity(**other_program, so_bytes, **target).mismatched());
 }
 
 TEST(DebugFileIdentityTest, DiscoverySkipsMismatchedCandidateAndUsesTheNextMatch) {
@@ -762,6 +762,21 @@ TEST(DwarfLiveAslrTest, RebasesSidecarDwarfSymbolsAndSourceLinesOntoLiveProcessM
         },
     };
 
+    // The fixture has no build ID. With no capture evidence we must not silently
+    // hydrate a local copy, even when its path is identical.
+    auto bare = std::make_shared<FakeAslrProcessBackend::Session>(
+        pinfo, regions, modules, kLiveBase, mapped_ram);
+    viewer::BinaryModel unverified;
+    unverified.set_process_backend(std::make_shared<FakeAslrProcessBackend>(bare));
+    ASSERT_TRUE(unverified.attach_process(42424));
+    EXPECT_EQ(unverified.backing_identity_status().verdict, peelf::IdentityVerdict::Unproven);
+    EXPECT_TRUE(unverified.source_lines().empty());
+
+    // Known SHA-256 in the capture manifest, independent of the candidate at lookup time.
+    auto& identity = modules.front().recorded_identity;
+    identity.origin = peelf::IdentityOrigin::CaptureRecord;
+    identity.format = peelf::Format::ELF;
+    identity.file_sha256 = "358f6e67b6cf2873f7a765d4c09cd30ddc3b11939242278fbdd1aa73bf3bda75";
     auto session = std::make_shared<FakeAslrProcessBackend::Session>(
         std::move(pinfo), std::move(regions), std::move(modules), kLiveBase, std::move(mapped_ram));
     auto backend = std::make_shared<FakeAslrProcessBackend>(session);

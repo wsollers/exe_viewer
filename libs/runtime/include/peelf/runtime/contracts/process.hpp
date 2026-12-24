@@ -1,4 +1,5 @@
 #pragma once
+#include <peelf/images/common/image_identity.hpp>
 
 #include <peelf/foundation/endian_reader.hpp>
 #include <peelf/foundation/error.hpp>
@@ -350,6 +351,7 @@ struct ModuleInfo {
     std::uint64_t entry_point{0};
     Format format{Format::Unknown};
     bool is_main_module{false};
+    ImageIdentity recorded_identity{};
 
     [[nodiscard]] constexpr std::uint64_t end_address() const noexcept {
         return size <= (std::numeric_limits<std::uint64_t>::max() - base_address)

@@ -1,6 +1,7 @@
 peelf_module(peelf_images
   SOURCES
     src/common/binary_image.cpp
+    src/common/image_identity.cpp
     src/common/file_summary.cpp
     src/elf/elf_image.cpp
     src/elf/elf_parser.cpp
@@ -18,5 +19,6 @@ endif()
 peelf_module(peelf_dependencies
   SOURCES
     src/dependencies/dependency_tree.cpp
-  PUBLIC peelf_images peelf_runtime peelf_storage
+    src/dependencies/resolution.cpp
+  PUBLIC peelf_images
 )

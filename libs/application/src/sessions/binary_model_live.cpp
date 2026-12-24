@@ -130,9 +130,13 @@ private:
         live_module_snapshot_bytes_.clear();
         backing_identity_status_ = {};
 
-        std::filesystem::path candidate = module.path;
+        std::filesystem::path candidate =
+            session_ && !session_->is_remote() && !session_->is_crash_dump()
+                ? module.path
+                : std::filesystem::path{};
         std::error_code ec;
-        if ((candidate.empty() || !std::filesystem::is_regular_file(candidate, ec)) &&
+        if (session_ && !session_->is_remote() && !session_->is_crash_dump() &&
+            (candidate.empty() || !std::filesystem::is_regular_file(candidate, ec)) &&
             module.is_main_module && resolved_exe_path_) {
             candidate = *resolved_exe_path_;
         }
@@ -141,12 +145,16 @@ private:
             auto disk = peelf::storage::load_file(candidate, peelf::storage::ReadPolicy{128u << 20});
             if (disk && disk->size() >= 64u) {
                 if (session_) {
-                    if (auto parsed = peelf::parse_image(disk->bytes())) {
+                    peelf::BinaryOpenOptions selection;
+                    if (session_->info().architecture != peelf::Architecture::Unknown &&
+                        peelf::detect_format(disk->bytes()) == peelf::Format::MachO)
+                        selection.preferred_architecture = session_->info().architecture;
+                    if (auto parsed = peelf::parse_image(disk->bytes(), selection)) {
                         backing_identity_status_ = peelf::verify_live_module_backing_identity(
                             **parsed, disk->bytes(), *session_, module, regions_);
                     }
                 }
-                if (!backing_identity_status_.has_mismatch()) {
+                if (backing_identity_status_.verified()) {
                     live_backing_file_bytes_ = std::move(*disk);
                 }
             }
@@ -201,16 +209,16 @@ private:
         reset_all();
         session_ = std::move(session);
         source_kind_ = BinarySourceKind::LiveProcess;
-        architecture_ = session_->info().architecture != peelf::Architecture::Unknown
-                            ? session_->info().architecture
-                            : peelf::Architecture::X86_64;
+        architecture_ = session_->info().architecture;
         endianness_ = session_->info().endianness;
 
         std::error_code ec;
-        if (!session_->info().executable_path.empty() &&
+        if (!session_->is_remote() && !session_->is_crash_dump() &&
+            !session_->info().executable_path.empty() &&
             std::filesystem::is_regular_file(session_->info().executable_path, ec)) {
             resolved_exe_path_ = session_->info().executable_path;
-        } else if (!session_->info().command_line.empty()) {
+        } else if (!session_->is_remote() && !session_->is_crash_dump() &&
+                   !session_->info().command_line.empty()) {
             resolved_exe_path_ = peelf::resolve_executable_from_command_line(
                 session_->info().command_line,
                 session_->info().working_directory);
@@ -364,7 +372,8 @@ private:
         }
 
         std::error_code ec;
-        if (!session_->info().executable_path.empty() &&
+        if (!session_->is_remote() && !session_->is_crash_dump() &&
+            !session_->info().executable_path.empty() &&
             std::filesystem::is_regular_file(session_->info().executable_path, ec)) {
             resolved_exe_path_ = session_->info().executable_path;
         } else if (!is_remote_gdb && !session_->info().command_line.empty()) {
@@ -570,7 +579,8 @@ private:
             return peelf::make_error(last_diagnostic_);
         }
 
-        if (!resolved_exe_path_ && !session_->info().command_line.empty()) {
+        if (!session_->is_remote() && !session_->is_crash_dump() && !resolved_exe_path_ &&
+            !session_->info().command_line.empty()) {
             resolved_exe_path_ = peelf::resolve_executable_from_command_line(
                 session_->info().command_line,
                 session_->info().working_directory);
@@ -620,7 +630,7 @@ private:
         address_space_clusters_ = peelf::build_address_space_clusters(regions_);
 
         // Hydrate main module backing path from command-line resolution when missing on disk.
-        if (resolved_exe_path_) {
+        if (!session_->is_remote() && !session_->is_crash_dump() && resolved_exe_path_) {
             std::error_code ec;
             bool hydrated = false;
             for (peelf::ModuleInfo& mod : modules_) {
@@ -777,12 +787,12 @@ private:
                 target_instance_id_.build_id_or_pdb_guid =
                     !backing_identity_status_.live_identifier.empty()
                         ? backing_identity_status_.live_identifier
-                        : peelf::extract_backing_image_identity(
+                        : peelf::extract_image_identity(
                               *image_,
                               analysis_image_bytes())
                               .primary_identifier();
             }
-            if (!backing_identity_status_.has_mismatch()) {
+            if (backing_identity_status_.verified()) {
                 (void)auto_load_debug_info_for_current_image(debug_probe_path);
             }
             rebuild_symbol_index();
@@ -790,7 +800,7 @@ private:
                 refresh_selected_thread_inspection();
             }
             recompute_capabilities();
-            if (backing_identity_status_.has_mismatch()) {
+            if (backing_identity_status_.mismatched()) {
                 last_diagnostic_ = backing_identity_status_.summary;
             } else {
                 last_diagnostic_.clear();

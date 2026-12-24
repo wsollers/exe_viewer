@@ -44,8 +44,9 @@ private:
     std::array<char, 512> extra_search_roots_{};
     std::array<char, 160> filter_text_{};
     bool issues_only_{false};
-    bool include_system_dirs_{true};
-    bool use_env_ld_path_{true};
+    bool include_system_dirs_{false};
+    std::array<char, 512> sysroot_{};
+    std::string error_{};
     int max_depth_{8};
 
     std::size_t selected_node_id_{0};

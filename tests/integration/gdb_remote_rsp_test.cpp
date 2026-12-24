@@ -1125,7 +1125,7 @@ TEST(GdbRemoteRspTest, BareMetalQemuGracefulDegradationAndCapabilityMatrix) {
     auto* gdb_session = dynamic_cast<IGdbRemoteSession*>(session_res->get());
     ASSERT_NE(gdb_session, nullptr);
 
-    const TargetProfile& prof = gdb_session->target_profile();
+    const TargetDescriptor& prof = gdb_session->target_profile();
     EXPECT_EQ(prof.backend, BackendKind::GdbRemote);
     EXPECT_EQ(prof.os, OsKind::BareMetal);
     EXPECT_EQ(prof.abi, AbiKind::Standalone);
@@ -1139,8 +1139,8 @@ TEST(GdbRemoteRspTest, BareMetalQemuGracefulDegradationAndCapabilityMatrix) {
     EXPECT_EQ(matrix.get(Operation::ThreadLocals).state, SupportState::Unsupported);
     EXPECT_EQ(matrix.get(Operation::RuntimeStructures).state, SupportState::Unsupported);
 
-    // derive_target_profile(nullptr, session) also recognizes IGdbRemoteSession automatically
-    const TargetProfile derived = derive_target_profile(nullptr, gdb_session);
+    // derive_target_descriptor(nullptr, session) also recognizes IGdbRemoteSession automatically
+    const TargetDescriptor derived = derive_target_descriptor(nullptr, gdb_session);
     EXPECT_EQ(derived.backend, BackendKind::GdbRemote);
     EXPECT_EQ(derived.os, OsKind::BareMetal);
 

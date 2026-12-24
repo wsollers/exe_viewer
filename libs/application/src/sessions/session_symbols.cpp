@@ -1,5 +1,6 @@
 #include <peelf/application/sessions/binary_model.hpp>
 #include <peelf/foundation/format_hex.hpp>
+#include <peelf/storage/paths.hpp>
 #include <peelf/symbols/discovery/debug_symbols.hpp>
 #include <peelf/symbols/dwarf/dwarf.hpp>
 
@@ -15,7 +16,7 @@ namespace viewer {
         if (is_live_process()) {
             if (const peelf::ModuleInfo* mod = active_module()) {
                 if (!mod->path.empty()) {
-                    return mod->path.string();
+                    return peelf::storage::record_path(mod->path).bytes;
                 }
                 if (!mod->name.empty()) {
                     return mod->name;
@@ -78,6 +79,7 @@ namespace viewer {
         bool loaded_any = false;
         const auto absorb = [&](const DebugSymbolLoadResult& res) {
             if (res.status == DebugSymbolLoadStatus::Loaded &&
+                res.identity == peelf::IdentityVerdict::Verified &&
                 (!res.symbols.empty() || !res.types.empty() || !res.lines.empty())) {
                 store_debug_symbol_result_for_key(key, res);
                 loaded_any = true;
@@ -104,7 +106,8 @@ namespace viewer {
             const peelf::IBinaryImage& metadata_source = disk_image ? *disk_image : *image_;
             if (disk_image && peelf::has_embedded_dwarf(*disk_image)) {
                 absorb(load_dwarf_debug_symbols_from_image(
-                    *disk_image, live_backing_file_bytes_, *image_, image_path.string()));
+                    *disk_image, live_backing_file_bytes_, *image_,
+                    peelf::storage::path_label(image_path).text));
             }
             if (!image_path.empty()) {
                 if (const auto sidecar = find_local_elf_debug_file(metadata_source, image_path)) {
@@ -116,9 +119,12 @@ namespace viewer {
             }
         } else {
             if (peelf::has_embedded_dwarf(*image_) && !bytes_.empty()) {
-                absorb(load_dwarf_debug_symbols_from_image(*image_, bytes_, *image_, image_path.string()));
+                absorb(load_dwarf_debug_symbols_from_image(
+                    *image_, bytes_, *image_, peelf::storage::path_label(image_path).text));
             }
             if (!image_path.empty()) {
+                if (const auto pdb = find_local_codeview_pdb(*image_, image_path))
+                    absorb(load_pdb_debug_symbols(*pdb, *image_));
                 if (const auto sidecar = find_local_elf_debug_file(*image_, image_path)) {
                     absorb(load_dwarf_debug_symbols(*sidecar, *image_));
                 }
@@ -436,7 +442,7 @@ namespace viewer {
                 info.symbol_va = *sym->virtual_address;
                 info.offset = delta;
                 info.heuristic_discovered = sym->heuristic_discovered;
-                info.backing_identity_verified = !backing_identity_status_.has_mismatch();
+                info.backing_identity_verified = backing_identity_status_.verified();
 
                 peelf::ProvenanceTag primary_tag = peelf::ProvenanceTag::DiskFile;
                 std::vector<peelf::Evidence> evidence;
@@ -478,7 +484,7 @@ namespace viewer {
                     });
                 }
 
-                if (backing_identity_status_.has_mismatch()) {
+                if (backing_identity_status_.mismatched()) {
                     return peelf::Observed<ResolvedSymbolInfo>::partial(
                         std::move(info),
                         primary_tag,
@@ -518,7 +524,7 @@ namespace viewer {
             info.symbol_va = fn->virtual_address;
             info.offset = delta;
             info.heuristic_discovered = is_heuristic;
-            info.backing_identity_verified = !backing_identity_status_.has_mismatch();
+            info.backing_identity_verified = backing_identity_status_.verified();
 
             const peelf::ProvenanceTag primary_tag = is_heuristic
                 ? peelf::ProvenanceTag::HeuristicInference
@@ -540,7 +546,7 @@ namespace viewer {
                     .virtual_address = virtual_address,
                 });
             }
-            if (backing_identity_status_.has_mismatch()) {
+            if (backing_identity_status_.mismatched()) {
                 return peelf::Observed<ResolvedSymbolInfo>::partial(
                     std::move(info),
                     primary_tag,
@@ -574,7 +580,7 @@ namespace viewer {
                     info.module_name = mname;
                     info.symbol_va = mod.base_address;
                     info.offset = rva;
-                    info.backing_identity_verified = !backing_identity_status_.has_mismatch();
+                    info.backing_identity_verified = backing_identity_status_.verified();
 
                     const peelf::ProvenanceTag mod_tag = is_crash_dump()
                         ? peelf::ProvenanceTag::CrashDump

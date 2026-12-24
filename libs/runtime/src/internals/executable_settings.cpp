@@ -2439,7 +2439,7 @@ ExecutableSettingsReport extract_executable_settings(
     std::span<const std::uint8_t> raw_bytes,
     const CaptureStamp& static_stamp) {
     ExecutableSettingsReport report;
-    report.target_profile = derive_target_profile(&image, nullptr, false, false);
+    report.target_profile = derive_target_descriptor(&image, nullptr, false, false);
 
     CaptureStamp eff_stamp = static_stamp;
     if (eff_stamp.snapshot_revision == 0u && eff_stamp.captured_at_utc.empty()) {
@@ -3463,7 +3463,7 @@ ExecutableSettingsReport extract_executable_settings_for_session(
     }
 
     const bool dbg_active = !session.is_read_only() && !session.is_crash_dump();
-    report.target_profile = derive_target_profile(image, &session, dbg_active, false);
+    report.target_profile = derive_target_descriptor(image, &session, dbg_active, false);
 
     const auto tid = session_target_id(session);
     populate_runtime_executable_settings(report, session, tid, 1u, options);

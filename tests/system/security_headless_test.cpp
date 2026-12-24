@@ -824,11 +824,16 @@ TEST(SecurityHeadlessCliTest, JsonSarifComparePolicyGatesAndBinaryModelIntegrati
         const std::vector<std::string_view> vec_args{
             "--headless", p1,
             "--compare", p2,
-            "--search-root", root_p,
+            "--sysroot", root_p,
             "--include-strings",
             "--min-string-len", "8",
             "--fail-on", "warning",
             "--output", out_p};
+        auto without_mapping = vec_args;
+        const auto root_flag = std::ranges::find(without_mapping, "--sysroot");
+        ASSERT_NE(root_flag, without_mapping.end());
+        *root_flag = "--search-root";
+        EXPECT_EQ(peelf::try_run_headless_or_help_cli(without_mapping, out_ss, err_ss), 2);
         const auto rc = peelf::try_run_headless_or_help_cli(vec_args, out_ss, err_ss);
         ASSERT_TRUE(rc.has_value());
         EXPECT_EQ(*rc, 0) << err_ss.str();

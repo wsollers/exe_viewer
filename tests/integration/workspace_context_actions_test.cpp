@@ -251,8 +251,8 @@ TEST(ContextActionsTest, StaticPeElfAndMachOCapabilitiesEnableAnalysisAndDisable
         .module_name = "sample.bin",
     };
 
-    const std::array<peelf::TargetProfile, 3> static_profiles{{
-        peelf::TargetProfile{
+    const std::array<peelf::TargetDescriptor, 3> static_profiles{{
+        peelf::TargetDescriptor{
             .format = peelf::Format::PE,
             .architecture = peelf::Architecture::X86_64,
             .address_width = peelf::AddressWidth::Bits64,
@@ -260,7 +260,7 @@ TEST(ContextActionsTest, StaticPeElfAndMachOCapabilitiesEnableAnalysisAndDisable
             .os = peelf::OsKind::Windows,
             .backend = peelf::BackendKind::StaticFile,
         },
-        peelf::TargetProfile{
+        peelf::TargetDescriptor{
             .format = peelf::Format::ELF,
             .architecture = peelf::Architecture::ARM64,
             .address_width = peelf::AddressWidth::Bits64,
@@ -268,7 +268,7 @@ TEST(ContextActionsTest, StaticPeElfAndMachOCapabilitiesEnableAnalysisAndDisable
             .os = peelf::OsKind::Linux,
             .backend = peelf::BackendKind::StaticFile,
         },
-        peelf::TargetProfile{
+        peelf::TargetDescriptor{
             .format = peelf::Format::MachO,
             .architecture = peelf::Architecture::ARM64,
             .address_width = peelf::AddressWidth::Bits64,
@@ -278,7 +278,7 @@ TEST(ContextActionsTest, StaticPeElfAndMachOCapabilitiesEnableAnalysisAndDisable
         },
     }};
 
-    for (const peelf::TargetProfile& profile : static_profiles) {
+    for (const peelf::TargetDescriptor& profile : static_profiles) {
         const peelf::TargetCapabilityMatrix caps = peelf::capabilities_for(profile);
         const std::vector<EvaluatedContextAction> actions =
             evaluate_context_actions(entity, caps, /*has_static_image=*/true, /*has_active_debugger=*/false);
@@ -320,8 +320,8 @@ TEST(ContextActionsTest, ReadOnlyLiveProcessAndCrashDumpDisableBreakpointAndMiss
         .module_name = {},
     };
 
-    const std::array<peelf::TargetProfile, 2> readonly_runtime_profiles{{
-        peelf::TargetProfile{
+    const std::array<peelf::TargetDescriptor, 2> readonly_runtime_profiles{{
+        peelf::TargetDescriptor{
             .format = peelf::Format::ELF,
             .architecture = peelf::Architecture::X86_64,
             .address_width = peelf::AddressWidth::Bits64,
@@ -329,7 +329,7 @@ TEST(ContextActionsTest, ReadOnlyLiveProcessAndCrashDumpDisableBreakpointAndMiss
             .os = peelf::OsKind::Linux,
             .backend = peelf::BackendKind::LiveNativeReadOnly,
         },
-        peelf::TargetProfile{
+        peelf::TargetDescriptor{
             .format = peelf::Format::PE,
             .architecture = peelf::Architecture::X86_64,
             .address_width = peelf::AddressWidth::Bits64,
@@ -339,7 +339,7 @@ TEST(ContextActionsTest, ReadOnlyLiveProcessAndCrashDumpDisableBreakpointAndMiss
         },
     }};
 
-    for (const peelf::TargetProfile& profile : readonly_runtime_profiles) {
+    for (const peelf::TargetDescriptor& profile : readonly_runtime_profiles) {
         const peelf::TargetCapabilityMatrix caps = peelf::capabilities_for(profile);
         const std::vector<EvaluatedContextAction> actions = evaluate_context_actions(
             live_heap_entity,
@@ -387,7 +387,7 @@ TEST(ContextActionsTest, ActiveDebuggerEnablesSoftwareBreakpointOnlyWhenVirtualA
         .native_debugger_available = true,
     };
     const peelf::TargetCapabilityMatrix dbg_caps = peelf::capabilities_for(
-        peelf::TargetProfile{
+        peelf::TargetDescriptor{
             .format = peelf::Format::ELF,
             .architecture = peelf::Architecture::X86_64,
             .address_width = peelf::AddressWidth::Bits64,

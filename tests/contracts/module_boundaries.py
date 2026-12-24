@@ -35,6 +35,8 @@ def check():
                     continue
                 if dep in {"cli", "gui", "lua"} or (dep == "application" and family.name != dep):
                     errors.append(f"{path.name} depends on higher-level {header}")
+                if family.name == "images" and dep not in {"images", "foundation"}:
+                    errors.append(f"Image analysis requires {header} outside the target view")
                 if family.name == "foundation" and dep != "foundation":
                     errors.append(f"Foundation requires {header}")
     if errors:

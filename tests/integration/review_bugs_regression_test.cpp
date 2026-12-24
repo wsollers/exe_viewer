@@ -1,3 +1,4 @@
+#include <peelf/analysis/dependencies/catalog_analysis.hpp>
 #include <peelf/execution/jobs/async_binary_diff.hpp>
 #include <peelf/analysis/functions/function_index.hpp>
 #include <peelf/analysis/decompile/structured_decompiler.hpp>
@@ -442,9 +443,8 @@ TEST(ReviewBugsRegression, SectionlessStaticElfRecoversDynamicMetadataAndSupport
     EXPECT_TRUE(has_evp_import);
     EXPECT_FALSE(img.elf_relocations().empty());
 
-    peelf::DependencyResolveOptions dep_opts{};
-    dep_opts.include_default_system_dirs = false;
-    const auto dep_graph = peelf::build_dependency_graph(img, dep_opts);
+    peelf::DependencyInputs dep_opts{};
+    const auto dep_graph = peelf::analyze_dependencies(img, dep_opts).value();
     ASSERT_EQ(dep_graph.root_tree.children.size(), 1u);
     EXPECT_EQ(dep_graph.root_tree.children[0].requested_name, "libcrypto.so.3");
 
