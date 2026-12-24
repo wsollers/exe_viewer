@@ -1,5 +1,6 @@
 #include "lua_monitor_lib.hpp"
 
+#include <peelf/application/operations/monitor/autostart_list.hpp>
 #include <peelf/application/operations/monitor/detail_table.hpp>
 #include <peelf/application/operations/monitor/problem.hpp>
 #include <peelf/application/operations/monitor/resource_search.hpp>
@@ -407,6 +408,18 @@ private:
     return table;
 }
 
+[[nodiscard]] List rows_of(viewer::monitor::DetailTable table) {
+    List rows;
+    for (auto& row : table.rows) {
+        Table cells;
+        for (std::size_t i = 0; i < row.size(); ++i) {
+            cells.push_back({std::string{table.columns[i]}, std::move(row[i])});
+        }
+        rows.emplace_back(std::move(cells));
+    }
+    return rows;
+}
+
 } // namespace
 
 struct LuaMonitor::Impl {
@@ -435,6 +448,7 @@ struct LuaMonitor::Impl {
     /// The source outlives this object, which cancels and awaits its search when it ends.
     viewer::monitor::BackgroundSearch search{
         std::shared_ptr<IFrameSource>{std::shared_ptr<IFrameSource>{}, &source}};
+    viewer::monitor::BackgroundTask<Autostarts> autostart_list{};
 
     // --- Steps. Each sets `result`, or `waiting` when it must be called again. ---
 
@@ -776,23 +790,16 @@ struct LuaMonitor::Impl {
             return std::unexpected(found.error());
         }
         auto table = viewer::monitor::make_detail_table(*found);
-        List rows;
-        for (auto& row : table.rows) {
-            Table cells;
-            for (std::size_t i = 0; i < row.size(); ++i) {
-                cells.push_back({std::string{table.columns[i]}, std::move(row[i])});
-            }
-            rows.emplace_back(std::move(cells));
-        }
         List columns;
         for (const auto column : table.columns) {
             columns.emplace_back(column);
         }
-        result = Table{{"availability", to_string(table.status.availability)},
-                       {"source", std::move(table.status.source)},
-                       {"note", std::move(table.status.detail)},
+        auto status = table.status;
+        result = Table{{"availability", to_string(status.availability)},
+                       {"source", std::move(status.source)},
+                       {"note", std::move(status.detail)},
                        {"columns", std::move(columns)},
-                       {"rows", std::move(rows)}};
+                       {"rows", rows_of(std::move(table))}};
         return {};
     }
 
@@ -863,18 +870,82 @@ struct LuaMonitor::Impl {
             return std::unexpected(found.error());
         }
         auto table = viewer::monitor::make_use_table(*found, false);
-        List rows;
-        for (auto& row : table.rows) {
-            Table cells;
-            for (std::size_t i = 0; i < row.size(); ++i) {
-                cells.push_back({std::string{table.columns[i]}, std::move(row[i])});
+        auto note = std::move(table.status.detail);
+        result = Table{{"complete", found->complete()},
+                       {"note", std::move(note)},
+                       {"rows", rows_of(std::move(table))}};
+        search.clear();
+        return {};
+    }
+
+    /// `autostart({text=, kind=, third_party=, signatures=, limit=})`.
+    [[nodiscard]] Result<void> start_autostart() {
+        auto options = Options::from(arguments[0]);
+        if (!options) {
+            return std::unexpected(options.error());
+        }
+        AutostartQuery query;
+        if (const auto text = options->take("text"); !absent(text)) {
+            auto value = as_text(text, "text");
+            if (!value) {
+                return std::unexpected(std::move(value.error()));
             }
-            rows.emplace_back(std::move(cells));
+            query.text = *std::move(value);
+        }
+        if (const auto kind = options->take("kind"); !absent(kind)) {
+            const auto text = as_text(kind, "kind");
+            const auto kinds = text ? viewer::monitor::parse_autostart_kinds(*text)
+                                    : std::unexpected(text.error());
+            if (!kinds) {
+                return std::unexpected(kinds.error());
+            }
+            query.kinds = *kinds;
+        }
+        const auto third_party = as_flag(options->take("third_party"), "third_party");
+        if (!third_party) {
+            return std::unexpected(third_party.error());
+        }
+        query.third_party = *third_party;
+        if (const auto signatures = options->take("signatures"); !absent(signatures)) {
+            const auto value = as_flag(signatures, "signatures");
+            if (!value) {
+                return std::unexpected(value.error());
+            }
+            query.check_trust = *value;
+        }
+        if (const auto limit = options->take("limit"); !absent(limit)) {
+            const auto value = as_count(limit, "limit", 10'000);
+            if (!value) {
+                return std::unexpected(value.error());
+            }
+            query.max_rows = static_cast<std::size_t>(*value);
+        }
+        if (const auto valid = options->finish(); !valid) {
+            return valid;
+        }
+        if (const auto valid = validate_autostart(query); !valid) {
+            return valid;
+        }
+        autostart_list.start([this, query = std::move(query)](std::stop_token cancel) {
+            return source.autostarts(query, std::move(cancel));
+        });
+        waiting = true;
+        return {};
+    }
+
+    [[nodiscard]] Result<void> continue_autostart() {
+        if (!autostart_list.poll()) {
+            waiting = true;
+            return {};
+        }
+        const auto& found = *autostart_list.result();
+        if (!found) {
+            return std::unexpected(found.error());
         }
         result = Table{{"complete", found->complete()},
-                       {"note", std::move(table.status.detail)},
-                       {"rows", std::move(rows)}};
-        search.clear();
+                       {"note", viewer::monitor::autostart_gaps(*found)},
+                       {"rows", rows_of(viewer::monitor::make_autostart_table(found->rows, false))}};
+        autostart_list.clear();
         return {};
     }
 
@@ -1025,6 +1096,7 @@ struct LuaMonitor::Impl {
         set(L, self, "changes", &call<&Impl::changes>);
         set(L, self, "details", &call<&Impl::details>);
         set(L, self, "who", &call<&Impl::start_who, &Impl::continue_who>);
+        set(L, self, "autostart", &call<&Impl::start_autostart, &Impl::continue_autostart>);
         lua_setglobal(L, "monitor");
     }
 };

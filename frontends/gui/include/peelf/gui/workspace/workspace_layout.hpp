@@ -14,7 +14,7 @@
 
 namespace viewer {
 
-inline constexpr std::uint32_t kWorkspaceLayoutSchemaVersion = 15u;
+inline constexpr std::uint32_t kWorkspaceLayoutSchemaVersion = 16u;
 inline constexpr float kMinDockSplitRatio = 0.05f;
 inline constexpr float kMaxDockSplitRatio = 0.95f;
 
@@ -103,9 +103,10 @@ enum class WorkspacePanelId : std::uint8_t {
     FlowGraph,
     Log,
     SystemMonitor,
+    Autostart,
 };
 
-inline constexpr std::size_t kWorkspacePanelCount = 42u;
+inline constexpr std::size_t kWorkspacePanelCount = 43u;
 
 [[nodiscard]] std::span<const WorkspacePanelId> all_workspace_panels() noexcept;
 [[nodiscard]] std::string_view workspace_panel_window_name(WorkspacePanelId panel) noexcept;

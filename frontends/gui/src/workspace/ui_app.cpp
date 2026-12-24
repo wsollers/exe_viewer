@@ -180,6 +180,11 @@ UiApp::UiApp(BinaryModel& model, VulkanManager& vulkan)
                   open_monitored_process(process, destination);
               });
           })
+    , autostart_panel_(
+          model.process_source(),
+          [this](const std::string& path) {
+              pending_navigations_.enqueue_custom([this, path]() { open_autostart_program(path); });
+          })
     , scripting_panel_(model, annotations_, pending_navigations_)
     , log_panel_()
     , pe_headers_panel_(model)
@@ -238,6 +243,7 @@ UiApp::UiApp(BinaryModel& model, VulkanManager& vulkan)
     executable_settings_panel_.set_visible(false);
     timeline_panel_.set_visible(false);
     monitor_panel_.set_visible(false);
+    autostart_panel_.set_visible(false);
     scripting_panel_.set_visible(false);
     dependencies_panel_.set_visible(false);
     initialize_decompiler();
@@ -1069,6 +1075,7 @@ void UiApp::render() {
     executable_settings_panel_.draw();
     timeline_panel_.draw();
     monitor_panel_.draw();
+    autostart_panel_.draw();
     scripting_panel_.draw();
     if (show_decompiler_) render_decompiler();
     if (focus_references_) {

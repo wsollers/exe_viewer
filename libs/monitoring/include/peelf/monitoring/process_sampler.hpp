@@ -1,4 +1,5 @@
 #pragma once
+#include <peelf/runtime/contracts/autostart.hpp>
 #include <peelf/runtime/contracts/process_observer.hpp>
 
 #include <map>
@@ -103,6 +104,10 @@ public:
     [[nodiscard]] virtual Result<ResourceUses> find_uses(ResourceQuery, std::stop_token = {}) {
         return make_error("process.not_captured");
     }
+    /// Lists what the machine starts by itself. Blocks the caller. Only a live source can answer.
+    [[nodiscard]] virtual Result<Autostarts> autostarts(AutostartQuery, std::stop_token = {}) {
+        return make_error("process.not_captured");
+    }
     [[nodiscard]] virtual SourceStatus status() const = 0;
 };
 
@@ -118,6 +123,7 @@ public:
     [[nodiscard]] Result<ProcessDetail> detail(DetailRequest request, std::stop_token stop = {}) override;
     /// One at a time. Returns soon after the time limit even when a native call hangs.
     [[nodiscard]] Result<ResourceUses> find_uses(ResourceQuery query, std::stop_token stop = {}) override;
+    [[nodiscard]] Result<Autostarts> autostarts(AutostartQuery query, std::stop_token stop = {}) override;
     [[nodiscard]] SourceStatus status() const override;
 private:
     struct Impl;

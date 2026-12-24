@@ -1,5 +1,6 @@
 #include <peelf/cli/monitor_cli.hpp>
 
+#include <peelf/application/operations/monitor/autostart_list.hpp>
 #include <peelf/application/operations/monitor/catalog.hpp>
 #include <peelf/application/operations/monitor/detail_table.hpp>
 #include <peelf/application/operations/monitor/problem.hpp>
@@ -59,6 +60,7 @@ constexpr std::string_view kHelp =
   peelf_viewer monitor --stream [--include-owners] [range]
   peelf_viewer monitor --script FILE.lua [--duration 60s]
   peelf_viewer who TARGET [search]            Who is using a file, folder or port
+  peelf_viewer autostart [TEXT] [list]        What starts by itself
 
 Query:
   --fields A,B            Columns (unknown names list the available ones)
@@ -78,6 +80,13 @@ Search:
   --kind A,B              file, folder, mapped, program, cwd, root, device, pipe, socket,
                           registry or object
   --limit N, --format F   As for a query
+
+List:
+  TEXT, --text T          Only entries with this in their name, program, command or publisher
+  --kind A,B              startup, service, driver, task, library or system
+  --third-party           Leave out what is proven to come with the system
+  --no-signatures         Faster, without checking where the programs come from
+  --limit N, --format F   As for a query. All formats but text have every column.
 
 Range:
   --interval 1s           Time between samples (ms, s, m or h)
@@ -105,6 +114,7 @@ constexpr auto kOptions = std::to_array<OptionInfo>({
     {"--details", true}, {"--pid", true},        {"--script", true},   {"--overwrite", false},
     {"--include-owners", false}, {"--file", true}, {"--port", true},   {"--remote-port", true},
     {"--text", true},    {"--kind", true},       {"--listening", false},
+    {"--third-party", false}, {"--no-signatures", false},
 });
 
 using Names = std::vector<std::string_view>;
@@ -571,9 +581,48 @@ struct Command {
     }};
 }
 
+[[nodiscard]] Result<Command> parse_autostart(std::optional<std::string_view> text,
+                                              const Arguments& args) {
+    if (const auto allowed = args.only({{"--text", "--kind", "--third-party", "--no-signatures",
+                                         "--limit", "--format"}});
+        !allowed) {
+        return std::unexpected(allowed.error());
+    }
+    if (text && args.has("--text")) {
+        return make_error("Search for one text at a time");
+    }
+    peelf::AutostartQuery query{.text = std::string{text.value_or(args.get("--text"))},
+                                .third_party = args.has("--third-party"),
+                                .check_trust = !args.has("--no-signatures")};
+    if (args.has("--kind")) {
+        const auto kinds = monitor::parse_autostart_kinds(args.get("--kind"));
+        if (!kinds) {
+            return std::unexpected(kinds.error());
+        }
+        query.kinds = *kinds;
+    }
+    if (args.has("--limit")) {
+        const auto limit = parse_count("--limit", args.get("--limit"));
+        if (!limit) {
+            return std::unexpected(limit.error());
+        }
+        query.max_rows = static_cast<std::size_t>(*limit);
+    }
+    const auto format = args.has("--format") ? mon::parse_output_format(args.get("--format"))
+                                             : Result<mon::OutputFormat>{mon::OutputFormat::Text};
+    const auto valid = peelf::validate_autostart(query);
+    if (!format || !valid) {
+        return std::unexpected(!format ? format.error() : valid.error());
+    }
+    return Command{.run = [query = std::move(query), format = *format](
+                              const auto& frames, auto& out, auto& diagnostics, auto stop) {
+        return monitor::run_autostart(*frames, query, format, out, diagnostics, stop);
+    }};
+}
+
 [[nodiscard]] bool is_command(std::span<const std::string_view> args) {
     return !args.empty() && (args[0] == "ps" || args[0] == "top" || args[0] == "monitor" ||
-                             args[0] == "who");
+                             args[0] == "who" || args[0] == "autostart");
 }
 
 /// Turns the interrupt request of the operating system into a stop request.
@@ -654,18 +703,20 @@ std::optional<int> try_run_monitor_cli(std::span<const std::string_view> args, s
         diagnostics << "Error: " << monitor::problem_text(error) << '\n';
         return finish(outcome);
     };
-    // Only a search has a target that is not an option.
-    const auto target = args[0] == "who" && args.size() > 1 && !args[1].starts_with("--")
+    // Only searches have a target that is not an option.
+    const bool searches = args[0] == "who" || args[0] == "autostart";
+    const auto target = searches && args.size() > 1 && !args[1].starts_with("--")
                             ? std::optional{args[1]}
                             : std::nullopt;
     const auto options = Arguments::parse(args.subspan(target ? 2 : 1));
     if (!options) {
         return refuse(options.error(), Outcome::InvalidQuery);
     }
-    auto command = args[0] == "ps"    ? parse_ps(*options)
-                   : args[0] == "top" ? parse_series(*options, true)
-                   : args[0] == "who" ? parse_who(target, *options)
-                                      : parse_monitor(*options);
+    auto command = args[0] == "ps"          ? parse_ps(*options)
+                   : args[0] == "top"       ? parse_series(*options, true)
+                   : args[0] == "who"       ? parse_who(target, *options)
+                   : args[0] == "autostart" ? parse_autostart(target, *options)
+                                            : parse_monitor(*options);
     if (!command) {
         return refuse(command.error(), Outcome::InvalidQuery);
     }

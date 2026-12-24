@@ -26,7 +26,9 @@ constexpr std::array kDetailKinds{
     peelf::DetailKind::Regions,    peelf::DetailKind::Objects,   peelf::DetailKind::Endpoints,
     peelf::DetailKind::Modules};
 constexpr std::string_view kHelp =
-    "/ filter  f who uses a file or port  Enter inspect  Tab view  : command  ? keys  q quit";
+    "/ filter  f who uses a file or port  a autostart  Enter inspect  Tab view  : command  ? keys  q quit";
+constexpr std::string_view kAutostartHelp =
+    "/ filter  s hide what comes with the system  r read again  Esc close  q quit";
 constexpr std::string_view kCommands =
     "columns A,B  sort F[:desc]  group F|none  layout NAME  interval 500ms  history N  "
     "record FILE  stop  save FILE";
@@ -196,6 +198,10 @@ Dashboard::Dashboard(std::shared_ptr<IFrameSource> source, monitor::Layout layou
 bool Dashboard::poll() {
     bool changed = session_.poll();
     changed = search_.poll() || changed;
+    if (autostarts_.poll()) {
+        filter_autostarts();
+        changed = true;
+    }
     if (recorder_) {
         if (auto text = recorder_->finished()) {
             message_ = printable(*text);
@@ -338,6 +344,9 @@ bool Dashboard::handle(const KeyPress& press) {
                     result_row_ = 0;
                     search_.start(monitor::parse_resource_target(input_));
                 }
+            } else if (prompt == Prompt::AutostartFilter) {
+                autostart_filter_.text = input_;
+                filter_autostarts();
             } else {
                 const auto changed = session_.set_filter(input_);
                 report(changed);
@@ -350,6 +359,9 @@ bool Dashboard::handle(const KeyPress& press) {
     }
     message_.clear();
     if (!searched_.empty() && handle_results(press)) {
+        return true;
+    }
+    if (showing_autostarts_ && handle_autostarts(press)) {
         return true;
     }
     const auto page = static_cast<std::ptrdiff_t>(page_);
@@ -395,6 +407,14 @@ bool Dashboard::handle(const KeyPress& press) {
         prompt_ = Prompt::Search;
         input_ = searched_;
         message_ = "A path, :8080, remote:443, listening, or part of a name or address";
+    } else if (press.text == "a") {
+        search_.clear();
+        searched_.clear();
+        inspecting_ = false;
+        showing_autostarts_ = true;
+        if (!autostarts_.running() && !autostarts_.result()) {
+            read_autostarts();
+        }
     } else if (press.text == ":") {
         prompt_ = Prompt::Command;
         input_.clear();
@@ -491,6 +511,91 @@ std::vector<std::string> Dashboard::result_lines(std::size_t height,
     }
     highlighted = used + result_row_ - first;
     split_lines(out, format_table(table.columns, shown, OutputFormat::Text));
+    return out;
+}
+
+void Dashboard::read_autostarts() {
+    autostart_rows_.clear();
+    autostarts_.start([source = source_](std::stop_token stop) {
+        return source->autostarts({}, std::move(stop));
+    });
+}
+
+void Dashboard::filter_autostarts() {
+    autostart_rows_.clear();
+    autostart_row_ = 0;
+    if (const auto& result = autostarts_.result(); result && *result) {
+        std::ranges::copy_if((*result)->rows, std::back_inserter(autostart_rows_),
+                             [&](const auto& row) { return matches(row, autostart_filter_); });
+    }
+}
+
+bool Dashboard::handle_autostarts(const KeyPress& press) {
+    const auto last = autostart_rows_.empty() ? 0 : autostart_rows_.size() - 1;
+    auto& row = autostart_row_;
+    switch (press.key) {
+    case Key::Up:       row -= std::min<std::size_t>(row, 1); return true;
+    case Key::Down:     row = std::min(row + 1, last); return true;
+    case Key::PageUp:   row -= std::min(row, page_); return true;
+    case Key::PageDown: row = std::min(row + page_, last); return true;
+    case Key::Home:     row = 0; return true;
+    case Key::End:      row = last; return true;
+    case Key::Escape:   showing_autostarts_ = false; return true;
+    case Key::Tab:      showing_autostarts_ = false; return false;
+    case Key::Text:     break;
+    default:            return true;
+    }
+    if (press.text == "/") {
+        prompt_ = Prompt::AutostartFilter;
+        input_ = autostart_filter_.text;
+    } else if (press.text == "s") {
+        autostart_filter_.third_party = !autostart_filter_.third_party;
+        filter_autostarts();
+    } else if (press.text == "r") {
+        read_autostarts();
+    } else if (press.text == "f") {
+        showing_autostarts_ = false;
+        return false;
+    } else {
+        return press.text != "q" && press.text != " ";
+    }
+    return true;
+}
+
+std::vector<std::string> Dashboard::autostart_lines(std::size_t height,
+                                                    std::optional<std::size_t>& highlighted) {
+    const auto& result = autostarts_.result();
+    if (!result) {
+        return {"Reading and checking signatures..."};
+    }
+    if (!*result) {
+        return {monitor::problem_text(result->error())};
+    }
+    std::vector<std::string> out{monitor::autostart_summary(autostart_rows_)};
+    if (auto gaps = monitor::autostart_gaps(**result); !gaps.empty()) {
+        out.push_back(printable(gaps));
+    }
+    if (autostart_rows_.empty()) {
+        return out;
+    }
+    constexpr std::size_t kDetails = 3;
+    const auto used = out.size() + 1;  // With the column names.
+    page_ = height > used + kDetails ? height - used - kDetails : 1;
+    const auto first = autostart_row_ >= page_ ? autostart_row_ - page_ + 1 : 0;
+    const auto rows = std::span{autostart_rows_}.subspan(first);
+    auto table = monitor::make_autostart_table(rows.first(std::min(rows.size(), page_)), true);
+    for (auto& row : table.rows) {
+        for (const std::size_t column : {1U, 2U, 5U}) {  // Leaves room for the program.
+            shorten(row[column]);
+        }
+    }
+    highlighted = used + autostart_row_ - first;
+    split_lines(out, format_table(table.columns, table.rows, OutputFormat::Text));
+    out.resize(used + page_);
+    const auto& entry = autostart_rows_[autostart_row_];
+    out.push_back(printable(entry.title.empty() ? entry.name : entry.name + ": " + entry.title));
+    out.push_back("Set in  " + printable(entry.location));
+    out.push_back("Runs    " + printable(entry.command));
     return out;
 }
 
@@ -688,6 +793,12 @@ Screen Dashboard::render(Size size) {
     if (!searched_.empty()) {
         heading = "Who uses " + printable(searched_);
     }
+    if (showing_autostarts_) {
+        heading = "Starts by itself";
+        heading += autostart_filter_.third_party ? "  without what comes with the system" : "";
+        heading += autostart_filter_.text.empty() ? ""
+                                                  : "  filter " + printable(autostart_filter_.text);
+    }
     lines.push_back(std::move(heading));
 
     const auto footer = std::size_t{2};
@@ -695,8 +806,9 @@ Screen Dashboard::render(Size size) {
     const auto detail_height = inspecting_ ? std::max<std::size_t>(middle / 2, 1) : 0;
     const auto view_height = middle - detail_height;
     std::optional<std::size_t> highlighted;
-    auto view = searched_.empty() ? view_lines(size.columns, view_height, highlighted)
-                                  : result_lines(view_height, highlighted);
+    auto view = showing_autostarts_ ? autostart_lines(view_height, highlighted)
+                : searched_.empty() ? view_lines(size.columns, view_height, highlighted)
+                                    : result_lines(view_height, highlighted);
     view.resize(view_height);
     if (highlighted && *highlighted < view_height) {
         screen.highlighted = lines.size() + *highlighted;
@@ -712,12 +824,13 @@ Screen Dashboard::render(Size size) {
                     : problem         ? "Out of date: " + monitor::problem_text(*problem)
                                       : std::string{});
     if (prompt_ != Prompt::None) {
-        lines.push_back((prompt_ == Prompt::Filter   ? "Filter: "
+        lines.push_back((prompt_ == Prompt::Filter || prompt_ == Prompt::AutostartFilter
+                             ? "Filter: "
                          : prompt_ == Prompt::Search ? "Who uses: "
                                                      : ":") +
                         printable(input_) + "_");
     } else {
-        lines.emplace_back(kHelp);
+        lines.emplace_back(showing_autostarts_ ? kAutostartHelp : kHelp);
     }
     for (auto& line : lines) {
         line = fit(line, size.columns);

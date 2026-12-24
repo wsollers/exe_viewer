@@ -1,12 +1,11 @@
 #pragma once
 
+#include <peelf/application/operations/monitor/background_task.hpp>
 #include <peelf/application/operations/monitor/detail_table.hpp>
 #include <peelf/application/operations/monitor/run.hpp>
 #include <peelf/monitoring/process_sampler.hpp>
 #include <peelf/runtime/contracts/resource_use.hpp>
 
-#include <chrono>
-#include <future>
 #include <iosfwd>
 #include <memory>
 #include <optional>
@@ -40,29 +39,20 @@ namespace viewer::monitor {
 class BackgroundSearch {
 public:
     explicit BackgroundSearch(std::shared_ptr<peelf::IFrameSource> source);
-    ~BackgroundSearch();
-    BackgroundSearch(const BackgroundSearch&) = delete;
-    BackgroundSearch& operator=(const BackgroundSearch&) = delete;
-    BackgroundSearch(BackgroundSearch&&) = delete;
-    BackgroundSearch& operator=(BackgroundSearch&&) = delete;
 
     /// Starts over, usually with a parsed text. A mistake in it is reported as the result.
     void start(peelf::Result<peelf::ResourceQuery> query);
-    void clear();
+    void clear() { task_.clear(); }
     /// Returns whether a result arrived.
-    bool poll();
-    [[nodiscard]] bool running() const noexcept { return pending_.valid(); }
+    bool poll() { return task_.poll(); }
+    [[nodiscard]] bool running() const noexcept { return task_.running(); }
     [[nodiscard]] const std::optional<peelf::Result<peelf::ResourceUses>>& result() const noexcept {
-        return result_;
+        return task_.result();
     }
 
 private:
-    void cancel();
-
     std::shared_ptr<peelf::IFrameSource> source_;
-    std::stop_source stop_{};
-    std::optional<peelf::Result<peelf::ResourceUses>> result_{};
-    std::future<peelf::Result<peelf::ResourceUses>> pending_{};
+    BackgroundTask<peelf::ResourceUses> task_{};
 };
 
 } // namespace viewer::monitor

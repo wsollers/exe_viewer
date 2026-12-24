@@ -1,5 +1,6 @@
 #pragma once
 
+#include <peelf/application/operations/monitor/autostart_list.hpp>
 #include <peelf/application/operations/monitor/recorder.hpp>
 #include <peelf/application/operations/monitor/resource_search.hpp>
 #include <peelf/application/operations/monitor/session.hpp>
@@ -58,13 +59,19 @@ public:
     [[nodiscard]] monitor::MonitorSession& session() noexcept { return session_; }
 
 private:
-    enum class Prompt : std::uint8_t { None, Filter, Command, Search };
+    enum class Prompt : std::uint8_t { None, Filter, Command, Search, AutostartFilter };
 
     void run_command(std::string_view text);
     /// Keys while search results cover the view. Returns false for keys that mean the same as ever.
     [[nodiscard]] bool handle_results(const KeyPress& press);
     [[nodiscard]] std::vector<std::string> result_lines(std::size_t height,
                                                         std::optional<std::size_t>& highlighted);
+    void read_autostarts();
+    /// Picks the entries that the filter wants out of the last list.
+    void filter_autostarts();
+    [[nodiscard]] bool handle_autostarts(const KeyPress& press);
+    [[nodiscard]] std::vector<std::string> autostart_lines(std::size_t height,
+                                                           std::optional<std::size_t>& highlighted);
     void next_view();
     void next_detail();
     void next_sort(std::ptrdiff_t step);
@@ -79,6 +86,11 @@ private:
     monitor::BackgroundSearch search_;
     std::string searched_{};  ///< What the results are for. Empty while no results are shown.
     std::size_t result_row_{};
+    monitor::BackgroundTask<peelf::Autostarts> autostarts_{};
+    peelf::AutostartQuery autostart_filter_{};
+    std::vector<peelf::AutostartEntry> autostart_rows_{};
+    std::size_t autostart_row_{};
+    bool showing_autostarts_{};
     std::string view_{"processes"};
     std::size_t first_row_{};
     std::size_t page_{10};
