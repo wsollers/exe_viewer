@@ -54,6 +54,8 @@ struct SymbolFile {
     std::string identity_basis{};
     std::uint64_t symbols_added{};
     std::optional<OperationError> error{};
+    std::string provider{};
+    unsigned provider_version{};
 };
 
 struct LoadedSymbols {
