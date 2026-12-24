@@ -606,6 +606,11 @@ TEST_P(BatchExecution, AResultReturnedAtTheJobDeadlineIsTooLate) {
     Job job({at(1000), at(2000), at(3000)});
     job.request.limits.deadline = clock->now() + 100ms;
     job.body = [&](const auto&, const auto& function, auto) {
+        // The pool can start the third task before it sees the late return. By then it waits
+        // for this task without a deadline, so its number of waits no longer grows.
+        if (function.entry_va() == 3000) {
+            return decompiled(function);
+        }
         // Once the executor is asleep, only the time of the return can show that it was late.
         const auto waits = clock->waits();
         eventually([&] { return clock->waits() > waits; });
