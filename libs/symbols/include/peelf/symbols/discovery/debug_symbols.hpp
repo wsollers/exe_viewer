@@ -20,7 +20,8 @@ enum class DebugSymbolLoadStatus : std::uint8_t {
     FileNotFound,
     UnsupportedFormat,
     BackendUnavailable,
-    BackendError
+    BackendError,
+    IdentityMismatch
 };
 
 struct SourceLineMapping {

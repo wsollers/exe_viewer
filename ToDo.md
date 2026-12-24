@@ -246,6 +246,29 @@ Follow the [remote agent architecture and acceptance matrix](docs/REMOTE_AGENT.m
 - [ ] **RA-04 — Debug.** Add separately authorized native attach to a running fixture, stop inspection, breakpoint and stepping support, continue and detach. Enforce one controller, finite grants, safe disconnect recovery and preservation of existing stops.
 - [ ] **RA-05 — Prove interoperability.** Test Windows and Linux viewers against both agents via GUI, TUI, CLI and Lua. Check permissions, incompatible versions, process reuse, failed detach, forced disconnect, offline replay and measured agent overhead. Publish supported capabilities and limitations per pairing.
 
+## 1k. Wave 8 — Learn From the Binary (`WU-54 .. WU-62`)
+
+Not started, and in suggested build order. Start after the architecture and quality gates (`WU-51`, `WU-52`). Put each feature's logic in the owning library under the [module ownership rules](docs/architecture/REPOSITORY_STRUCTURE.md) and offer it through the [shared operations](docs/MODULAR_ARCHITECTURE.md#2-define-the-contract-before-moving-a-feature), not only the GUI. `WU-54` and `WU-55` have full specs. The others each need a design section in `docs/ROADMAP_DESIGN.md` before work begins.
+
+- [ ] **WU-54** — **Explain What I Clicked: Plain-English Instruction & Header-Field Explanations.** *(Depends on: `WU-52`)*
+  - Selecting an instruction shows what it does, which registers and flags it reads and writes, and what it is likely there for; selecting a header field shows what the field means and what its current value implies. Works offline from in-tree text. Full spec: [`docs/ROADMAP_DESIGN.md` §4](docs/ROADMAP_DESIGN.md#wu-54--explain-what-i-clicked).
+- [ ] **WU-55** — **Structure-Coloured Hex View.** *(Depends on: `WU-54`)*
+  - Tint each byte in `Hex View` by the header, table or field that owns it, with the field name, decoded value and explanation on hover. Full spec: [`docs/ROADMAP_DESIGN.md` §4](docs/ROADMAP_DESIGN.md#wu-55--structure-coloured-hex-view).
+- [ ] **WU-56** — **Source Beside Assembly.** *(Depends on: `WU-52`)*
+  - Show the source text next to `Disassembly`, with matching lines highlighted in both. PDB/DWARF line mappings are already loaded, but only `file:line` is displayed. Needs source search paths/path remapping for binaries built on another machine, and a clear notice when the file is missing or does not match the debug information.
+- [ ] **WU-57** — **Safe Function Sandbox.** *(Depends on: `WU-54`)*
+  - Step through one function with user-supplied registers, arguments and memory, without running the program. Emulated code must have no access to host files, network, processes or memory; imported calls stop or use explicit stubs; instruction and memory limits apply. Start with a bounded x86-64 integer subset and stop with a clear message on anything unsupported. Do not link Unicorn: it is GPL and this repository is BSD-2-Clause.
+- [ ] **WU-58** — **Recognise Library Functions in Stripped Files.** *(Depends on: `WU-52`)*
+  - Label statically linked functions such as `memcpy` and `printf` by matching them against signatures generated from known library builds. Evaluate reusing the relocation-tolerant function fingerprints in `binary_diff`. Show the confidence and signature source for each match, never replace a user-supplied name, and check the licence of any signature data before shipping it.
+- [ ] **WU-59** — **PE Resource Previews.** *(Depends on: `WU-52`)*
+  - Preview icons, bitmaps, dialogs, string tables and text, and export a resource to a file. `Structure` currently lists resources by numeric type/name/language ID and opens them as raw hex. Treat resource data as hostile input: bounded decoding plus fuzz coverage.
+- [ ] **WU-60** — **Symbol Server Downloads.** *(Depends on: `WU-52`)*
+  - Fetch matching PDBs from the Microsoft symbol server into a local cache, verified by the existing RSDS GUID+Age check. Off by default, because a request reveals which file is being inspected; keep the offline guarantee covered by `P7-11`.
+- [ ] **WU-61** — **Conditional Breakpoints.** *(Depends on: `WU-52`)*
+  - Stop only when an expression over registers, memory or `hit_count` is true. Cover the `ptrace`, Win32 and GDB remote sessions, and pause with a diagnostic if a condition cannot be evaluated.
+- [ ] **WU-62** — **Lua Access to Functions & Cross-References.** *(Depends on: `WU-52`)*
+  - Add read-only `peelf.functions()`, `peelf.xrefs_to(va)` and `peelf.xrefs_from(va)` over `FunctionIndex` and `ReferenceIndex`, in both the `Scripting` console and `--headless --script`, reporting partial scan coverage and respecting `ScriptLimits`.
+
 ## 2. Key decisions & open questions
 
 Resolve these before the phases they gate; defaults are the recommended path.

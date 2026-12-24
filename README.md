@@ -224,16 +224,18 @@ Tagged `v*` pushes and manual `workflow_dispatch` runs build, smoke-test, checks
 
 ### Clang Docker image
 
-The repository includes a Clang 18 build image with Graphviz and cross compilers
-for fixture generation:
+The repository includes a Clang 23 build image with Graphviz and cross compilers
+for fixture generation. Clang comes from [apt.llvm.org](https://apt.llvm.org/),
+so use the `clang23-*` presets inside the container. They match the `clang18-*`
+presets apart from the compiler version:
 
 ```bash
 docker build -f docker/Dockerfile.clang -t exe-viewer-clang .
 docker run --rm -it -v "$PWD":/workspace/exe_viewer -w /workspace/exe_viewer exe-viewer-clang
 
-cmake --preset clang18-debug
-cmake --build --preset clang18-debug
-ctest --test-dir out/build/clang18-debug --output-on-failure
+cmake --preset clang23-debug
+cmake --build --preset clang23-debug
+ctest --test-dir out/build/clang23-debug --output-on-failure
 ```
 
 The first configure will take a while because it clones and builds GLFW, ImGui,

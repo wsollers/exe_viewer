@@ -1296,7 +1296,7 @@ TEST(PdbParserTest, EndToEndViewerLoadPdbSymbolsLinesStructureCatalogAndRebase) 
     auto mismatched_image = peelf::parse_image(mismatched_pe);
     ASSERT_TRUE(mismatched_image.has_value());
     const auto rejected = viewer::load_pdb_debug_symbols(pdb_path, **mismatched_image);
-    EXPECT_EQ(rejected.status, viewer::DebugSymbolLoadStatus::BackendError);
+    EXPECT_EQ(rejected.status, viewer::DebugSymbolLoadStatus::IdentityMismatch);
     EXPECT_NE(rejected.diagnostic.find("RSDS"), std::string::npos);
 }
 

@@ -1,0 +1,919 @@
+{
+  "schema": "peelf_operation_examples/1",
+  "baseline_revision": "3433f23cc8150dd88095479ad441ddec57d318a6",
+  "notes": [
+    "runs-today means the expected function identities and outcomes can be obtained from the CLI at the baseline. The request and result shapes are proposed in every example.",
+    "proposed means the expected outcome cannot be obtained today. A today block, when present, records what the baseline does instead.",
+    "today.argv follows the viewer executable and runs from the repository root. result:rN and job:rN refer to the output of request rN in the same example."
+  ],
+  "examples": [
+    {
+      "id": "symbolized-elf-function",
+      "case": "symbolized-function",
+      "status": "runs-today",
+      "fixtures": [
+        {
+          "path": "bin-matrix/elf-linux-x86_64-64-le-callgraph.elf",
+          "format": "ELF",
+          "role": "image"
+        },
+        {
+          "path": "bin-matrix/elf-linux-x86_64-64-le-callgraph.debug",
+          "format": "DWARF",
+          "role": "debug file"
+        }
+      ],
+      "today": {
+        "argv": [
+          "--headless",
+          "--decompile",
+          "--function",
+          "first",
+          "--debug-file",
+          "bin-matrix/elf-linux-x86_64-64-le-callgraph.debug",
+          "--format",
+          "json",
+          "bin-matrix/elf-linux-x86_64-64-le-callgraph.elf"
+        ],
+        "exit_code": 0,
+        "observed": {
+          "functions": [
+            {
+              "query": "first",
+              "symbol": "first",
+              "virtual_address": "0x40112A",
+              "size": 30
+            }
+          ],
+          "errors": []
+        },
+        "difference": "The function, address, size and types match. Today's document has no snapshot, ordinal, status or symbol identity result."
+      },
+      "requests": [
+        {
+          "operation": "image.open",
+          "version": 1,
+          "request_id": "r1",
+          "input": {
+            "path": "bin-matrix/elf-linux-x86_64-64-le-callgraph.elf"
+          }
+        },
+        {
+          "operation": "symbols.load",
+          "version": 1,
+          "request_id": "r2",
+          "snapshot": "result:r1",
+          "input": {
+            "path": "bin-matrix/elf-linux-x86_64-64-le-callgraph.debug"
+          }
+        },
+        {
+          "operation": "function.disassemble",
+          "version": 1,
+          "request_id": "r3",
+          "snapshot": "result:r2",
+          "input": {
+            "function": {
+              "by": "name",
+              "value": "first"
+            }
+          }
+        },
+        {
+          "operation": "function.decompile",
+          "version": 1,
+          "request_id": "r4",
+          "snapshot": "result:r2",
+          "input": {
+            "function": {
+              "by": "name",
+              "value": "first"
+            }
+          },
+          "options": {
+            "provider": "structured"
+          }
+        }
+      ],
+      "expected": {
+        "results": [
+          {
+            "request_id": "r2",
+            "status": "complete",
+            "identity": "verified",
+            "identity_basis": "debug_link_crc",
+            "note": "The CRC of the debug file, 0xCE63EE91, equals the value in the image's .gnu_debuglink section. Neither file has a build ID."
+          },
+          {
+            "request_id": "r3",
+            "status": "complete",
+            "function": {
+              "name": "first",
+              "entry_va": "0x40112A",
+              "size": 30,
+              "decode_mode": "default"
+            }
+          },
+          {
+            "request_id": "r4",
+            "status": "complete",
+            "function": {
+              "name": "first",
+              "entry_va": "0x40112A",
+              "size": 30,
+              "decode_mode": "default"
+            },
+            "provider": "structured"
+          }
+        ]
+      }
+    },
+    {
+      "id": "stripped-pe-by-address",
+      "case": "stripped-image",
+      "status": "runs-today",
+      "fixtures": [
+        {
+          "path": "tests/fixtures/known-win-x64.exe",
+          "format": "PE",
+          "role": "image"
+        }
+      ],
+      "today": {
+        "argv": [
+          "--headless",
+          "--decompile",
+          "--function",
+          "0x140001000",
+          "--function",
+          "main",
+          "--format",
+          "json",
+          "tests/fixtures/known-win-x64.exe"
+        ],
+        "exit_code": 0,
+        "observed": {
+          "functions": [
+            {
+              "query": "0x140001000",
+              "symbol": "Entry Point",
+              "virtual_address": "0x140001000",
+              "size": 16
+            }
+          ],
+          "errors": [
+            "main"
+          ]
+        },
+        "difference": "The image has no symbol table and one export. Today the symbol field says Entry Point while the pseudo-C names the same function known_export. The proposal returns one primary name and lists the others."
+      },
+      "requests": [
+        {
+          "operation": "image.open",
+          "version": 1,
+          "request_id": "r1",
+          "input": {
+            "path": "tests/fixtures/known-win-x64.exe"
+          }
+        },
+        {
+          "operation": "symbols.discover",
+          "version": 1,
+          "request_id": "r2",
+          "snapshot": "result:r1",
+          "options": {
+            "search": "none"
+          }
+        },
+        {
+          "operation": "function.decompile_batch",
+          "version": 1,
+          "request_id": "r3",
+          "snapshot": "result:r2",
+          "input": {
+            "functions": [
+              {
+                "by": "address",
+                "space": "va",
+                "value": "0x140001000",
+                "match": "entry"
+              },
+              {
+                "by": "name",
+                "value": "main"
+              }
+            ]
+          },
+          "options": {
+            "provider": "structured"
+          }
+        }
+      ],
+      "expected": {
+        "results": [
+          {
+            "request_id": "r2",
+            "status": "complete",
+            "symbols_added": 0
+          },
+          {
+            "request_id": "r3",
+            "status": "partial",
+            "items": [
+              {
+                "ordinal": 0,
+                "status": "complete",
+                "function": {
+                  "name": "known_export",
+                  "entry_va": "0x140001000",
+                  "size": 16,
+                  "decode_mode": "default"
+                }
+              },
+              {
+                "ordinal": 1,
+                "status": "failed",
+                "error": {
+                  "code": "selector.not_found",
+                  "retryable": false
+                }
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "id": "mismatched-elf-debug-file",
+      "case": "mismatched-symbol-file",
+      "status": "proposed",
+      "fixtures": [
+        {
+          "path": "bin-matrix/elf-linux-x86_64-64-le-callgraph.elf",
+          "format": "ELF",
+          "role": "image"
+        },
+        {
+          "path": "bin-matrix/elf-linux-x86-32-le-callgraph.debug",
+          "format": "DWARF",
+          "role": "debug file for 32-bit x86"
+        }
+      ],
+      "today": {
+        "argv": [
+          "--headless",
+          "--decompile",
+          "--function",
+          "first",
+          "--debug-file",
+          "bin-matrix/elf-linux-x86-32-le-callgraph.debug",
+          "--format",
+          "json",
+          "bin-matrix/elf-linux-x86_64-64-le-callgraph.elf"
+        ],
+        "exit_code": 0,
+        "observed": {
+          "functions": [
+            {
+              "query": "first",
+              "symbol": "first",
+              "virtual_address": "0x401175",
+              "size": 24
+            }
+          ],
+          "errors": []
+        },
+        "difference": "Today the wrong file is accepted without a warning. The reported address belongs to the 32-bit build and the pseudo-C is decoded from unrelated bytes."
+      },
+      "requests": [
+        {
+          "operation": "image.open",
+          "version": 1,
+          "request_id": "r1",
+          "input": {
+            "path": "bin-matrix/elf-linux-x86_64-64-le-callgraph.elf"
+          }
+        },
+        {
+          "operation": "symbols.load",
+          "version": 1,
+          "request_id": "r2",
+          "snapshot": "result:r1",
+          "input": {
+            "path": "bin-matrix/elf-linux-x86-32-le-callgraph.debug"
+          }
+        }
+      ],
+      "expected": {
+        "results": [
+          {
+            "request_id": "r2",
+            "status": "failed",
+            "error": {
+              "code": "symbols.identity_mismatch",
+              "retryable": false,
+              "image": {
+                "architecture": "x86-64"
+              },
+              "debug_file": {
+                "architecture": "x86"
+              },
+              "mismatches": [
+                "architecture",
+                "debug_link_crc"
+              ]
+            }
+          }
+        ],
+        "snapshot_after": "result:r1",
+        "note": "The image snapshot is unchanged. The caller can continue without symbols."
+      }
+    },
+    {
+      "id": "unsupported-provider",
+      "case": "unsupported-provider",
+      "status": "proposed",
+      "fixtures": [
+        {
+          "path": "tests/fixtures/known-linux-riscv64.elf",
+          "format": "ELF",
+          "role": "image"
+        }
+      ],
+      "today": {
+        "argv": [
+          "--headless",
+          "--decompile",
+          "--provider",
+          "retdec",
+          "--function",
+          "0x400080",
+          "--format",
+          "json",
+          "tests/fixtures/known-linux-riscv64.elf"
+        ],
+        "exit_code": 1,
+        "observed": null,
+        "difference": "Today --provider is an unknown option, so the CLI cannot request the provider. The capability report already marks RetDec as Unsupported for this image."
+      },
+      "requests": [
+        {
+          "operation": "image.open",
+          "version": 1,
+          "request_id": "r1",
+          "input": {
+            "path": "tests/fixtures/known-linux-riscv64.elf"
+          }
+        },
+        {
+          "operation": "decompiler.list",
+          "version": 1,
+          "request_id": "r2",
+          "snapshot": "result:r1"
+        },
+        {
+          "operation": "function.decompile",
+          "version": 1,
+          "request_id": "r3",
+          "snapshot": "result:r1",
+          "input": {
+            "function": {
+              "by": "address",
+              "space": "va",
+              "value": "0x400080",
+              "match": "entry"
+            }
+          },
+          "options": {
+            "provider": "retdec"
+          }
+        }
+      ],
+      "expected": {
+        "results": [
+          {
+            "request_id": "r2",
+            "status": "complete",
+            "providers": {
+              "structured": "usable",
+              "retdec": "unsupported"
+            }
+          },
+          {
+            "request_id": "r3",
+            "status": "failed",
+            "error": {
+              "code": "provider.unsupported",
+              "retryable": false,
+              "provider": "retdec"
+            }
+          }
+        ],
+        "note": "An explicitly named provider is never replaced by another one."
+      }
+    },
+    {
+      "id": "mixed-success-pe-batch",
+      "case": "mixed-success-batch",
+      "status": "proposed",
+      "fixtures": [
+        {
+          "path": "bin-matrix/pe-windows-x86_64-64-le-callgraph.dll",
+          "format": "PE",
+          "role": "image"
+        },
+        {
+          "path": "bin-matrix/pe-windows-x86_64-64-le-callgraph.dll.debug",
+          "format": "DWARF",
+          "role": "debug file"
+        }
+      ],
+      "today": {
+        "argv": [
+          "--headless",
+          "--decompile",
+          "--function",
+          "leaf",
+          "--function",
+          "no_such_function",
+          "--function",
+          "second",
+          "--function",
+          "leaf",
+          "--format",
+          "json",
+          "bin-matrix/pe-windows-x86_64-64-le-callgraph.dll"
+        ],
+        "exit_code": 0,
+        "observed": {
+          "functions": [
+            {
+              "query": "leaf",
+              "symbol": "leaf",
+              "virtual_address": "0x39FA61390",
+              "size": 32
+            },
+            {
+              "query": "second",
+              "symbol": "second",
+              "virtual_address": "0x39FA613CE",
+              "size": 30
+            },
+            {
+              "query": "leaf",
+              "symbol": "leaf",
+              "virtual_address": "0x39FA61390",
+              "size": 32
+            }
+          ],
+          "errors": [
+            "no_such_function"
+          ]
+        },
+        "difference": "Today the failure is moved to a separate array, so its position in the request is lost. The duplicate is computed twice."
+      },
+      "requests": [
+        {
+          "operation": "image.open",
+          "version": 1,
+          "request_id": "r1",
+          "input": {
+            "path": "bin-matrix/pe-windows-x86_64-64-le-callgraph.dll"
+          }
+        },
+        {
+          "operation": "symbols.load",
+          "version": 1,
+          "request_id": "r2",
+          "snapshot": "result:r1",
+          "input": {
+            "path": "bin-matrix/pe-windows-x86_64-64-le-callgraph.dll.debug"
+          }
+        },
+        {
+          "operation": "function.decompile_batch",
+          "version": 1,
+          "request_id": "r3",
+          "snapshot": "result:r2",
+          "input": {
+            "functions": [
+              {
+                "by": "name",
+                "value": "leaf"
+              },
+              {
+                "by": "name",
+                "value": "no_such_function"
+              },
+              {
+                "by": "name",
+                "value": "second"
+              },
+              {
+                "by": "name",
+                "value": "leaf"
+              }
+            ]
+          },
+          "options": {
+            "provider": "structured"
+          }
+        },
+        {
+          "operation": "result.export",
+          "version": 1,
+          "request_id": "r4",
+          "input": {
+            "result": "result:r3",
+            "path": "batch.json",
+            "format": "json"
+          },
+          "options": {
+            "overwrite": false
+          }
+        }
+      ],
+      "expected": {
+        "results": [
+          {
+            "request_id": "r3",
+            "status": "partial",
+            "counts": {
+              "complete": 3,
+              "failed": 1
+            },
+            "items": [
+              {
+                "ordinal": 0,
+                "status": "complete",
+                "function": {
+                  "name": "leaf",
+                  "entry_va": "0x39FA61390",
+                  "size": 32,
+                  "decode_mode": "default"
+                }
+              },
+              {
+                "ordinal": 1,
+                "status": "failed",
+                "error": {
+                  "code": "selector.not_found",
+                  "retryable": false
+                }
+              },
+              {
+                "ordinal": 2,
+                "status": "complete",
+                "function": {
+                  "name": "second",
+                  "entry_va": "0x39FA613CE",
+                  "size": 30,
+                  "decode_mode": "default"
+                }
+              },
+              {
+                "ordinal": 3,
+                "status": "complete",
+                "function": {
+                  "name": "leaf",
+                  "entry_va": "0x39FA61390",
+                  "size": 32,
+                  "decode_mode": "default"
+                },
+                "same_as_ordinal": 0
+              }
+            ]
+          },
+          {
+            "request_id": "r4",
+            "status": "complete",
+            "note": "The file holds the partial result, including the failed item."
+          }
+        ]
+      }
+    },
+    {
+      "id": "provider-failure-out-of-order",
+      "case": "mixed-success-batch",
+      "status": "proposed",
+      "fixtures": [
+        {
+          "path": "bin-matrix/pe-windows-x86_64-64-le-callgraph.dll",
+          "format": "PE",
+          "role": "image"
+        },
+        {
+          "path": "bin-matrix/pe-windows-x86_64-64-le-callgraph.dll.debug",
+          "format": "DWARF",
+          "role": "debug file"
+        }
+      ],
+      "harness": {
+        "provider": "fake decompiler that fails for second",
+        "completion_order": [
+          1,
+          2,
+          0
+        ],
+        "note": "Two CPU slots. The unique work items finish in the order first, second, leaf."
+      },
+      "requests": [
+        {
+          "operation": "image.open",
+          "version": 1,
+          "request_id": "r1",
+          "input": {
+            "path": "bin-matrix/pe-windows-x86_64-64-le-callgraph.dll"
+          }
+        },
+        {
+          "operation": "symbols.load",
+          "version": 1,
+          "request_id": "r2",
+          "snapshot": "result:r1",
+          "input": {
+            "path": "bin-matrix/pe-windows-x86_64-64-le-callgraph.dll.debug"
+          }
+        },
+        {
+          "operation": "function.decompile_batch",
+          "version": 1,
+          "request_id": "r3",
+          "snapshot": "result:r2",
+          "input": {
+            "functions": [
+              {
+                "by": "name",
+                "value": "leaf"
+              },
+              {
+                "by": "name",
+                "value": "first"
+              },
+              {
+                "by": "name",
+                "value": "second"
+              },
+              {
+                "by": "name",
+                "value": "leaf"
+              }
+            ]
+          },
+          "options": {
+            "provider": "fake"
+          }
+        }
+      ],
+      "expected": {
+        "results": [
+          {
+            "request_id": "r3",
+            "status": "partial",
+            "counts": {
+              "complete": 3,
+              "failed": 1
+            },
+            "unique_work_items": 3,
+            "items": [
+              {
+                "ordinal": 0,
+                "status": "complete",
+                "function": {
+                  "name": "leaf",
+                  "entry_va": "0x39FA61390",
+                  "size": 32,
+                  "decode_mode": "default"
+                }
+              },
+              {
+                "ordinal": 1,
+                "status": "complete",
+                "function": {
+                  "name": "first",
+                  "entry_va": "0x39FA613B0",
+                  "size": 30,
+                  "decode_mode": "default"
+                }
+              },
+              {
+                "ordinal": 2,
+                "status": "failed",
+                "function": {
+                  "name": "second",
+                  "entry_va": "0x39FA613CE",
+                  "size": 30,
+                  "decode_mode": "default"
+                },
+                "error": {
+                  "code": "provider.failed",
+                  "retryable": false,
+                  "provider": "fake"
+                }
+              },
+              {
+                "ordinal": 3,
+                "status": "complete",
+                "function": {
+                  "name": "leaf",
+                  "entry_va": "0x39FA61390",
+                  "size": 32,
+                  "decode_mode": "default"
+                },
+                "same_as_ordinal": 0
+              }
+            ]
+          }
+        ],
+        "note": "Identical bytes to a serial run of the same requests."
+      }
+    },
+    {
+      "id": "cancelled-batch",
+      "case": "cancellation",
+      "status": "proposed",
+      "fixtures": [
+        {
+          "path": "tests/fixtures/hello.elf",
+          "format": "ELF",
+          "role": "image"
+        }
+      ],
+      "harness": {
+        "provider": "fake decompiler that blocks on its second item until cancelled"
+      },
+      "requests": [
+        {
+          "operation": "image.open",
+          "version": 1,
+          "request_id": "r1",
+          "input": {
+            "path": "tests/fixtures/hello.elf"
+          }
+        },
+        {
+          "operation": "function.decompile_batch",
+          "version": 1,
+          "request_id": "r2",
+          "snapshot": "result:r1",
+          "input": {
+            "functions": [
+              {
+                "by": "name",
+                "value": "main"
+              },
+              {
+                "by": "name",
+                "value": "add"
+              },
+              {
+                "by": "name",
+                "value": "_start"
+              }
+            ]
+          },
+          "options": {
+            "provider": "fake"
+          }
+        },
+        {
+          "operation": "job.cancel",
+          "version": 1,
+          "request_id": "r3",
+          "input": {
+            "job": "job:r2"
+          }
+        },
+        {
+          "operation": "job.result",
+          "version": 1,
+          "request_id": "r4",
+          "input": {
+            "job": "job:r2"
+          }
+        }
+      ],
+      "expected": {
+        "results": [
+          {
+            "request_id": "r3",
+            "status": "complete"
+          },
+          {
+            "request_id": "r4",
+            "status": "cancelled",
+            "items": [
+              {
+                "ordinal": 0,
+                "status": "complete",
+                "function": {
+                  "name": "main",
+                  "entry_va": "0x1161",
+                  "size": 52,
+                  "decode_mode": "default"
+                }
+              },
+              {
+                "ordinal": 1,
+                "status": "cancelled",
+                "error": {
+                  "code": "job.cancelled",
+                  "retryable": true
+                }
+              },
+              {
+                "ordinal": 2,
+                "status": "cancelled",
+                "error": {
+                  "code": "job.cancelled",
+                  "retryable": true
+                }
+              }
+            ]
+          }
+        ],
+        "note": "Every ordinal is reported. No cache entry or file is written after cancellation is accepted, and no child process remains."
+      }
+    },
+    {
+      "id": "result-after-reload",
+      "case": "result-after-reload",
+      "status": "proposed",
+      "fixtures": [
+        {
+          "path": "tests/fixtures/hello.elf",
+          "format": "ELF",
+          "role": "image"
+        },
+        {
+          "path": "bin-matrix/pe-windows-x86_64-64-le-callgraph.dll",
+          "format": "PE",
+          "role": "image opened while the job runs"
+        }
+      ],
+      "harness": {
+        "provider": "fake decompiler that finishes only after the second open"
+      },
+      "requests": [
+        {
+          "operation": "image.open",
+          "version": 1,
+          "request_id": "r1",
+          "input": {
+            "path": "tests/fixtures/hello.elf"
+          }
+        },
+        {
+          "operation": "function.decompile",
+          "version": 1,
+          "request_id": "r2",
+          "snapshot": "result:r1",
+          "input": {
+            "function": {
+              "by": "name",
+              "value": "main"
+            }
+          },
+          "options": {
+            "provider": "fake"
+          }
+        },
+        {
+          "operation": "image.open",
+          "version": 1,
+          "request_id": "r3",
+          "input": {
+            "path": "bin-matrix/pe-windows-x86_64-64-le-callgraph.dll"
+          }
+        },
+        {
+          "operation": "job.result",
+          "version": 1,
+          "request_id": "r4",
+          "input": {
+            "job": "job:r2"
+          }
+        }
+      ],
+      "expected": {
+        "results": [
+          {
+            "request_id": "r3",
+            "status": "complete"
+          },
+          {
+            "request_id": "r4",
+            "status": "stale",
+            "error": {
+              "code": "snapshot.stale",
+              "retryable": false,
+              "snapshot": "result:r1",
+              "current": "result:r3"
+            }
+          }
+        ],
+        "note": "This is the outcome for a session that replaced its image. The late result is not shown or cached. DecompileController already rejects it this way for the GUI's single job. A one-shot caller that still holds snapshot r1 is not stale."
+      }
+    }
+  ]
+}

@@ -837,6 +837,8 @@ const char* to_string(DebugSymbolLoadStatus status) noexcept {
             return "backend unavailable";
         case DebugSymbolLoadStatus::BackendError:
             return "backend error";
+        case DebugSymbolLoadStatus::IdentityMismatch:
+            return "identity mismatch";
     }
     return "unknown";
 }
@@ -895,7 +897,7 @@ DebugSymbolLoadResult load_pdb_debug_symbols(const std::filesystem::path& pdb_pa
     if (const auto mismatch = validate_pdb_matches_image_codeview(pdb_path, image);
         mismatch.has_value()) {
         return DebugSymbolLoadResult{
-            .status = DebugSymbolLoadStatus::BackendError,
+            .status = DebugSymbolLoadStatus::IdentityMismatch,
             .symbols = {},
             .diagnostic = *mismatch,
         };
@@ -1017,8 +1019,16 @@ DebugSymbolLoadResult load_dwarf_debug_symbols_from_image(
             diagnostic_label.empty() ? std::string_view("DWARF") : diagnostic_label);
         uuid_mismatch.has_value()) {
         return DebugSymbolLoadResult{
-            .status = DebugSymbolLoadStatus::BackendError,
+            .status = DebugSymbolLoadStatus::IdentityMismatch,
             .diagnostic = *uuid_mismatch,
+        };
+    }
+    if (const auto mismatch = peelf::find_debug_file_mismatch(
+            dwarf_source_image, dwarf_source_bytes, target_image);
+        mismatch.has_value()) {
+        return DebugSymbolLoadResult{
+            .status = DebugSymbolLoadStatus::IdentityMismatch,
+            .diagnostic = "Debug file does not belong to this image: " + *mismatch,
         };
     }
 
