@@ -14,6 +14,7 @@ target_compile_definitions(peelf_ghidra_engine PRIVATE PEELF_GHIDRA_VERSION="${P
 peelf_apply_warning_options(peelf_ghidra_engine)
 target_link_libraries(peelf_ghidra_engine PRIVATE ghidra_decompiler)
 if(MSVC)
+  target_sources(peelf_ghidra_engine PRIVATE src/utf8.manifest)
   target_link_options(peelf_ghidra_engine PRIVATE /STACK:16777216)
 endif()
 

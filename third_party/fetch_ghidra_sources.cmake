@@ -1,5 +1,5 @@
 # Fetch only the parts of the Ghidra repository that the bundled engine needs.
-# A full clone is several hundred megabytes. This one is under 20.
+# A full clone is several hundred megabytes. This one is about 24.
 #
 # Usage: cmake -D GIT=<git> -D REPOSITORY=<url> -D COMMIT=<sha> -D DESTINATION=<dir> -P <this file>
 foreach(_required IN ITEMS GIT REPOSITORY COMMIT DESTINATION)
