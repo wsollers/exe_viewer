@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause
 #include <peelf/analysis/operations/function_resolver.hpp>
+#include "selection_address.hpp"
 #include <peelf/analysis/operations/snapshot.hpp>
 
 #include <algorithm>
@@ -110,11 +111,6 @@ struct Target {
 
     bool arm() const { return image.architecture() == Architecture::ARM; }
     Address canonical(Address va) const { return arm() ? va & ~Address{1} : va; }
-    bool in_slice(Address offset) const {
-        return offset < size && (!image.is_universal_slice() ||
-            (offset >= image.container_slice_offset() &&
-             offset - image.container_slice_offset() < image.container_slice_size()));
-    }
 };
 
 Target target(const AnalysisSnapshot& snapshot) {
@@ -234,7 +230,7 @@ SymbolRecord canonical_record(const IBinaryImage& image, Address va, Choice& cho
 Resolution materialize(const Target& t, Address va, Choice choice, Address byte_limit,
                        std::optional<DecodeMode> requested = {}, bool synthetic = false) {
     auto rec = canonical_record(t.image, va, choice, requested);
-    if (!rec.file_offset || !t.in_slice(*rec.file_offset)) {
+    if (!rec.file_offset || !detail::in_slice(t.image, t.size, *rec.file_offset)) {
         return std::unexpected(failure(ErrorCode::AddressUnmapped, std::format("Unmapped address 0x{:X}", va)));
     }
     auto extent = viewer::discover_function_extent(t.image, t.symbols, rec, t.size, byte_limit);
@@ -323,29 +319,13 @@ Resolution by_name(const Target& t, const NameSelector& selector, const Operatio
 
 Resolution by_address(const Target& t, const AddressSelector& selector,
                       const OperationLimits& limits, bool allow_data) {
-    auto unmapped = [&] {
-        return std::unexpected(failure(ErrorCode::AddressUnmapped,
-            std::format("Address 0x{:X} does not map to executable bytes in this slice", selector.value)));
-    };
-    Address va = selector.value;
-    if (selector.space == AddressSpace::FileOffset) {
-        if (!t.in_slice(va)) return unmapped();
-        auto mapped = t.image.file_offset_to_va(va);
-        if (!mapped || t.image.virtual_address_to_file_offset(*mapped) != va) return unmapped();
-        va = *mapped;
-    } else if (selector.space == AddressSpace::RelativeVirtualAddress) {
-        if (va > std::numeric_limits<Address>::max() - t.image.image_base()) return unmapped();
-        va += t.image.image_base();
+    const auto address = detail::map_address(t.image, t.size, selector.space, selector.value, selector.decode_mode);
+    if (!address) {
+        return std::unexpected(failure(address.error(), address.error() == ErrorCode::RequestInvalid
+            ? "Decode mode conflicts with address or architecture"
+            : std::format("Address 0x{:X} does not map to executable bytes in this slice", selector.value)));
     }
-    auto mode = selector.decode_mode;
-    if ((!t.arm() && mode == DecodeMode::Thumb) ||
-        (t.arm() && (va & 1u) && mode == DecodeMode::Default)) {
-        return std::unexpected(failure(ErrorCode::RequestInvalid, "Decode mode conflicts with address or architecture"));
-    }
-    if (t.arm() && (va & 1u)) mode = DecodeMode::Thumb;
-    va = t.canonical(va);
-    const auto mapped = t.image.virtual_address_to_file_offset(va);
-    if (!mapped || !t.in_slice(*mapped)) return unmapped();
+    const auto [va, mapped, mode] = *address;
 
     std::optional<Address> start;
     if (t.functions) {

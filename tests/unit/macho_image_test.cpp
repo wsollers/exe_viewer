@@ -1,5 +1,6 @@
 #include <peelf/analysis/operations/snapshot.hpp>
 #include <peelf/analysis/operations/function_resolver.hpp>
+#include <peelf/analysis/operations/disassembly.hpp>
 // Unit tests for WU-26a: IBinaryImage safe format defaults, cross-endian
 // 32/64-bit Mach-O & Universal FAT container parser, Java .class disambiguation,
 // container-consistent slice offsets, and adversarial malformed inputs.
@@ -1114,7 +1115,8 @@ TEST(MachOImageTest, Thin32BigEndianPowerPCWithUnixThread) {
 TEST(MachOImageTest, Universal32And64SliceSelectionAndContainerConsistentOffsets) {
     const auto slice0_x86 = build_full_x86_64_macho();
     const std::array<std::uint8_t, 8> arm64_magic_bytes = {
-        0x11u, 0x22u, 0x33u, 0x44u, 0x55u, 0x66u, 0x77u, 0x88u};
+        0x11u, 0x00u, 0x80u, 0xD2u, // mov x17, #0
+        0x55u, 0x66u, 0x77u, 0x88u};
     const auto slice1_arm = build_arm64e_macho(arm64_magic_bytes);
 
     // Build canonical big-endian 32-bit Universal container (0xCAFEBABE):
@@ -1187,6 +1189,18 @@ TEST(MachOImageTest, Universal32And64SliceSelectionAndContainerConsistentOffsets
         const auto native = resolve_function(request);
         ASSERT_TRUE(native.value);
         EXPECT_EQ(native.value->entry_va(), 0x100000400ULL);
+        OperationRequest<RangeDisassemble> range{.snapshot = *switched,
+            .input = AddressRange{AddressSpace::FileOffset, 0x1C00u, InstructionCount{1}}};
+        const auto rejected = disassemble_range(range);
+        ASSERT_TRUE(rejected.error);
+        EXPECT_EQ(rejected.error->code, ErrorCode::AddressUnmapped);
+        range.input.start = 0x5400u;
+        const auto decoded = disassemble_range(range);
+        ASSERT_TRUE(decoded.value);
+        ASSERT_EQ(decoded.value->instructions.size(), 1u);
+        EXPECT_EQ(decoded.value->instructions.front().address, 0x100000400ULL);
+        EXPECT_EQ(decoded.value->instructions.front().bytes,
+                  (std::vector<std::uint8_t>{0x11u, 0x00u, 0x80u, 0xD2u}));
     }
 
     const auto arm_img = peelf::open_binary_image(fat32.bytes(), opt_slice1);

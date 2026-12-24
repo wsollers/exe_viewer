@@ -1,5 +1,7 @@
 #include <peelf/application/operations/disassembly_session.hpp>
 #include <peelf/analysis/disassembly/linear_disassembly.hpp>
+#include <peelf/analysis/operations/disassembly.hpp>
+#include <peelf/analysis/operations/snapshot.hpp>
 
 #include <peelf/analysis/references/reference_index.hpp>
 #include <peelf/analysis/decode/disassembler.hpp>
@@ -17,6 +19,9 @@
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
+#include <future>
+#include <limits>
+#include <utility>
 #include <optional>
 #include <span>
 #include <string>
@@ -898,3 +903,260 @@ TEST(HexAddressAndAvailabilityTest, FormatsOffsetRvaVaWithGracefulFallbackAndDet
     EXPECT_TRUE(text_sel_avail.available);
     EXPECT_TRUE(text_sel_avail.unavailable_reason.empty());
 }
+
+namespace {
+using namespace peelf::operations;
+
+Snapshot x64_snapshot(std::span<const std::uint8_t> bytes) {
+    auto snapshot = AnalysisSnapshot::from_bytes(peelf::storage::ByteLease::adopt(
+        build_synthetic_elf64_with_text_and_bss(62, bytes)));
+    EXPECT_TRUE(snapshot) << snapshot.error().message;
+    return snapshot ? *snapshot : nullptr;
+}
+
+TEST(OfflineDisassembly, FunctionsOwnOriginalBytesAndPropagateIdentityAndSelectorErrors) {
+    for (const auto& [file, symbol] : {std::pair{"known-win-x64.exe", "known_export"},
+                                      std::pair{"hello.elf", "main"}}) {
+        OperationResult<FunctionDisassemble> result;
+        {
+            const auto source = peelf::storage::NativeSource::local(fixture_path(file));
+            ASSERT_TRUE(source);
+            const auto opened = AnalysisSnapshot::open(peelf::storage::NativeByteReader{}, *source);
+            ASSERT_TRUE(opened);
+            OperationRequest<FunctionDisassemble> request{
+                .request_id = "decode", .snapshot = *opened, .input = NameSelector{symbol}};
+            request.limits.instructions = 4096;
+            result = disassemble_function(request);
+            ASSERT_TRUE(result.valid_outcome());
+            ASSERT_TRUE(result.value);
+            EXPECT_EQ(result.request_id, "decode");
+            EXPECT_EQ(result.snapshot, (*opened)->id());
+            EXPECT_EQ(result.value->function.name, symbol);
+            const auto& extent = result.value->function.extent;
+            std::size_t consumed = 0;
+            for (const auto& insn : result.value->instructions) {
+                EXPECT_EQ(insn.address, extent.virtual_address + consumed);
+                ASSERT_FALSE(insn.bytes.empty());
+                const auto bytes = (*opened)->raw_bytes().subspan(
+                    static_cast<std::size_t>(extent.file_offset) + consumed, insn.bytes.size());
+                EXPECT_TRUE(std::ranges::equal(insn.bytes, bytes));
+                consumed += insn.bytes.size();
+            }
+            EXPECT_LE(consumed, extent.size);
+            if (result.status == OutcomeStatus::Complete) EXPECT_EQ(consumed, extent.size);
+            request.input = NameSelector{"missing_function_42"};
+            const auto missing = disassemble_function(request);
+            ASSERT_TRUE(missing.error);
+            EXPECT_EQ(missing.error->code, ErrorCode::SelectorNotFound);
+            EXPECT_FALSE(missing.value);
+        }
+        ASSERT_FALSE(result.value->instructions.empty());
+        const auto& first = result.value->instructions.front();
+        if (result.value->function.name == "main") {
+            EXPECT_EQ(result.status, OutcomeStatus::Complete);
+            EXPECT_EQ(first.mnemonic, "endbr64");
+            EXPECT_EQ(first.bytes, (std::vector<std::uint8_t>{0xf3, 0x0f, 0x1e, 0xfa}));
+        } else {
+            EXPECT_EQ(first.mnemonic, "int3");
+            EXPECT_EQ(first.bytes, (std::vector<std::uint8_t>{0xcc}));
+        }
+    }
+}
+
+TEST(OfflineDisassembly, ExclusiveEndCountAndSpacesGiveIdenticalAddresses) {
+    constexpr std::array<std::uint8_t, 6> bytes{0x55, 0x48, 0x89, 0xe5, 0x90, 0xc3};
+    const auto snapshot = x64_snapshot(bytes);
+    ASSERT_TRUE(snapshot);
+    constexpr std::uint64_t va = 0x401000;
+    for (const auto& [space, start] : {
+             std::pair{AddressSpace::VirtualAddress, va},
+             std::pair{AddressSpace::RelativeVirtualAddress, va - snapshot->image().image_base()},
+             std::pair{AddressSpace::FileOffset, std::uint64_t{0x1000}}}) {
+        OperationRequest<RangeDisassemble> request{
+            .request_id = "region", .snapshot = snapshot,
+            .input = AddressRange{space, start, EndAddress{start + 4}}};
+        const auto range = disassemble_range(request);
+        ASSERT_TRUE(range.value);
+        EXPECT_EQ(range.status, OutcomeStatus::Complete);
+        EXPECT_EQ(range.value->stop, StopReason::Completed);
+        ASSERT_EQ(range.value->instructions.size(), 2u);
+        EXPECT_EQ(range.value->instructions.back().address, va + 1);
+        EXPECT_EQ(range.value->instructions.back().mnemonic, "mov");
+        request.input.until = InstructionCount{2};
+        const auto counted = disassemble_range(request);
+        ASSERT_TRUE(counted.value);
+        ASSERT_EQ(counted.value->instructions.size(), 2u);
+        EXPECT_EQ(counted.value->instructions.back().bytes, range.value->instructions.back().bytes);
+        request.input.until = EndAddress{start + 3};
+        const auto split = disassemble_range(request);
+        ASSERT_TRUE(split.value);
+        EXPECT_EQ(split.status, OutcomeStatus::Partial);
+        EXPECT_EQ(split.value->stop, StopReason::InvalidInstruction);
+        EXPECT_EQ(split.value->instructions.size(), 1u);
+    }
+}
+
+TEST(OfflineDisassembly, ReportsInstructionByteAndPayloadLimitsWithoutSplittingInstructions) {
+    constexpr std::array<std::uint8_t, 5> code{0x55, 0x48, 0x89, 0xe5, 0xc3};
+    const auto snapshot = x64_snapshot(code);
+    ASSERT_TRUE(snapshot);
+    OperationRequest<RangeDisassemble> request{
+        .snapshot = snapshot, .input = AddressRange{AddressSpace::VirtualAddress, 0x401000, InstructionCount{3}}};
+    for (unsigned limit = 0; limit < 3; ++limit) {
+        request.limits.instructions = limit;
+        const auto limited = disassemble_range(request);
+        ASSERT_TRUE(limited.value);
+        EXPECT_EQ(limited.status, OutcomeStatus::Partial);
+        EXPECT_EQ(limited.value->stop, StopReason::Limit);
+        EXPECT_EQ(limited.value->instructions.size(), limit);
+        ASSERT_FALSE(limited.diagnostics.empty());
+        EXPECT_EQ(limited.diagnostics.front().code, "limit.exceeded");
+    }
+    request.limits.instructions = 3;
+    EXPECT_EQ(disassemble_range(request).status, OutcomeStatus::Complete);
+    request.limits.function_bytes = 3;
+    const auto bounded = disassemble_range(request);
+    ASSERT_TRUE(bounded.value);
+    EXPECT_EQ(bounded.value->stop, StopReason::Limit);
+    EXPECT_EQ(bounded.value->instructions.size(), 1u);
+    request.limits.function_bytes = code.size();
+    request.limits.result_bytes = 0;
+    const auto no_payload = disassemble_range(request);
+    ASSERT_TRUE(no_payload.value);
+    EXPECT_EQ(no_payload.value->stop, StopReason::Limit);
+    EXPECT_TRUE(no_payload.value->instructions.empty());
+
+    auto file = peelf::storage::load_file(fixture_path("hello.elf"), peelf::storage::image_limit);
+    ASSERT_TRUE(file);
+    const auto elf = AnalysisSnapshot::from_bytes(std::move(*file));
+    ASSERT_TRUE(elf);
+    OperationRequest<FunctionDisassemble> fn{.snapshot = *elf, .input = NameSelector{"main"}};
+    fn.limits.instructions = 1;
+    const auto one = disassemble_function(fn);
+    ASSERT_TRUE(one.value);
+    EXPECT_EQ(one.status, OutcomeStatus::Partial);
+    EXPECT_EQ(one.value->instructions.size(), 1u);
+    fn.limits.instructions = 10;
+    fn.limits.function_bytes = 4;
+    const auto prefix = disassemble_function(fn);
+    ASSERT_TRUE(prefix.value);
+    EXPECT_EQ(prefix.status, OutcomeStatus::Partial);
+    EXPECT_TRUE(prefix.value->function.extent.truncated);
+    EXPECT_EQ(prefix.value->instructions.size(), 1u);
+}
+
+TEST(OfflineDisassembly, MappingAndDecoderFailuresPreserveOnlyValidPrefixes) {
+    constexpr std::array<std::uint8_t, 2> code{0x90, 0xc3};
+    OperationRequest<RangeDisassemble> req{.snapshot = x64_snapshot(code),
+        .input = AddressRange{AddressSpace::VirtualAddress, 0x401000, InstructionCount{3}}};
+    const auto short_read = disassemble_range(req);
+    ASSERT_TRUE(short_read.value);
+    EXPECT_EQ(short_read.status, OutcomeStatus::Partial);
+    EXPECT_EQ(short_read.value->stop, StopReason::Unmapped);
+    ASSERT_EQ(short_read.value->instructions.size(), 2u);
+    // Inflate the section and place plausible bytes just beyond the loader mapping.
+    auto inflated = build_synthetic_elf64_with_text_and_bss(62, code, 0x2000, 0x4000);
+    inflated[0x1002] = 0x90;
+    auto clamped = AnalysisSnapshot::from_bytes(peelf::storage::ByteLease::adopt(std::move(inflated)));
+    ASSERT_TRUE(clamped);
+    req.snapshot = *clamped;
+    const auto mapped_only = disassemble_range(req);
+    ASSERT_TRUE(mapped_only.value);
+    EXPECT_EQ(mapped_only.value->stop, StopReason::Unmapped);
+    EXPECT_EQ(mapped_only.value->instructions.size(), 2u);
+    req.input.start = 0x500000; // .bss has no file backing
+    const auto bss = disassemble_range(req);
+    ASSERT_TRUE(bss.error);
+    EXPECT_EQ(bss.error->code, ErrorCode::AddressUnmapped);
+    req.input = AddressRange{AddressSpace::VirtualAddress, 0x401000, EndAddress{0x401000}};
+    const auto empty = disassemble_range(req);
+    ASSERT_TRUE(empty.error);
+    EXPECT_EQ(empty.error->code, ErrorCode::RequestInvalid);
+    req.input.until = InstructionCount{0};
+    EXPECT_EQ(disassemble_range(req).status, OutcomeStatus::Failed);
+    req.input = AddressRange{AddressSpace::FileOffset, std::numeric_limits<std::uint64_t>::max(), InstructionCount{1}};
+    EXPECT_EQ(disassemble_range(req).status, OutcomeStatus::Failed);
+    req.input = AddressRange{AddressSpace::VirtualAddress, 0x401000, InstructionCount{2}};
+    constexpr std::array<std::uint8_t, 2> incomplete{0x90, 0x0f};
+    req.snapshot = x64_snapshot(incomplete);
+    const auto invalid = disassemble_range(req);
+    ASSERT_TRUE(invalid.value);
+    EXPECT_EQ(invalid.status, OutcomeStatus::Partial);
+    EXPECT_EQ(invalid.value->stop, StopReason::InvalidInstruction);
+    EXPECT_EQ(invalid.value->instructions.size(), 1u);
+}
+
+TEST(OfflineDisassembly, MixedArmAndThumbRangesAndIndependentConcurrentDecoders) {
+    constexpr std::array<std::uint8_t, 12> code{
+        0x2a, 0, 0xa0, 0xe3, 0x1e, 0xff, 0x2f, 0xe1, 0x07, 0x20, 0x70, 0x47};
+    auto opened = AnalysisSnapshot::from_bytes(peelf::storage::ByteLease::adopt(
+        build_synthetic_arm32_mixed_thumb_elf(code, 8, false)));
+    ASSERT_TRUE(opened);
+    OperationRequest<FunctionDisassemble> request{.snapshot = *opened, .input = NameSelector{"thumb_func"}};
+    const auto thumb = disassemble_function(request);
+    ASSERT_TRUE(thumb.value) << thumb.error->message;
+    EXPECT_EQ(thumb.status, OutcomeStatus::Complete);
+    EXPECT_EQ(thumb.value->function.decode_mode, DecodeMode::Thumb);
+    ASSERT_EQ(thumb.value->instructions.size(), 2u);
+    EXPECT_EQ(thumb.value->instructions.front().address, 0x10008u);
+    EXPECT_EQ(thumb.value->instructions.front().bytes, (std::vector<std::uint8_t>{0x07, 0x20}));
+    EXPECT_EQ(thumb.value->instructions.back().mnemonic, "bx");
+    OperationRequest<RangeDisassemble> range{.snapshot = *opened,
+        .input = AddressRange{AddressSpace::VirtualAddress, 0x10000, EndAddress{0x1000c}}};
+    const auto mixed = disassemble_range(range);
+    ASSERT_TRUE(mixed.value);
+    ASSERT_EQ(mixed.value->instructions.size(), 4u);
+    EXPECT_EQ(mixed.value->instructions[2].bytes, thumb.value->instructions[0].bytes);
+    range.input = AddressRange{AddressSpace::VirtualAddress, 0x10009, EndAddress{0x1000c}};
+    const auto tagged = disassemble_range(range);
+    ASSERT_TRUE(tagged.value);
+    EXPECT_EQ(tagged.status, OutcomeStatus::Complete);
+    EXPECT_EQ(tagged.value->instructions.size(), 2u);
+    range.input.decode_mode = DecodeMode::Default;
+    const auto bad = disassemble_range(range);
+    ASSERT_TRUE(bad.error);
+    EXPECT_EQ(bad.error->code, ErrorCode::RequestInvalid);
+    std::vector<std::future<OperationResult<FunctionDisassemble>>> reads;
+    for (unsigned i = 0; i < 8; ++i) {
+        request.input = NameSelector{i % 2 == 0 ? "arm_func" : "thumb_func"};
+        reads.push_back(std::async(std::launch::async, [request] { return disassemble_function(request); }));
+    }
+    for (std::size_t i = 0; i < reads.size(); ++i) {
+        const auto result = reads[i].get();
+        ASSERT_TRUE(result.value);
+        ASSERT_EQ(result.value->instructions.size(), 2u);
+        EXPECT_EQ(result.value->instructions.front().bytes.size(), i % 2 == 0 ? 4u : 2u);
+    }
+}
+
+TEST(OfflineDisassembly, CancellationAndDeadlineHaveDistinctCodesAndNoSpuriousCompletion) {
+    const std::vector<std::uint8_t> code(257, 0x90);
+    OperationRequest<RangeDisassemble> req{.snapshot = x64_snapshot(code),
+        .input = AddressRange{AddressSpace::VirtualAddress, 0x401000, InstructionCount{257}}};
+    const auto limited = disassemble_range(req);
+    ASSERT_TRUE(limited.value);
+    EXPECT_EQ(limited.value->stop, StopReason::Limit);
+    EXPECT_EQ(limited.value->instructions.size(), 256u);
+    req.limits.instructions = 257;
+    const auto complete = disassemble_range(req);
+    ASSERT_TRUE(complete.value);
+    ASSERT_EQ(complete.value->instructions.size(), 257u);
+    EXPECT_EQ(complete.value->instructions.back().address, 0x401100u);
+    std::stop_source source;
+    source.request_stop();
+    const auto cancelled = disassemble_range(req, source.get_token());
+    EXPECT_EQ(cancelled.status, OutcomeStatus::Cancelled);
+    ASSERT_TRUE(cancelled.error && cancelled.value);
+    EXPECT_EQ(cancelled.error->code, ErrorCode::JobCancelled);
+    EXPECT_EQ(cancelled.value->stop, StopReason::Cancelled);
+    req.limits.per_item_timeout = std::chrono::milliseconds::zero();
+    const auto late = disassemble_range(req);
+    ASSERT_TRUE(late.error);
+    EXPECT_EQ(late.error->code, ErrorCode::JobDeadlineExceeded);
+    EXPECT_EQ(late.status, OutcomeStatus::Cancelled);
+    OperationRequest<FunctionDisassemble> function{.snapshot = req.snapshot, .input = NameSelector{"missing"}};
+    function.limits.deadline = std::chrono::steady_clock::time_point{};
+    EXPECT_EQ(disassemble_function(function).status, OutcomeStatus::Cancelled);
+    EXPECT_EQ(disassemble_function({}).status, OutcomeStatus::Failed);
+}
+} // namespace
