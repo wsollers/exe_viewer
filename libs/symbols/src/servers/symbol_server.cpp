@@ -12,6 +12,7 @@
 #include <cctype>
 #include <format>
 #include <span>
+#include <system_error>
 #include <utility>
 
 namespace peelf {
@@ -133,9 +134,24 @@ constexpr std::string_view kDebuginfodServer = "https://debuginfod.elfutils.org"
     return url;
 }
 
+[[nodiscard]] std::filesystem::path cache_folder(const std::filesystem::path& cache,
+                                                 SymbolServerKind kind) {
+    return cache / (kind == SymbolServerKind::Microsoft ? "microsoft" : "debuginfod");
+}
+
+/// The user can put the cache inside a source tree. Git then ignores the downloaded files. Not
+/// being able to write this file is no reason to lose a download.
+void keep_out_of_git(const std::filesystem::path& folder) {
+    const auto rules = folder / ".gitignore";
+    std::error_code error;
+    if (!std::filesystem::exists(rules, error)) {
+        (void)storage::save_file(rules, std::string_view("*\n"), storage::report_output);
+    }
+}
+
 [[nodiscard]] std::filesystem::path cache_path(const std::filesystem::path& cache,
                                                const SymbolFileKey& key) {
-    auto path = cache / (key.kind == SymbolServerKind::Microsoft ? "microsoft" : "debuginfod");
+    auto path = cache_folder(cache, key.kind);
     for (const std::string& part : key.parts) {
         path /= storage::native_path_from_utf8(part).value_or(std::filesystem::path{});
     }
@@ -346,6 +362,7 @@ SymbolFetch SymbolStore::fetch_file(const SymbolFileKey& key, const ImageIdentit
             problem = server.url + " sent a file that does not belong to this module";
             continue;
         }
+        keep_out_of_git(cache_folder(settings_.cache, key.kind));
         if (const auto saved = storage::save_file(path, bytes, storage::report_output); !saved) {
             return {.status = SymbolFetchStatus::Failed, .detail = saved.error().message};
         }
