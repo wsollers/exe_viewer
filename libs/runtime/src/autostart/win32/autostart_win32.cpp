@@ -10,7 +10,6 @@
 
 #include <peelf/runtime/autostart/command_text.hpp>
 
-#include <propsys.h>
 #include <shlobj.h>
 #include <shobjidl.h>
 
@@ -101,19 +100,18 @@ struct FolderFiles {
 
 /// The app that a shortcut opens when it leads to a store app and not to a file.
 [[nodiscard]] std::string shortcut_app(IShellLinkW* link) {
-    constexpr PROPERTYKEY kTarget{
-        // System.Link.TargetParsingPath
-        {0xb9b4b3fc, 0x2b51, 0x4a42, {0xb5, 0xd8, 0x32, 0x41, 0x46, 0xaf, 0xcf, 0x25}},
-        2};
-    ComPointer<IPropertyStore> store;
-    PROPVARIANT value{};
-    if (!store.query(link) || FAILED(store->GetValue(kTarget, &value))) {
+    PIDLIST_ABSOLUTE raw_target = nullptr;
+    if (link->GetIDList(&raw_target) != S_OK) {
         return {};
     }
-    const std::unique_ptr<PROPVARIANT, decltype(&::PropVariantClear)> owned(&value,
-                                                                            &::PropVariantClear);
-    const bool text = value.vt == VT_LPWSTR && value.pwszVal != nullptr;
-    auto out = text ? utf8(value.pwszVal) : std::string{};
+    const std::unique_ptr<ITEMIDLIST, decltype(&::CoTaskMemFree)> target(raw_target,
+                                                                         &::CoTaskMemFree);
+    PWSTR raw_name = nullptr;
+    if (FAILED(::SHGetNameFromIDList(raw_target, SIGDN_PARENTRELATIVEPARSING, &raw_name))) {
+        return {};
+    }
+    const std::unique_ptr<wchar_t, decltype(&::CoTaskMemFree)> name(raw_name, &::CoTaskMemFree);
+    auto out = utf8(raw_name);
     return out.contains('!') ? out : std::string{}; // `Package_publisher!App`
 }
 
