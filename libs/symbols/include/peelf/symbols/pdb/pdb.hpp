@@ -4,6 +4,7 @@
 
 #include <peelf/images/common/image_identity.hpp>
 #include <peelf/foundation/error.hpp>
+#include <peelf/symbols/index/function_prototype.hpp>
 
 #include <array>
 #include <cstdint>
@@ -86,9 +87,11 @@ struct PdbSymbol {
     std::uint32_t segment_offset = 0;
     bool is_function = false;
     bool is_public = false;
+    bool is_local = false; // Only its own object file calls it by name.
     std::string module_name{};
     std::string library_name{};
     std::string signature_type{};
+    std::optional<FunctionPrototype> prototype{};
     std::vector<PdbVariableInfo> parameters{};
     std::vector<PdbVariableInfo> locals{};
 };

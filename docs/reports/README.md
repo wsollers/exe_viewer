@@ -7,5 +7,6 @@ Dated audits, comparisons and final reports. Each one describes the revision it 
 | [2026-12-23 C++23 audit](2026-12-23-cpp23-audit.md) | Known defects by ID (P1-xx, P2-xx), with location, consequence and suggested fix |
 | [2026-12-24 System Monitor](2026-12-24-system-monitor.md) | What was delivered, tested and left out |
 | [2026-12-24 Decompiler approach](2026-12-24-decompiler-approach.md) | Measurements of Ghidra, Rizin and the bundled engine, the risks and the plan |
+| [2026-12-24 Bundled Ghidra engine](2026-12-24-bundled-ghidra-engine.md) | What was delivered, timings, comparison with Ghidra Headless and known gaps |
 
 Name a new report `YYYY-MM-DD-topic.md`, state the revision it describes, and add a row here. This repository is public, so leave out secrets, machine names and private links.

@@ -621,9 +621,101 @@ void add_dia_types(IDiaSymbol& global, std::vector<DataTypeRecord>& out) {
     return out;
 }
 
-[[nodiscard]] std::vector<DebugFunctionVariableSet> convert_pdb_function_variables(
-    std::span<const peelf::PdbSymbol> symbols,
-    std::uint64_t image_base) {
+// The type records hold no parameter names. They come from the function's variables. Returns
+// whether every parameter was found.
+[[nodiscard]] bool name_pdb_parameters(peelf::FunctionPrototype& prototype,
+                                       const peelf::PdbSymbol& symbol) {
+    auto& parameters = prototype.parameters;
+    if (symbol.parameters.size() == parameters.size()) {
+        for (std::size_t i = 0; i < parameters.size(); ++i) {
+            parameters[i].name = symbol.parameters[i].name;
+        }
+        return true;
+    }
+    // Unoptimized x64 code lists parameters as ordinary variables. They are the last ones on
+    // the stack, in the eight-byte slots that the caller reserves.
+    std::map<std::int64_t, const peelf::PdbVariableInfo*> slots;
+    for (const peelf::PdbVariableInfo& local : symbol.locals) {
+        if (local.frame_offset && local.location.starts_with("[rsp")) {
+            slots.emplace(*local.frame_offset, &local);
+        }
+    }
+    if (slots.size() < parameters.size()) {
+        return false;
+    }
+    auto slot = std::prev(slots.end(), static_cast<std::ptrdiff_t>(parameters.size()));
+    const std::int64_t first = slot->first;
+    std::vector<std::string> names;
+    for (const auto& parameter : parameters) {
+        if (slot->first != first + static_cast<std::int64_t>(names.size() * 8u) ||
+            slot->second->type_name != parameter.type) {
+            return false;
+        }
+        names.push_back(slot->second->name);
+        ++slot;
+    }
+    for (std::size_t i = 0; i < parameters.size(); ++i) {
+        parameters[i].name = std::move(names[i]);
+    }
+    return true;
+}
+
+// Like has_usable_prototype, for a prototype from a PDB file.
+[[nodiscard]] bool is_called_as_declared(const peelf::PdbSymbol& symbol, bool parameters_found,
+                                         const peelf::IBinaryImage& image) {
+    if (!symbol.is_local) {
+        return true;
+    }
+    // Compilers drop parameters of local functions, and on 32-bit x86 they also choose
+    // registers for them.
+    const bool on_stack = image.architecture() == peelf::Architecture::X86;
+    return parameters_found && std::ranges::all_of(symbol.parameters, [&](const auto& parameter) {
+               return on_stack
+                          ? parameter.frame_offset.value_or(-1) >= 0
+                          : !parameter.location.empty() && parameter.location != "<optimized_out>";
+           });
+}
+
+// Compilers make copies of a function that take other parameters than the source declares.
+// The debug information does not always say so, but the symbol's name does.
+[[nodiscard]] std::set<std::uint64_t> specialized_copies(const peelf::IBinaryImage& image) {
+    static constexpr auto suffixes =
+        std::to_array<std::string_view>({".isra.", ".constprop.", ".part.", ".specialized."});
+    std::set<std::uint64_t> addresses;
+    for (const auto& symbol : image.symbols()) {
+        if (std::ranges::any_of(
+                suffixes, [&](std::string_view suffix) { return symbol.name.contains(suffix); })) {
+            addresses.insert(symbol.virtual_address);
+        }
+    }
+    return addresses;
+}
+
+// Whether the declaration tells the whole truth about how the compiled function is called.
+[[nodiscard]] bool has_usable_prototype(const peelf::DwarfFunctionSymbol& function,
+                                        const peelf::IBinaryImage& image) {
+    // Minimal debug information (-g1) leaves out types and parameters.
+    const auto& prototype = function.prototype;
+    if (function.nonstandard_call) {
+        return false;
+    }
+    if (prototype.parameters.empty() && !prototype.variadic && prototype.return_type == "void") {
+        return false;
+    }
+    if (image.architecture() != peelf::Architecture::X86) {
+        return true;
+    }
+    // Compilers pass arguments of local functions in registers of their choice on 32-bit x86,
+    // and so do some Windows calling conventions.
+    const bool on_stack = std::ranges::all_of(function.parameters, [](const auto& parameter) {
+        return parameter.frame_offset.value_or(-1) >= 0;
+    });
+    return on_stack || (function.external && image.format() == peelf::Format::ELF);
+}
+
+[[nodiscard]] std::vector<DebugFunctionVariableSet>
+convert_pdb_function_variables(std::span<const peelf::PdbSymbol> symbols,
+                               const peelf::IBinaryImage& image, std::uint64_t image_base) {
     std::vector<DebugFunctionVariableSet> out;
     for (const peelf::PdbSymbol& ps : symbols) {
         if (!ps.is_function || ps.relative_address == 0u ||
@@ -639,7 +731,12 @@ void add_dia_types(IDiaSymbol& global, std::vector<DataTypeRecord>& out) {
             .byte_size = ps.byte_size,
             .return_or_signature_type = ps.signature_type,
             .source_kind = "pdb",
+            .prototype = ps.prototype,
         };
+        if (fset.prototype &&
+            !is_called_as_declared(ps, name_pdb_parameters(*fset.prototype, ps), image)) {
+            fset.prototype.reset();
+        }
         for (const peelf::PdbVariableInfo& pv : ps.parameters) {
             fset.parameters.push_back(DebugVariableRecord{
                 .name = pv.name,
@@ -743,7 +840,7 @@ void add_dia_types(IDiaSymbol& global, std::vector<DataTypeRecord>& out) {
     const auto dup_types = std::ranges::unique(result.types, {}, &DataTypeRecord::name);
     result.types.erase(dup_types.begin(), dup_types.end());
 
-    result.function_variables = convert_pdb_function_variables(parsed->symbols, image_base);
+    result.function_variables = convert_pdb_function_variables(parsed->symbols, image, image_base);
     result.lines = convert_pdb_lines(parsed->lines, image_base);
     return result;
 }
@@ -923,7 +1020,7 @@ DebugSymbolLoadResult load_pdb_debug_symbols(const std::filesystem::path& pdb_pa
         native_pdb.has_value()) {
         result.lines = convert_pdb_lines(native_pdb->lines, image_base);
         result.function_variables =
-            convert_pdb_function_variables(native_pdb->symbols, image_base);
+            convert_pdb_function_variables(native_pdb->symbols, image, image_base);
     }
 
     result.status = DebugSymbolLoadStatus::Loaded;
@@ -1077,6 +1174,7 @@ DebugSymbolLoadResult load_dwarf_debug_symbols_from_image(
     result.status = DebugSymbolLoadStatus::Loaded;
     result.diagnostic = diagnostic_label.empty() ? std::string("DWARF") : std::string(diagnostic_label);
 
+    const auto copies = specialized_copies(dwarf_source_image);
     result.symbols.reserve(parsed->functions.size());
     for (const peelf::DwarfFunctionSymbol& fn : parsed->functions) {
         if (fn.low_pc == 0) {
@@ -1108,6 +1206,9 @@ DebugSymbolLoadResult load_dwarf_debug_symbols_from_image(
                 .return_or_signature_type = fn.return_type,
                 .source_kind = "dwarf",
             };
+            if (!copies.contains(fn.low_pc) && has_usable_prototype(fn, target_image)) {
+                fset.prototype = fn.prototype;
+            }
             for (const peelf::DwarfVariableInfo& pv : fn.parameters) {
                 fset.parameters.push_back(DebugVariableRecord{
                     .name = pv.name,
@@ -1285,6 +1386,16 @@ std::vector<DebugSymbol> rebase_debug_symbols(std::span<const DebugSymbol> symbo
         rebased.push_back(std::move(sym));
     }
     return rebased;
+}
+
+void rebase_debug_functions(std::span<DebugFunctionVariableSet> functions,
+                            std::uint64_t image_base) {
+    for (DebugFunctionVariableSet& function : functions) {
+        if (function.relative_virtual_address != 0) {
+            function.virtual_address =
+                checked_add_rva(image_base, function.relative_virtual_address).value_or(0);
+        }
+    }
 }
 
 std::vector<SourceLineMapping> rebase_source_lines(std::span<const SourceLineMapping> lines,

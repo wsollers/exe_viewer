@@ -1521,7 +1521,7 @@
         {
           "path": "frontends/cli/src/headless_cli.cpp",
           "symbols": [
-            "session->decompile_function(q)"
+            "session->decompile_function(q, use_ghidra_engine"
           ]
         },
         {
@@ -1545,7 +1545,7 @@
           "evidence": [
             {
               "path": "frontends/cli/src/headless_cli.cpp",
-              "symbol": "session->decompile_function(q)",
+              "symbol": "session->decompile_function(q, use_ghidra_engine",
               "basis": "source"
             },
             {
@@ -1792,7 +1792,7 @@
           "evidence": [
             {
               "path": "frontends/cli/src/headless_cli.cpp",
-              "symbol": "session->decompile_function(q)",
+              "symbol": "session->decompile_function(q, use_ghidra_engine",
               "basis": "source"
             }
           ]

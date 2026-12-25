@@ -350,6 +350,38 @@ TEST(Decompiler, GhidraAdapterUsesSnapshotAndHandlesFailures) {
     EXPECT_EQ(backend.decompile(request).status,DecompileStatus::Unavailable);
 }
 
+TEST(Decompiler, GhidraImportKeepsZeroBasedElfAddresses) {
+    peelf_test::ScopedTempDir temp_dir("peelf_ghidra_base");
+    const auto home=temp_dir/"ghidra";
+    std::filesystem::create_directories(home/"Ghidra/Framework/Utility/lib");
+    { std::ofstream file(home/"Ghidra/Framework/Utility/lib/Utility.jar"); }
+    { std::ofstream file(home/"PeelfDecompile.java"); }
+    struct Runner final : IBackendRunner {
+        mutable std::vector<std::string> args;
+        BackendProcessResult run(const std::filesystem::path&,const std::vector<std::string>& values,std::chrono::milliseconds,std::stop_token) const override {
+            args=values;
+            return {1};
+        }
+    } runner;
+    const std::vector<std::string> expected{"-loader","ElfLoader","-loader-imagebase","0"};
+    const auto keeps_base=[&](const std::filesystem::path& path,bool reuse) {
+        DecompilerSettings settings; settings.ghidra_home=home; settings.reuse_analysis=reuse;
+        settings.cache_directory=temp_dir/"cache";
+        BinaryModel model;
+        EXPECT_TRUE(model.load_file(path.string()));
+        DecompileRequest request; request.architecture=peelf::Architecture::X86_64;
+        request.image_bytes.assign(model.bytes().begin(),model.bytes().end());
+        (void)GhidraDecompiler(settings,home,runner).decompile(request);
+        return !std::ranges::search(runner.args,expected).empty();
+    };
+    const std::filesystem::path matrix(PEELF_BIN_MATRIX_DIR);
+    for (const bool reuse : {false,true}) {
+        EXPECT_TRUE(keeps_base(matrix/"elf-linux-x86_64-64-le-callgraph.so",reuse));
+        EXPECT_FALSE(keeps_base(matrix/"elf-linux-x86_64-64-le-callgraph.elf",reuse));
+        EXPECT_FALSE(keeps_base(matrix/"pe-windows-x86_64-64-le-callgraph.dll",reuse));
+    }
+}
+
 class GhidraIntegration : public ::testing::TestWithParam<const char*> {};
 TEST_P(GhidraIntegration, ProducesMappedCForCpuFixture) {
     auto settings=discover_decompilers({});
@@ -395,7 +427,8 @@ INSTANTIATE_TEST_SUITE_P(RealBackend,GhidraIntegration,::testing::Values(
     "elf-linux-ppc-32-be-callgraph.elf", "elf-linux-ppc64-64-be-callgraph.elf",
     "known-linux-riscv32-elf32-le.elf", "elf-linux-riscv64-64-le-callgraph.elf",
     "pe-windows-x86-32-le-callgraph.dll", "pe-windows-x86_64-64-le-callgraph.dll",
-    "known-linux-arm-elf32-le.elf"));
+    "known-linux-arm-elf32-le.elf", "elf-linux-x86_64-64-le-callgraph.so",
+    "elf-linux-arm64-64-le-callgraph.so"));
 
 TEST(Decompiler, ContainingFunctionWinsOverInteriorBlock) {
     BinaryModel model;

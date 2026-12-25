@@ -1,4 +1,5 @@
 #include <peelf/gui/workspace/ui_app.hpp>
+#include <peelf/analysis/decompile/debug_signatures.hpp>
 #include <peelf/analysis/decompile/structured_decompiler.hpp>
 #include <peelf/gui/workspace/logger.hpp>
 #include <peelf/platform/runtime_paths.hpp>
@@ -489,6 +490,11 @@ void UiApp::request_decompile(bool force_reanalyze) {
                 request.function_override = *alt_ov;
             }
         }
+        if (const auto* debug =
+                find_debug_function(model_.debug_functions(), request.address,
+                                    root->raw_name.empty() ? root->name : root->raw_name)) {
+            request.debug_function = *debug;
+        }
         if (root->virtual_address.has_value()) {
             if (const auto* note = annotations_.find(*root->virtual_address);
                 note != nullptr && !note->name.empty()) {
@@ -556,6 +562,10 @@ void UiApp::request_decompile(bool force_reanalyze) {
                 }
                 request.image_bytes = std::move(*snapshot);
             }
+            request.layout = describe_image_layout(*image, symbol_index_);
+            if (chosen_provider == DecompilerProvider::GhidraEngine) {
+                request.prototypes = describe_function_prototypes(model_.debug_functions());
+            }
         }
         resolved_cache_key = cache_key;
     } else if (model_.is_live_process()) {
@@ -589,6 +599,10 @@ void UiApp::request_decompile(bool force_reanalyze) {
             thumb_mode_,
             true);
         request.image_bytes = std::move(*bytes);
+#ifdef _WIN32
+        // Code without an image still follows the calling convention of its system.
+        request.layout.format = peelf::Format::PE;
+#endif
         resolved_root = SymbolRecord{
             .name = fn_name,
             .virtual_address = selected_va,
@@ -788,12 +802,13 @@ void UiApp::render_decompiler() {
     if (!ImGui::Begin("Decompiler",&show_decompiler_)) { ImGui::End(); return; }
     const bool job_busy = decompile_controller_.is_busy();
     ImGui::BeginDisabled(job_busy);
-    static constexpr std::array<const char*, 5> kDecompilerProviderItems = {
+    static constexpr std::array<const char*, 6> kDecompilerProviderItems = {
         "Ghidra",
         "Binary Ninja HLIL",
         "Annotated assembly",
         "Structured Pseudo-C (built-in)",
         "RetDec CLI",
+        "Ghidra engine (bundled)",
     };
     ImGui::SetNextItemWidth(-1);
     ImGui::Combo("##provider",
@@ -854,6 +869,8 @@ void UiApp::render_decompiler() {
             ImGui::SetNextItemWidth(-1);
             ImGui::InputTextWithHint("##retdec", "retdec-decompiler", decompiler_retdec_, sizeof(decompiler_retdec_));
             ImGui::InputInt("Timeout (seconds)", &decompiler_timeout_);
+        } else if (decompiler_provider_ == static_cast<int>(DecompilerProvider::GhidraEngine)) {
+            ImGui::TextWrapped("Included with this program. It needs no Java and no Ghidra installation.");
         }
         if (ImGui::Button("Save settings")) {
             DecompilerSettings settings{};

@@ -281,6 +281,7 @@ These CMake options are defined in the top-level `CMakeLists.txt`:
 | `PEELF_BUILD_SHARED` | `OFF` (Win32) / `ON` (POSIX) | Build supported library targets as shared libraries |
 | `PEELF_BUILD_TESTS` | `ON` | Build the GoogleTest unit & integration suite (registered tests depend on configuration and optional providers) |
 | `PEELF_WARNINGS_AS_ERRORS` | `ON` | Enforce `-Werror` (Clang/GCC) and `/W4 /WX /FS` (MSVC) on project targets while isolating `FetchContent` headers as `SYSTEM` |
+| `PEELF_BUILD_GHIDRA_ENGINE` | `ON` | Build the bundled Ghidra decompiler, `peelf_ghidra_engine`. The first configure downloads about 24 MB of Ghidra sources |
 | `PEELF_ENABLE_SANITIZERS` | `OFF` (`ON` in `clang18-asan-ubsan`) | Enable AddressSanitizer and UndefinedBehaviorSanitizer across project and test targets |
 | `PEELF_ENABLE_FUZZERS` | `OFF` | Build the four Clang libFuzzer harnesses with ASan/UBSan; enabled by `clang18-fuzz` |
 | `PEELF_ENABLE_BINARY_NINJA_SDK` | `OFF` | Validate a local Binary Ninja C++ SDK/core library as a developer probe; the production integration uses the Python bridge |

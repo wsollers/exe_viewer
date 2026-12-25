@@ -376,6 +376,7 @@ Resolve these before the phases they gate; defaults are the recommended path.
 
 - **D1 — Decompiler backend (resolved behind `IDecompiler`).** Implemented backends:
   - *Ghidra headless* (`GhidraDecompiler` via `analyzeHeadless` + `PeelfDecompile.java`) — primary default when Ghidra is configured/discovered; persistent project reuse is implemented in `WU-02`.
+  - *Bundled Ghidra engine* (`GhidraEngineDecompiler` via `peelf_ghidra_engine`) — Ghidra's C++ decompiler as a helper program, without Java or an installation. Falls back to the in-tree decompiler. [Review on change][review]
   - *In-tree Structured Pseudo-C* (`StructuredPseudoCDecompiler` + `AnnotatedCodeDecompiler`) — zero-dependency CFG/structured-control-flow decompiler over Capstone; automatic fallback when external decompilers are unavailable.
   - *RetDec* (`RetDecDecompiler` CLI subprocess) — optional LLVM-based external backend.
   - *Binary Ninja* (`BinaryNinjaDecompiler` via `bn_decompile.py` Python subprocess bridge) — optional backend for installed BN licenses without linking proprietary SDK binaries.

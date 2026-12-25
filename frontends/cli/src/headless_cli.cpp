@@ -2,7 +2,10 @@
 
 #include "symbol_download_arguments.hpp"
 
+#include <peelf/analysis/decompile/ghidra_engine_decompiler.hpp>
 #include <peelf/analysis/dissection/binary_dissection.hpp>
+#include <peelf/analysis/operations/decompile.hpp>
+#include <peelf/platform/runtime_paths.hpp>
 #include <peelf/cli/inspection_cli.hpp>
 #include <peelf/lua/scripting.hpp>
 #include <peelf/foundation/text.hpp>
@@ -66,6 +69,8 @@ void print_help_usage(std::ostream& stdout_stream) {
         << "                               Graph export format (default: json for batch, else --output ext / dot)\n"
         << "\nHeadless Decompilation, Xrefs, Call-Chain Trace & LLM Dissection:\n"
         << "  --decompile <symbol|0xVA>    Decompile function(s) with built-in StructuredPseudoC (repeatable / --symbols-file)\n"
+        << "  --provider <structured|ghidra-engine>\n"
+        << "                               Decompiler for --decompile (default: structured, the built-in one)\n"
         << "  --xrefs <sym|0xVA|substr>    Harvest incoming (xrefs_to) & outgoing (xrefs_from) cross-references\n"
         << "  --trace-to <sink|0xVA>       Trace shortest call chains from entry points to sink (repeatable)\n"
         << "  --from <entry|0xVA>          Explicit entry function(s) for --trace-to (repeatable)\n"
@@ -395,6 +400,7 @@ std::optional<int> try_run_headless_or_help_cli(
         std::size_t max_depth = 8u;
         std::size_t max_instructions = 256u;
         std::optional<std::size_t> max_xrefs_override{};
+        bool use_ghidra_engine = false;
 
         for (std::size_t i = 0u; i < args.size(); ++i) {
             const std::string_view raw_arg = args[i];
@@ -505,6 +511,15 @@ std::optional<int> try_run_headless_or_help_cli(
                 auto val = require_next(flag);
                 if (!val.has_value()) return 1;
                 raw_format = lower_ascii(*val);
+            } else if (flag == "--provider" && has_decompile_flag) {
+                auto val = require_next(flag);
+                if (!val.has_value()) return 1;
+                use_ghidra_engine = *val == GhidraEngineDecompiler::provider_id;
+                if (!use_ghidra_engine && *val != "structured") {
+                    stderr_stream << "Error: unsupported --provider '" << *val
+                                  << "' (expected structured or " << GhidraEngineDecompiler::provider_id << ")\n";
+                    return 1;
+                }
             } else if (flag == "--max-depth") {
                 if (!parse_bounded_size(flag, 1u, 16u, max_depth)) return 1;
             } else if (flag == "--max-instructions") {
@@ -582,9 +597,24 @@ std::optional<int> try_run_headless_or_help_cli(
             HeadlessDecompileReport rpt{};
             rpt.binary_path = binary_path;
             rpt.architecture = session->image().architecture();
+            const BackendRunner runner;
+            const GhidraEngineDecompiler engine(
+                GhidraEngineDecompiler::bundled(current_executable_directory()), runner);
+            if (use_ghidra_engine && !engine.available()) {
+                stderr_stream << "Error: this build does not include the Ghidra engine\n";
+                return 1;
+            }
+            const GhidraEngineWithFallback engine_or_builtin(engine);
+            const peelf::operations::DecompileBinding binding{
+                .info = {.id = std::string(GhidraEngineDecompiler::provider_id), .version = "1",
+                         .state = peelf::operations::ProviderState::Usable},
+                .implementation = &engine_or_builtin,
+                .needs_image_bytes = true};
             for (const std::string& q : targets) {
-                auto item = session->decompile_function(q);
+                auto item = session->decompile_function(q, use_ghidra_engine ? &binding : nullptr);
                 if (item.has_value()) {
+                    if (use_ghidra_engine && item->provider != GhidraEngineDecompiler::provider_name)
+                        stderr_stream << "Note: " << q << ": " << item->diagnostic << "\n";
                     rpt.functions.push_back(std::move(*item));
                 } else {
                     if (first_error.empty()) first_error = item.error().message;

@@ -288,6 +288,9 @@ namespace viewer {
             return module_symbols_;
         }
         [[nodiscard]] std::span<const DataTypeRecord> debug_types() const noexcept { return active_debug_types_; }
+        // The parameters and variables of the current image's functions, at their current
+        // addresses.
+        [[nodiscard]] std::span<const DebugFunctionVariableSet> debug_functions() const;
         [[nodiscard]] std::span<const SourceLineMapping> source_lines() const noexcept { return active_source_lines_; }
         [[nodiscard]] const SourceLineMapping* find_source_line(std::uint64_t virtual_address,
                                                                 std::uint64_t max_distance = 64) const noexcept;
@@ -641,6 +644,7 @@ namespace viewer {
         bool demangle_symbols_ = true;
         std::map<std::string, std::vector<DebugSymbol>> debug_symbols_by_key_;
         std::map<std::string, std::vector<DataTypeRecord>> debug_types_by_key_;
+        std::map<std::string, std::vector<DebugFunctionVariableSet>> debug_functions_by_key_;
         std::map<std::string, std::vector<SourceLineMapping>> source_lines_by_key_;
         std::set<std::string> auto_loaded_debug_keys_;
         std::vector<ModuleSymbols> module_symbols_; ///< For modules of a process or crash dump.

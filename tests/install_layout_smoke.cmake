@@ -58,6 +58,26 @@ foreach(_res_file IN ITEMS theme.ini bn_decompile.py PeelfDecompile.java viewer.
   endif()
 endforeach()
 
+if(EXPECT_GHIDRA_ENGINE)
+  # The license files must travel with the language files.
+  foreach(_engine_file IN ITEMS x86.ldefs x86-64.sla AARCH64.sla LICENSE NOTICE)
+    if(NOT EXISTS "${_res_dir}/ghidra/${_engine_file}")
+      message(FATAL_ERROR "Installed Ghidra engine resource missing: ${_res_dir}/ghidra/${_engine_file}")
+    endif()
+  endforeach()
+  execute_process(
+    COMMAND "${_viewer_exe}" --headless "${ENGINE_FIXTURE_BIN}" --decompile first --provider ghidra-engine
+    WORKING_DIRECTORY "${STAGE_DIR}"
+    RESULT_VARIABLE _engine_rc
+    OUTPUT_VARIABLE _engine_out
+    ERROR_VARIABLE _engine_err
+    TIMEOUT 60
+  )
+  if(NOT _engine_rc STREQUAL "0" OR NOT _engine_out MATCHES "provider=Ghidra engine")
+    message(FATAL_ERROR "Installed Ghidra engine failed (rc=${_engine_rc}): stdout='${_engine_out}' stderr='${_engine_err}'")
+  endif()
+endif()
+
 foreach(_doc_file IN ITEMS README.md LICENSE USER_GUIDE.md ARCHITECTURE.md)
   if(NOT EXISTS "${STAGE_DIR}/${INSTALL_DOCDIR}/${_doc_file}")
     message(FATAL_ERROR "Installed documentation file missing: ${STAGE_DIR}/${INSTALL_DOCDIR}/${_doc_file}")

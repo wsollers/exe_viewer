@@ -83,6 +83,11 @@ Small binary samples used by the unit tests.
   record (`BOUND64.dll`), one resource directory/data-entry path, one CLR header,
   one `.tls` section with one TLS directory/callback, one overlay certificate
   table entry, one Load Config directory with Guard CF fields, and `IMAGE_FILE_MACHINE_AMD64`.
+- `debug_calls/` — one small in-house C program with debug information, built as a Linux
+  x86-64 library (DWARF 5) and as Windows x64 and x86 programs with their PDB files. It
+  calls functions with typed, floating-point and variable arguments.
+  `DebugSignatures` tests check how those calls decompile, also from a core file and a
+  crash dump. `build.sh` rebuilds all of them from `debug_calls.c`.
 - `make_known_fixtures.ps1` — regenerates the `known-*` binary fixtures from
   explicit fixed-width field writes.
 

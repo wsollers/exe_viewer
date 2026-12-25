@@ -21,6 +21,7 @@ subdirectories to populate, and no vendoring step to run.
 | AsmJit | `0bd5787b` | Optional assembly-to-bytes dependency when `PEELF_ENABLE_ASMTK=ON`; built static with tests/install disabled. |
 | AsmTK | `1261a46f` | Optional assembly parser frontend when `PEELF_ENABLE_ASMTK=ON`; built by the project from its small source list because upstream currently requires newer CMake than this project. |
 | Graphviz | `13.0.0` | Optional. Enable with `PEELF_ENABLE_GRAPHVIZ=ON` to fetch upstream Graphviz source for future DOT rendering hooks; default builds still emit DOT without requiring Graphviz. |
+| Ghidra decompiler | `12.1.4` @ `8b6bbb85` | Native decompiler sources and processor descriptions for `peelf_ghidra_engine`, enabled by `PEELF_BUILD_GHIDRA_ENGINE=ON` (default). See `ghidra_engine.cmake`. Only about 24 MB of the repository is downloaded. Apache 2.0: its `LICENSE` and `NOTICE` are installed with the processor descriptions. |
 
 > **Reproducibility note:** Dear ImGui is pinned to a specific `docking`-branch
 > commit (`2af6dd96`, 2026-06-04), verified to contain the Vulkan-backend
