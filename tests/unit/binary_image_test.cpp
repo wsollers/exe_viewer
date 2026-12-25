@@ -619,6 +619,27 @@ TEST(BinaryImage, FindsTheCodeViewRecordOfAMappedPeImage) {
     }
 }
 
+TEST(BinaryImage, MappedPeLeavesUndeclaredOrTruncatedDebugDirectoriesAlone) {
+    constexpr std::size_t opt = 0x80 + 24;
+    constexpr std::size_t debug = opt + 0x70 + 6 * 8;
+    constexpr std::size_t entry = 0x400;
+    auto bytes = read_all(fixture_path("known-win-x64.exe"));
+    ASSERT_GE(bytes.size(), entry + 28);
+    put32(bytes, debug, entry);
+    put32(bytes, debug + 4, 28);
+    put32(bytes, entry + 20, 0x1050);
+    put32(bytes, entry + 24, 0x450);
+    const auto unchanged = [&] {
+        const auto mapped = peelf::normalize_mapped_pe_for_file_parsers(bytes, 0x140000000ULL);
+        EXPECT_EQ(mapped[entry + 25], 0x04);
+    };
+    put32(bytes, opt + 0x6C, 6); // Directory indexes 0 through 5 only.
+    unchanged();
+    put32(bytes, opt + 0x6C, 7);
+    put32(bytes, debug + 4, 0xFFFFFFFFu);
+    unchanged();
+}
+
 TEST(BinaryImage, ParsesPeTlsDirectoriesAcrossFixtureMatrix) {
     struct ExpectedTls {
         const char* name;

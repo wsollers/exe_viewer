@@ -934,9 +934,18 @@ Result<std::unique_ptr<ICrashDumpSession>> open_minidump_bytes(
                     recorded.codeview_guid_hex.clear();
                 else {
                     recorded.codeview_age = rd.read_u32(cv + 20).value_or(0);
-                    const auto path = std::span(bytes).subspan(cv + 24, cv_size - 24);
-                    recorded.codeview_pdb_name = recorded_pdb_name(
-                        std::string(path.begin(), std::ranges::find(path, std::uint8_t{0})));
+                    // Bound the scan even when many modules reference the same oversized record.
+                    constexpr std::size_t kMaxPathBytes = 65536;
+                    const auto path = std::span(bytes).subspan(
+                        cv + 24, std::min<std::size_t>(cv_size - 24, kMaxPathBytes));
+                    const auto end = std::ranges::find(path, std::uint8_t{0});
+                    if (end != path.end()) {
+                        const auto length = static_cast<std::size_t>(end - path.begin());
+                        if (!output.charge(length))
+                            break;
+                        recorded.codeview_pdb_name =
+                            recorded_pdb_name({reinterpret_cast<const char*>(path.data()), length});
+                    }
                 }
             }
             modules.push_back(ModuleInfo{

@@ -752,11 +752,14 @@ namespace viewer {
         const auto module =
             std::ranges::find(module_symbols_, base, &ModuleSymbols::base_address);
         const std::string key = current_debug_symbol_key();
-        if (module == module_symbols_.end() || !fetched_debug_keys_.insert(key).second) {
+        if (module == module_symbols_.end() || key.empty() || fetched_debug_keys_.contains(key)) {
             return;
         }
-        store_debug_symbol_result_for_key(key,
-                                          load_debug_symbols_file(module->fetch.path, *image_));
+        const auto result = load_debug_symbols_file(module->fetch.path, *image_);
+        if (result.status == DebugSymbolLoadStatus::Loaded) {
+            store_debug_symbol_result_for_key(key, result);
+            fetched_debug_keys_.insert(key);
+        }
     }
 
     void BinaryModel::forget_symbols_of_unloaded_modules() {

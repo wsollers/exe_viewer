@@ -43,6 +43,8 @@ load_module_symbols(const std::filesystem::path& debug_file, const peelf::ImageI
                     std::uint64_t base_address);
 
 /// Called from worker threads, one call at a time, after each module.
+/// If the callback throws, notifications stop and the caller receives the exception after all
+/// joins.
 using ModuleSymbolProgress =
     std::function<void(std::size_t done, std::size_t total, const ModuleSymbols& latest)>;
 

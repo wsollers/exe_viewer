@@ -411,15 +411,17 @@ std::vector<std::uint8_t> normalize_mapped_pe_for_file_parsers(
 
     // The debug directory (index 6) names its data by file offset and by address in memory.
     constexpr std::uint64_t debug_entry_size = 0x1c;
-    const std::size_t debug_dir_off = opt + (is64 ? 0x70u : 0x60u) + 6u * 8u;
-    if (size_of_opt >= ((is64 ? 0x70u : 0x60u) + 7u * 8u)) {
+    const std::size_t directories = is64 ? 0x70u : 0x60u;
+    if (size_of_opt >= directories + 7u * 8u && rd32(out, opt + directories - 4, false) > 6) {
+        const std::size_t debug_dir_off = opt + directories + 6u * 8u;
         const std::uint64_t entries = rd32(out, debug_dir_off, false);
-        const std::uint64_t end = entries + rd32(out, debug_dir_off + 4, false);
-        for (std::uint64_t entry = entries;
-             entry != 0 && entry + debug_entry_size <= std::min<std::uint64_t>(end, out.size());
-             entry += debug_entry_size) {
-            const auto at = static_cast<std::size_t>(entry);
-            wr32_endian(out, at + 24, rd32(out, at + 20, false), false);
+        const std::uint64_t size = rd32(out, debug_dir_off + 4, false);
+        if (entries != 0 && fits_range(entries, size, out.size())) {
+            for (std::uint64_t offset = 0; offset + debug_entry_size <= size;
+                 offset += debug_entry_size) {
+                const auto at = static_cast<std::size_t>(entries + offset);
+                wr32_endian(out, at + 24, rd32(out, at + 20, false), false);
+            }
         }
     }
 

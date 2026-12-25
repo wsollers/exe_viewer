@@ -94,14 +94,15 @@ class GrowingOutput {
         const int status = inflate(&stream, Z_NO_FLUSH);
         const std::size_t produced = chunk.size() - stream.avail_out;
         output.commit(produced);
-        if (status == Z_STREAM_END) {
-            break;
+        if (status == Z_STREAM_END && stream.avail_in == 0 && output.used() == expanded_size) {
+            return std::move(output).take();
         }
         if (status != Z_OK || produced == 0) {
             return {};
         }
     }
-    return output.used() == expanded_size ? std::move(output).take() : std::vector<std::uint8_t>{};
+    // Filling the output buffer does not prove that the stream and its checksum were complete.
+    return {};
 }
 
 [[nodiscard]] std::vector<std::uint8_t> expand_zstd(std::span<const std::uint8_t> input,
@@ -122,8 +123,11 @@ class GrowingOutput {
             return {};
         }
         output.commit(out.pos);
+        if (status == 0 && in.pos == in.size && output.used() == expanded_size) {
+            return std::move(output).take();
+        }
     }
-    return std::move(output).take();
+    return {};
 }
 
 } // namespace

@@ -5,6 +5,7 @@
 #include "../test_temp_dir.hpp"
 
 #include <peelf/application/operations/symbol_download.hpp>
+#include <peelf/application/sessions/binary_model.hpp>
 #include <peelf/storage/bytes.hpp>
 #include <peelf/storage/output.hpp>
 #include <peelf/symbols/discovery/debug_symbols.hpp>
@@ -17,9 +18,11 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <limits>
 #include <map>
 #include <memory>
 #include <mutex>
+#include <stdexcept>
 #include <string>
 #include <thread>
 #include <vector>
@@ -331,6 +334,40 @@ TEST_F(SymbolStoreTest, KeepsNoFileThatBelongsToAnotherBuild) {
     EXPECT_EQ(store().fetch(pdb_module()).status, SymbolFetchStatus::Downloaded);
 }
 
+TEST_F(SymbolStoreTest, CancelledRequestsSkipServersAndCachedFiles) {
+    std::stop_source stop;
+    stop.request_stop();
+    auto symbols = store();
+    EXPECT_EQ(symbols.fetch(pdb_module(), {}, stop.get_token()).status,
+              SymbolFetchStatus::Cancelled);
+    EXPECT_TRUE(server_->asked().empty());
+
+    server_->answers[std::string(kPdbUrl)] = {.status = 200,
+                                              .body = text_of(make_pdb(kGuid, 0x2a))};
+    ASSERT_EQ(symbols.fetch(pdb_module()).status, SymbolFetchStatus::Downloaded);
+    EXPECT_EQ(symbols.fetch(pdb_module(), {}, stop.get_token()).status,
+              SymbolFetchStatus::Cancelled);
+}
+
+TEST_F(SymbolStoreTest, EnforcesTheDownloadLimitEvenForACustomReader) {
+    const auto pdb = make_pdb(kGuid, 0x2a);
+    server_->answers[std::string(kPdbUrl)] = {.status = 200, .body = text_of(pdb)};
+    settings_.max_file_bytes = pdb.size() - 1;
+    EXPECT_EQ(store().fetch(pdb_module()).status, SymbolFetchStatus::Failed);
+    EXPECT_FALSE(std::filesystem::exists(settings_.cache));
+    settings_.max_file_bytes = pdb.size();
+    EXPECT_EQ(store().fetch(pdb_module()).status, SymbolFetchStatus::Downloaded);
+}
+
+TEST_F(SymbolStoreTest, MissingDownloaderStillAllowsCacheHits) {
+    SymbolStore offline(settings_, nullptr);
+    EXPECT_EQ(offline.fetch(pdb_module()).status, SymbolFetchStatus::Failed);
+    server_->answers[std::string(kPdbUrl)] = {.status = 200,
+                                              .body = text_of(make_pdb(kGuid, 0x2a))};
+    ASSERT_EQ(store().fetch(pdb_module()).status, SymbolFetchStatus::Downloaded);
+    EXPECT_EQ(offline.fetch(pdb_module()).status, SymbolFetchStatus::Cached);
+}
+
 TEST_F(SymbolStoreTest, ReplacesADamagedCacheFile) {
     const auto pdb = make_pdb(kGuid, 0x2a);
     server_->answers[std::string(kPdbUrl)] = {.status = 200, .body = text_of(pdb)};
@@ -409,6 +446,35 @@ TEST_F(SymbolStoreTest, FetchesTheSharedDebugFileAndResolvesItsTypes) {
     EXPECT_EQ(symbols.function_variables[0].return_or_signature_type, "shared_int");
 }
 
+TEST_F(SymbolStoreTest, RetriesReadingDebugInfoAfterAnUnavailableFile) {
+    const auto file = folder_.path() / "demo";
+    ASSERT_TRUE(
+        storage::save_file(file, make_debug_elf({.build_id = kBuildId}), storage::report_output));
+    viewer::BinaryModel model;
+    ASSERT_TRUE(model.load_file(file.string())) << model.last_diagnostic();
+    const auto targets = model.symbol_download_targets(viewer::SymbolScope::AllModules);
+    ASSERT_EQ(targets.size(), 1u);
+    viewer::ModuleSymbols found{
+        .identity = targets.front().identity,
+        .base_address = targets.front().base_address,
+        .fetch = {.status = SymbolFetchStatus::Cached, .path = folder_.path() / "missing.debug"}};
+    model.apply_module_symbols({found});
+    EXPECT_TRUE(model.debug_functions().empty());
+
+    server_->answers[debuginfod_url(kBuildIdText)] = {
+        .status = 200,
+        .body = text_of(
+            make_debug_elf({.build_id = kBuildId, .sections = function_with_shared_type()}))};
+    server_->answers[debuginfod_url(kSharedIdText)] = {.status = 200,
+                                                       .body = text_of(shared_debug_file())};
+    found.fetch = store().fetch(elf_module());
+    ASSERT_TRUE(found.fetch.available()) << found.fetch.detail;
+    model.apply_module_symbols({found});
+    model.apply_module_symbols({found});
+    ASSERT_EQ(model.debug_functions().size(), 1u);
+    EXPECT_EQ(model.debug_functions().front().return_or_signature_type, "shared_int");
+}
+
 TEST(CompressedDebugSections, AreExpanded) {
     const auto plain = function_with_shared_type();
     for (const auto compress : {zlib_section, zstd_section}) {
@@ -434,6 +500,9 @@ TEST(CompressedDebugSections, DamagedOrOversizedOnesAreLeftOut) {
         auto cut = compress(data);
         cut.resize(cut.size() / 2);
         damaged.push_back(cut);
+        auto claims_less = compress(data);
+        --claims_less[8]; // Output reaches the declared size before the stream ends.
+        damaged.push_back(claims_less);
         auto claims_more = compress(data);
         claims_more[9] = 0xff; // expanded size
         damaged.push_back(claims_more);
@@ -444,6 +513,12 @@ TEST(CompressedDebugSections, DamagedOrOversizedOnesAreLeftOut) {
         scrambled[24] ^= 0xffu;
         damaged.push_back(scrambled);
     }
+    auto missing_checksum = zlib_section(data);
+    missing_checksum.pop_back();
+    damaged.push_back(missing_checksum);
+    auto missing_last_block = zstd_section(data);
+    missing_last_block[33] &= 0xfeu; // Clear the last-block bit without removing any output.
+    damaged.push_back(missing_last_block);
     damaged.push_back(compression_header(3, 1000)); // unknown method
     damaged.push_back({1, 0, 0});
     for (std::size_t i = 0; i < damaged.size(); ++i) {
@@ -525,6 +600,19 @@ TEST_F(SymbolStoreTest, NamesAddressesInModulesOfADump) {
     EXPECT_EQ(label(0x7f0000001050), ""); // between two functions of known size
     EXPECT_EQ(label(0x7f0000003000), "");
     EXPECT_EQ(label(0), "");
+}
+
+TEST_F(SymbolStoreTest, ProgressFailureReturnsToTheCallerAfterWorkersJoin) {
+    auto symbols = store();
+    const std::vector<viewer::ModuleSymbolTarget> targets(16);
+    std::size_t calls = 0;
+    const auto report = [&](std::size_t, std::size_t, const viewer::ModuleSymbols&) {
+        ++calls;
+        throw std::runtime_error("progress failed");
+    };
+    EXPECT_THROW((void)viewer::fetch_module_symbols(symbols, targets, {}, report),
+                 std::runtime_error);
+    EXPECT_EQ(calls, 1u);
 }
 
 TEST_F(SymbolStoreTest, NamesOfAnotherBuildAreRefused) {
@@ -710,6 +798,17 @@ TEST(CurlDownloaderTest, ReportsMissingFilesLimitsAndFailures) {
     EXPECT_FALSE(refused.problem.empty());
     EXPECT_FALSE(download("file:///etc/hostname").problem.empty());
     EXPECT_FALSE(download("--version").problem.empty());
+}
+
+TEST(CurlDownloaderTest, RejectsOverflowingLimitsBeforeStartingCurl) {
+    const std::string url = "https://example.invalid/test";
+    for (const auto& request : {
+             DownloadRequest{url, 1, std::chrono::seconds::max()},
+             DownloadRequest{url, 1, std::chrono::seconds::zero()},
+             DownloadRequest{url, std::numeric_limits<std::size_t>::max()},
+         }) {
+        EXPECT_EQ(CurlDownloader{}.get(request, {}).problem, "Invalid download limits");
+    }
 }
 
 TEST(CurlDownloaderTest, StopsWhenAsked) {

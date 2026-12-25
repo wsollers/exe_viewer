@@ -7,6 +7,7 @@
 #include <charconv>
 #include <filesystem>
 #include <format>
+#include <limits>
 #include <utility>
 #include <vector>
 
@@ -110,8 +111,16 @@ DownloadResult CurlDownloader::get(const DownloadRequest& request, std::stop_tok
     if (!is_download_url(request.url)) {
         return {.problem = "The address must start with https:// or http://"};
     }
+    constexpr auto grace = std::chrono::seconds{10};
+    constexpr auto max_timeout =
+        std::chrono::duration_cast<std::chrono::seconds>(std::chrono::milliseconds::max());
+    if (request.time_limit <= std::chrono::seconds::zero() ||
+        request.time_limit > max_timeout - grace ||
+        request.max_bytes == std::numeric_limits<std::size_t>::max()) {
+        return {.problem = "Invalid download limits"};
+    }
     SubprocessOptions options;
-    options.timeout = request.time_limit + std::chrono::seconds{10};
+    options.timeout = request.time_limit + grace;
     options.stop_token = std::move(stop);
     options.search_path = true;
     // One byte more than allowed shows that the file was too large.

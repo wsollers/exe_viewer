@@ -150,7 +150,8 @@ std::vector<std::uint8_t> make_minimal_mapped_pe64(std::uint64_t image_base) {
     return img;
 }
 
-std::vector<std::uint8_t> build_synthetic_amd64_minidump() {
+std::vector<std::uint8_t>
+build_synthetic_amd64_minidump(std::string_view pdb_path = "C:\\build\\crash_demo.pdb") {
     constexpr std::uint64_t kImageBase = 0x00007FF610000000ULL;
     constexpr std::uint64_t kCrashRip  = kImageBase + 0x214ULL;
     constexpr std::uint64_t kCallerRet = kImageBase + 0x240ULL;
@@ -232,8 +233,7 @@ std::vector<std::uint8_t> build_synthetic_amd64_minidump() {
     write_u32_le_at(mod_ent, 20u, mod_name_rva);
     write_u32_le_at(mod_ent, 12u, 0x9876u);
     write_u32_le_at(mod_ent, 16u, 0x12345678u);
-    constexpr std::string_view kPdbPath = "C:\\build\\crash_demo.pdb";
-    write_u32_le_at(mod_ent, 76u, static_cast<std::uint32_t>(24u + kPdbPath.size() + 1u));
+    write_u32_le_at(mod_ent, 76u, static_cast<std::uint32_t>(24u + pdb_path.size() + 1u));
     write_u32_le_at(mod_ent, 80u, mod_rva + 112u);
     dmp.insert(dmp.end(), mod_ent.begin(), mod_ent.end());
     set_dir(2u, 4u, 4u + 108u, mod_rva);
@@ -241,7 +241,7 @@ std::vector<std::uint8_t> build_synthetic_amd64_minidump() {
     for (std::uint8_t i = 0; i < 16; ++i)
         dmp.push_back(i);
     append_u32_le(dmp, 7u);
-    dmp.insert(dmp.end(), kPdbPath.begin(), kPdbPath.end());
+    dmp.insert(dmp.end(), pdb_path.begin(), pdb_path.end());
     dmp.push_back(0u);
 
     // Stream 3: MemoryInfoListStream (type 16: 16-byte header + 3 * 48-byte entries)
@@ -972,6 +972,20 @@ TEST(CrashDumpTest, MinidumpRecordsTheNameOfThePdb) {
                                                     "crash_demo.pdb"}));
 }
 
+TEST(CrashDumpTest, OversizedCodeViewPathKeepsIdentityButCannotSelectADownload) {
+    const auto path = std::string(65536, 'x') + "/demo.pdb";
+    auto opened = peelf::open_crash_dump_bytes(build_synthetic_amd64_minidump(path), "long.dmp");
+    ASSERT_TRUE(opened) << opened.error().message;
+    const auto modules = (*opened)->modules();
+    ASSERT_TRUE(modules);
+    ASSERT_EQ(modules->size(), 1u);
+    const auto& id = modules->front().recorded_identity;
+    EXPECT_EQ(id.codeview_age, 7u);
+    EXPECT_FALSE(id.codeview_guid_hex.empty());
+    EXPECT_TRUE(id.codeview_pdb_name.empty());
+    EXPECT_FALSE(peelf::symbol_file_key(id));
+}
+
 TEST(CrashDumpTest, StackSearchKeepsOnlyAddressesInsideKnownFunctions) {
     constexpr std::uint64_t image = 0x00007FF610000000u;
     constexpr std::uint64_t stack = 0x000000990010F000u;
@@ -1064,6 +1078,22 @@ TEST(CrashDumpTest, ElfCoreFindsCodeInMappingsThatItLeavesOut) {
         std::ranges::find(*regions, 0x7F0000100000u, &peelf::MemoryRegion::start_address);
     ASSERT_NE(unknown, regions->end());
     EXPECT_FALSE(unknown->protection.executable);
+}
+
+TEST(CrashDumpTest, EmptyExecutableSegmentDoesNotMarkAnOmittedMappingAsCode) {
+    auto elf = peelf_test::make_debug_elf({.build_id = kDemoBuildId});
+    constexpr std::size_t code_header = 64 + 56;    // Second ELF64 program header.
+    write_u64_le_at(elf, code_header + 16, 0x1800); // Inside the omitted mapping.
+    write_u64_le_at(elf, code_header + 40, 0);      // p_memsz
+    auto opened = peelf::open_elf_core_bytes(build_synthetic_elf64_le_core(
+        {.captured_size = 0x1000u, .contents = std::move(elf), .omitted_size = 0x2000u}));
+    ASSERT_TRUE(opened) << opened.error().message;
+    const auto regions = (*opened)->memory_regions();
+    ASSERT_TRUE(regions);
+    const auto omitted =
+        std::ranges::find(*regions, 0x401000u, &peelf::MemoryRegion::start_address);
+    ASSERT_NE(omitted, regions->end());
+    EXPECT_FALSE(omitted->protection.executable);
 }
 
 TEST(CrashDumpTest, FetchedSymbolsNameTheCallStackOfTheRightProgramOnly) {

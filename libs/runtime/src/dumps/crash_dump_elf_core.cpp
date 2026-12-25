@@ -678,8 +678,10 @@ void mark_code_in_omitted_mappings(IProcessSession& session, std::span<const Mod
             region.protection.executable |=
                 affected(region) &&
                 std::ranges::any_of((*image)->segments(), [&](const Segment& segment) {
-                    return segment.executable && segment.virtual_address < region.end_address &&
-                           region.start_address < segment.virtual_address + segment.virtual_size;
+                    return segment.executable && segment.virtual_size != 0 &&
+                           segment.virtual_address < region.end_address &&
+                           (region.start_address < segment.virtual_address ||
+                            region.start_address - segment.virtual_address < segment.virtual_size);
                 });
         }
     }
@@ -1278,7 +1280,6 @@ Result<std::unique_ptr<ICrashDumpSession>> open_elf_core_bytes(
     // Derive `ModuleInfo` entries from `NT_FILE`-annotated regions and probe ELF headers in dump memory!
     std::vector<ModuleInfo> modules = derive_modules_from_regions(
         regions, main_exe_path.string(), session.get());
-    session->set_modules_and_regions(regions, modules);
     mark_code_in_omitted_mappings(*session, modules, regions_without_protection, regions);
     session->set_modules_and_regions(std::move(regions), std::move(modules));
     return session;

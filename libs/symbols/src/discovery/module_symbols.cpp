@@ -81,11 +81,17 @@ using SymbolList = std::vector<DebugSymbol>;
             return result;
         }
         result.fetch = store.fetch(target.identity, target.name, stop);
-        if (!result.fetch.available() || stop.stop_requested()) {
+        if (stop.stop_requested()) {
+            result.fetch = {.status = peelf::SymbolFetchStatus::Cancelled};
+            return result;
+        }
+        if (!result.fetch.available()) {
             return result;
         }
         auto symbols = load_module_symbols(result.fetch.path, target.identity, target.base_address);
-        if (symbols) {
+        if (stop.stop_requested()) {
+            result.fetch = {.status = peelf::SymbolFetchStatus::Cancelled};
+        } else if (symbols) {
             result.symbols = std::move(*symbols);
         } else {
             result.problem = symbols.error().message;
@@ -94,6 +100,9 @@ using SymbolList = std::vector<DebugSymbol>;
         // Runs on a worker thread. One damaged or huge file must not end the others.
         result.fetch.status = peelf::SymbolFetchStatus::Failed;
         result.fetch.detail = error.what();
+    } catch (...) {
+        result.fetch.status = peelf::SymbolFetchStatus::Failed;
+        result.fetch.detail = "Symbol provider failed";
     }
     return result;
 }
@@ -130,13 +139,31 @@ std::vector<ModuleSymbols> fetch_module_symbols(peelf::SymbolStore& store,
     std::atomic<std::size_t> next = 0;
     std::mutex progress_mutex;
     std::size_t done = 0;
+    std::exception_ptr worker_error;
     const auto work = [&] {
         for (std::size_t i = next++; i < targets.size(); i = next++) {
-            results[i] = fetch_one(store, targets[i], stop);
+            try {
+                results[i] = fetch_one(store, targets[i], stop);
+            } catch (...) {
+                // Even constructing a module result can fail before the provider runs.
+                const std::scoped_lock lock(progress_mutex);
+                if (!worker_error) {
+                    worker_error = std::current_exception();
+                }
+                return;
+            }
             const std::scoped_lock lock(progress_mutex);
+            if (worker_error) {
+                return;
+            }
             ++done;
             if (progress) {
-                progress(done, targets.size(), results[i]);
+                try {
+                    progress(done, targets.size(), results[i]);
+                } catch (...) {
+                    worker_error = std::current_exception();
+                    return;
+                }
             }
         }
     };
@@ -148,6 +175,9 @@ std::vector<ModuleSymbols> fetch_module_symbols(peelf::SymbolStore& store,
             workers.emplace_back(work);
         }
         work();
+    }
+    if (worker_error) {
+        std::rethrow_exception(worker_error);
     }
     return results;
 }

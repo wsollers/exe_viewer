@@ -292,6 +292,9 @@ SymbolStore::SymbolStore(SymbolServerSettings settings,
 
 SymbolFetch SymbolStore::fetch(const ImageIdentity& module, std::string_view file_name,
                                std::stop_token stop) {
+    if (stop.stop_requested()) {
+        return {.status = SymbolFetchStatus::Cancelled, .detail = "Cancelled"};
+    }
     const auto key = symbol_file_key(module);
     if (!key) {
         return {.status = SymbolFetchStatus::NotIdentifiable,
@@ -299,6 +302,9 @@ SymbolFetch SymbolStore::fetch(const ImageIdentity& module, std::string_view fil
     }
     for (const auto& folder : settings_.folders) {
         for (const auto& place : places_in_folder(folder, *key, file_name)) {
+            if (stop.stop_requested()) {
+                return {.status = SymbolFetchStatus::Cancelled, .detail = "Cancelled"};
+            }
             if (file_belongs_to(place, key->kind, module)) {
                 return {.status = SymbolFetchStatus::Local, .path = place};
             }
@@ -308,8 +314,11 @@ SymbolFetch SymbolStore::fetch(const ImageIdentity& module, std::string_view fil
         return {.status = SymbolFetchStatus::NotFound, .detail = "Not in the given folders"};
     }
     auto result = fetch_file(*key, module, stop);
-    if (key->kind == SymbolServerKind::Debuginfod && result.available()) {
+    if (key->kind == SymbolServerKind::Debuginfod && result.available() && !stop.stop_requested()) {
         fetch_shared_file(result, stop);
+    }
+    if (stop.stop_requested()) {
+        return {.status = SymbolFetchStatus::Cancelled, .detail = "Cancelled"};
     }
     return result;
 }
@@ -323,10 +332,16 @@ SymbolFetch SymbolStore::fetch_file(const SymbolFileKey& key, const ImageIdentit
     if (file_belongs_to(path, key.kind, module)) {
         return {.status = SymbolFetchStatus::Cached, .path = path};
     }
+    if (!downloader_) {
+        return {.status = SymbolFetchStatus::Failed, .detail = "No downloader is available"};
+    }
 
     std::string problem;
     bool asked = false;
     for (const SymbolServer& server : settings_.servers) {
+        if (stop.stop_requested()) {
+            return {.status = SymbolFetchStatus::Cancelled, .detail = "Cancelled"};
+        }
         if (server.kind != key.kind) {
             continue;
         }
@@ -356,11 +371,18 @@ SymbolFetch SymbolStore::fetch_file(const SymbolFileKey& key, const ImageIdentit
             }
             continue;
         }
+        if (answer.body.size() > settings_.max_file_bytes) {
+            problem = server.url + " exceeded the download size limit";
+            continue;
+        }
         const std::span bytes(reinterpret_cast<const std::uint8_t*>(answer.body.data()),
                               answer.body.size());
         if (!belongs_to(bytes, key.kind, module)) {
             problem = server.url + " sent a file that does not belong to this module";
             continue;
+        }
+        if (stop.stop_requested()) {
+            return {.status = SymbolFetchStatus::Cancelled, .detail = "Cancelled"};
         }
         keep_out_of_git(cache_folder(settings_.cache, key.kind));
         if (const auto saved = storage::save_file(path, bytes, storage::report_output); !saved) {
