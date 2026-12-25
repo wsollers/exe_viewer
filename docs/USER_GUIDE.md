@@ -562,7 +562,7 @@ peelf_viewer --headless /usr/bin/ls --download-symbols --symbol-server debuginfo
 | `--symbol-server <kind=url>` | Ask this server instead of the default. Kinds are `microsoft` and `debuginfod`. Repeat it to ask several in order. |
 | `--symbol-cache <dir>` | Keep downloaded files in this folder. |
 
-`_NT_SYMBOL_PATH` and `DEBUGINFOD_URLS` replace the default servers, as they do in other debuggers. Files are kept in `%LOCALAPPDATA%\peelf_viewer\symbols` on Windows and `~/.cache/peelf_viewer/symbols` on Linux. `PEELF_CACHE_DIR` moves that folder. Both kinds of file work on both systems.
+`_NT_SYMBOL_PATH` and `DEBUGINFOD_URLS` replace the default servers, as they do in other debuggers. Files are kept in `%LOCALAPPDATA%\peelf_viewer\symbols` on Windows and `~/.cache/peelf_viewer/symbols` on Linux. `PEELF_CACHE_DIR` moves that folder. Git ignores the downloaded files, also when the folder is inside a repository. Both kinds of file work on both systems.
 
 A file is used only if its GUID and age or its build ID matches the module, also when it comes from the cache. For a dump, the report adds **Symbol Downloads** and a named **Call Stack** for each thread. A frame marked **(guess)** was found by searching the stack for code addresses and can be left over from an older call. This is common in small minidumps, which contain no code. `--symbol-root <dir>` names call stacks from your own files without a server. Your own programs are on no public server, so use it for them. A core file must contain the first page of each library, which Linux and `gdb` include by default.
 

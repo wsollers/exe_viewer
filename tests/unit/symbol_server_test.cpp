@@ -304,6 +304,8 @@ TEST_F(SymbolStoreTest, DownloadsOnceAndThenUsesTheCache) {
     EXPECT_EQ(first.path, settings_.cache / "microsoft" / "demo.pdb" /
                               "123456789ABCDEF001020304050607082A" / "demo.pdb");
     EXPECT_EQ(read_all(first.path), pdb);
+    // Downloaded files must not be committed when the cache is inside a source tree.
+    EXPECT_EQ(text_of(read_all(settings_.cache / "microsoft" / ".gitignore")), "*\n");
 
     const auto second = store().fetch(pdb_module());
     EXPECT_EQ(second.status, SymbolFetchStatus::Cached);

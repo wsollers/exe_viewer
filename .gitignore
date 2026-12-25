@@ -49,5 +49,9 @@ cmake-build-*/
 .tmp.driveupload/
 **/.tmp.driveupload/
 
+# Debug symbols that the viewer downloads (its own cache folder also ignores itself)
+**/debuginfod/buildid/
+**/microsoft/*.pdb/
+
 # Dear ImGui runtime layout scratch file
 imgui.ini
