@@ -55,6 +55,18 @@ PAIRS = {
 }
 EVIDENCE = {"map": "fixture.map", "linker_log": "linker.log", "coverage": "coverage.json", "license": "LICENSE"}
 SCHEMA = "docs/index/schema.sql"
+GUIDES = ("docs/index/README.md", "docs/index/transfers.md", "docs/index/observations.md")
+# The x64 oracle records register-indirect witnesses. The scanner reports
+# addressing evidence, not a proof that a jump implements a tail call.
+WITNESSES = {
+    "direct_call": ("direct_call", "direct"),
+    "indirect_call": ("indirect_call", "register"),
+    "direct_tail": ("tail_candidate", "direct"),
+    "indirect_tail": ("indirect_tail_candidate", "register"),
+    "local_jump": ("intra_body_jump", "direct"),
+    "conditional_jump": ("conditional_jump", "direct"),
+    "return": ("return", "implicit"),
+}
 
 
 def require(condition, message):
@@ -110,9 +122,15 @@ def documents(commit):
     examples = git("ls-tree", "-r", "--name-only", commit, "--", "docs/index/examples").decode().splitlines()
     require(examples and all(re.fullmatch(r"docs/index/examples/[\w-]+\.(jsonl?|sql|md)", name)
                              for name in examples), "missing or unexpected index example")
-    names = ["LICENSE", "docs/index/README.md", SCHEMA, *examples]
+    names = ["LICENSE", *GUIDES, SCHEMA, *examples]
     require(len(set(name.lower() for name in names)) == len(names), "ambiguous document names")
-    return {name: git("cat-file", "blob", f"{commit}:{name}") for name in names}
+    docs = {name: git("cat-file", "blob", f"{commit}:{name}") for name in names}
+    docs["README.md"] = (
+        b"# peelf-index\n\n[Getting started](docs/index/README.md) | "
+        b"[Transfer evidence and ISA matrix](docs/index/transfers.md) | "
+        b"[Run observations](docs/index/observations.md) | [SQL schema](docs/index/schema.sql)\n"
+    )
+    return docs
 
 
 def fixture_names(fmt):
@@ -285,38 +303,94 @@ def rva(value):
     return int(value, 16)
 
 
-def records(db, oracle, mismatch):
+def known_answers(db, oracle, names, transfers, gaps, complete):
+    units = {}
+    for scope, obj, path in db.execute(
+            "SELECT u.id,u.object,s.path FROM unit u LEFT JOIN source s ON s.unit_id=u.id "
+            "WHERE u.image_id='image-1'"):
+        for file in (obj, path):
+            if file:
+                units.setdefault(scope, set()).add(Path(file.replace("\\", "/")).stem)
+
+    def diagnostic(families, site, unit=None):
+        if complete:
+            return None
+        for scope, family, code, _, start, end in gaps:
+            if family not in families or not code:
+                continue
+            if scope != "image-1" and (not unit or Path(unit).stem not in units.get(scope, ())):
+                continue
+            if (start is None and end is None) or (
+                    start is not None and end is not None and rva(start) <= site < rva(end)):
+                return {"scope": scope, "family": family, "code": code, "start": start, "end": end}
+        return None
+
+    failed, partial = [], []
+    expected = {(s["name"], s["rva"]) for s in oracle["symbols"]}
+    require(expected and all(isinstance(name, str) and type(site) is int for name, site in expected),
+            "invalid symbol oracle")
+    families = {"symbols", "debug", "pdb.proc", "pdb.symbol", "pdb.module",
+                "dwarf.subprogram", "dwarf.ranges", "dwarf.units"}
+    for symbol in oracle["symbols"]:
+        name, site = symbol["name"], symbol["rva"]
+        if (name, site) in names:
+            continue
+        other = sorted(offset for spelling, offset in names - expected if spelling == name)
+        gap = diagnostic(families, site, symbol["unit"])
+        if gap and not other:
+            partial.append({"symbol": symbol, "gap": gap})
+        else:
+            failed.append({"symbol": symbol, "unexpected_rvas": other})
+
+    observed = {site: (kind, resolution, target) for site, target, kind, resolution, _ in transfers}
+    witnesses = oracle["transfers"]
+    require(witnesses and len({w["rva"] for w in witnesses}) == len(witnesses), "invalid transfer oracle")
+    for witness in witnesses:
+        site, target = witness["rva"], witness["target_rva"]
+        kind, resolution = WITNESSES[witness["kind"]]
+        require(type(site) is int and (type(target) is int if resolution == "direct" else target is None),
+                "invalid oracle transfer address")
+        actual = observed.get(site)
+        if actual == (kind, resolution, target):
+            continue
+        issue = {"witness": witness, "expected_kind": kind, "expected_resolution": resolution,
+                 "observed": None if actual is None else
+                 {"kind": actual[0], "resolution": actual[1], "target_rva": actual[2]}}
+        gap = diagnostic({"transfers", "executable_bytes"}, site)
+        unresolved_tail = (witness["kind"] == "indirect_tail" and actual == ("dispatch", "register", None))
+        if gap and (actual is None or unresolved_tail):
+            partial.append({**issue, "gap": gap})
+        elif (not complete and witness["kind"] in ("direct_tail", "local_jump") and actual
+              and actual[0] == "unknown_jump" and actual[1] in ("unowned", "ambiguous_ownership")
+              and actual[2] == target):
+            partial.append(issue)  # Site-specific ownership uncertainty, not a verified tail.
+        else:
+            failed.append(issue)
+    unsupported = {k: v["reason"] for k, v in oracle["scenarios"].items() if v["status"] == "unsupported"}
+    return {"status": "failed" if failed else "partial" if partial else "agreed",
+            "symbols_checked": len(expected), "sites_checked": len(witnesses),
+            "mismatches": failed, "partial": partial, "unsupported_fixture_scenarios": unsupported}
+
+
+def records(db, oracle, mismatch, complete):
     # Compare public values, never database row IDs, host paths or database bytes.
-    lines = [(line, attribution, rva(start), rva(end)) for line, attribution, start, end in db.execute(
+    lines = [(line, attribution, rva(start) if start is not None else None,
+              rva(end) if end is not None else None) for line, attribution, start, end in db.execute(
         "SELECT DISTINCT line,attribution,start,end FROM source_instance ORDER BY 1,2,3,4")]
     require(not mismatch or not lines, "mismatched companion supplied source attribution")
     names = {(name, rva(start)) for name, start in db.execute(
         "SELECT DISTINCT n.spelling,i.start FROM name n JOIN instance i USING(definition_id) "
         "WHERE i.start IS NOT NULL")}
-    expected = {(item["name"], item["rva"]) for item in oracle["symbols"]}
-    require(expected and all(isinstance(name, str) and type(offset) is int for name, offset in expected),
-            "invalid symbol oracle")
-    targets = {item["rva"]: item["target_rva"] for item in oracle["transfers"]}
-    require(targets and len(targets) == len(oracle["transfers"])
-            and all(type(site) is int and (target is None or type(target) is int)
-                    for site, target in targets.items()), "invalid transfer oracle")
-    transfers = []
-    for site, target, kind, resolution, mnemonic in db.execute(
-            "SELECT DISTINCT site,target,kind,resolution,mnemonic FROM transfer ORDER BY 1,2,3,4,5"):
-        site = rva(site)
-        target = None if target is None else rva(target)
-        if not mismatch and site in targets and targets[site] is not None and target is not None:
-            require(targets[site] == target, f"conflicting transfer target at RVA {site}")
-        transfers.append((site, target, kind, resolution, mnemonic))
-    sites = {row[0] for row in transfers}
-    if not mismatch:
-        require(names & expected, "no compiler symbol matched by name and RVA")
-        require(sites & targets.keys(), "no compiler transfer site matched")
+    transfers = [(rva(site), None if target is None else rva(target), kind, resolution, mnemonic)
+                 for site, target, kind, resolution, mnemonic in db.execute(
+                     "SELECT site,target,kind,resolution,mnemonic FROM transfer WHERE image_id='image-1' ORDER BY site")]
+    gaps = list(db.execute("SELECT scope,family,code,needed,start,end FROM gap "
+                           "WHERE image_id='image-1' ORDER BY 1,2,3,4,5,6"))
+    agreement = ({"status": "not_applicable"} if mismatch else
+                 known_answers(db, oracle, names, transfers, gaps, complete))
     return {
         "symbols": sorted(names), "source_lines": lines, "transfers": transfers,
-        "unmatched_symbols": sorted(expected - names),
-        "unmatched_sites": sorted(targets.keys() - sites),
-        "gaps": list(db.execute("SELECT scope,family,code,needed,start,end FROM gap ORDER BY 1,2,3,4,5,6")),
+        "known_answers": agreement, "gaps": gaps,
         "coverage": list(db.execute(
             "SELECT scope,family,expected,read,emitted,coalesced,skipped,unsupported,malformed,complete "
             "FROM coverage ORDER BY 1,2,3,4,5,6,7,8,9,10")),
@@ -371,7 +445,8 @@ def smoke(product, release, fixtures, scratch):
             try:
                 require(conn.execute("PRAGMA integrity_check").fetchall() == [("ok",)],
                         f"{case}: database integrity failure")
-                facts = records(conn, decode((source / "expected.json").read_bytes()), kind == "mismatch")
+                facts = records(conn, decode((source / "expected.json").read_bytes()),
+                                kind == "mismatch", manifest["complete"])
             finally:
                 conn.close()
             query = run("query", "--output", output,
@@ -383,7 +458,7 @@ def smoke(product, release, fixtures, scratch):
                     f"{case}: invalid verify-build terminal")
             cases[case] = {
                 "complete": manifest["complete"], "logical_digest": manifest["logical_digest"],
-                "status": status, "records": facts,
+                "status": status, "smoke": "passed", "records": facts,
                 "diagnostics": {k: manifest[k] for k in ("diagnostics", "gaps", "limitations") if k in manifest},
                 "query": rows, "stderr": (export.stderr + query.stderr).decode("utf-8"),
             }
@@ -407,6 +482,9 @@ def verify(path, release, host, docs):
             bundle(fixtures / fmt, fmt)
         subprocess.run([sys.executable, "-B", ORACLE, "--verify", fixtures], cwd=scratch, check=True)
         result = smoke(product, release, fixtures, scratch)
+        failures = {case: row["records"]["known_answers"]["mismatches"] for case, row in result["cases"].items()
+                    if row["records"]["known_answers"]["status"] == "failed"}
+        require(not failures, f"CLI smoke passed; known-answer mismatches:\n{encode(failures).decode()}")
         return {"archive_sha256": sha, "host": host, "schema_sha256": manifest["files"][SCHEMA], **result}
 
 
@@ -456,25 +534,38 @@ def compare(dist, release, docs):
     left, right = reports[windows]["cases"], reports[linux]["cases"]
     expected = {f"{fmt}-{k}" for fmt in PAIRS for k in ("companion", "mismatch")}
     require(left.keys() == right.keys() == expected, "missing or conflicting native results")
-    differences = {}
+    differences, agreement = {}, {}
     for case in sorted(expected):
         status = "mismatched" if case.endswith("-mismatch") else "matched"
-        require(left[case]["status"] == right[case]["status"] == status
-                and type(left[case]["complete"]) is bool
-                and (status == "matched" or not left[case]["complete"])
-                and left[case]["complete"] is right[case]["complete"],
-                f"{case}: completion or verification status differs")
-        for key in ("diagnostics", "stderr", "query", "logical_digest"):
+        agreement[case] = {}
+        for host in HOSTS:
+            row = reports[host]["cases"][case]
+            require(row["smoke"] == "passed" and row["status"] == status and type(row["complete"]) is bool,
+                    f"{case}: {host} failed smoke verification")
+            answers = row["records"]["known_answers"]
+            agreement[case][host] = answers["status"]
+            if status == "mismatched":
+                require(not row["complete"] and answers["status"] == "not_applicable",
+                        f"{case}: {host} invalid rejection")
+            else:
+                outcome = "partial" if answers["partial"] else "agreed"
+                require(not answers["mismatches"] and answers["status"] == outcome
+                        and answers["symbols_checked"] > 0 and answers["sites_checked"] > 0
+                        and not (answers["partial"] and row["complete"]),
+                        f"{case}: {host} invalid known-answer result")
+        for key in ("complete", "diagnostics", "stderr", "query", "logical_digest"):
             if left[case][key] != right[case][key]:
                 differences.setdefault(case, []).append(key)
-        for key in ("symbols", "source_lines", "transfers", "gaps", "coverage", "unmatched_symbols", "unmatched_sites"):
+        for key in ("symbols", "source_lines", "transfers", "gaps", "coverage", "known_answers"):
             if left[case]["records"][key] != right[case]["records"][key]:
                 differences.setdefault(case, []).append(key)
-    result = {**release, "native_reports": reports, "differences": differences}
+    result = {**release, "native_reports": reports, "differences": differences,
+              "symbol_and_transfer_agreement": agreement}
     report = encode(result)
     (dist / "portability.json").write_bytes(report)
     checksums.append(f"{digest(report)}  portability.json\n")
     (dist / "SHA256SUMS.txt").write_bytes("".join(checksums).encode())
+    print(f"Compiler symbol and transfer agreement: {agreement}")
     print(f"Native diagnostic and record differences: {differences}")
 
 
