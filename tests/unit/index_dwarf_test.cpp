@@ -19,13 +19,24 @@ using peelf_test::put;
 using peelf_test::put_text;
 namespace idx = peelf::index;
 
-struct Records final : idx::Sink {
+struct Records final : idx::Sink, idx::CallRecordSink {
     std::vector<idx::Function> functions;
+    std::vector<idx::FunctionType> types;
+    std::vector<idx::DebugCallSite> sites;
     std::vector<idx::Line> lines;
     std::vector<idx::Counts> totals;
     std::vector<idx::Loss> losses;
-    bool stop{};
+    bool stop{}, collect_calls{};
 
+    idx::CallRecordSink* calls() noexcept override { return collect_calls ? this : nullptr; }
+    void function_type(const idx::FunctionType& type) override { types.push_back(type); }
+    void call_site(const idx::DebugCallSite& site) override {
+        if (stop)
+            throw std::runtime_error("call sink stopped");
+        sites.push_back(site);
+    }
+    void compiler_relation(const idx::CompilerRelation&) override {}
+    void thunk(const idx::DebugThunk&) override {}
     void function(const idx::Function& fn) override { functions.push_back(fn); }
     void line(const idx::Line& row) override {
         if (stop)
@@ -51,6 +62,10 @@ Bytes contribution(const Bytes& payload) {
     put(out, static_cast<std::uint32_t>(payload.size()));
     out.insert(out.end(), payload.begin(), payload.end());
     return out;
+}
+
+std::uint32_t die_offset(const Bytes& payload) {
+    return static_cast<std::uint32_t>(payload.size() + 4);
 }
 
 void set_address(Bytes& program, std::uint64_t address) {
@@ -309,6 +324,271 @@ TEST(IndexDwarf, NeverIndexesAValidPrefixOfAnOutOfBoundsSection) {
     EXPECT_TRUE(records.lost("invalid-section-bounds"));
     EXPECT_TRUE(records.lost("invalid-compressed-section"));
     EXPECT_EQ(records.family("dwarf.sections").malformed, 2u);
+}
+
+TEST(IndexDwarf, KeepsInstructionAndReturnPcsDistinctAndResolvesInlineMethodTypes) {
+    constexpr std::uint64_t pc = 0x401000;
+    const Bytes abbrev{
+        1,  0x11, 1, 0x73, 0x17, 0,    0, // CU with addr_base
+        2,  0x24, 0, 3,    8,    0,    0, // base type
+        3,  2,    1, 3,    8,    0,    0, // class
+        4,  0x0f, 0, 0x49, 0x13, 0,    0, // pointer
+        5,  0x2e, 1, 3,    8,    0x3c, 0x19, 0x49, 0x13, 0x36, 0x0b, 0x64, 0x13, 0,    0, // method
+        6,  5,    0, 0x34, 0x19, 0x49, 0x13, 0,    0,             // artificial object
+        7,  5,    0, 0x49, 0x13, 0,    0,                         // parameter
+        8,  0x18, 0, 0,    0,                                     // variadic
+        9,  0x2e, 1, 0x47, 0x13, 0x11, 1,    0x12, 0x0b, 0,    0, // concrete method
+        10, 0x1d, 1, 0x31, 0x13, 0x11, 1,    0x12, 0x0b, 0,    0, // inline
+        11, 0x48, 0, 0x81, 1,    0x29, 0x7d, 1,    0x82, 1,    0x0c, 0x7f, 0x13, 0,    0, // call
+        12, 0x48, 0, 0x7d, 1,    0x7f, 0x13, 0,    0, // return address only
+        13, 0x15, 0, 0x49, 0x13, 0x27, 0x19, 0,    0, // prototype with no parameters
+        14, 0x48, 0, 0x81, 1,    1,    0x49, 0x13, 0x83, 1,    0x18, 0x82, 1,    0x19, 0,
+        0,                           // typed tail
+        15, 0x0b, 1, 0,    0,    0}; // lexical block
+    Bytes info{5, 0, 1, 8, 0, 0, 0, 0, 1, 8, 0, 0, 0};
+    const auto integer = die_offset(info);
+    info.push_back(2);
+    put_text(info, "int");
+    const auto widget = die_offset(info);
+    info.push_back(3);
+    put_text(info, "Widget");
+    const auto pointer = die_offset(info);
+    info.push_back(4);
+    put(info, widget);
+    const auto method = die_offset(info);
+    info.push_back(5);
+    put_text(info, "run");
+    put(info, integer);
+    info.push_back(1);
+    put(info, die_offset(info) + 4u);
+    info.push_back(6);
+    put(info, pointer);
+    info.push_back(7);
+    put(info, integer);
+    info.insert(info.end(), {8, 0, 0});
+    const auto prototype = die_offset(info);
+    info.push_back(13);
+    put(info, integer);
+    const auto callback = die_offset(info);
+    info.push_back(4);
+    put(info, prototype);
+    info.push_back(9);
+    put(info, method);
+    put(info, pc);
+    info.insert(info.end(), {64, 10});
+    put(info, method);
+    put(info, pc + 8);
+    info.insert(info.end(), {16, 15, 11, 0});
+    put(info, pc + 17);
+    info.push_back(0);
+    put(info, method);
+    info.insert(info.end(), {0, 0, 12});
+    put(info, pc + 25);
+    put(info, method);
+    info.push_back(14);
+    put(info, pc + 32);
+    put(info, callback);
+    info.insert(info.end(), {1, 0x50, 0, 0});
+    Bytes addresses{5, 0, 8, 0};
+    put(addresses, pc + 12);
+    const auto debug =
+        make_debug_elf({.sections = {{.name = ".debug_info", .data = contribution(info)},
+                                     {.name = ".debug_abbrev", .data = abbrev},
+                                     {.name = ".debug_addr", .data = contribution(addresses)}}});
+    auto image = make_debug_elf({});
+    image[64 + 16 + 2] = 0x40;
+    image[64 + 56 + 16 + 2] = 0x40;
+    const auto original = peelf::parse_image(image);
+    const auto companion = peelf::parse_image(debug);
+    ASSERT_TRUE(original);
+    ASSERT_TRUE(companion);
+    Records records;
+    records.collect_calls = true;
+    ASSERT_TRUE(idx::visit_dwarf(debug, **companion, **original, records));
+    ASSERT_EQ(records.functions.size(), 3u);
+    ASSERT_EQ(records.types.size(), 2u);
+    ASSERT_EQ(records.sites.size(), 3u);
+    const auto& declaration = records.functions[0];
+    const auto& physical = records.functions[1];
+    const auto& inlined = records.functions[2];
+    EXPECT_EQ(records.types[0].function, physical.locator);
+    EXPECT_EQ(records.types[1].function, inlined.locator);
+    EXPECT_NE(records.types[0].locator, records.types[1].locator);
+    const auto& direct = records.sites[0];
+    EXPECT_EQ(direct.unit, inlined.unit);
+    EXPECT_EQ(direct.function, inlined.locator);
+    EXPECT_EQ(direct.origin, declaration.locator);
+    EXPECT_EQ(direct.site, 0x100cu);
+    EXPECT_EQ(direct.return_site, 0x1011u);
+    ASSERT_TRUE(direct.tail.has_value());
+    EXPECT_FALSE(*direct.tail);
+    const auto& continuation = records.sites[1];
+    EXPECT_NE(continuation.locator, direct.locator);
+    EXPECT_EQ(continuation.function, physical.locator);
+    EXPECT_FALSE(continuation.site);
+    EXPECT_FALSE(continuation.tail);
+    EXPECT_EQ(continuation.return_site, 0x1019u);
+    EXPECT_TRUE(records.lost("missing-call-pc"));
+    for (const auto* signature : {&records.types[0].signature, &records.types[1].signature,
+                                  &records.sites[0].signature, &records.sites[1].signature}) {
+        EXPECT_EQ(signature->type_id, declaration.locator);
+        EXPECT_EQ(signature->convention, "DW_CC_normal");
+        EXPECT_EQ(signature->return_type, "int");
+        EXPECT_TRUE(signature->member);
+        EXPECT_EQ(signature->class_name, "Widget");
+        EXPECT_TRUE(signature->variadic);
+        EXPECT_EQ(signature->parameter_count, 1u);
+        EXPECT_EQ(signature->parameters, std::vector<std::string>{"int"});
+    }
+    const auto& indirect = records.sites[2];
+    EXPECT_EQ(indirect.function, physical.locator);
+    EXPECT_EQ(indirect.site, 0x1020u);
+    EXPECT_EQ(indirect.tail, true);
+    EXPECT_FALSE(indirect.return_site);
+    EXPECT_TRUE(indirect.origin.empty());
+    EXPECT_TRUE(indirect.signature.pointer);
+    EXPECT_EQ(indirect.signature.return_type, "int");
+    EXPECT_EQ(indirect.signature.parameter_count, 0u);
+    EXPECT_TRUE(records.lost("unsupported-call-target-expression"));
+    EXPECT_EQ(records.family("dwarf.function_type").emitted, 2u);
+    EXPECT_EQ(records.family("dwarf.call_site").emitted, 3u);
+    EXPECT_EQ(records.family("dwarf.call_signature").emitted, 3u);
+    records.stop = true;
+    EXPECT_THROW((void)idx::visit_dwarf(debug, **companion, **original, records),
+                 std::runtime_error);
+}
+
+TEST(IndexDwarf, KeepsGnuLowPcAsAContinuationAndDoesNotInventAnEmptyParameterList) {
+    const Bytes abbrev{1,    0x11, 1, 0, 0, 2,    0x2e, 1, 3, 8,    0x11, 1,    0x12, 0x0b,
+                       0x49, 0x13, 0, 0, 3, 0x89, 0x82, 1, 0, 0x11, 1,    0x31, 0x13, 0x95,
+                       0x42, 0x19, 0, 0, 4, 0x24, 0,    3, 8, 0,    0,    0};
+    Bytes info{4, 0, 0, 0, 0, 0, 8, 1};
+    const auto fn = die_offset(info);
+    info.push_back(2);
+    put_text(info, "recursive");
+    put<std::uint64_t>(info, 0x2ff0);
+    info.push_back(16);
+    put(info, die_offset(info) + 4u + 1u + 8u + 4u + 1u);
+    info.push_back(3);
+    put<std::uint64_t>(info, 0x3000);
+    put(info, fn);
+    info.insert(info.end(), {0, 4});
+    put_text(info, "long");
+    info.push_back(0);
+    const auto bytes =
+        make_debug_elf({.sections = {{.name = ".debug_info", .data = contribution(info)},
+                                     {.name = ".debug_abbrev", .data = abbrev}}});
+    const auto image = peelf::parse_image(bytes);
+    ASSERT_TRUE(image);
+    Records records;
+    ASSERT_TRUE(idx::visit_dwarf(bytes, **image, **image, records));
+    ASSERT_EQ(records.functions.size(), 1u);
+    EXPECT_TRUE(records.sites.empty());
+    EXPECT_TRUE(records.types.empty());
+    EXPECT_FALSE(records.lost("missing-call-pc"));
+    records = {};
+    records.collect_calls = true;
+    ASSERT_TRUE(idx::visit_dwarf(bytes, **image, **image, records));
+    ASSERT_EQ(records.functions.size(), 1u);
+    ASSERT_EQ(records.types.size(), 1u);
+    ASSERT_EQ(records.sites.size(), 1u);
+    const auto& site = records.sites[0];
+    EXPECT_EQ(site.function, records.functions[0].locator);
+    EXPECT_EQ(site.origin, records.functions[0].locator);
+    EXPECT_FALSE(site.site);
+    EXPECT_EQ(site.return_site, 0x3000u);
+    EXPECT_EQ(site.tail, true);
+    EXPECT_EQ(site.signature.return_type, "long");
+    EXPECT_FALSE(site.signature.parameter_count);
+    EXPECT_TRUE(records.lost("missing-parameter-list"));
+}
+
+TEST(IndexDwarf, AssociatesColdInstancesOnlyWithExactPcsAndBoundsIncompleteSignatures) {
+    const Bytes abbrev{1,    0x11, 1,    0,    0,    2,    0x2e, 1,    3,    8,
+                       0x55, 0x17, 0x49, 0x13, 0,    0,                         // split subprogram
+                       3,    0x48, 0,    0x81, 1,    1,    0x7f, 0x13, 0,    0, // call pc + origin
+                       4,    0x48, 0,    0x7d, 1,    0x49, 0x13, 0,    0,       // return pc + type
+                       5,    0x24, 0,    3,    8,    0,    0,    6,    0x0f, 0,
+                       0x49, 0x13, 0,    0,    7,    5,    0,    0x49, 0x13, 0,
+                       0,    8,    0x15, 1,    0x49, 0x13, 0,    0,    0};
+    Bytes info{5, 0, 1, 8, 0, 0, 0, 0, 1};
+    const auto integer = die_offset(info);
+    info.push_back(5);
+    put_text(info, "int");
+    const auto cycle = die_offset(info);
+    info.push_back(6);
+    put(info, cycle);
+    const auto oversized = die_offset(info);
+    info.push_back(8);
+    put(info, integer);
+    for (unsigned i = 0; i < 1500; ++i) {
+        info.push_back(7);
+        put(info, integer);
+    }
+    info.push_back(0);
+    const auto fn = die_offset(info);
+    info.push_back(2);
+    put_text(info, "split");
+    put<std::uint32_t>(info, 12);
+    put(info, integer);
+    info.push_back(7);
+    put(info, cycle);
+    info.push_back(3);
+    put<std::uint64_t>(info, 0x1027);
+    put(info, fn);
+    info.push_back(4);
+    put<std::uint64_t>(info, 0x1026);
+    put(info, oversized);
+    info.push_back(3);
+    put<std::uint64_t>(info, UINT64_MAX);
+    put<std::uint32_t>(info, UINT32_MAX);
+    info.push_back(3);
+    put<std::uint64_t>(info, 0x1025);
+    put(info, fn);
+    info.insert(info.end(), {0, 3, 0}); // truncated call DIE
+    Bytes ranges{5, 0, 8, 0, 0, 0, 0, 0};
+    for (const auto start : {0x1000u, 0x1020u}) {
+        ranges.push_back(7); // DW_RLE_start_length
+        put<std::uint64_t>(ranges, start);
+        ranges.push_back(8);
+    }
+    ranges.push_back(7);
+    put<std::uint64_t>(ranges, 0x1024);
+    ranges.insert(ranges.end(), {2, 0}); // Overlap only part of the cold extent.
+    const auto bytes =
+        make_debug_elf({.sections = {{.name = ".debug_info", .data = contribution(info)},
+                                     {.name = ".debug_abbrev", .data = abbrev},
+                                     {.name = ".debug_rnglists", .data = contribution(ranges)}}});
+    const auto image = peelf::parse_image(bytes);
+    ASSERT_TRUE(image);
+    Records records;
+    records.collect_calls = true;
+    ASSERT_TRUE(idx::visit_dwarf(bytes, **image, **image, records));
+    ASSERT_EQ(records.functions.size(), 3u);
+    ASSERT_EQ(records.types.size(), 3u);
+    ASSERT_EQ(records.sites.size(), 4u);
+    const auto& cold = records.functions[1];
+    EXPECT_EQ(cold.kind, "fragment");
+    EXPECT_EQ(records.types[1].function, cold.locator);
+    EXPECT_EQ(records.sites[0].function, cold.locator);
+    EXPECT_EQ(records.sites[0].signature.parameters, std::vector<std::string>{"?"});
+    EXPECT_TRUE(records.lost("unresolved-signature-type"));
+    EXPECT_TRUE(records.sites[1].function.empty());
+    EXPECT_FALSE(records.sites[1].site);
+    EXPECT_EQ(records.sites[1].return_site, 0x1026u);
+    EXPECT_TRUE(records.lost("unresolved-call-owner"));
+    EXPECT_FALSE(records.sites[1].signature.parameter_count);
+    EXPECT_TRUE(records.sites[1].signature.parameters.empty());
+    EXPECT_TRUE(records.lost("oversized-signature"));
+    EXPECT_FALSE(records.sites[2].site);
+    EXPECT_TRUE(records.sites[2].origin.empty());
+    EXPECT_TRUE(records.lost("invalid-call-pc"));
+    EXPECT_TRUE(records.lost("unresolved-call-origin"));
+    EXPECT_EQ(records.sites[3].site, 0x1025u);
+    EXPECT_TRUE(records.sites[3].function.empty());
+    EXPECT_EQ(records.family("dwarf.call_site").read, 5u);
+    EXPECT_EQ(records.family("dwarf.call_site").malformed, 1u);
+    EXPECT_EQ(records.family("dwarf.call_signature").unsupported, 1u);
 }
 
 } // namespace

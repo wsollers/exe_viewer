@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause
 #include "export.hpp"
+#include "facts.hpp"
 #include "schema.hpp"
 
 #include <peelf/analysis/graphs/transfers.hpp>
@@ -16,11 +17,14 @@
 #include <unordered_set>
 
 namespace peelf::index {
+std::string hex(std::uint64_t n) { return std::format("{:016x}", n); }
+std::optional<std::string> address(std::optional<std::uint64_t> n) {
+    return n ? std::optional(hex(*n)) : std::nullopt;
+}
+
 namespace {
 using Number = std::uint64_t;
 using Text = std::optional<std::string>;
-std::string hex(Number n) { return std::format("{:016x}", n); }
-Text address(std::optional<Number> n) { return n ? Text(hex(*n)) : std::nullopt; }
 
 std::string match(IdentityVerdict verdict) {
     if (verdict == IdentityVerdict::Verified)
@@ -117,9 +121,15 @@ class Collector final : public Sink {
     Collector(const Plan& plan, const Input& input, Writers& writers, Number& remaining,
               Number limit)
         : plan_(plan), input_(input), out_(writers), remaining_(remaining), limit_(limit),
-          id_(input.id), digest_(input.digest) {}
+          id_(input.id), digest_(input.digest), facts_(
+                                                    out_, id_, *this,
+                                                    [this](std::string locator, unsigned shard) {
+                                                        return evidence(std::move(locator), shard);
+                                                    },
+                                                    [this] { consume(); }) {}
 
     void run();
+    CallRecordSink* calls() noexcept override { return &facts_; }
     void function(const Function&) override;
     void line(const Line&) override;
     void counts(const Counts&) override;
@@ -137,6 +147,7 @@ class Collector final : public Sink {
     std::unordered_set<std::string> units_, populated_;
     std::map<std::string, std::string> inventory_;
     std::string last_source_, last_key_;
+    FactWriter facts_;
 
     void consume() {
         if (limit_) {
@@ -355,6 +366,15 @@ void Collector::inventory() {
         const auto name = field(row, "definition", true);
         const auto reason = field(row, "reason", true);
         const auto decision = field(row, "decision", true);
+        const auto compiler = field(row, "compiler_id");
+        const auto extent = field(row, "extent");
+        const auto digest = field(row, "digest");
+        if (!extent.empty() &&
+            (extent != "all_instances_in_image" || compiler.empty() ||
+             (decision != "linker_discarded" && decision != "not_emitted") ||
+             field(row, "source", true).empty() || !digest.starts_with("sha256:") ||
+             digest.size() != 71 || digest.find_first_not_of("0123456789abcdef", 7) != digest.npos))
+            throw std::runtime_error("invalid exhaustive disposition identity or scope");
         const auto locator = field(row, "locator", true);
         const auto artifact = field(row, "artifact", true);
         const auto found = input_.artifacts.find(artifact);
@@ -372,12 +392,12 @@ void Collector::inventory() {
         provider_ = "link_record";
         const auto ev = evidence(locator);
         const auto key = id_ + ":decision:" + std::to_string(n++);
-        const auto sid = source(uid, field(row, "source"), field(row, "digest"), ev);
+        const auto sid = source(uid, field(row, "source"), digest, ev);
         out_.add(owner(uid, out_.count()), [=, image = id_](Database& db) {
-            db.run("INSERT INTO definition VALUES(?,?,?,0,0,'',?)", key, uid, sid, ev);
+            db.run("INSERT INTO definition VALUES(?,?,?,0,0,?,?)", key, uid, sid, compiler, ev);
             db.run("INSERT INTO name VALUES(?,?,?)", key, "original", name);
-            db.run("INSERT INTO build_decision VALUES(?,?,?,?,?,?,?)", key, image, uid, key,
-                   decision, reason, ev);
+            db.run("INSERT INTO build_decision VALUES(?,?,?,?,?,?,?,?)", key, image, uid, key,
+                   decision, reason, ev, extent);
         });
     }
     digest_ = plan_.manifest_digest;
@@ -434,9 +454,10 @@ void Collector::scan(const IBinaryImage& image, std::span<const std::uint8_t> by
             ++sites;
             const auto shard = static_cast<unsigned>((t.site >> 16) % out_.count());
             out_.add(shard, [=, image_id = id_](Database& db) {
-                db.run("INSERT INTO transfer VALUES(?,?,?,?,?,?,?,?,?,?,?)", image_id, hex(t.site),
-                       address(t.target), t.kind, t.resolution, t.mnemonic, ev, t.displacement,
-                       t.base_register, t.index_register, address(t.slot));
+                db.run("INSERT INTO transfer VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)", image_id,
+                       hex(t.site), address(t.target), t.kind, t.resolution, t.mnemonic, ev,
+                       t.displacement, t.base_register, t.index_register, address(t.slot),
+                       address(t.loaded_slot), hex(t.site + t.instruction_size));
             });
         },
         [&](Number start, Number end, std::string_view reason) {
@@ -453,7 +474,8 @@ void Collector::scan(const IBinaryImage& image, std::span<const std::uint8_t> by
                 db.run("INSERT INTO decoded_range VALUES(?,?,?,?)", image_id, hex(start), hex(end),
                        ev);
             });
-        });
+        },
+        [&](const CodeAddressUse& use) { facts_.code_use(use.site, use.target, use.kind); });
     if (!result) {
         missing("transfers", "unsupported_decoder", result.error().message);
         return;
@@ -581,6 +603,10 @@ void Collector::run() {
         }
         record_bodies(*image);
         recorded = true;
+        if (const auto result = visit_image_facts(*image, data.bytes(), facts_); !result)
+            missing("image_facts", "image_facts_unavailable", result.error().message);
+        if (const auto result = visit_class_facts(*image, data.bytes(), facts_); !result)
+            missing("rtti", "class_facts_unavailable", result.error().message);
         scan(*image, data.bytes());
     } catch (const BudgetStop&) {
         if (!recorded)
@@ -589,6 +615,7 @@ void Collector::run() {
                 std::format(
                     "max_records={}; observed={}; raise limit to process remaining image families",
                     limit_, limit_ - remaining_));
+        missing("transfers", "budget_stop", "Complete instruction scan and address operands");
     }
 }
 } // namespace
@@ -604,6 +631,60 @@ void extract(const Options& opts, const Plan& plan, Writers& out) {
     auto remaining = opts.max_records;
     for (const auto& in : plan.images)
         Collector(plan, in, out, remaining, opts.max_records).run();
+}
+
+namespace {
+struct Range {
+    std::string id, unit, end;
+};
+
+// Sweep sorted addresses instead of doing an unbounded range join for each site.
+void sweep(Database& db, std::string_view intervals, std::string_view points, auto emit) {
+    Statement ranges(db.get(), intervals);
+    Statement rows(db.get(), points);
+    bool more = ranges.next();
+    std::vector<Range> active;
+    std::string image;
+    while (rows.next()) {
+        const auto current = rows.text(0);
+        const auto point = rows.text(1);
+        if (image != current) {
+            active.clear();
+            image = current;
+        }
+        std::erase_if(active, [&](const auto& r) { return r.end <= point; });
+        while (more && (ranges.text(0) < current ||
+                        (ranges.text(0) == current && ranges.text(1) <= point))) {
+            if (ranges.text(0) == current && ranges.text(2) > point)
+                active.push_back({std::string(ranges.text(3)), std::string(ranges.text(4)),
+                                  std::string(ranges.text(2))});
+            more = ranges.next();
+        }
+        emit(rows, active);
+    }
+}
+} // namespace
+
+void associate_calls(Database& db) {
+    constexpr auto points = "SELECT image_id,site FROM call_site ORDER BY image_id,site";
+    sweep(db,
+          "SELECT u.image_id,l.start,l.end,l.id,'' FROM line_span l JOIN source s ON "
+          "s.id=l.source_id JOIN unit u ON u.id=s.unit_id WHERE l.end IS NOT NULL ORDER BY 1,2,3,4",
+          points, [&](const Statement& row, const std::vector<Range>& active) {
+              for (const auto& line : active)
+                  db.run("INSERT INTO call_line VALUES(?,?,?)", row.text(0), row.text(1), line.id);
+          });
+    sweep(db,
+          "SELECT u.image_id,i.start,i.end,i.id,coalesce(i.parent_id,'') FROM instance i "
+          "JOIN definition d ON d.id=i.definition_id JOIN unit u ON u.id=d.unit_id "
+          "WHERE i.kind='inline' AND i.end IS NOT NULL ORDER BY 1,2,3,4",
+          points, [&](const Statement& row, const std::vector<Range>& active) {
+              for (const auto& frame : active)
+                  if (std::ranges::none_of(
+                          active, [&](const Range& child) { return child.unit == frame.id; }))
+                      db.run("INSERT INTO call_inline VALUES(?,?,?)", row.text(0), row.text(1),
+                             frame.id);
+          });
 }
 
 void associate(Database& db) {
@@ -631,34 +712,6 @@ void associate(Database& db) {
               WHERE c.id=i.parent_id AND i.kind='inline' AND i.body_id IS NULL)
         UPDATE instance AS i SET body_id=c.body_id FROM children c WHERE c.id=i.id;
     )sql");
-    // Sweep sorted addresses instead of doing an unbounded range join for each site.
-    struct Range {
-        std::string id, unit, end;
-    };
-    auto sweep = [&](std::string_view intervals, std::string_view points, auto emit) {
-        Statement ranges(db.get(), intervals);
-        Statement rows(db.get(), points);
-        bool more = ranges.next();
-        std::vector<Range> active;
-        std::string image;
-        while (rows.next()) {
-            const auto current = rows.text(0);
-            const auto point = rows.text(1);
-            if (image != current) {
-                active.clear();
-                image = current;
-            }
-            std::erase_if(active, [&](const auto& r) { return r.end <= point; });
-            while (more && (ranges.text(0) < current ||
-                            (ranges.text(0) == current && ranges.text(1) <= point))) {
-                if (ranges.text(0) == current && ranges.text(2) > point)
-                    active.push_back({std::string(ranges.text(3)), std::string(ranges.text(4)),
-                                      std::string(ranges.text(2))});
-                more = ranges.next();
-            }
-            emit(rows, active);
-        }
-    };
     constexpr auto physical = "SELECT b.image_id,r.start,r.end,b.id,'' FROM body_range r "
                               "JOIN body b ON b.id=r.body_id ORDER BY 1,2,3,4";
     const auto link = [&](const Statement& row, const std::vector<Range>& active) {
@@ -666,13 +719,14 @@ void associate(Database& db) {
             db.run("INSERT INTO transfer_body VALUES(?,?,?,?)", row.text(0), row.text(2),
                    row.text(3), r.id);
     };
-    sweep(physical, "SELECT image_id,site,site,'caller' FROM transfer ORDER BY image_id,site",
+    sweep(db, physical, "SELECT image_id,site,site,'caller' FROM transfer ORDER BY image_id,site",
           link);
-    sweep(physical,
+    sweep(db, physical,
           "SELECT image_id,target,site,'target' FROM transfer WHERE target IS NOT NULL ORDER BY "
           "1,2,3",
           link);
-    sweep("SELECT u.image_id,i.start,i.end,i.id,u.id FROM instance i JOIN definition d ON "
+    sweep(db,
+          "SELECT u.image_id,i.start,i.end,i.id,u.id FROM instance i JOIN definition d ON "
           "d.id=i.definition_id "
           "JOIN unit u ON u.id=d.unit_id WHERE i.end IS NOT NULL ORDER BY 1,2,3,4",
           "SELECT u.image_id,l.start,l.id,u.id FROM line_span l JOIN source s ON s.id=l.source_id "

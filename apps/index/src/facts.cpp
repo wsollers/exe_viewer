@@ -1,0 +1,244 @@
+// SPDX-License-Identifier: BSD-2-Clause
+#include "facts.hpp"
+
+#include <array>
+#include <format>
+#include <utility>
+
+namespace peelf::index {
+namespace {
+using Text = std::optional<std::string>;
+using Signed = std::optional<std::int64_t>;
+
+std::string family(ImageFamily f) {
+    constexpr std::array names{"entry",       "exports",   "tls_callbacks", "initializers",
+                               "handlers",    "imports",   "delay_imports", "guard_cf",
+                               "relocations", "data_slots"};
+    return names.at(std::to_underlying(f));
+}
+
+std::string locator(const ImageSource& source) {
+    return std::format("{}:file:{:x}:{}", family(source.family), source.file_offset, source.detail);
+}
+
+std::string locator(ClassFactRange range) {
+    return std::format("rtti:rva:{:x}-{:x}", range.begin_rva, range.end_rva);
+}
+} // namespace
+
+Result<void> FactWriter::root(const ImageRoot& row) {
+    constexpr std::array kinds{"entry", "export", "tls_callback", "initializer",
+                               "exception_handler"};
+    write(0, locator(row.source), "INSERT INTO root VALUES(?,?,?,?,?,?)",
+          std::string(kinds.at(std::to_underlying(row.kind))), hex(row.target_rva),
+          std::string(row.name), row.ordinal);
+    return {};
+}
+
+Result<void> FactWriter::import(const ImageImport& row) {
+    write(0, locator(row.source), "INSERT INTO import_slot VALUES(?,?,?,?,?,?,?)",
+          address(row.slot_rva), std::string(row.library), std::string(row.name), row.ordinal,
+          row.delay_load);
+    return {};
+}
+
+Result<void> FactWriter::guard_table(const ImageGuardTable& row) {
+    write(0, locator(row.source), "INSERT INTO guard_table VALUES(?,?,?,?,?,?)", row.present,
+          address(row.table_rva),
+          row.declared_count ? Text(std::to_string(*row.declared_count)) : Text{}, row.guard_flags);
+    return {};
+}
+
+Result<void> FactWriter::guard_target(const ImageGuardTarget& row) {
+    std::string flags;
+    for (const auto byte : row.flags)
+        flags += std::format("{:02x}", byte);
+    write(0, locator(row.source), "INSERT INTO guard_target VALUES(?,?,?,?,?)", hex(row.entry_rva),
+          hex(row.target_rva), std::move(flags));
+    return {};
+}
+
+Result<void> FactWriter::relocation(const ImageRelocation& row) {
+    write(0, locator(row.source), "INSERT INTO relocation VALUES(?,?,?,?,?,?,?,?,?)",
+          hex(row.site_rva), row.type, address(row.symbol_index), std::string(row.symbol_name),
+          row.addend, address(row.target_rva), row.packed_relative);
+    return {};
+}
+
+Result<void> FactWriter::address_use(const ImageAddressUse& row) {
+    constexpr std::array kinds{"export", "exception_table", "relocation", "data_slot"};
+    write(0, locator(row.source), "INSERT INTO address_use VALUES(?,?,?,?,?)", hex(row.site_rva),
+          hex(row.target_rva), std::string(kinds.at(std::to_underlying(row.kind))));
+    return {};
+}
+
+void FactWriter::code_use(std::uint64_t site, std::uint64_t target, std::string_view kind) {
+    write(static_cast<unsigned>((site >> 16) % writers_.count()), "instruction:" + hex(site),
+          "INSERT INTO address_use VALUES(?,?,?,?,?)", hex(site), hex(target), std::string(kind));
+}
+
+Result<void> FactWriter::loss(const ImageLoss& row) {
+    std::string needed(row.needed);
+    if (row.limit && row.observed)
+        needed += std::format("; limit={}; observed={}; unit={}", *row.limit, *row.observed,
+                              row.budget_unit);
+    sink_.gap({family(row.source.family),
+               {},
+               locator(row.source),
+               std::string(row.reason),
+               needed,
+               row.begin_rva,
+               row.end_rva});
+    return {};
+}
+
+Result<void> FactWriter::coverage(const ImageCoverage& row) {
+    constexpr std::array names{"missing",     "empty",     "complete",
+                               "unsupported", "malformed", "budget"};
+    const std::string state(names.at(std::to_underlying(row.status)));
+    const auto name = family(row.family);
+    if (!row.losses &&
+        (row.status == ImageStatus::Unsupported || row.status == ImageStatus::Missing))
+        sink_.gap({name,
+                   {},
+                   name + ":inventory",
+                   state + "_image_family",
+                   "Applicable image directory or table: " + std::string(row.derivation),
+                   {},
+                   {}});
+    const auto ev = evidence_(name + ":inventory", 0);
+    writers_.add(0, [image = image_, ev, state, name, unit = std::string(row.unit),
+                     basis = std::string(row.derivation), expected = row.expected_records,
+                     read = row.raw_records, emitted = row.emitted, affected = row.affected_records,
+                     losses = row.losses](Database& db) {
+        db.run("INSERT INTO image_family VALUES(?,?,?,?,?,?,?,?,?,?,?)", image, name, state, unit,
+               expected, read, emitted, affected, losses, basis, ev);
+        db.run("INSERT INTO coverage VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", ev, image, image, name,
+               unit, basis, expected, read, emitted, nullptr, state == "budget" ? affected : 0u,
+               state == "unsupported" ? affected : 0u, state == "malformed" ? affected : 0u,
+               (state == "empty" || state == "complete") && !losses, ev);
+    });
+    return {};
+}
+
+Result<void> FactWriter::on_class(const ClassFact& row) {
+    write(0, locator(row.descriptor), "INSERT INTO class_descriptor VALUES(?,?,?,?,?,?,?,?,?)",
+          hex(row.descriptor.begin_rva), hex(row.descriptor.end_rva),
+          std::string(to_string(row.abi)), hex(row.name_rva), std::string(row.raw_name),
+          address(row.hierarchy_rva), row.declared_base_count);
+    return {};
+}
+
+Result<void> FactWriter::on_base(const ClassBaseFact& row) {
+    write(0, locator(row.record), "INSERT INTO class_base VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+          hex(row.class_rva), hex(row.base_rva), hex(row.record.begin_rva), hex(row.entry_rva),
+          row.entry_index, Signed(row.abi_offset), row.object_offset, Signed(row.pdisp),
+          Signed(row.vdisp), row.attributes, row.is_virtual, std::string("rtti"));
+    return {};
+}
+
+Result<void> FactWriter::on_vtable(const VtableFact& row) {
+    write(0, locator(row.header), "INSERT INTO vtable VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+          hex(row.vtable_rva), address(row.class_rva), std::string(to_string(row.abi)),
+          hex(row.header.begin_rva), address(row.locator_rva), address(row.symbol_rva),
+          Signed(row.offset_to_top), row.object_offset, row.cd_offset);
+    return {};
+}
+
+Result<void> FactWriter::on_slot(const VtableSlotFact& row) {
+    write(0, locator(row.record), "INSERT INTO slot_record VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+          hex(row.vtable_rva), row.slot_index, hex(row.record.begin_rva),
+          row.record.begin_rva - row.vtable_rva, hex(row.raw_value), address(row.target_rva),
+          address(row.relocation_type), row.relocation_addend, std::string(row.relocation_symbol));
+    return {};
+}
+
+Result<void> FactWriter::on_loss(const ClassFactLoss& row) {
+    constexpr std::array families{"rtti", "class", "class_base", "vtable", "vtable_slot"};
+    std::string needed(row.needed);
+    if (row.limit && row.observed)
+        needed += std::format("; limit={}; observed={}", *row.limit, *row.observed);
+    Loss loss{families.at(std::to_underlying(row.family)),
+              {},
+              "rtti",
+              std::string(row.reason),
+              needed,
+              {},
+              {}};
+    if (row.scope) {
+        loss.locator = locator(*row.scope);
+        loss.start = row.scope->begin_rva;
+        loss.end = row.scope->end_rva;
+    }
+    sink_.gap(loss);
+    return {};
+}
+
+Result<void> FactWriter::on_counts(const ClassFactCounts& row) {
+    const auto count = [&](const char* name, std::uint64_t n) {
+        sink_.gap({name,
+                   {},
+                   "rtti",
+                   "unknown_rtti_denominator",
+                   "Independent class and slot inventory to establish completeness",
+                   {},
+                   {}});
+        sink_.counts({name, {}, "validated RTTI callbacks; no independent denominator", {}, n, n});
+    };
+    count("class", row.classes);
+    count("class_base", row.bases);
+    count("vtable", row.vtables);
+    count("vtable_slot", row.slots);
+    return {};
+}
+
+unsigned FactWriter::unit_shard(const std::string& unit) const {
+    return owner(image_ + ":u:" + unit, writers_.count());
+}
+
+Text FactWriter::instance(const std::string& function) const {
+    return function.empty() ? Text{} : Text(image_ + ":d:" + function);
+}
+
+void FactWriter::signature(const CallSignature& sig, const std::string& location,
+                           const std::string& unit, const std::string& function,
+                           const DebugCallSite* site) {
+    std::string params = "[";
+    for (const auto& param : sig.parameters) {
+        if (params.size() > 1)
+            params += ',';
+        params += quote(param);
+    }
+    params += ']';
+    write(unit_shard(unit), location,
+          "INSERT INTO debug_signature VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+          instance(function), std::string(site ? "site" : "function"),
+          site ? address(site->site) : Text{}, site ? address(site->return_site) : Text{},
+          site ? Text(site->origin) : Text{}, site ? site->tail : std::optional<bool>{},
+          sig.type_id, sig.convention, sig.return_type, sig.class_name, sig.parameter_count,
+          sig.parameter_count || !sig.parameters.empty() ? Text(std::move(params)) : Text{},
+          sig.member, sig.pointer, sig.variadic);
+}
+
+void FactWriter::function_type(const FunctionType& row) {
+    signature(row.signature, row.locator, row.unit, row.function, nullptr);
+}
+
+void FactWriter::call_site(const DebugCallSite& row) {
+    signature(row.signature, row.locator, row.unit, row.function, &row);
+}
+
+void FactWriter::compiler_relation(const CompilerRelation& row) {
+    Text owner;
+    if (!row.owner_compiler_id.empty())
+        owner = image_ + ":u:" + row.unit + ":compiler:" + row.owner_compiler_id;
+    write(unit_shard(row.unit), row.locator,
+          "INSERT INTO compiler_relation VALUES(?,?,?,?,?,?,?,?)", instance(row.function), owner,
+          row.kind, row.type_id, row.name, row.invocations);
+}
+
+void FactWriter::thunk(const DebugThunk& row) {
+    write(unit_shard(row.unit), row.locator, "INSERT INTO debug_thunk VALUES(?,?,?,?,?,?,?)",
+          hex(row.start), hex(row.size), row.kind, row.name, address(row.target));
+}
+} // namespace peelf::index

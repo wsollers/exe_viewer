@@ -54,6 +54,8 @@ jobs:
             clang-18 \
             clang-format-18 \
             clang-tidy-18 \
+            g++ \
+            binutils \
             libc++-18-dev \
             libc++abi-18-dev \
             libclang-rt-18-dev \
@@ -91,6 +93,12 @@ jobs:
 
       - name: Run CTest suite (${{ matrix.preset }})
         run: ctest --test-dir out/build/${{ matrix.preset }} --output-on-failure --repeat until-pass:2 --parallel "$(nproc)"
+
+      - name: Check native ELF call facts against compiler and linker witnesses
+        if: matrix.preset == 'clang18-release'
+        run: |
+          python3 -B tests/fixtures/call_facts/build.py --out "$RUNNER_TEMP/call-facts"
+          python3 -B tests/integration/index_call_facts.py out/build/clang18-release/apps/index/peelf-index "$RUNNER_TEMP/call-facts"
 
       - name: Verify headless CLI JSON, SARIF & CSV output
         run: |
@@ -348,6 +356,14 @@ jobs:
       - name: Run CTest suite (${{ matrix.build_type }})
         shell: pwsh
         run: ctest --test-dir out/build/msvc-${{ matrix.build_type }} --output-on-failure --repeat until-pass:2 --parallel $env:NUMBER_OF_PROCESSORS
+
+      - name: Check native PE call facts against compiler, linker and DIA witnesses
+        if: matrix.build_type == 'Release'
+        shell: pwsh
+        run: |
+          python -B tests\fixtures\call_facts\build.py --out "$env:RUNNER_TEMP\call-facts"
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          python -B tests\integration\index_call_facts.py out\build\msvc-Release\apps\index\peelf-index.exe "$env:RUNNER_TEMP\call-facts"
 
       - name: Verify headless CLI JSON, SARIF & CSV output
         shell: pwsh

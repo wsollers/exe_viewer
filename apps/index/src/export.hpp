@@ -8,6 +8,9 @@
 #include <map>
 
 namespace peelf::index {
+std::string hex(std::uint64_t);
+std::optional<std::string> address(std::optional<std::uint64_t>);
+
 struct Input {
     std::string id, expected, expected_debug, identity, digest, debug_digest;
     fs::path path, debug;
@@ -48,4 +51,6 @@ class Writers {
 
 void extract(const Options&, const Plan&, Writers&);
 void associate(Database&);
+void resolve_calls(Database&);
+void associate_calls(Database&);
 } // namespace peelf::index

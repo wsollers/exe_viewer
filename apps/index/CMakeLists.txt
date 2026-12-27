@@ -24,6 +24,8 @@ add_executable(peelf_index
   src/database.cpp
   src/export.cpp
   src/records.cpp
+  src/facts.cpp
+  src/resolution.cpp
   src/query.cpp
   src/observations.cpp)
 target_include_directories(peelf_index PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")

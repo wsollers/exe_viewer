@@ -3,3 +3,8 @@
 {"request":"definition","scope":"image-1","question":"lookup-definition","name":"example"}
 {"request":"presence","scope":"image-1","question":"explain-presence","path":"sample.cpp","line":42}
 {"request":"coverage","scope":"image-1","question":"explain-coverage","family":"lines"}
+{"request":"incoming","scope":"image-1","question":"callers-of","name":"direct_target","gap_detail":"grouped"}
+{"request":"outgoing","scope":"image-1","question":"callees-of","name":"far_call","limit":20}
+{"request":"site","scope":"image-1","question":"candidates-for-site","site":"0000000000001097"}
+{"request":"address","scope":"image-1","question":"address-uses-of","name":"table_only"}
+{"request":"slots","scope":"image-1","question":"slots-of-class","class_name":"First"}

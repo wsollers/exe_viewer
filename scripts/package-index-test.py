@@ -173,9 +173,15 @@ class Packages(unittest.TestCase):
         path = self.build()
         with zipfile.ZipFile(path) as archive:
             manifest = pkg.decode(archive.read("package.json"))
-            for name in ("docs/index/transfers.md", "docs/index/observations.md"):
+            for name in ("docs/index/transfers.md", "docs/index/observations.md",
+                         "tests/fixtures/call_facts/README.md"):
                 self.assertIn(f"]({name})".encode(), archive.read("README.md"))
                 self.assertEqual(manifest["files"][name], pkg.digest(archive.read(name)))
+            for name in ("tests/fixtures/call_facts/build.py", "tests/fixtures/call_facts/calls.cpp",
+                         "tests/fixtures/call_facts/provider.cpp", "tests/fixtures/call_facts/read_sites.cpp",
+                         "tests/integration/index_call_facts.py"):
+                self.assertEqual(manifest["files"][name], pkg.digest(archive.read(name)))
+            self.assertFalse(any("work-pe/" in name or "work-elf/" in name for name in archive.namelist()))
         with self.assertRaisesRegex(ValueError, "document differs"):
             pkg.unpack(path, self.root / "bad-schema", RELEASE, "windows-x64", {**DOCS, pkg.SCHEMA: b"changed"})
         path.write_bytes(path.read_bytes() + b"corrupt")

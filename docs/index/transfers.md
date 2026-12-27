@@ -34,11 +34,23 @@ operand independently of the transfer kind:
   runtime-dependent base leaves `slot` null. A zero RVA is valid. No mapping,
   import, pointer value or callee identity is inferred. These fields are empty/null
   on other ISAs.
+* `next_pc` is the byte immediately following this instruction, not a prediction of
+  control flow. An x64 `loaded_slot` records a RIP-relative load into the next call's
+  register only for the adjacent pair with no known entries or gaps between them.
+  It is not the operand's `slot`. Static x86/x64 LEA and pointer-width MOV immediates
+  are recorded as address-use candidates, not transfers.
+
+The [post-merge resolver](README.md#call-evidence-and-read-only-queries) preserves
+these raw facts. The Windows x64 [compiler oracle](../../tests/fixtures/call_facts/README.md)
+verified a deep direct call, direct tail, import, delay import, stub, loaded pointer,
+virtual slot and unresolved register. Five signatures had independent site-type
+evidence. The two virtual targets remain candidates; neither was observed executing.
+There is no equivalent verified ELF or alternate-ISA call-type claim.
 
 | `kind` | Evidence | Not established |
 |---|---|---|
 | `direct_call` | Immediate call or branch with link. `direct` normally has a target; `segmented`, `below_image_base`, `target_overflow` and `missing_operand` do not. | Destination identity, execution of a predicated call, or whether a link idiom is really making a call. |
-| `indirect_call` | Register or memory call (`register`, `conditional_register`, `memory`, `indexed_memory`). | Target; no register propagation, import binding, pointer read or virtual dispatch recovery. |
+| `indirect_call` | Register or memory call (`register`, `conditional_register`, `memory`, `indexed_memory`). | No unique target follows from the operand. Additional import, load or virtual-slot evidence is separate. |
 | `intra_body_jump` | Direct unconditional jump; the whole instruction and target belong uniquely to the same physical extent. | Whether this is a loop, branch to an epilogue or jump to an alias. |
 | `tail_candidate` | Direct unconditional jump from one uniquely owned instruction to the **start** of a different uniquely owned extent. | A true tail call. Thunks, split/cold bodies and mistaken boundaries can look identical. No requirement that it be the last instruction: optimized code can have multiple exits. |
 | `indirect_tail_candidate` | x86/x64 near register or unindexed memory `jmp` ending **exactly** at the exclusive end of one known body. Resolution stays `register` or `memory`; target stays null. | Target or a proven tail. No promotion across a gap, section boundary, or indexed addressing in the body, including an indexed load followed by a register jump. This conservative filter can miss real tails; switches not using indexed operands can still look like tails. |
@@ -58,7 +70,7 @@ and names are separate evidence.
 ## ISA review matrix
 
 Tests below are the exact GoogleTest names in
-[`index_transfers_test.cpp`](../../tests/unit/index_transfers_test.cpp). All 20 ran on
+[`index_transfers_test.cpp`](../../tests/unit/index_transfers_test.cpp). All 26 ran on
 a Windows x64 host with the built-in Capstone backends. These are synthetic instruction
 streams, not certification of every encoding, OS ABI, compiler or execution host. LE/BE
 refer to instruction bytes unless noted. Native Linux remains unverified.
@@ -75,6 +87,8 @@ candidates require separate evidence beyond these instruction classifications.
 | x86-64, LE | Relative `call`, register, RIP-relative and other memory calls. | Direct near jump classification, Jcc, loops, register/memory dispatch, returns. | No IAT/PLT dereference, switch expansion or proof of code boundaries. | `IndexTransfers.X64RelativeCallsSlotsAndTailEvidence`, `IndexTransfers.UnrepresentableTargetDoesNotWrapIntoAnRva` — passed (Windows x64) |
 | x86/x64 indirect tail heuristic | Does not change calls. | Only a terminal, uniquely owned near `jmp` with an unresolved register or unindexed memory operand. | Indexed branches, possible indexed switch sequences, incomplete bodies, overlaps and ordinary unresolved jumps remain `dispatch`. Synthetic case runs in x64 mode. | `IndexTransfers.IndirectTailsNeedCleanUniqueBodyEnds` — passed (Windows x64) |
 | x86/x64 operand facts | Register, memory displacement and statically computable pointer-slot RVA. | Same facts on indirect jumps; `target` remains null. | x86 absolute slot, x64 positive/negative RIP-relative slots, indexed, segmented, below-base and overflow cases. | `IndexTransfers.X86HighAddressesLoopsAndFarTransfers`, `IndexTransfers.X64RelativeCallsSlotsAndTailEvidence`, `IndexTransfers.X64OperandFactsNeverDereferenceSlotsOrRegisters`, `IndexTransfers.RipSlotArithmeticRejectsWrapAndBelowBaseButKeepsZeroRva` — passed (Windows x64) |
+| x86/x64 materialized addresses | LEA and pointer-width MOV immediate operands are candidate uses, not calls. | No new jump edges. | Exact target entry needed. Narrow, dynamic or unrepresentable addresses excluded. | `IndexTransfers.AddressUsesAreMaterializedOperandsNotCallees`, `IndexTransfers.X86AddressUsesRespectWidthAndImageBase`, `IndexTransfers.AddressUsesExcludeNarrowDynamicAndUnrepresentableSources` — passed (Windows x64) |
+| x64 adjacent register loads | RIP-relative MOV and matching register call retain the source slot. | No control-flow following. | A gap, conflicting entry, section boundary or mismatched register prevents pairing. No general register tracking. | `IndexTransfers.RegisterCallKeepsAdjacentLoadSourceSeparateFromItsOperand`, `IndexTransfers.RegisterLoadEvidenceRequiresOneUnambiguousAdjacentPair`, `IndexTransfers.RegisterLoadEvidenceStopsAtImageEntryAndSectionBoundaries` — passed (Windows x64) |
 | ARM A32, LE/BE (BE8 uses LE instructions) | BL, BLX immediate/register; BLXNS register when decoded. | B/Bcc, BX family, conventional BX LR, MOV PC,LR, POP/LDM with PC, other identified PC writes. | `$a`, `$t`, `$d` ELF mapping symbols select mode/data. Without marks, entry bit or PE ARMNT selects Thumb, otherwise A32. Stripped mixed-mode code and literal pools remain uncertain. BE/BE8 not exercised. | `IndexTransfers.ArmMappingSymbolsSwitchModeAndExcludeLiterals` — passed (Windows x64) |
 | ARM Thumb / Thumb-2 | BL, BLX. | B/Bcc, CBZ/CBNZ, BX, TBB/TBH dispatch and return idioms. | Same mapping assumptions as A32. No following runtime mode changes or jump-table entries. | `IndexTransfers.ArmMappingSymbolsSwitchModeAndExcludeLiterals` — passed (Windows x64) |
 | AArch64, LE instructions | BL, BLR and authenticated BLR variants. | B/B.cond, BC, CBZ/CBNZ, TBZ/TBNZ, BR, RET, ERET and authenticated variants. | Uses the last operand for target, not the tested bit. `$x`/`$d` honored. Authenticated forms not exercised; pointers not resolved. | `IndexTransfers.Arm64UsesTargetRatherThanTestedBit` — passed (Windows x64) |

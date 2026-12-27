@@ -11,6 +11,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <expected>
+#include <initializer_list>
 #include <set>
 #include <span>
 #include <stdexcept>
@@ -51,6 +52,38 @@ struct Output : idx::Sink {
         });
     }
 };
+
+struct CallOutput : Output, idx::CallRecordSink {
+    std::vector<idx::FunctionType> types;
+    std::vector<idx::DebugCallSite> sites;
+    std::vector<idx::CompilerRelation> relations;
+    std::vector<idx::DebugThunk> thunks;
+
+    idx::CallRecordSink* calls() noexcept override { return this; }
+    void function_type(const idx::FunctionType& value) override { types.push_back(value); }
+    void call_site(const idx::DebugCallSite& value) override { sites.push_back(value); }
+    void compiler_relation(const idx::CompilerRelation& value) override {
+        relations.push_back(value);
+    }
+    void thunk(const idx::DebugThunk& value) override { thunks.push_back(value); }
+};
+
+std::vector<std::uint8_t> words(std::uint16_t kind, std::initializer_list<std::uint32_t> fields) {
+    ByteWriter body;
+    for (auto field : fields)
+        body.u32(field);
+    return make_cv_record(kind, body.data());
+}
+
+std::vector<std::uint8_t> function_id(std::uint32_t type, std::string_view name,
+                                      std::uint32_t parent = 0u) {
+    ByteWriter id;
+    id.u32(parent);
+    id.u32(type);
+    id.cstr(name);
+    const auto kind = static_cast<std::uint16_t>(parent ? 0x1602u : 0x1601u);
+    return make_cv_record(kind, id.data());
+}
 
 peelf::Result<void> visit(const Msf7Builder& msf, idx::Sink& sink) {
     const auto pe = make_pe64_with_rsds_and_text(guid, 1u, "test.pdb");
@@ -218,7 +251,7 @@ TEST(IndexPdb, SyntheticMarkersBoundSortedLineSpansButAreNotSourceRows) {
     EXPECT_TRUE(out.loss("invalid-line-offset", "pdb:6"));
 }
 
-TEST(IndexPdb, AttributesOnlyExplicitNestedInlineExtentsWithValidParentsAndIpiNames) {
+TEST(IndexPdb, AttributesNestedInlineExtentsWithValidParentsAndIpiNames) {
     Msf7Builder msf;
     std::vector<std::vector<std::uint8_t>> ids;
     ByteWriter declarations;
@@ -298,6 +331,15 @@ TEST(IndexPdb, AttributesOnlyExplicitNestedInlineExtentsWithValidParentsAndIpiNa
     EXPECT_EQ(sites.malformed, 0u);
     EXPECT_TRUE(out.loss("inline-outside-parent", "pdb:6"));
 
+    const std::array types{words(0x1008u, {3u, 0u, 0x1001u}), words(0x1201u, {0u})};
+    msf.set_stream(2u, make_tpi_stream(types));
+    CallOutput typed;
+    ASSERT_TRUE(visit(msf, typed));
+    ASSERT_EQ(typed.types.size(), 4u);
+    EXPECT_EQ(typed.types[0].function, out.functions[1].locator);
+    EXPECT_EQ(typed.types[3].function, out.functions[5].locator);
+    EXPECT_EQ(typed.types[3].signature.parameter_count, 0u);
+
     // Framing still counts a truncated LF_FUNC_ID payload. No name or parent is invented.
     ids.back() = make_cv_record(0x1601u, {});
     msf.set_stream(4u, make_tpi_stream(ids));
@@ -307,6 +349,147 @@ TEST(IndexPdb, AttributesOnlyExplicitNestedInlineExtentsWithValidParentsAndIpiNa
     EXPECT_EQ(unnamed.find("pdb.ipi", "pdb:4").read, 2u);
     EXPECT_TRUE(unnamed.loss("missing-inlinee", "pdb:6"));
     EXPECT_TRUE(unnamed.loss("missing-inlinee", "pdb:7"));
+}
+
+struct InlineSymbols {
+    std::vector<std::uint8_t> bytes{4u, 0u, 0u, 0u};
+
+    InlineSymbols() { append(make_proc32_sym(0x1110u, 1u, 0x20u, 0x190u, 0x1001u, "outer")); }
+
+    std::uint32_t append(const std::vector<std::uint8_t>& record) {
+        const auto offset = static_cast<std::uint32_t>(bytes.size());
+        bytes.insert(bytes.end(), record.begin(), record.end());
+        return offset;
+    }
+
+    std::uint32_t site(std::uint32_t parent, std::uint32_t id,
+                       const std::vector<std::uint8_t>& program, bool extended = false) {
+        ByteWriter body;
+        body.u32(parent);
+        body.u32(0u);
+        body.u32(id);
+        if (extended)
+            body.u32(0x1234'5678u); // S_INLINESITE2 invocation count, not an annotation.
+        body.bytes(program);
+        const auto kind = static_cast<std::uint16_t>(extended ? 0x115du : 0x114du);
+        return append(make_cv_record(kind, body.data()));
+    }
+
+    void close(std::uint32_t offset) {
+        write_u32_at(bytes, offset + 8u, static_cast<std::uint32_t>(bytes.size()));
+        const auto kind = static_cast<std::uint16_t>(offset == 4u ? 6u : 0x114eu);
+        append(make_cv_record(kind, {}));
+    }
+
+    Msf7Builder finish() {
+        close(4u);
+        Msf7Builder msf;
+        msf.set_stream(1u, make_pdb_info_stream(guid, 1u));
+        const std::array types{words(0x1201u, {0u}), words(0x1008u, {3u, 0u, 0x1000u})};
+        msf.set_stream(2u, make_tpi_stream(types));
+        const std::array ids{function_id(0x1001u, "middle"), function_id(0x1001u, "leaf")};
+        msf.set_stream(4u, make_tpi_stream(ids));
+        ByteWriter symbols;
+        symbols.bytes(bytes);
+        const std::array modules{module(msf, 6u, symbols)};
+        msf.set_stream(3u, make_dbi_stream(1u, 0xffffu, modules));
+        return msf;
+    }
+};
+
+TEST(IndexPdb, DisjointInlineInstancesPreserveParentContainmentAndPhysicalRecordCounts) {
+    InlineSymbols symbols;
+    // [4,16) from adjacent line rows, then [24,32) and [37,39). ChangeCodeLength
+    // advances the PC; ChangeCodeLengthAndCodeOffset leaves it at the new row's start.
+    const auto middle = symbols.site(
+        4u, 0x1000u, {2, 0, 6, 2, 3, 4, 11, 0x24, 5, 0, 3, 4, 4, 4, 3, 8, 12, 3, 5, 12, 2, 8},
+        true);
+    const auto leaf = symbols.site(middle, 0x1001u, {12, 4, 8, 12, 5, 19, 12, 2, 10});
+    for (const auto offset : {0x3fu, 0x40u, 0x45u})
+        symbols.append(words(0x1139u, {offset, 1u, 0x1001u}));
+    symbols.append(words(0x115au, {1u, 0x1000u}));
+    symbols.close(leaf);
+    // The second extent crosses a hole. Do not publish even a valid-looking prefix.
+    symbols.close(symbols.site(middle, 0x1001u, {12, 2, 6, 12, 15, 6}));
+    symbols.close(middle);
+    symbols.close(symbols.site(4u, 0x1001u, {3, 0x80, 0x80, 6, 0, 4, 4}));
+    const auto msf = symbols.finish();
+    CallOutput out;
+    ASSERT_TRUE(visit(msf, out));
+    ASSERT_EQ(out.functions.size(), 8u);
+    ASSERT_EQ(out.types.size(), out.functions.size());
+    constexpr std::array starts{0x1024u, 0x1038u, 0x1045u, 0x1028u, 0x103bu, 0x1045u, 0x10a0u};
+    constexpr std::array sizes{12u, 8u, 2u, 4u, 5u, 2u, 4u};
+    std::set<std::string> locators;
+    for (std::size_t i = 0; i < starts.size(); ++i) {
+        const auto& fn = out.functions[i + 1u];
+        EXPECT_TRUE(locators.insert(fn.locator).second);
+        EXPECT_EQ(fn.start, starts[i]);
+        EXPECT_EQ(fn.size, sizes[i]);
+        EXPECT_EQ(fn.compiler_id, i < 3u ? "ipi:4096" : "ipi:4097");
+        const auto parent = i >= 3u && i < 6u ? i - 2u : 0u;
+        EXPECT_EQ(fn.parent, out.functions[parent].locator);
+        EXPECT_EQ(out.types[i + 1u].function, fn.locator);
+    }
+    ASSERT_EQ(out.sites.size(), 3u);
+    EXPECT_EQ(out.sites[0].function, out.functions[5].locator);
+    EXPECT_TRUE(out.sites[1].function.empty()); // Exactly at the previous extent's exclusive end.
+    EXPECT_EQ(out.sites[2].function, out.functions[6].locator);
+    ASSERT_EQ(out.relations.size(), 1u);
+    EXPECT_TRUE(out.relations[0].function.empty()); // A list does not identify one instance.
+    EXPECT_EQ(out.relations[0].owner_compiler_id, out.functions[5].compiler_id);
+    EXPECT_FALSE(out.loss("missing-relation-owner", "pdb:6"));
+    EXPECT_TRUE(out.loss("inline-outside-parent", "pdb:6"));
+    const auto sites = out.find("pdb.inline", "pdb:6");
+    EXPECT_EQ(sites.read, 4u);
+    EXPECT_EQ(sites.emitted, 3u);
+    EXPECT_EQ(sites.unsupported, 1u);
+    EXPECT_EQ(out.find("pdb.inline_extent", "pdb:6").emitted, 7u);
+    EXPECT_EQ(out.find("pdb.symbol", "pdb:6").read, 14u);
+    EXPECT_EQ(out.find("pdb.symbol", "pdb:6").emitted, 8u);
+    Output plain;
+    ASSERT_TRUE(visit(msf, plain));
+    EXPECT_EQ(plain.functions.size(), out.functions.size());
+    EXPECT_EQ(plain.find("pdb.symbol", "pdb:6").emitted, 4u);
+}
+
+TEST(IndexPdb, InlineProgramsRejectUnprovedEndsSeparatedBasesOverflowAndMalformedTails) {
+    InlineSymbols symbols;
+    const auto incomplete = symbols.site(4u, 0x1000u, {3, 8, 3, 4});
+    symbols.append(words(0x1139u, {0x29u, 1u, 0x1001u}));
+    symbols.append(words(0x115au, {1u, 0x1000u}));
+    symbols.close(incomplete);
+    symbols.append(words(0x1139u, {0x30u, 1u, 0x1001u}));
+    symbols.close(symbols.site(4u, 0x1000u, {2, 1, 3, 2, 4, 8}));
+    symbols.close(symbols.site(4u, 0x1000u, {12, 4, 3, 14, 2}));
+    symbols.close(symbols.site(4u, 0x1000u, {3, 8, 4, 3, 3, 0xc0}));
+    symbols.close(symbols.site(4u, 0x1000u, {12, 3, 4, 0, 3, 8, 4, 5}));
+    // Eight maximal deltas leave only seven more bytes of 32-bit offset space.
+    std::vector<std::uint8_t> overflow;
+    for (unsigned i = 0; i < 8u; ++i)
+        overflow.insert(overflow.end(), {3, 0xdf, 0xff, 0xff, 0xff});
+    overflow.insert(overflow.end(), {4, 8});
+    symbols.close(symbols.site(4u, 0x1000u, overflow));
+    symbols.close(symbols.site(4u, 0x1001u, {1, 24, 6, 1, 4, 8}));
+    CallOutput out;
+    ASSERT_TRUE(visit(symbols.finish(), out));
+    ASSERT_EQ(out.functions.size(), 2u);
+    EXPECT_EQ(out.functions.back().start, 0x1038u);
+    EXPECT_EQ(out.functions.back().size, 8u);
+    ASSERT_EQ(out.sites.size(), 2u);
+    EXPECT_TRUE(out.sites.front().function.empty());
+    EXPECT_EQ(out.sites.back().function, out.functions.front().locator);
+    ASSERT_EQ(out.relations.size(), 1u);
+    EXPECT_TRUE(out.relations.front().function.empty());
+    const auto sites = out.find("pdb.inline", "pdb:6");
+    EXPECT_EQ(sites.read, 7u);
+    EXPECT_EQ(sites.emitted, 1u);
+    EXPECT_EQ(sites.unsupported, 3u);
+    EXPECT_EQ(sites.malformed, 3u);
+    EXPECT_TRUE(out.loss("incomplete-inline-annotations", "pdb:6"));
+    EXPECT_TRUE(out.loss("separated-inline-base", "pdb:6"));
+    EXPECT_TRUE(out.loss("unsupported-inline-annotations", "pdb:6"));
+    EXPECT_TRUE(out.loss("invalid-inline-annotations", "pdb:6"));
 }
 
 TEST(IndexPdb, SeparatedCodeRequiresBothParentRecordAndParentAddress) {
@@ -346,6 +529,287 @@ TEST(IndexPdb, SeparatedCodeRequiresBothParentRecordAndParentAddress) {
     EXPECT_EQ(cold.size, 8u);
     EXPECT_EQ(out.find("pdb.fragment", "pdb:6").unsupported, 2u);
     EXPECT_TRUE(out.loss("unresolved-separated-code", "pdb:6"));
+}
+
+TEST(IndexPdb, CallSitesPreserveRawTypesAndDoNotTurnCompilerListsIntoTargets) {
+    Msf7Builder msf(512u);
+    msf.set_stream(1u, make_pdb_info_stream(guid, 1u));
+    ByteWriter widget;
+    widget.u32(0x0080'0000u); // Forward declaration.
+    widget.u32(0u);
+    widget.u64(0u);
+    widget.u16(0u);
+    widget.cstr("Widget");
+    const std::array types{words(0x1201u, {1u, 0x74u}),                    // 1000: (int32_t)
+                           words(0x1008u, {0x74u, 0x0001'0000u, 0x1000u}), // 1001: free function
+                           words(0x1002u, {0x1001u, 0x1000cu}),            // 1002: pointer
+                           make_cv_record(0x1505u, widget.data()),         // 1003: Widget
+                           words(0x1009u, {3u, 0x1003u, 0x603u, 0x0001'000bu, 0x1000u, 0u}),
+                           words(0x1001u, {0x1002u, 1u}),     // 1005: qualified pointer
+                           words(0x1201u, {0u}),              // 1006: ()
+                           words(0x1008u, {3u, 0u, 0x1006u}), // 1007: outer
+                           words(0x1201u, {2u, 0x1002u, 0u}), // 1008: callback, ...
+                           words(0x1008u, {3u, 0x0002'0000u, 0x1008u})};
+    msf.set_stream(2u, make_tpi_stream(types));
+    const std::array ids{function_id(0x1007u, "outer"), function_id(0x1001u, "free"),
+                         function_id(0x1004u, "consume", 0x1003u)};
+    msf.set_stream(4u, make_tpi_stream(ids));
+
+    ByteWriter body;
+    body.bytes(words(0x1139u, {0x24u, 1u, 0x1002u}));
+    body.bytes(words(0x1139u, {0x2au, 1u, 0x1004u}));
+    body.bytes(words(0x1139u, {0x30u, 1u, 0x1005u}));
+    body.bytes(words(0x1139u, {0x24u, 1u, 0x1005u})); // Another type at the same site.
+    body.bytes(words(0x115bu, {2u, 0x1001u, 0x1001u, 0u}));
+    body.bytes(words(0x115au, {1u, 0x1002u, 7u}));
+    ByteWriter symbols;
+    symbols.u32(4u);
+    auto outer = make_proc32_sym(0x1147u, 1u, 0x20u, 0x30u, 0x1000u, "outer");
+    write_u32_at(outer, 8u, static_cast<std::uint32_t>(4u + outer.size() + body.size()));
+    symbols.bytes(outer);
+    symbols.bytes(body.data());
+    symbols.bytes(make_cv_record(0x114fu, {}));
+    symbols.bytes(make_proc32_sym(0x110fu, 1u, 0x20u, 0x30u, 0x1009u, "alias"));
+    const std::array modules{module(msf, 6u, symbols)};
+    msf.set_stream(3u, make_dbi_stream(1u, 0xffffu, modules));
+
+    CallOutput out;
+    ASSERT_TRUE(visit(msf, out));
+    ASSERT_EQ(out.functions.size(), 2u);
+    ASSERT_EQ(out.types.size(), 2u);
+    EXPECT_EQ(out.types[0].function, out.functions[0].locator);
+    EXPECT_EQ(out.functions[0].compiler_id, "ipi:4096");
+    EXPECT_EQ(out.types[0].signature.type_id, "tpi:4103");
+    EXPECT_EQ(out.types[0].signature.parameter_count, 0u);
+    EXPECT_EQ(out.types[1].function, out.functions[1].locator);
+    EXPECT_EQ(out.types[1].signature.parameter_count, 1u);
+    EXPECT_TRUE(out.types[1].signature.variadic);
+    EXPECT_EQ(out.types[1].signature.parameters, std::vector<std::string>{"int32_t(int32_t)*"});
+
+    ASSERT_EQ(out.sites.size(), 4u);
+    EXPECT_EQ(out.sites[0].site, 0x1024u);
+    const auto& pointer = out.sites[0].signature;
+    EXPECT_EQ(pointer.type_id, "tpi:4098");
+    EXPECT_TRUE(pointer.pointer);
+    EXPECT_FALSE(pointer.member);
+    EXPECT_EQ(pointer.parameter_count, 1u);
+    EXPECT_EQ(pointer.convention, "__cdecl");
+    EXPECT_EQ(pointer.return_type, "int32_t");
+    EXPECT_EQ(pointer.parameters, std::vector<std::string>{"int32_t"});
+    EXPECT_EQ(out.sites[1].site, 0x102au);
+    const auto& member = out.sites[1].signature;
+    EXPECT_TRUE(member.member);
+    EXPECT_FALSE(member.pointer);
+    EXPECT_EQ(member.class_name, "Widget");
+    EXPECT_EQ(member.convention, "__thiscall");
+    EXPECT_EQ(member.return_type, "void");
+    EXPECT_EQ(member.parameter_count, 1u); // The separate `this` field is not a parameter.
+    EXPECT_EQ(member.parameters, std::vector<std::string>{"int32_t"});
+    EXPECT_EQ(out.sites[2].site, 0x1030u);
+    EXPECT_TRUE(out.sites[2].signature.pointer);
+    EXPECT_EQ(out.sites[2].signature.type_id, "tpi:4101");
+    EXPECT_EQ(out.sites[3].site, out.sites[0].site);
+    std::set<std::string> locators;
+    for (const auto& site : out.sites) {
+        EXPECT_EQ(site.function, out.functions[0].locator);
+        EXPECT_FALSE(site.return_site);
+        EXPECT_TRUE(site.origin.empty());
+        EXPECT_FALSE(site.tail);
+        EXPECT_TRUE(locators.insert(site.locator).second);
+    }
+    ASSERT_EQ(out.relations.size(), 3u);
+    for (const auto& relation : out.relations) {
+        EXPECT_EQ(relation.function, out.functions[0].locator);
+        EXPECT_TRUE(locators.insert(relation.locator).second);
+    }
+    EXPECT_EQ(out.relations[0].kind, "callers");
+    EXPECT_EQ(out.relations[0].name, "free");
+    EXPECT_EQ(out.relations[0].invocations, 0u);
+    EXPECT_FALSE(out.relations[1].invocations);
+    EXPECT_EQ(out.relations[2].kind, "callees");
+    EXPECT_EQ(out.relations[2].type_id, "ipi:4098");
+    EXPECT_EQ(out.relations[2].name, "consume");
+    EXPECT_EQ(out.relations[2].invocations, 7u);
+    EXPECT_EQ(out.find("pdb.callers", "pdb:6").emitted, 2u);
+    EXPECT_EQ(out.find("pdb.callees", "pdb:6").emitted, 1u);
+    EXPECT_EQ(out.find("pdb.signature", "pdb:6").emitted, 6u);
+
+    struct Stop : CallOutput {
+        void call_site(const idx::DebugCallSite&) override { throw std::runtime_error("stop"); }
+    } stop;
+    EXPECT_THROW(static_cast<void>(visit(msf, stop)), std::runtime_error);
+}
+
+TEST(IndexPdb, OnlyExplicitTrampolineTargetsAreReported) {
+    Msf7Builder msf;
+    msf.set_stream(1u, make_pdb_info_stream(guid, 1u));
+    ByteWriter thunk;
+    thunk.u64(0u);
+    thunk.u32(0u);
+    thunk.u32(0x80u);
+    thunk.u16(1u);
+    thunk.u16(5u);
+    thunk.u8(0u);
+    thunk.cstr("@ILT+0(func)");
+    ByteWriter symbols;
+    symbols.u32(4u);
+    symbols.bytes(make_cv_record(0x1102u, thunk.data()));
+    symbols.bytes(words(0x112cu, {0x0005'0000u, 0x90u, 0x20u, 0x0001'0001u}));
+    symbols.bytes(words(0x112cu, {0x0005'0001u, 0xa0u, 0x20u, 0x0009'0001u}));
+    symbols.bytes(words(0x112cu, {0x0005'0000u, 0x1ffu, 0x20u, 0x0001'0001u}));
+    const std::array modules{module(msf, 6u, symbols)};
+    msf.set_stream(3u, make_dbi_stream(1u, 0xffffu, modules));
+    CallOutput out;
+    ASSERT_TRUE(visit(msf, out));
+    ASSERT_EQ(out.thunks.size(), 3u);
+    EXPECT_EQ(out.thunks[0].name, "@ILT+0(func)");
+    EXPECT_EQ(out.thunks[0].start, 0x1080u);
+    EXPECT_FALSE(out.thunks[0].target);
+    EXPECT_EQ(out.thunks[1].kind, "incremental");
+    EXPECT_EQ(out.thunks[1].start, 0x1090u);
+    EXPECT_EQ(out.thunks[1].size, 5u);
+    EXPECT_EQ(out.thunks[1].target, 0x1020u);
+    EXPECT_FALSE(out.thunks[2].target);
+    EXPECT_TRUE(out.loss("invalid-trampoline-target", "pdb:6"));
+    EXPECT_TRUE(out.loss("invalid-thunk-rva", "pdb:6"));
+    EXPECT_EQ(out.find("pdb.thunk", "pdb:6").read, 4u);
+
+    Output original;
+    ASSERT_TRUE(visit(msf, original));
+    EXPECT_TRUE(original.loss("unsupported-code-fragment", "pdb:6"));
+    EXPECT_EQ(original.find("pdb.symbol", "pdb:6").unsupported, 1u);
+}
+
+TEST(IndexPdb, IncrementalPublicsMapUsesRecordedSectionBasesNotTargetRvas) {
+    Msf7Builder msf;
+    msf.set_stream(1u, make_pdb_info_stream(guid, 1u));
+    auto dbi = make_dbi_stream(1u, 0xffffu, {});
+    write_u16_at(dbi, 16u, 6u);
+    msf.set_stream(3u, std::move(dbi));
+    ByteWriter psi;
+    psi.u32(16u); // Hash bytes.
+    psi.u32(4u);  // Address map bytes.
+    psi.u32(3u);  // Three five-byte ILT slots at 1:80.
+    psi.u32(5u);
+    psi.u32(1u);
+    psi.u32(0x80u);
+    psi.u32(2u); // Two section offsets.
+    psi.bytes(std::vector<std::uint8_t>(20u));
+    psi.u32(0x4420u);
+    psi.u32(0u);
+    psi.u32(0x4440u);
+    psi.u32(0x4000u);
+    psi.u32(2u);
+    psi.u32(0x4400u);
+    psi.u32(1u);
+    msf.set_stream(6u, psi.data());
+    CallOutput out;
+    ASSERT_TRUE(visit(msf, out));
+    ASSERT_EQ(out.thunks.size(), 2u);
+    EXPECT_EQ(out.thunks[0].kind, "incremental");
+    EXPECT_EQ(out.thunks[0].start, 0x1080u);
+    EXPECT_EQ(out.thunks[0].target, 0x1020u);
+    EXPECT_EQ(out.thunks[1].start, 0x108au);
+    EXPECT_EQ(out.thunks[1].target, 0x1040u);
+    EXPECT_EQ(out.find("pdb.ilt", "pdb:6").expected, 3u);
+    EXPECT_TRUE(out.loss("unmapped-ilt-target", "pdb:6"));
+
+    auto malformed = psi.take();
+    write_u32_at(malformed, 8u, 0xffff'ffffu);
+    msf.set_stream(6u, std::move(malformed));
+    CallOutput bad;
+    ASSERT_TRUE(visit(msf, bad));
+    EXPECT_TRUE(bad.thunks.empty());
+    EXPECT_TRUE(bad.loss("invalid-ilt-map", "pdb:6"));
+}
+
+TEST(IndexPdb, MissingMalformedAndRecursiveSignaturesAreNotEmptyPrototypes) {
+    Msf7Builder msf;
+    msf.set_stream(1u, make_pdb_info_stream(guid, 1u));
+    const std::array types{words(0x1002u, {0x1000u, 0x1000cu}), // Circular pointer.
+                           words(0x1008u, {3u, 0u, 0x9000u}),   // Missing LF_ARGLIST.
+                           words(0x1201u, {2u, 0x74u}),         // Truncated LF_ARGLIST.
+                           words(0x1008u, {3u, 0x0002'0000u, 0x1002u})};
+    msf.set_stream(2u, make_tpi_stream(types));
+    ByteWriter symbols;
+    symbols.u32(4u);
+    auto proc = make_proc32_sym(0x1110u, 1u, 0x20u, 0x30u, 0u, "untyped");
+    write_u32_at(proc, 8u, static_cast<std::uint32_t>(4u + proc.size()));
+    symbols.bytes(proc);
+    symbols.bytes(make_cv_record(6u, {}));
+    for (auto type : {0x1000u, 0x1001u, 0x1003u, 0x9000u})
+        symbols.bytes(words(0x1139u, {0x21u, 1u, type}));
+    symbols.bytes(words(0x1139u, {0x30u, 1u}));
+    symbols.bytes(words(0x1139u, {0x30u, 3u, 0x1000u}));
+    symbols.bytes(words(0x115bu, {0xffff'ffffu}));
+    symbols.bytes(words(0x115au, {1u, 0x9000u}));
+    const std::array modules{module(msf, 6u, symbols)};
+    msf.set_stream(3u, make_dbi_stream(1u, 0xffffu, modules));
+    CallOutput out;
+    ASSERT_TRUE(visit(msf, out));
+    EXPECT_TRUE(out.types.empty());
+    ASSERT_EQ(out.sites.size(), 4u);
+    for (const auto& site : out.sites) {
+        EXPECT_TRUE(site.function.empty()); // Past S_END, even though the RVA overlaps.
+        EXPECT_FALSE(site.signature.parameter_count);
+        EXPECT_TRUE(site.signature.parameters.empty());
+        EXPECT_FALSE(site.signature.type_id.empty());
+    }
+    ASSERT_EQ(out.relations.size(), 1u);
+    EXPECT_TRUE(out.relations.front().function.empty());
+    EXPECT_TRUE(out.relations.front().name.empty());
+    EXPECT_EQ(out.relations.front().type_id, "ipi:36864");
+    EXPECT_EQ(out.find("pdb.signature", "pdb:6").unsupported, 3u);
+    EXPECT_EQ(out.find("pdb.signature", "pdb:6").malformed, 1u);
+    EXPECT_EQ(out.find("pdb.callsite", "pdb:6").malformed, 2u);
+    EXPECT_TRUE(out.loss("resource-limit", "pdb:6"));
+    EXPECT_TRUE(out.loss("missing-call-type", "pdb:6"));
+    EXPECT_TRUE(out.loss("missing-call-owner", "pdb:6"));
+    EXPECT_TRUE(out.loss("invalid-function-list", "pdb:6"));
+    EXPECT_TRUE(out.loss("missing-relation-name", "pdb:6"));
+}
+
+TEST(IndexPdb, ResolvesSplitIpiAndTpiRecordsBeyondTwoMillionLeaves) {
+    Msf7Builder msf(4096u);
+    msf.set_stream(1u, make_pdb_info_stream(guid, 1u));
+    // Both the LF_FUNC_ID and LF_ARGLIST begin eight bytes before an MSF page boundary.
+    constexpr auto prefix = 2'097'152u - 16u;
+    constexpr auto first = 0x1000u + prefix;
+    auto stream = make_tpi_stream({});
+    stream.resize(56u + prefix * 4u);
+    for (std::uint32_t i = 0; i < prefix; ++i)
+        write_u32_at(stream, 56u + i * 4u, 0xfffe'0002u);
+    auto ipi = stream;
+    const auto append = [](auto& bytes, const auto& record) {
+        bytes.insert(bytes.end(), record.begin(), record.end());
+        write_u32_at(bytes, 16u, static_cast<std::uint32_t>(bytes.size() - 56u));
+    };
+    ByteWriter args;
+    args.u32(80u);
+    for (unsigned i = 0; i < 80u; ++i)
+        args.u32(i == 79u ? 0x603u : 0x74u);
+    append(stream, make_cv_record(0x1201u, args.data()));
+    append(stream, words(0x1008u, {0x74u, 0x0050'0007u, first}));
+    write_u32_at(stream, 12u, first + 2u);
+    msf.set_stream(2u, std::move(stream));
+    append(ipi, function_id(first + 1u, "many"));
+    write_u32_at(ipi, 12u, first + 1u);
+    msf.set_stream(4u, std::move(ipi));
+    ByteWriter symbols;
+    symbols.u32(4u);
+    symbols.bytes(make_proc32_sym(0x1146u, 1u, 0x20u, 0x20u, first, "many"));
+    const std::array modules{module(msf, 6u, symbols)};
+    msf.set_stream(3u, make_dbi_stream(1u, 0xffffu, modules));
+    CallOutput out;
+    ASSERT_TRUE(visit(msf, out));
+    ASSERT_EQ(out.types.size(), 1u);
+    const auto& sig = out.types.front().signature;
+    EXPECT_EQ(sig.convention, "__stdcall");
+    EXPECT_EQ(sig.parameter_count, 80u);
+    ASSERT_EQ(sig.parameters.size(), 80u);
+    EXPECT_EQ(sig.parameters.back(), "void*");
+    EXPECT_EQ(out.find("pdb.tpi", "pdb:2").read, prefix + 2u);
+    EXPECT_EQ(out.find("pdb.ipi", "pdb:4").read, prefix + 1u);
 }
 
 TEST(IndexPdb, IndependentPhysicalTypeCensusExceedsViewerTypeExpansionLimit) {

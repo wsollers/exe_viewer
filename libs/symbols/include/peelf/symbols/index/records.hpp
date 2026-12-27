@@ -2,6 +2,7 @@
 #pragma once
 
 #include <peelf/images/common/binary_image.hpp>
+#include <peelf/symbols/index/call_records.hpp>
 
 #include <cstdint>
 #include <optional>
@@ -41,6 +42,7 @@ struct Loss {
 class Sink {
   public:
     virtual ~Sink() = default;
+    virtual CallRecordSink* calls() noexcept { return nullptr; }
     virtual void function(const Function&) = 0;
     virtual void line(const Line&) = 0;
     virtual void counts(const Counts&) = 0;

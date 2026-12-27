@@ -20,6 +20,7 @@ using Address = std::uint64_t;
 using Emit = std::function<void(const Transfer&)>;
 using Gap = std::function<void(Address, Address, std::string_view)>;
 using ProcessedRange = std::function<void(Address, Address)>;
+using Use = std::function<void(const CodeAddressUse&)>;
 
 // Among ranges starting before the query end, the two largest ends suffice
 // to distinguish zero, one and multiple intersections, even for nested ranges.
@@ -71,6 +72,11 @@ class BodyIndex {
         const auto source = ownership(site, end - 1);
         return source.longest && source.second <= site && source.longest->start >= clean_start &&
                source.longest->start <= site && source.longest->end == end;
+    }
+
+    [[nodiscard]] bool crosses_entry(Address start, Address end) const {
+        const auto next = std::ranges::upper_bound(ranges_, start, {}, &Extent::start);
+        return next != ranges_.end() && next->start < end;
     }
 
   private:
@@ -203,6 +209,40 @@ template <typename Detail, typename Type>
     }
 }
 
+[[nodiscard]] std::optional<Address> x86_memory_rva(const cs_insn& insn, const x86_op_mem& mem,
+                                                    Address image_base) {
+    if (mem.index != X86_REG_INVALID || mem.segment != X86_REG_INVALID)
+        return {};
+
+    std::optional<Address> va;
+    if (mem.base == X86_REG_RIP || mem.base == X86_REG_EIP) {
+        const auto next = checked_add_u64(insn.address, insn.size);
+        if (!next)
+            return {};
+        if (mem.base == X86_REG_RIP) {
+            va = checked_apply_signed_displacement(*next, mem.disp);
+        } else {
+            // A 32-bit address-size override computes the effective address modulo 2^32.
+            va = static_cast<std::uint32_t>(*next) + static_cast<std::uint32_t>(mem.disp);
+        }
+    } else if (mem.base == X86_REG_INVALID) {
+        const auto& x = insn.detail->x86;
+        va = static_cast<Address>(mem.disp);
+        if (x.addr_size == 4)
+            *va &= 0xffff'ffffu;
+        else if (x.addr_size == 2)
+            *va &= 0xffffu;
+    }
+    if (!va || *va < image_base)
+        return {};
+    return *va - image_base;
+}
+
+struct X86Load {
+    x86_reg reg;
+    Address va, slot;
+};
+
 void x86_operand(Transfer& row, const cs_insn& insn, csh handle, Address image_base) {
     const auto& x = insn.detail->x86;
     if (!x.op_count || (insn.id != X86_INS_CALL && insn.id != X86_INS_LCALL &&
@@ -223,29 +263,7 @@ void x86_operand(Transfer& row, const cs_insn& insn, csh handle, Address image_b
     row.base_register = name(mem.base);
     row.index_register = name(mem.index);
     row.displacement = mem.disp;
-    if (mem.index != X86_REG_INVALID || mem.segment != X86_REG_INVALID)
-        return;
-
-    std::optional<Address> slot_va;
-    if (mem.base == X86_REG_RIP || mem.base == X86_REG_EIP) {
-        const auto next = checked_add_u64(insn.address, insn.size);
-        if (!next)
-            return;
-        if (mem.base == X86_REG_RIP) {
-            slot_va = checked_apply_signed_displacement(*next, mem.disp);
-        } else {
-            // A 32-bit address-size override computes the effective address modulo 2^32.
-            slot_va = static_cast<std::uint32_t>(*next) + static_cast<std::uint32_t>(mem.disp);
-        }
-    } else if (mem.base == X86_REG_INVALID) {
-        slot_va = static_cast<Address>(mem.disp);
-        if (x.addr_size == 4)
-            *slot_va &= 0xffff'ffffu;
-        else if (x.addr_size == 2)
-            *slot_va &= 0xffffu;
-    }
-    if (slot_va && *slot_va >= image_base)
-        row.slot = *slot_va - image_base;
+    row.slot = x86_memory_rva(insn, mem, image_base);
 }
 
 [[nodiscard]] Flow arm_flow(const cs_insn& insn) {
@@ -534,6 +552,7 @@ struct Scanner {
     const Emit& emit;
     const Gap& gap;
     const ProcessedRange& processed_range;
+    const Use& use;
     const Address base = image.image_base();
     const TargetLayout layout = TargetLayout::from_image(image);
     const std::map<Address, char> markers = arm_markers(image);
@@ -564,7 +583,33 @@ struct Scanner {
         }
     }
 
-    void transfer(const cs_insn& insn, cs_arch arch, csh handle, Address clean_start) const {
+    [[nodiscard]] std::optional<X86Load> x86_data(const cs_insn& insn) const {
+        const auto& x = insn.detail->x86;
+        if (x.op_count != 2 || x.operands[0].size != layout.pointer_size())
+            return {};
+        const auto& dst = x.operands[0];
+        const auto& src = x.operands[1];
+        if (insn.id == X86_INS_LEA && use && dst.type == X86_OP_REG && src.type == X86_OP_MEM) {
+            if (const auto rva = x86_memory_rva(insn, src.mem, base))
+                use({insn.address - base, *rva, "lea"});
+        } else if (insn.id == X86_INS_MOV || insn.id == X86_INS_MOVABS) {
+            if (use && src.type == X86_OP_IMM && x.encoding.imm_size == layout.pointer_size()) {
+                auto va = static_cast<Address>(src.imm);
+                if (!layout.is_64bit())
+                    va &= 0xffff'ffffu;
+                if (va >= base)
+                    use({insn.address - base, va - base, "mov_immediate"});
+            } else if (dst.type == X86_OP_REG && src.type == X86_OP_MEM &&
+                       src.mem.base == X86_REG_RIP && src.size == 8) {
+                if (const auto slot = x86_memory_rva(insn, src.mem, base))
+                    return X86Load{dst.reg, insn.address, *slot};
+            }
+        }
+        return {};
+    }
+
+    void transfer(const cs_insn& insn, cs_arch arch, csh handle, Address clean_start,
+                  const std::optional<X86Load>& load) const {
         auto flow = classify(insn, arch, layout);
         if (flow.kind.empty())
             return;
@@ -584,8 +629,19 @@ struct Scanner {
         }
         Transfer row{insn.address - base, flow.target, std::string(flow.kind),
                      std::string(flow.resolution), insn.mnemonic};
-        if (arch == CS_ARCH_X86)
+        row.instruction_size = insn.size;
+        if (arch == CS_ARCH_X86) {
             x86_operand(row, insn, handle, base);
+            const auto& x = insn.detail->x86;
+            if (load && insn.id == X86_INS_CALL && x.op_count == 1 &&
+                x.operands[0].type == X86_OP_REG && x.operands[0].reg == load->reg) {
+                const auto entry = image.entry_point();
+                const auto end = insn.address + insn.size;
+                if ((entry <= load->va || entry >= end) &&
+                    !bodies.crosses_entry(load->va - base, end - base))
+                    row.loaded_slot = load->slot;
+            }
+        }
         if (row.kind == "unknown_jump" && row.target)
             bodies.classify_jump(row, insn.size);
         if (arch == CS_ARCH_X86 && insn.id == X86_INS_JMP && row.kind == "dispatch" &&
@@ -626,6 +682,7 @@ struct Scanner {
         auto clean_start = start;
         const auto* data = code.data();
         auto remaining = code.size();
+        std::optional<X86Load> load;
         while (remaining) {
             if (!cs_disasm_iter(handle.get(), &data, &remaining, &pc, insn.get())) {
                 if (cs_errno(handle.get()) != CS_ERR_OK)
@@ -643,7 +700,10 @@ struct Scanner {
                 clean_start = pc;
                 continue;
             }
-            skip(decoded_end, insn[0].address, "undecodable");
+            if (decoded_end != insn[0].address) {
+                load.reset();
+                skip(decoded_end, insn[0].address, "undecodable");
+            }
             decoded_end = pc;
             decoded(insn[0].address, pc);
             // A register jump can be the end of an indexed table lookup. Do not promote
@@ -656,7 +716,10 @@ struct Scanner {
                         clean_start = pc;
                 }
             }
-            transfer(insn[0], decoder->arch, handle.get(), clean_start);
+            transfer(insn[0], decoder->arch, handle.get(), clean_start, load);
+            // Keep just this instruction, never propagating across even a NOP or a control.
+            if (decoder->arch == CS_ARCH_X86)
+                load = x86_data(insn[0]);
         }
         skip(decoded_end, pc, "undecodable");
         return {};
@@ -698,7 +761,7 @@ struct Scanner {
 Result<ScanStats> scan_transfers(const IBinaryImage& image,
                                  std::span<const std::uint8_t> image_bytes,
                                  std::span<const Extent> sorted, const Emit& emit, const Gap& gap,
-                                 const ProcessedRange& processed_range) {
+                                 const ProcessedRange& processed_range, const Use& use) {
     if (!emit || !gap)
         return make_error("Missing transfer scan callback");
     if (!std::ranges::is_sorted(sorted, {}, &Extent::start) ||
@@ -761,7 +824,7 @@ Result<ScanStats> scan_transfers(const IBinaryImage& image,
     // when the effective section or the reason for an uncovered interval changes.
     std::ranges::sort(boundaries, {}, &Boundary::va);
     const BodyIndex bodies(sorted);
-    Scanner scanner{image, image_bytes, bodies, emit, gap, processed_range};
+    Scanner scanner{image, image_bytes, bodies, emit, gap, processed_range, use};
     std::set<const Section*> active;
     std::ptrdiff_t present{}, truncated{};
     struct Source {

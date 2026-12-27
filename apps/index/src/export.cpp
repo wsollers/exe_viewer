@@ -15,11 +15,46 @@ namespace {
 constexpr auto split = schema.find("-- Secondary");
 constexpr auto queries = schema.find("-- Query indexes");
 static_assert(split < queries && queries != schema.npos);
-constexpr std::array tables{
-    "build",         "image",      "companion",  "unit",           "source",
-    "remap",         "definition", "name",       "instance",       "line_span",
-    "line_instance", "body",       "body_range", "build_decision", "transfer",
-    "transfer_body", "evidence",   "gap",        "coverage",       "decoded_range"};
+constexpr std::array tables{"build",
+                            "image",
+                            "companion",
+                            "unit",
+                            "source",
+                            "remap",
+                            "definition",
+                            "name",
+                            "instance",
+                            "line_span",
+                            "line_instance",
+                            "body",
+                            "body_range",
+                            "build_decision",
+                            "transfer",
+                            "transfer_body",
+                            "evidence",
+                            "gap",
+                            "coverage",
+                            "decoded_range",
+                            "root",
+                            "import_slot",
+                            "guard_table",
+                            "guard_target",
+                            "relocation",
+                            "address_use",
+                            "image_family",
+                            "class_descriptor",
+                            "class_base",
+                            "vtable",
+                            "slot_record",
+                            "debug_signature",
+                            "compiler_relation",
+                            "debug_thunk",
+                            "thunk",
+                            "call_site",
+                            "call_line",
+                            "call_inline",
+                            "call_signature",
+                            "call_candidate"};
 
 fs::path relative_to(const fs::path& file, const std::string& path) {
     if (path.empty())
@@ -102,6 +137,7 @@ Plan make_plan(const Options& opts) {
     Sha256Hasher hash;
     hash.update(std::format("v1:{}:{}:{}:{}:{}", commit, version, opts.shards, opts.max_records,
                             plan.manifest_digest));
+    hash.update(sha256_hex(schema));
     for (auto& image : plan.images) {
         image.digest = input_hash(image.path);
         image.debug_digest = input_hash(image.debug);
@@ -153,6 +189,12 @@ Plan make_plan(const Options& opts) {
             throw std::runtime_error("shard destination is not fresh");
         plan.paths.push_back(std::move(path));
     }
+    for (const auto& path : used) {
+        for (auto parent = path.parent_path(); parent != parent.root_path();
+             parent = parent.parent_path())
+            if (used.contains(parent))
+                throw std::runtime_error("an output destination contains another output");
+    }
     return plan;
 }
 
@@ -184,6 +226,47 @@ std::string family_summary(Database& db) {
     return result + ']';
 }
 
+void verify_ownership(Database& shard, const Plan& plan, unsigned id, unsigned count) {
+    Statement units(shard.get(), "SELECT id FROM unit");
+    while (units.next())
+        if (owner(units.text(0), count) != id)
+            throw std::runtime_error("wrong compilation unit owner");
+    if (!id) {
+        if (shard.scalar("SELECT count(*) FROM build") != "1" ||
+            shard.scalar("SELECT id FROM build") != plan.id ||
+            shard.scalar("SELECT count(*) FROM image") != std::to_string(plan.images.size()))
+            throw std::runtime_error("wrong build or image inventory");
+        Statement image(shard.get(), "SELECT sha256 FROM image WHERE id=?");
+        for (const auto& input : plan.images) {
+            image.bind(1, input.id);
+            if (!image.next() || image.text(0) != input.digest)
+                throw std::runtime_error("wrong image owner or digest");
+            if (sqlite3_reset(image.get()) != SQLITE_OK)
+                throw std::runtime_error(sqlite3_errmsg(shard.get()));
+        }
+    } else {
+        for (const auto* table :
+             {"build", "image", "companion", "remap", "body", "body_range", "coverage", "gap",
+              "decoded_range", "root", "import_slot", "guard_table", "guard_target", "relocation",
+              "image_family", "class_descriptor", "class_base", "vtable", "slot_record"})
+            if (Statement(shard.get(), std::format("SELECT 1 FROM {} LIMIT 1", table)).next())
+                throw std::runtime_error("misplaced image metadata");
+    }
+    // These references are local even before the cross-shard body and evidence joins.
+    if (Statement(shard.get(), R"sql(
+            SELECT 1 FROM source s WHERE NOT EXISTS(SELECT 1 FROM unit WHERE id=s.unit_id)
+            UNION ALL SELECT 1 FROM definition d WHERE NOT EXISTS(SELECT 1 FROM unit WHERE id=d.unit_id)
+            UNION ALL SELECT 1 FROM build_decision d WHERE NOT EXISTS(SELECT 1 FROM unit WHERE id=d.unit_id)
+            UNION ALL SELECT 1 FROM line_span l WHERE NOT EXISTS(SELECT 1 FROM source WHERE id=l.source_id)
+            UNION ALL SELECT 1 FROM name n WHERE NOT EXISTS(SELECT 1 FROM definition WHERE id=n.definition_id)
+            UNION ALL SELECT 1 FROM instance i WHERE i.kind<>'fragment'
+                AND NOT EXISTS(SELECT 1 FROM definition WHERE id=i.definition_id)
+            LIMIT 1
+        )sql")
+            .next())
+        throw std::runtime_error("detached compilation unit data");
+}
+
 std::string merge(const Options& opts, const Plan& plan, Database& db) {
     std::string shards = "[";
     for (unsigned i = 0; i < opts.shards; ++i) {
@@ -196,18 +279,13 @@ std::string merge(const Options& opts, const Plan& plan, Database& db) {
             field(values, "sha256", true) != digest)
             throw std::runtime_error("missing, stale, duplicated or mixed shard");
         Database shard(path);
-        if (shard.scalar("SELECT plan FROM shard") != plan.fingerprint ||
+        if (shard.scalar("SELECT count(*) FROM shard") != "1" ||
+            shard.scalar("SELECT plan FROM shard") != plan.fingerprint ||
             shard.scalar("SELECT id FROM shard") != std::to_string(i) ||
             shard.scalar("PRAGMA user_version") != "1" ||
             field(values, "totals", true) != sha256_hex(counts(shard)))
             throw std::runtime_error("shard inventory does not match plan");
-        Statement units(shard.get(), "SELECT id FROM unit");
-        while (units.next())
-            if (owner(units.text(0), opts.shards) != i)
-                throw std::runtime_error("wrong compilation unit owner");
-        if (i &&
-            shard.scalar("SELECT (SELECT count(*) FROM image)+(SELECT count(*) FROM build)") != "0")
-            throw std::runtime_error("misplaced image metadata");
+        verify_ownership(shard, plan, i, opts.shards);
         if (i)
             shards += ',';
         shards += std::format(R"({{"id":{},"sha256":"{}"}})", i, digest);
@@ -314,6 +392,8 @@ int export_index(const Options& opts) {
         db.exec(schema.substr(split, queries - split));
         associate(db);
         db.exec(schema.substr(queries));
+        resolve_calls(db);
+        associate_calls(db);
         db.finish();
         if (Statement(db.get(), "PRAGMA foreign_key_check").next())
             throw std::runtime_error("unresolved references after merge");
@@ -338,7 +418,9 @@ int export_index(const Options& opts) {
             R"({{"schema_version":1,"version":"{}","commit":"{}","plan":"{}","inputs":{}],)"
             R"("manifest_sha256":"{}","backend":"builtin:1","sqlite_version":"{}",)"
             R"("capstone_version":"5.0.6","address":"image-relative-byte-rva-hex16",)"
-            R"("families":["identity","symbols","lines","inline","transfers","inventory","decisions"],)"
+            R"("families":["identity","symbols","lines","inline","transfers","inventory","decisions",)"
+            R"("call","indirect_call","address_taken","guard_cf","guard_target","vtable","vtable_slot","class_base",)"
+            R"("function_type","thunk","root","unscanned"],)"
             R"("coverage":{},"caller_evidence_complete":false,)"
             R"("caller_evidence_requires":["no_unscanned_ranges","call","indirect_call","address_taken"],)"
             R"("threads":{},"max_records":{},"shards":{},"counts":{},"gaps":{},"sha256":"{}",)"

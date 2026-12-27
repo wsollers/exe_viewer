@@ -1,0 +1,59 @@
+// SPDX-License-Identifier: BSD-2-Clause
+#pragma once
+
+#include "export.hpp"
+
+#include <peelf/analysis/graphs/class_facts.hpp>
+#include <peelf/analysis/graphs/image_facts.hpp>
+#include <peelf/symbols/index/records.hpp>
+
+namespace peelf::index {
+
+class FactWriter final : public ImageFactSink, public ClassFactSink, public CallRecordSink {
+  public:
+    FactWriter(Writers& writers, std::string image, Sink& sink,
+               std::function<std::string(std::string, unsigned)> evidence,
+               std::function<void()> consume)
+        : writers_(writers), image_(std::move(image)), sink_(sink), evidence_(std::move(evidence)),
+          consume_(std::move(consume)) {}
+
+    Result<void> root(const ImageRoot&) override;
+    Result<void> import(const ImageImport&) override;
+    Result<void> guard_table(const ImageGuardTable&) override;
+    Result<void> guard_target(const ImageGuardTarget&) override;
+    Result<void> relocation(const ImageRelocation&) override;
+    Result<void> address_use(const ImageAddressUse&) override;
+    Result<void> loss(const ImageLoss&) override;
+    Result<void> coverage(const ImageCoverage&) override;
+    Result<void> on_class(const ClassFact&) override;
+    Result<void> on_base(const ClassBaseFact&) override;
+    Result<void> on_vtable(const VtableFact&) override;
+    Result<void> on_slot(const VtableSlotFact&) override;
+    Result<void> on_loss(const ClassFactLoss&) override;
+    Result<void> on_counts(const ClassFactCounts&) override;
+    void function_type(const FunctionType&) override;
+    void call_site(const DebugCallSite&) override;
+    void compiler_relation(const CompilerRelation&) override;
+    void thunk(const DebugThunk&) override;
+    void code_use(std::uint64_t site, std::uint64_t target, std::string_view kind);
+
+  private:
+    Writers& writers_;
+    std::string image_;
+    Sink& sink_;
+    std::function<std::string(std::string, unsigned)> evidence_;
+    std::function<void()> consume_;
+
+    template <class... Values>
+    void write(unsigned shard, std::string locator, std::string_view sql, Values... values) {
+        consume_();
+        auto ev = evidence_(std::move(locator), shard);
+        writers_.add(shard, [image = image_, sql, ev = std::move(ev), ... args = std::move(values)](
+                                Database& db) { db.run(sql, image, args..., ev); });
+    }
+    unsigned unit_shard(const std::string& unit) const;
+    std::optional<std::string> instance(const std::string& function) const;
+    void signature(const CallSignature&, const std::string& locator, const std::string& unit,
+                   const std::string& function, const DebugCallSite* site);
+};
+} // namespace peelf::index

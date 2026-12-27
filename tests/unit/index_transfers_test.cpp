@@ -13,6 +13,7 @@
 namespace {
 using peelf::Architecture;
 using peelf::Endianness;
+using peelf::index::CodeAddressUse;
 using peelf::index::Extent;
 using peelf::index::scan_transfers;
 using peelf::index::Transfer;
@@ -73,6 +74,7 @@ struct Gap {
 
 struct Capture {
     std::vector<Transfer> rows;
+    std::vector<CodeAddressUse> uses;
     std::vector<Gap> gaps;
     std::vector<std::pair<Address, Address>> processed;
 
@@ -82,7 +84,8 @@ struct Capture {
             [&](Address start, Address end, std::string_view reason) {
                 gaps.push_back({start, end, std::string(reason)});
             },
-            [&](Address start, Address end) { processed.emplace_back(start, end); });
+            [&](Address start, Address end) { processed.emplace_back(start, end); },
+            [&](const CodeAddressUse& use) { uses.push_back(use); });
     }
 };
 
@@ -108,7 +111,9 @@ TEST(IndexTransfers, X64RelativeCallsSlotsAndTailEvidence) {
     EXPECT_EQ(result->instructions, 11u);
     EXPECT_TRUE(c.gaps.empty());
     ASSERT_EQ(c.rows.size(), 10u);
+    EXPECT_TRUE(c.uses.empty());
     EXPECT_EQ(c.rows[0].site, 0x1000u);
+    EXPECT_EQ(c.rows[0].instruction_size, 5u);
     EXPECT_EQ(c.rows[0].kind, "direct_call");
     EXPECT_EQ(c.rows[0].target, 0x1020u);
     EXPECT_EQ(c.rows[0].mnemonic, "call");
@@ -119,6 +124,7 @@ TEST(IndexTransfers, X64RelativeCallsSlotsAndTailEvidence) {
     EXPECT_EQ(c.rows[1].base_register, "rax");
     EXPECT_FALSE(c.rows[1].displacement);
     EXPECT_EQ(c.rows[2].kind, "indirect_call");
+    EXPECT_EQ(c.rows[2].instruction_size, 6u);
     EXPECT_EQ(c.rows[2].resolution, "memory");
     EXPECT_EQ(c.rows[2].base_register, "rip");
     EXPECT_EQ(c.rows[2].displacement, 0x20);
@@ -168,6 +174,138 @@ TEST(IndexTransfers, X86HighAddressesLoopsAndFarTransfers) {
         EXPECT_FALSE(c.rows[i].target);
     }
     EXPECT_EQ(c.rows[5].kind, "return");
+}
+
+TEST(IndexTransfers, AddressUsesAreMaterializedOperandsNotCallees) {
+    const Bytes bytes{
+        0x48, 0x8d, 5,    0xf9, 0xff, 0xff, 0xff,          // lea rax,[rip-7]
+        0x49, 0xb9, 0x20, 0x10, 0,    0x40, 1,    0, 0, 0, // movabs r9,0x140001020
+        0x41, 0xff, 0xd1,                                  // call r9
+        0xe8, 0,    0,    0,    0,                         // call next
+        0xeb, 0                                            // jmp next
+    };
+    Capture c;
+    const auto result = c.scan(Image(Architecture::X86_64, bytes.size(), 0x14000'0000ULL), bytes);
+    ASSERT_TRUE(result);
+    EXPECT_EQ(result->processed, bytes.size());
+    ASSERT_EQ(c.uses.size(), 2u);
+    EXPECT_EQ(c.uses[0].site, 0x1000u);
+    EXPECT_EQ(c.uses[0].target, 0x1000u);
+    EXPECT_EQ(c.uses[0].kind, "lea");
+    EXPECT_EQ(c.uses[1].site, 0x1007u);
+    EXPECT_EQ(c.uses[1].target, 0x1020u);
+    EXPECT_EQ(c.uses[1].kind, "mov_immediate");
+    ASSERT_EQ(c.rows.size(), 3u);
+    EXPECT_EQ(c.rows[0].kind, "indirect_call");
+    EXPECT_FALSE(c.rows[0].target);
+    EXPECT_FALSE(c.rows[0].loaded_slot);
+}
+
+TEST(IndexTransfers, X86AddressUsesRespectWidthAndImageBase) {
+    const Bytes bytes{
+        0x8d, 5,    0x10, 0x10, 0x40, 0x80,       // lea eax,[0x80401010]
+        0xb8, 0,    0,    0x40, 0x80,             // mov eax,0x80400000
+        0xc7, 4,    0x24, 0x20, 0x10, 0x40, 0x80, // mov dword ptr [esp],0x80401020
+        0x66, 0xb8, 0,    0x10,                   // mov ax,0x1000
+        0xb8, 0xff, 0xff, 0x3f, 0x80              // mov eax,0x803fffff
+    };
+    Capture c;
+    ASSERT_TRUE(c.scan(Image(Architecture::X86, bytes.size(), 0x8040'0000), bytes));
+    ASSERT_EQ(c.uses.size(), 3u);
+    EXPECT_EQ(c.uses[0].target, 0x1010u);
+    EXPECT_EQ(c.uses[1].site, 0x1006u);
+    EXPECT_EQ(c.uses[1].target, 0u);
+    EXPECT_EQ(c.uses[2].target, 0x1020u);
+    EXPECT_TRUE(c.rows.empty());
+}
+
+TEST(IndexTransfers, AddressUsesExcludeNarrowDynamicAndUnrepresentableSources) {
+    const Bytes bytes{
+        0x8d, 5,    0,    0,    0,    0,            // lea eax,[rip]
+        0x48, 0x8d, 0x41, 0x10,                     // lea rax,[rcx+16]
+        0x48, 0x8d, 4,    0xc5, 0,    0x10, 0,   0, // lea rax,[rax*8+0x1000]
+        0xb8, 0,    0x10, 0,    0,                  // mov eax,0x1000
+        0x48, 0xc7, 0xc0, 0,    0x10, 0,    0,      // mov rax,sign-extended imm32
+        0x48, 0x8b, 5,    0,    0,    0,    0,      // mov rax,[rip]
+        0x48, 0x8d, 5,    0,    0xe0, 0xff, 0xff    // lea rax,[rip-0x2000]
+    };
+    Capture c;
+    ASSERT_TRUE(c.scan(Image(Architecture::X86_64, bytes.size()), bytes));
+    EXPECT_TRUE(c.uses.empty());
+    EXPECT_TRUE(c.gaps.empty());
+
+    const Bytes overflow{0x48, 0x8d, 5, 1, 0, 0, 0};
+    const Address base = std::numeric_limits<Address>::max() - 0x1007;
+    ASSERT_TRUE(c.scan(Image(Architecture::X86_64, overflow.size(), base), overflow));
+    EXPECT_TRUE(c.uses.empty());
+}
+
+TEST(IndexTransfers, RegisterCallKeepsAdjacentLoadSourceSeparateFromItsOperand) {
+    const Bytes bytes{
+        0x4c, 0x8b, 0x1d, 0x39, 0,    0,    0,    // mov r11,[rip+0x39]
+        0x41, 0xff, 0xd3,                         // call r11
+        0x48, 0x8b, 5,    0xef, 0xef, 0xff, 0xff, // mov rax,[rip-0x1011]
+        0xff, 0xd0,                               // call rax
+        0xff, 0xd0                                // call rax again
+    };
+    const std::array bodies{Extent{0x1000, 0x100a}, Extent{0x100a, 0x1015}};
+    Capture c;
+    ASSERT_TRUE(c.scan(Image(Architecture::X86_64, bytes.size(), 0x14000'0000ULL), bytes, bodies));
+    ASSERT_EQ(c.rows.size(), 3u);
+    EXPECT_TRUE(c.uses.empty());
+    EXPECT_EQ(c.rows[0].site + c.rows[0].instruction_size, 0x100au);
+    EXPECT_EQ(c.rows[0].base_register, "r11");
+    EXPECT_EQ(c.rows[0].loaded_slot, 0x1040u);
+    EXPECT_EQ(c.rows[1].loaded_slot, 0u);
+    EXPECT_FALSE(c.rows[2].loaded_slot);
+    for (const auto& row : c.rows) {
+        EXPECT_EQ(row.kind, "indirect_call");
+        EXPECT_EQ(row.resolution, "register");
+        EXPECT_FALSE(row.slot);
+        EXPECT_FALSE(row.target);
+    }
+}
+
+TEST(IndexTransfers, RegisterLoadEvidenceRequiresOneUnambiguousAdjacentPair) {
+    const auto check = [](Bytes prefix, std::vector<Extent> bodies = {}) {
+        prefix.insert(prefix.end(), {0xff, 0xd0}); // call rax
+        Capture c;
+        ASSERT_TRUE(c.scan(Image(Architecture::X86_64, prefix.size()), prefix, bodies));
+        ASSERT_FALSE(c.rows.empty());
+        EXPECT_EQ(c.rows.back().kind, "indirect_call");
+        for (const auto& row : c.rows)
+            EXPECT_FALSE(row.loaded_slot);
+    };
+    check({0x48, 0x8b, 0x0d, 0, 0, 0, 0});          // mov rcx,[rip]
+    check({0x8b, 5, 0, 0, 0, 0});                   // mov eax,[rip]
+    check({0x64, 0x48, 0x8b, 5, 0, 0, 0, 0});       // mov rax,fs:[rip]
+    check({0x48, 0x8b, 5, 0, 0xe0, 0xff, 0xff});    // mov rax,[rip-0x2000]
+    check({0x48, 0x8b, 5, 0, 0, 0, 0, 0x06});       // undecodable
+    check({0x48, 0x8b, 5, 0, 0, 0, 0, 0x90});       // nop
+    check({0x48, 0x8b, 5, 0, 0, 0, 0, 0x31, 0xc0}); // xor eax,eax
+    check({0x48, 0x8b, 5, 0, 0, 0, 0, 0xeb, 0});    // jmp next
+    check({0x48, 0x8b, 5, 0, 0, 0, 0, 0xff, 0xe0}); // jmp rax
+    check({0x48, 0x8b, 5, 0, 0, 0, 0, 0xff, 0x10}); // call [rax]
+    check({0x48, 0x8b, 5, 0, 0, 0, 0}, {{0x1007, 0x1009}});
+    check({0x48, 0x8b, 5, 0, 0, 0, 0}, {{0x1000, 0x1009}, {0x1002, 0x1008}});
+}
+
+TEST(IndexTransfers, RegisterLoadEvidenceStopsAtImageEntryAndSectionBoundaries) {
+    const Bytes bytes{0x48, 0x8b, 5, 0, 0, 0, 0, 0xff, 0xd0};
+    Image entry(Architecture::X86_64, bytes.size());
+    entry.code[0].virtual_address = entry.entry_point() - 7;
+    Image split(Architecture::X86_64, 7);
+    split.code.push_back({.name = ".next",
+                          .virtual_address = 0x1007,
+                          .file_offset = 7,
+                          .file_size = 2,
+                          .executable = true});
+    for (const auto* image : {&entry, &split}) {
+        Capture c;
+        ASSERT_TRUE(c.scan(*image, bytes));
+        ASSERT_EQ(c.rows.size(), 1u);
+        EXPECT_FALSE(c.rows[0].loaded_slot);
+    }
 }
 
 TEST(IndexTransfers, X64OperandFactsNeverDereferenceSlotsOrRegisters) {
@@ -477,6 +615,9 @@ TEST(IndexTransfers, CallbackExceptionsAbortSynchronously) {
     EXPECT_THROW((void)scan_transfers(image, Bytes{0x06}, {}, stop, stop), std::runtime_error);
     EXPECT_THROW((void)scan_transfers(image, Bytes{0x90}, {}, stop, stop, stop),
                  std::runtime_error);
+    const Bytes lea{0x48, 0x8d, 5, 0, 0, 0, 0};
+    const Image code(Architecture::X86_64, lea.size());
+    EXPECT_THROW((void)scan_transfers(code, lea, {}, stop, stop, {}, stop), std::runtime_error);
 }
 
 TEST(IndexTransfers, ScansBeyondDisplaySizedWindows) {
@@ -515,6 +656,9 @@ TEST(IndexTransfers, ArmMappingSymbolsSwitchModeAndExcludeLiterals) {
     ASSERT_EQ(c.gaps.size(), 1u);
     EXPECT_EQ(c.gaps[0].reason, "mapped_data");
     ASSERT_EQ(c.rows.size(), 8u);
+    EXPECT_TRUE(c.uses.empty());
+    EXPECT_EQ(c.rows[1].instruction_size, 4u);
+    EXPECT_EQ(c.rows[4].instruction_size, 2u);
     for (const auto i : {0u, 3u}) {
         EXPECT_EQ(c.rows[i].kind, "direct_call");
         EXPECT_EQ(c.rows[i].target, c.rows[i].site + 16);

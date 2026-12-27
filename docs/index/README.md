@@ -18,25 +18,34 @@ the stated inputs. **Unverified** means code exists but that acceptance case has
 | PE with explicit MSF 7 PDB | Verified on optimized x64 pair and same-name substitution | Unverified | Built-in CodeView; GUID and age, not the filename |
 | ELF with explicit DWARF | Verified on split x64 example | Unverified | Separate build ID or applicable debuglink CRC; no symbol search |
 | Embedded ELF DWARF | Unverified | Unverified | Use the original image without `--debug` |
-| Manifest inventory, SHA-256, remaps, disposition evidence | Omission, wrong digest and disposition checked | Unverified | No automatic parsing of arbitrary compiler logs |
+| Manifest inventory, SHA-256, remaps, disposition evidence | Omission, wrong digest, scoped removal and conflict checked | Unverified | Normalized evidence supplied by the build; no automatic parsing of arbitrary compiler logs |
 | Whole-image calls, jumps and optimized tails | Verified on 11 x64 instruction witnesses | Unverified | Capstone 5.0.6; [architecture matrix](transfers.md) |
-| SQLite publication, sharding, JSONL query | Verified on small inputs | Unverified | Includes 1/1, 8/4 and independent K/N jobs |
-| Independent observations and two-build comparison | Small body-counter tests only | Unverified | [Body counters and digest comparisons](observations.md) |
+| SQLite publication, sharding, JSONL query | Verified on small inputs; large first-checkpoint 1/1 and 8/4 records and queries agreed | Unverified | Independent K/N jobs verified on small fixtures only |
+| Independent observations and two-build comparison | Verified fixture counters (including scoped loss, zero and shared body) and companion substitution | Unverified | [Body counters and digest comparisons](observations.md); no source-level execution inference from a body probe |
 | Automatic DWO/DWP discovery, DIA fallback, indirect-target proofs | Unsupported | Unsupported | Missing evidence stays unknown |
-| Native packages and large-input certification | Unverified | Unverified | Independent release and scale gates |
+| Native packages and large-input certification | Local staging only; large exports published with explicit gaps | Unverified | Release, cross-host parity and scale completeness remain separate gates |
 
-Delivery order: the first checkpoint is the windowed reader and published manifest.
-Next are per-site call facts, then shard and linker-evidence completion, then independent
-observations and comparisons. Existing early implementations do not waive those gates.
+The windowed reader and manifest are the first checkpoint. The call-fact additions below
+require a new export; the first checkpoint's databases lack these tables. Do not mix
+shard receipts or assume that the same schema major guarantees the optional features.
+Check `manifest.json` `families` and `sqlite_schema` before requesting the expanded views.
+Shards, disposition records, observations and comparisons have separate acceptance
+checks. The [native package workflow](../../.github/workflows/index-packages.yml)
+compares the same redistributable pairs on each host; it does not publish a release.
+The [Release CI jobs](../../.github/workflows/ci.yml) separately generate native
+call-fact witnesses and check the matching companion on that runner. The package
+includes their source and checker, not the private compiler outputs. Native witnesses
+are not a cross-host comparison.
 
-| Call-fact family | First checkpoint | Next evidence required |
+| Call-fact family | Windows x64 evidence | Boundary |
 |---|---|---|
-| Direct calls and optimized tails | `transfer`, `transfer_body`; all known owners, no inferred target for a register | Stub chains, imports and delay imports |
-| Indirect calls | x86/x64 register, displacement and static slot when decoded | Call-site types, pointer and virtual candidates with individual evidence |
-| `unscanned` | Missing executable intervals, plus scope-wide losses | No caller inference unless this is empty and all required families are complete |
-| Address uses, roots, Guard CF, class bases, vtables and slots | Planned | Relocations, image metadata, RTTI, code operands and flags |
-| Function types and compiler call evidence | Planned | CodeView/DWARF records, thunks, distinct callers and callees evidence |
-| `callers-of`, `callees-of`, `candidates-for-site`, `address-uses-of`, `slots-of-class` | Planned | Stable SQL and batched JSONL; never a reachability verdict |
+| `call`, `thunk` | Verified direct call at +6,148 bytes, optimized tail, normal and delay imports and jump stub | Direct destination and final target are distinct. Not an exhaustive linker-stub recognizer |
+| `indirect_call`, `site_type` | Verified pointer slot, two override candidates at byte offset 8, typed but unresolved register call | No runtime target or object-type proof. Unrecorded signatures remain unknown |
+| `address_taken`, `root`, `guard_table`, `guard_target` | Verified four recorded data pointers including table-only use, entry, export and 21 Guard function IDs | Guard eligibility is not a root or a call. Runtime initialization, exception records and address provenance can be incomplete |
+| `class_base`, `vtable`, `vtable_slot` | Verified two MSVC overrides from RTTI | Raw descriptors and ABI offsets, not unique class names. Unknown array bounds and virtual-base offsets remain explicit |
+| `function_type`, `compiler_relation`, `debug_thunk` | Built-in CodeView reader; five exact-site signatures checked against independent DIA readings | Not general TPI layout export. DWARF same-unit type and call-site decoding implemented; no independent ELF site-type oracle |
+| `unscanned`, `family_status` | Executable intervals, plus scope-wide losses | Empty ranges alone do not certify transfer coverage |
+| Five call queries | Verified against the [compiler and DIA oracle](../../tests/fixtures/call_facts/README.md) at 1/1 and 8/4 | Linux host and cross-host parity unverified for all these rows |
 
 ## Data flow and evidence
 
@@ -114,6 +123,70 @@ Each request ends with a terminal summary even with zero rows. Continue a limite
 with its `continuation` on the same query and immutable index. Do not interpret a partial
 page as complete.
 
+## Call evidence and read-only queries
+
+`transfer` is decoder evidence, including non-call branches. `call` has one row per
+recognized call or tail candidate. `raw_target`, `first_thunk`, `thunk.next_target`,
+`target` and `import_id` distinguish an instruction operand, intermediate jumps and
+final binding. A cycle, conflicting records or unavailable target can leave the latter
+unknown. `transfer_body` enumerates owners, `call_target` includes all candidate bodies,
+and `instance` plus `name` enumerate recorded aliases. A null singular body ID can
+mean ambiguous ownership. `entry_alias` links extentless public spellings to **every**
+matching entry in the same image, not to an arbitrary source owner. These linkage
+names are valid selectors; `entry_aliases` reports the caller or target role without
+creating extra measured instances. `call_line` and `call_inline` preserve overlapping source
+spans and competing innermost frames. They do not force a single attribution.
+
+`debug_signature` retains original call and return PCs. `site_type` joins only an exact
+instruction PC, or, when absent, the exact continuation of a normal call. Explicit
+parameters exclude `this`; null counts and lists are not empty parameter lists.
+`compiler_relation` preserves callers and callees separately, never as synthetic sites.
+An enclosing inline record with disjoint extents identifies `owner_definition_id`,
+not a particular `instance_id`. `pdb.inline` counts physical CodeView records;
+`pdb.inline_extent` counts their separate half-open ranges. A child must fit in a
+single enclosing range. Holes are not attributed to either neighbor.
+`call_candidate` holds pointer-slot or virtual-slot evidence, not a unique resolved
+edge. `address_use` records raw operands and slots. Only exact entry matches promote
+to `address_taken`. A `vtable` address is the address point; `vtable_slot` retains the
+raw target and the target after known jumps. `guard_table.present` is nullable; a
+missing or unreadable table is not a recorded count of zero.
+
+Example batched JSONL (illustrative names and addresses):
+
+```jsonl
+{"request":"in","scope":"image-1","question":"callers-of","name":"direct_target"}
+{"request":"out","scope":"image-1","question":"callees-of","rva":"0000000000001000"}
+{"request":"site","scope":"image-1","question":"candidates-for-site","site":"0000000000001097"}
+{"request":"source","scope":"image-1","question":"candidates-for-site","path":"calls.cpp","line":52}
+{"request":"uses","scope":"image-1","question":"address-uses-of","name":"table_only"}
+{"request":"slots","scope":"image-1","question":"slots-of-class","class_name":"First"}
+```
+
+Body queries also accept `body_id`; use `class_rva` for a specific descriptor or
+`digest` and `line` for an exact source identity. `gap_detail:"grouped"` requests
+counts and an example gap ID by image, scope, family, code and required evidence.
+The full diagnostics stay in `gap`. A result with `resolution:"candidates"` means
+that records matched, not that control necessarily flowed to those targets.
+
+For example, after checking the finished manifest and database hash, open
+`index.sqlite` with SQLite `mode=ro` and bind the image and site as text:
+
+```sql
+SELECT c.site,c.kind,c.resolution,t.kind AS basis,t.body_id,n.spelling,t.evidence_id
+FROM call c LEFT JOIN call_target t USING(image_id,site)
+LEFT JOIN instance i ON i.body_id=t.body_id AND i.kind<>'inline'
+LEFT JOIN name n ON n.definition_id=i.definition_id
+WHERE c.image_id=:image AND c.site=:site;
+```
+
+Reproduce the Windows checks in an x64 Native Tools prompt by first generating the
+[call fixture](../../tests/fixtures/call_facts/README.md), then running
+`python -B tests\integration\index_call_facts.py out\headless\apps\index\Release\peelf-index.exe ROOT`.
+Keep the matching debug file in the generation root. The test verifies its digest;
+the indexer receives neither the oracle nor a compiler listing.
+
+## Build inventory
+
 Build inputs and the output map use UTF-8 JSON. Relative paths resolve against the
 containing JSON file. `images[]` entries take `id`, `path`, optional `debug`, `sha256`,
 `debug_sha256`, `identity`, `units` and `decisions`. A unit supplies the reader's
@@ -121,16 +194,46 @@ containing JSON file. `images[]` entries take `id`, `path`, optional `debug`, `s
 (`compiled` or `excluded`), and optional `object` and `library`. `remap` at build level
 maps original prefixes to replacements; the longest match wins and both paths survive.
 Decisions supply `unit`, `definition`, `decision`, `reason`, `artifact`, its `sha256`
-and a stable `locator` within it, optionally `source` and `digest`. The artifact is
-hashed, not interpreted. The caller is responsible for the normalized record. A
-single `linker_discarded` record is not proof that every instance was removed.
+and a stable `locator` within it, optionally `source`, `digest` and `compiler_id`.
+The artifact is hashed, not interpreted. The caller is responsible for the normalized
+record. A single `linker_discarded` record is not proof that every instance was removed.
+For example, a discarded standalone copy and retained inline instances can coexist.
+The query includes disposition records with the same unit, compiler identity and
+digest-bearing source record. It never joins on spelling alone.
+
+### Scoped removal
+
+Only supply `extent:"all_instances_in_image"` when an authoritative build record
+explicitly covers **all** copies of the construct in that image, including inlines
+and folded bodies. This is an additional attestation, not something inferred from
+a map, missing symbols or reader completeness. It requires `decision` equal to
+`linker_discarded` or `not_emitted`, `compiler_id`, `source` and a lowercase
+`sha256:` source digest. Pin the image SHA-256 separately and include the exact
+compiled source in `units`. The image and companion must match.
+
+`removal_proof` rejects conflicting spellings or compiler identities, incomplete
+inventory or decision evidence and budget stops. Request `explain-presence` with
+`context`, `compiler_id` **and** `digest` to use it. For example:
+
+```json
+{"request":"removal","scope":"build","question":"explain-presence","context":"unit-A","compiler_id":"external:example","digest":"sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"}
+```
+
+`absent_in_scope` requires that same identity to be certified in **every** expected
+image in scope. A missing image, a name-only query or a missing artifact cannot
+establish absence. A verified instance is positive evidence even if a linker also
+discarded another copy.
 
 ## Determinism, failure and scale gates
 
 `--threads` bounds concurrency independently of `--shards`. A JSON output map names each
 zero-based shard ID and its unique database destination. `--shard K/N` selects one owner
 from the same plan. `merge` must validate the complete set against the same inputs.
-Placement and scheduling are operational, not logical identity. Compare **canonical rows,
+Destination paths must not overlap each other or a staging directory. The receipt
+pins the schema, producer, shard count, limits, manifest and content hashes.
+Merge checks each unique owner, private unit relationships and image inventory
+before cross-shard reference and integrity checks. Placement and scheduling are
+operational, not logical identity. Compare **canonical rows,
 query results and logical digests**, not database file bytes. Private staged files, a
 shard receipt or a database without a finished `manifest.json` are not a published index.
 Use a fresh destination for each attempt on a filesystem supporting hard links.
@@ -143,7 +246,9 @@ SQLite SHA-256, normalized `counts` and a per-image `coverage` array. Its raw co
 use the reader's family names (`pdb.tpi`, `pdb.line`, `dwarf.ranges`, etc.); see
 `coverage.basis` for each denominator and `family_status` for rollups. The
 `decoded_range` and `unscanned` relations distinguish processed bytes from holes.
-`caller_evidence_complete` is false at this checkpoint. A consumer must not turn
+`caller_evidence_complete` remains false: complete caller evidence requires an empty
+`unscanned` relation and complete `call`, `indirect_call` and `address_taken` families.
+This index cannot prove exhaustive address provenance. A consumer must not turn
 empty results into proof of no callers. `query` checks publication and the database
 hash once per process, so send batches over one stdin stream for large products.
 
@@ -177,3 +282,10 @@ type records. An eight-thread, four-shard run on a small verified fixture padded
 a 1 GiB image and 2 GiB companion retained the compiler witnesses at 3.23 GB peak
 working set in 52.66 seconds. Padding checks addressability, not throughput at that
 many real records. The export reported gaps (exit 3), not complete attribution.
+
+On Windows the expanded reader also published a large optimized index with an
+independent raw-record census. The census agreed, but undecodable intervals,
+unmatched call-site records, missing signatures and incomplete build evidence
+remained. This was an intermediate build, not the release or a pass of the
+combined scale-and-completeness gate. Neither an empty caller query nor matching
+raw counts can close these gaps.

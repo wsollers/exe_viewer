@@ -208,7 +208,19 @@ constexpr auto gaps = R"sql(
 SELECT * FROM gap WHERE :scope='build' OR image_id IS NULL OR image_id=:scope ORDER BY id
 )sql";
 
+constexpr auto grouped_gaps = R"sql(
+SELECT image_id,scope,family,code,needed,count(*) AS occurrences,min(id) AS example_gap_id
+FROM gap WHERE :scope='build' OR image_id IS NULL OR image_id=:scope
+GROUP BY image_id,scope,family,code,needed ORDER BY image_id,scope,family,code,needed
+)sql";
+
 std::string_view needed_evidence(std::string_view entity, const Fields& fields) {
+    if (entity == "call")
+        return "A decoded call site with matching source, caller, target or candidate evidence";
+    if (entity == "address_taken")
+        return "A recorded address operand or data reference to an exact function entry";
+    if (entity == "vtable_slot")
+        return "Class descriptor, vtable and recorded slot for this image and class";
     if (entity == "image") {
         return "Build manifest entry with image and companion identities for this scope";
     }
@@ -264,9 +276,13 @@ void write_gaps(std::ostream& output, Statement& losses, const Fields& fields,
 
 constexpr auto coverage = R"sql(
 SELECT id AS coverage_id, image_id, scope AS coverage_scope, family, units, basis, expected,
-       read, emitted, coalesced, skipped, unsupported, malformed, complete, evidence_id,
-       CASE WHEN complete=1 THEN 'complete' ELSE 'unknown' END AS status
-FROM coverage WHERE (:scope='build' OR image_id IS NULL OR image_id=:scope)
+       read, emitted, coalesced, skipped, unsupported, malformed, processed AS complete, evidence_id,
+       CASE WHEN processed=1 THEN 'complete' ELSE 'unknown' END AS status
+FROM (SELECT c.*,c.complete AND NOT EXISTS(
+          SELECT 1 FROM gap g WHERE g.image_id=c.image_id AND g.family=c.family
+                              AND g.scope IN (c.image_id,c.scope)) AS processed
+      FROM coverage c)
+WHERE (:scope='build' OR image_id IS NULL OR image_id=:scope)
   AND (:scope='build' OR EXISTS (SELECT 1 FROM image WHERE id=:scope))
 )sql";
 
@@ -305,15 +321,34 @@ constexpr auto declaration_fields = R"sql(
        NULL AS end_col, NULL AS discriminator, NULL AS start, NULL AS end, NULL AS line_evidence_id,
 )sql";
 
-// v1 decisions are evidence, not a certificate of exhaustive removal. Neither a missing
-// instance nor a complete reader inventory proves that a definition is absent.
 constexpr auto definition_presence = R"sql(
        coalesce(i.attribution,'unavailable') AS attribution,
        CASE WHEN i.attribution='exact' AND i.evidence_id IS NOT NULL
                  AND s.compilation IS NOT 'excluded' AND b.image_id=m.id
                  AND m.status='matched' AND c.status='matched'
-            THEN 'present' ELSE 'unknown' END AS presence
+            THEN 'present'
 )sql";
+constexpr auto unproven = " ELSE 'unknown' END AS presence ";
+
+bool proves_removal(sqlite3* db, const Fields& fields) {
+    if (text(fields, "question") != "explain-presence" || !fields.contains("compiler_id") ||
+        !fields.contains("digest") || !fields.contains("context"))
+        return false;
+    Statement available(db,
+                        "SELECT 1 FROM sqlite_schema WHERE type='view' AND name='removal_proof'");
+    if (!available.next())
+        return false;
+    // Require the same identity in every expected image, independently of pagination.
+    Statement proof(db, R"sql(
+        SELECT 1 FROM image m WHERE (:scope='build' OR m.id=:scope)
+        AND NOT EXISTS(SELECT 1 FROM removal_proof r
+                       WHERE r.image_id=m.id AND r.context=:context
+                         AND r.digest=:digest AND r.compiler_id=:compiler_id)
+        LIMIT 1
+    )sql");
+    proof.bind(fields);
+    return !proof.next();
+}
 
 constexpr auto definition_rows = R"sql(
 FROM definition d JOIN unit u ON u.id=d.unit_id
@@ -343,10 +378,14 @@ struct Details {
           peers(db, R"sql(SELECT id AS instance_id, definition_id, kind, parent_id, start, end,
                                 attribution, evidence_id
                          FROM instance WHERE body_id=:body_id AND id<>:instance_id ORDER BY id)sql"),
-          decisions(db, R"sql(SELECT * FROM build_decision
-                             WHERE (image_id IS NULL OR image_id=:image_id)
-                               AND (unit_id IS NULL OR unit_id=:unit_id OR unit_id=:definition_unit_id)
-                               AND (definition_id IS NULL OR definition_id=:definition_id)
+          decisions(db, R"sql(SELECT * FROM build_decision WHERE image_id=:image_id
+                               AND definition_id IN (
+                                   SELECT :definition_id
+                                   UNION SELECT id FROM definition
+                                     WHERE unit_id=:definition_unit_id AND compiler_id=:compiler_id
+                                       AND :compiler_id<>'' AND source_id=:definition_source_id
+                                       AND EXISTS(SELECT 1 FROM source WHERE id=:definition_source_id
+                                                  AND digest<>''))
                              ORDER BY id)sql") {}
 
     void append(std::string& json, const Statement& row) {
@@ -364,6 +403,159 @@ struct Plan {
     std::string_view entity;
     std::string_view order{};
 };
+
+struct CallDetails {
+    explicit CallDetails(sqlite3* db)
+        : callers(db, R"sql(
+            SELECT t.body_id,i.id AS instance_id,i.definition_id,n.spelling,n.kind,i.evidence_id
+            FROM transfer_body t LEFT JOIN instance i ON i.body_id=t.body_id AND i.kind<>'inline'
+            LEFT JOIN name n ON n.definition_id=i.definition_id
+            WHERE t.image_id=:image_id AND t.site=:site AND t.role='caller'
+            ORDER BY 1,2,4,5)sql"),
+          targets(db, R"sql(
+            SELECT a.body_id,a.kind AS evidence_kind,a.evidence_id,a.type_evidence_id,i.definition_id,
+                   n.kind AS name_kind,n.spelling
+            FROM call_target a LEFT JOIN instance i ON i.body_id=a.body_id AND i.kind<>'inline'
+            LEFT JOIN name n ON n.definition_id=i.definition_id
+            WHERE a.image_id=:image_id AND a.site=:site ORDER BY 1,2,3,4,5,6)sql"),
+          aliases(db, R"sql(
+            WITH owners(role,body_id) AS (
+                SELECT 'caller',body_id FROM transfer_body
+                WHERE image_id=:image_id AND site=:site AND role='caller'
+                UNION SELECT 'target',body_id FROM call_target
+                WHERE image_id=:image_id AND site=:site)
+            SELECT o.role,a.* FROM owners o CROSS JOIN entry_alias a USING(body_id)
+            ORDER BY o.role,a.body_id,a.instance_id,a.spelling)sql"),
+          types(db, "SELECT * FROM site_type WHERE image_id=:image_id AND site=:site ORDER BY "
+                    "evidence_id"),
+          source(
+              db,
+              "SELECT * FROM call_source WHERE image_id=:image_id AND site=:site ORDER BY line_id"),
+          frames(db, "SELECT * FROM call_inline WHERE image_id=:image_id AND site=:site ORDER BY "
+                     "instance_id"),
+          chain(db, R"sql(
+            WITH RECURSIVE hops(start) AS (
+              SELECT :first_thunk WHERE :first_thunk IS NOT NULL
+              UNION SELECT t.next_target FROM hops h JOIN thunk t ON t.start=h.start
+                    AND t.image_id=:image_id WHERE t.next_target IS NOT NULL)
+            SELECT t.* FROM hops h JOIN thunk t ON t.start=h.start AND t.image_id=:image_id
+          )sql") {}
+
+    void append(std::string& json, const Statement& row) {
+        callers.append_related(json, "callers", row);
+        targets.append_related(json, "targets", row);
+        aliases.append_related(json, "entry_aliases", row);
+        types.append_related(json, "site_types", row);
+        source.append_related(json, "source", row);
+        frames.append_related(json, "innermost", row);
+        chain.append_related(json, "thunks", row);
+    }
+
+    Statement callers, targets, aliases, types, source, frames, chain;
+};
+
+Plan call_plan(const Fields& fields, std::string_view question) {
+    const bool slots = question == "slots-of-class";
+    const bool uses = question == "address-uses-of";
+    const bool sites = question == "candidates-for-site";
+    const bool incoming = question == "callers-of";
+    std::string sql = slots  ? "SELECT a.*,'matched' AS status FROM vtable_slot a "
+                      : uses ? "SELECT a.*,'matched' AS status FROM address_taken a "
+                             : R"sql(SELECT a.*,t.base_register,t.index_register,t.displacement,
+                                     t.loaded_slot,t.resolution AS operand,
+                                     CASE WHEN a.resolution IN ('unresolved','unresolved_thunk','ambiguous_import')
+                                     THEN 'unknown' ELSE 'matched' END AS status FROM )sql";
+    if (!slots && !uses) {
+        if (incoming)
+            sql += "incoming x CROSS JOIN call a USING(image_id,site) ";
+        else
+            sql += "call a ";
+        sql += "JOIN transfer t USING(image_id,site) ";
+    }
+    sql += text(fields, "scope") == "build" ? "WHERE 1" : "WHERE a.image_id=:scope";
+    const auto rva = [](std::string_view value) {
+        return value.size() == 16 && value.find_first_not_of("0123456789abcdef") == value.npos;
+    };
+    for (const auto& [key, value] : fields) {
+        if (key == "line" || key == "limit") {
+            if (value.as_i64().value_or(0) < 1 || (key == "line" && !sites))
+                throw std::invalid_argument("Invalid numeric selector: " + key);
+            continue;
+        }
+        if (!value.as_string() || value.as_string()->empty())
+            throw std::invalid_argument("Expected a nonempty string: " + key);
+        if (key == "request" || key == "question" || key == "scope" || key == "continuation" ||
+            (key == "gap_detail" && *value.as_string() == "grouped"))
+            continue;
+        if (slots && key == "class_rva" && rva(*value.as_string()))
+            sql += " AND a.class_rva=:class_rva";
+        else if (slots && key == "class_name")
+            sql += " AND a.raw_name IN "
+                   "(:class_name,'.?AV'||:class_name||'@@','.?AU'||:class_name||'@@')";
+        else if (sites && key == "site" && rva(*value.as_string()))
+            sql += " AND a.site=:site";
+        else if (sites && (key == "path" || key == "digest"))
+            continue;
+        else if (!sites && !slots &&
+                 (key == "body_id" || key == "name" || (key == "rva" && rva(*value.as_string()))))
+            continue;
+        else
+            throw std::invalid_argument("Unsupported selector: " + key);
+    }
+    if (sites) {
+        const bool by_source = fields.contains("path") || fields.contains("digest");
+        if ((!fields.contains("site") && !by_source) || by_source != fields.contains("line"))
+            throw std::invalid_argument("Expected site or source path/digest and line");
+        if (by_source) {
+            sql += " AND (a.image_id,a.site) IN (SELECT image_id,site FROM call_source "
+                   "WHERE line<=:line AND end_line>=:line";
+            if (fields.contains("path"))
+                sql += " AND (path=:path OR mapped_path=:path)";
+            if (fields.contains("digest"))
+                sql += " AND digest=:digest";
+            sql += ")";
+        }
+    } else if (slots) {
+        if (!fields.contains("class_name") && !fields.contains("class_rva"))
+            throw std::invalid_argument("Expected class_name or class_rva");
+    } else {
+        if (!fields.contains("name") && !fields.contains("body_id") && !fields.contains("rva"))
+            throw std::invalid_argument("Expected name, body_id or rva");
+        std::string selected =
+            "WITH selected AS MATERIALIZED (SELECT b.id,b.image_id FROM body b WHERE 1";
+        if (text(fields, "scope") != "build")
+            selected += " AND b.image_id=:scope";
+        if (fields.contains("body_id"))
+            selected += " AND b.id=:body_id";
+        if (fields.contains("rva"))
+            selected += " AND b.id IN (SELECT body_id FROM body_range WHERE start=:rva)";
+        if (fields.contains("name"))
+            selected +=
+                " AND b.id IN (SELECT i.body_id FROM name n JOIN instance i USING(definition_id) "
+                "WHERE n.spelling=:name AND i.kind<>'inline' "
+                "UNION SELECT body_id FROM entry_alias WHERE spelling=:name)";
+        if (incoming)
+            selected += R"sql(), incoming AS MATERIALIZED (
+                SELECT c.image_id,c.site FROM selected b CROSS JOIN body_range r ON r.body_id=b.id
+                CROSS JOIN call_site c INDEXED BY calls_by_target
+                    ON c.image_id=b.image_id AND c.target=r.start
+                UNION SELECT image_id,site FROM call_candidate WHERE body_id IN (SELECT id FROM selected))sql";
+        sql = selected + ") " + sql;
+        if (uses)
+            sql += R"sql( AND a.body_id IN (SELECT id FROM selected)
+                AND (a.image_id,a.target) IN (SELECT b.image_id,r.start FROM selected b
+                    CROSS JOIN body_range r ON r.body_id=b.id))sql";
+        else if (!incoming)
+            sql += " AND (a.image_id,a.site) IN (SELECT image_id,site FROM transfer_body WHERE "
+                   "role='caller' AND body_id IN (SELECT id FROM selected))";
+    }
+    if (slots)
+        return {sql, "vtable_slot",
+                " ORDER BY a.image_id,a.address_point,a.slot_index,a.evidence_id,a.body_id"};
+    if (uses)
+        return {sql, "address_taken", " ORDER BY a.image_id,a.site,a.evidence_id,a.body_id"};
+    return {sql, "call", " ORDER BY a.image_id,a.site"};
+}
 
 // An unknown end column is not an open-ended range. Reuse the same boundaries when
 // deciding whether an existing line association already represents a declaration.
@@ -392,7 +584,7 @@ Plan source_plan(const Fields& fields, const std::string& filters) {
     }
 
     auto declarations = std::string(associations) + declaration_fields + definition_presence +
-                        declaration_rows + image_scope + filters;
+                        unproven + declaration_rows + image_scope + filters;
     if (fields.contains("line")) {
         declarations += " AND d.line=:line";
         if (fields.contains("col")) {
@@ -413,7 +605,7 @@ Plan source_plan(const Fields& fields, const std::string& filters) {
             " ORDER BY source_id,line_id,instance_id,definition_id"};
 }
 
-Plan plan(const Fields& fields) {
+Plan plan(sqlite3* db, const Fields& fields) {
     const auto question = text(fields, "question");
     const bool by_definition = fields.contains("definition_id") || fields.contains("name") ||
                                fields.contains("compiler_id") || fields.contains("id");
@@ -424,6 +616,9 @@ Plan plan(const Fields& fields) {
     if (text(fields, "request").empty() || question.empty() || text(fields, "scope").empty()) {
         throw std::invalid_argument("Expected nonempty request, question and scope strings");
     }
+    if (question == "callers-of" || question == "callees-of" || question == "candidates-for-site" ||
+        question == "address-uses-of" || question == "slots-of-class")
+        return call_plan(fields, question);
     if (!source && !definition && question != "verify-build" && question != "explain-coverage") {
         throw std::invalid_argument("Unsupported question");
     }
@@ -438,7 +633,7 @@ Plan plan(const Fields& fields) {
             throw std::invalid_argument("Expected a nonempty string: " + key);
         }
         if (key == "request" || key == "question" || key == "scope" || key == "continuation" ||
-            key == "limit") {
+            key == "limit" || (key == "gap_detail" && text(fields, key) == "grouped")) {
             continue;
         }
         if (key == "family" && question == "explain-coverage") {
@@ -493,8 +688,10 @@ Plan plan(const Fields& fields) {
     if (source) {
         return source_plan(fields, filters);
     }
-    return {std::string(associations) + definition_presence + definition_rows + image_scope +
-                filters,
+    const auto fallback =
+        proves_removal(db, fields) ? " ELSE 'absent_in_scope' END AS presence " : unproven;
+    return {std::string(associations) + definition_presence + fallback + definition_rows +
+                image_scope + filters,
             "definition", " ORDER BY d.id,i.id"};
 }
 
@@ -553,7 +750,7 @@ void run(sqlite3* db, const Fields& fields, std::string_view digest, std::ostrea
         if (input_error) {
             throw std::invalid_argument(input_error);
         }
-        const auto selection = plan(fields);
+        const auto selection = plan(db, fields);
         auto sql = selection.sql;
         sql += selection.order;
         const auto offset = resume(fields, digest);
@@ -566,9 +763,11 @@ void run(sqlite3* db, const Fields& fields, std::string_view digest, std::ostrea
         Statement rows(db, sql.c_str());
         rows.bind(fields);
         std::optional<Details> details;
+        std::optional<CallDetails> call_details;
         if (selection.entity == "source" || selection.entity == "definition") {
             details.emplace(db);
-        }
+        } else if (selection.entity == "call")
+            call_details.emplace(db);
         complete = true;
         while (rows.next()) {
             if (count == limit) {
@@ -588,6 +787,8 @@ void run(sqlite3* db, const Fields& fields, std::string_view digest, std::ostrea
                 details->append(result, rows);
             } else {
                 current = rows.value("status");
+                if (call_details)
+                    call_details->append(result, rows);
             }
             merge_status(status, current);
             output << result << "}\n";
@@ -622,7 +823,7 @@ void run(sqlite3* db, const Fields& fields, std::string_view digest, std::ostrea
     images.bind(1, scope.empty() ? "build" : scope);
     const bool verify = text(fields, "question") == "verify-build" && count != 0;
     images.append_array(summary, "inventory", verify ? &status : nullptr);
-    Statement losses(db, gaps);
+    Statement losses(db, text(fields, "gap_detail") == "grouped" ? grouped_gaps : gaps);
     losses.bind(1, scope.empty() ? "build" : scope);
     put(summary, "status", status.empty() ? "unknown" : status);
     member(summary, "count");

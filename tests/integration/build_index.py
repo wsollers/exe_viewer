@@ -2,6 +2,7 @@
 
 from contextlib import closing
 import hashlib
+from itertools import zip_longest
 import json
 from ntpath import basename, splitext
 from pathlib import Path
@@ -11,7 +12,7 @@ import subprocess
 import sys
 import tempfile
 
-from index_observations import check_observations
+from index_observations import check_counter_oracle, check_observations
 from index_query import check_queries
 
 
@@ -46,6 +47,10 @@ def check_oracle(output, oracle):
                 SELECT 1 FROM transfer_body t JOIN instance i ON i.body_id=t.body_id
                 JOIN name n USING(definition_id) WHERE t.site=? AND t.role='caller'
                 AND n.spelling=?""", (site, row["source"])).fetchone(), row
+            if row["kind"] in ("direct_call", "direct_tail", "indirect_call", "indirect_tail"):
+                assert db.execute("SELECT count(*) FROM call WHERE site=?", (site,)).fetchone() == (1,)
+            elif row["kind"] in ("local_jump", "conditional_jump", "return"):
+                assert not db.execute("SELECT 1 FROM call WHERE site=?", (site,)).fetchone(), row
         folded = oracle["scenarios"]["folding"]["names"]
         assert len({r[6] for r in symbols if r[0] in folded}) == 1
         assert len({r[9] for r in symbols if r[0] in folded}) == len(folded)
@@ -82,6 +87,13 @@ def run(exe, image, companion, root):
             assert not db.execute("PRAGMA foreign_key_check").fetchall()
             assert db.execute("PRAGMA integrity_check").fetchone() == ("ok",)
             assert manifest["coverage"] and not manifest["caller_evidence_complete"]
+            assert not db.execute("""
+                SELECT 1 FROM family_status f WHERE f.family='call' AND f.complete
+                AND EXISTS (SELECT 1 FROM unscanned u WHERE u.image_id=f.image_id)""").fetchone()
+            assert not db.execute("""
+                SELECT 1 FROM call_site c WHERE c.resolution='unresolved'
+                AND EXISTS (SELECT 1 FROM call_candidate t WHERE t.image_id=c.image_id
+                            AND t.site=c.site)""").fetchone()
             for c in manifest["coverage"]:
                 if c["family"] == "executable_bytes" and c["expected"] is not None:
                     for key, table in (("read", "decoded_range"), ("skipped", "unscanned")):
@@ -109,6 +121,14 @@ def run(exe, image, companion, root):
     first, one = produce("one")
     assert request(first)[-1]["status"] == "matched"
     assert one["counts"]["transfer"] and one["counts"]["body"] and one["counts"]["definition"]
+    with database(first) as db:
+        site = db.execute("SELECT site FROM call_site ORDER BY site LIMIT 1").fetchone()
+        assert site
+        targets = db.execute("SELECT DISTINCT body_id FROM call_target WHERE site=?", site).fetchall()
+    matches = request(first, question="candidates-for-site", site=site[0], gap_detail="grouped")
+    assert len(matches) == 2 and matches[0]["site"] == site[0]
+    assert {r["body_id"] for r in matches[0]["targets"]} == {r[0] for r in targets}
+    assert request(first, question="candidates-for-site", site="not-hex")[-1]["status"] == "error"
     check_queries(exe, first)
     check_observations(exe, first)
 
@@ -116,9 +136,16 @@ def run(exe, image, companion, root):
     if oracle_file.is_file():
         oracle = json.loads(oracle_file.read_bytes())
         check_oracle(first, oracle)
+        folded = oracle["scenarios"]["folding"]["names"]
+        callers = [request(first, question="callers-of", name=name)[:-1] for name in folded]
+        assert callers[0] and all(rows == callers[0] for rows in callers)
+        for call_row in callers[0]:
+            assert {t["spelling"] for t in call_row["targets"]} >= set(folded)
+            assert len({t["body_id"] for t in call_row["targets"]}) == 1
         bad = image.parent / oracle["mismatch"]
         wrong, _ = produce("substitution", inputs=["--image", image, "--debug", bad])
         assert request(wrong)[-1]["status"] == "mismatched"
+        check_counter_oracle(exe, first, oracle_file, missing_metadata=wrong)
         with database(wrong) as db:
             assert not db.execute("SELECT 1 FROM line_span").fetchone()
             assert not db.execute("SELECT 1 FROM definition d JOIN evidence e ON d.evidence_id=e.id "
@@ -139,6 +166,57 @@ def run(exe, image, companion, root):
         assert rows[0]["decisions"][0]["decision"] == "linker_discarded"
         assert rows[0]["presence"] == "unknown"  # One removal is not exhaustive.
 
+        # Exercise an explicit normalized certificate separately from the raw log.
+        # The indexer cannot infer its extent by searching for an absent symbol.
+        source = Path(__file__).resolve().parents[1] / "fixtures" / "build_index" / "right.c"
+        digest = "sha256:" + hashlib.sha256(source.read_bytes()).hexdigest()
+        entry.update(sha256=oracle["sha256"][oracle["image"]],
+                     units=[dict(id="right", path="right.c", digest=digest, compilation="compiled")])
+        decision.update(compiler_id="external:discarded", source="right.c", digest=digest,
+                        extent="all_instances_in_image")
+        selector = dict(question="explain-presence", context="right", digest=digest,
+                        compiler_id=decision["compiler_id"])
+
+        def disposition(label, images):
+            path.write_text(json.dumps(dict(id="known", variant="opt", revision="one", images=images)))
+            return produce(label, inputs=["--manifest", path])[0]
+
+        certified = disposition("exhaustive", [entry, dict(id="other", path="omitted.exe")])
+        exact = request(certified, **selector)
+        assert exact[0]["presence"] == exact[-1]["status"] == "absent_in_scope"
+        assert exact[0]["decisions"][0]["extent"] == "all_instances_in_image"
+        assert request(certified, scope="build", **selector)[-1]["status"] == "unknown"
+        assert request(certified, question="explain-presence", name="discarded")[-1]["status"] == "unknown"
+        assert request(certified, **dict(selector, digest="sha256:" + "0" * 64))[-1]["status"] == "unknown"
+        conflict = dict(decision, definition="inline_leaf")
+        contradicted = disposition("conflict", [dict(entry, decisions=[conflict])])
+        assert request(contradicted, **selector)[-1]["status"] == "unknown"
+        unpinned = disposition("no-image-pin", [dict(entry, sha256="")])
+        assert request(unpinned, **selector)[-1]["status"] == "unknown"
+        bad_log = disposition("bad-artifact", [dict(entry, decisions=[dict(decision, sha256="0" * 64)])])
+        rejected = request(bad_log, **selector)[-1]
+        assert rejected["status"] == "unknown"
+        assert any(g["code"] == "missing_link_decisions" for g in rejected["gaps"])
+
+        # MSVC may remove the out-of-line copy even though the inlined instances survive.
+        removed = next((n for n, text in enumerate(log.read_text().splitlines(), 1)
+                        if "Discarded inline_leaf from fixture.obj" in text), None)
+        if removed:
+            with database(first) as db:
+                uid, compiler, path_text, digest = db.execute("""
+                    SELECT u.context,d.compiler_id,s.path,s.digest FROM definition d
+                    JOIN name n ON n.definition_id=d.id JOIN unit u ON u.id=d.unit_id
+                    JOIN source s ON s.id=d.source_id WHERE n.spelling='inline_leaf'""").fetchone()
+            inline = dict(decision, unit=uid, compiler_id=compiler, definition="inline_leaf",
+                          source=path_text, digest=digest, extent="", locator=f"line:{removed}")
+            linked = disposition("retained-inline", [dict(entry, decisions=[inline])])
+            rows = request(linked, question="explain-presence", context=uid, compiler_id=compiler,
+                           digest=digest)
+            assert rows[-1]["status"] == "present"
+            survivors = [r for r in rows[:-1] if r["kind"] == "inline"]
+            assert survivors and all(r["decisions"][0]["decision"] == "linker_discarded"
+                                     for r in survivors)
+
     paths = {str(i): f"custom {i}/records.db" for i in range(4)}
     spec = root / "shards.json"
     spec.write_text(json.dumps(paths), encoding="utf-8")
@@ -149,8 +227,12 @@ def run(exe, image, companion, root):
     assert all((root / path).is_file() for path in paths.values())
     with database(first) as a, database(second) as b:
         for table in one["counts"]:
-            sql = f'SELECT * FROM "{table}"'
-            assert sorted(a.execute(sql)) == sorted(b.execute(sql)), table
+            keys = [row[1] for row in a.execute(
+                "SELECT pk,name FROM pragma_table_info(?) WHERE pk>0 ORDER BY pk", (table,))]
+            assert keys, table
+            sql = f'SELECT * FROM "{table}" ORDER BY {",".join(keys)}'
+            for left, right in zip_longest(a.execute(sql), b.execute(sql)):
+                assert left == right, table
     call("export", "--output", second, *args, codes=(1,))
     assert request(first) == request(second)
 
@@ -170,6 +252,15 @@ def run(exe, image, companion, root):
 
     shard = root / paths["1"]
     original = shard.read_bytes()
+    receipt = Path(str(shard) + ".json")
+    original_receipt = receipt.read_bytes()
+    with closing(sqlite3.connect(shard)) as db:
+        db.execute("INSERT INTO shard SELECT 77,plan FROM shard")
+        db.commit()
+    receipt.write_text(json.dumps(dict(json.loads(original_receipt),
+                                       sha256=hashlib.sha256(shard.read_bytes()).hexdigest())))
+    reject("multiple-owners")
+    receipt.write_bytes(original_receipt)
     shard.write_bytes(original + b"changed")
     reject("stale")
     shard.write_bytes(original)
@@ -187,9 +278,16 @@ def run(exe, image, companion, root):
     bad_map = root / "invalid-map"
     call("export", "--output", bad_map, *args, *multi, codes=(1,))
     assert not bad_map.exists()
+    paths["0"], paths["1"] = "collision", "collision.stage/data.sqlite"
+    spec.write_text(json.dumps(paths), encoding="utf-8")
+    call("export", "--output", bad_map, *args, *multi, codes=(1,))
+    assert not (root / "collision.stage").exists() and not bad_map.exists()
 
     limited, limited_manifest = produce("stop", "--max-records", "1")
     assert not limited_manifest["complete"]
+    families = {c["family"]: c for c in limited_manifest["coverage"]}
+    for family in ("call", "indirect_call", "address_taken", "unscanned", "guard_target", "vtable"):
+        assert not families[family]["complete"], family
     assert any(g["code"] == "budget_stop" and "max_records=1; observed=1" in g["needed"]
                for g in request(limited)[-1]["gaps"])
     page = request(first, question="lookup-definition", limit=1)[-1]
@@ -216,6 +314,8 @@ def run(exe, image, companion, root):
     assert request(mismatch)[-1]["status"] == "mismatched"
     with database(mismatch) as db:
         assert not db.execute("SELECT * FROM instance").fetchall()
+        assert not db.execute("SELECT * FROM site_type").fetchall()
+        assert not db.execute("SELECT * FROM call").fetchall()
 
     if companion:
         for name, reason in (("absent", "missing_companion"), ("truncated", "malformed_companion")):
@@ -235,6 +335,9 @@ def run(exe, image, companion, root):
     with database(elf) as db:
         assert db.execute("SELECT count(*) FROM transfer").fetchone()[0]
         assert db.execute("SELECT count(*) FROM evidence WHERE format='split'").fetchone()[0] > 1
+        holes = db.execute("SELECT start,end FROM unscanned WHERE reason='uncovered_executable_segment'")
+        assert sum(int(end, 16) - int(start, 16) for start, end in holes) == 7
+        assert db.execute("SELECT complete FROM family_status WHERE family='call'").fetchone() == (0,)
 
 
 if __name__ == "__main__":

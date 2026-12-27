@@ -24,7 +24,16 @@ struct Transfer {
     std::string kind, resolution, mnemonic;
     std::optional<std::int64_t> displacement{};
     std::string base_register{}, index_register{};
-    std::optional<std::uint64_t> slot{}; // Pointer location RVA, not the loaded target.
+    // Pointer locations only, never the contents or the call target.
+    std::optional<std::uint64_t> slot{};        // Transfer's own memory operand RVA.
+    std::optional<std::uint64_t> loaded_slot{}; // Adjacent MOV's source RVA for a register call.
+    std::uint64_t instruction_size{};
+};
+
+// A possible address materialized by code, not a transfer or a known function.
+struct CodeAddressUse {
+    std::uint64_t site{}, target{};
+    std::string kind; // "lea" or "mov_immediate".
 };
 
 struct ScanStats {
@@ -35,11 +44,14 @@ struct ScanStats {
 // counts decoded bytes and unread counts skipped bytes, including file-backed
 // executable ELF PT_LOAD bytes outside executable sections. Callbacks are synchronous,
 // receive RVAs and may throw to abort the scan. processed_range receives maximal
-// half-open spans of successfully decoded bytes. See docs/index/transfers.md.
+// half-open spans of successfully decoded bytes. use receives static x86/x64
+// LEA and pointer-width MOV immediate operands; the caller checks entry matches.
+// See docs/index/transfers.md.
 [[nodiscard]] Result<ScanStats> scan_transfers(
     const IBinaryImage& image, std::span<const std::uint8_t> image_bytes,
     std::span<const Extent> sorted, const std::function<void(const Transfer&)>& emit,
     const std::function<void(std::uint64_t start, std::uint64_t end, std::string_view reason)>& gap,
-    const std::function<void(std::uint64_t start, std::uint64_t end)>& processed_range = {});
+    const std::function<void(std::uint64_t start, std::uint64_t end)>& processed_range = {},
+    const std::function<void(const CodeAddressUse&)>& use = {});
 
 } // namespace peelf::index

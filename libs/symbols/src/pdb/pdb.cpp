@@ -86,6 +86,8 @@ constexpr std::uint16_t kLfMethod = 0x150fu;
 constexpr std::uint16_t kLfNestType = 0x1510u;
 constexpr std::uint16_t kLfOneMethod = 0x1511u;
 constexpr std::uint16_t kLfInterface = 0x1519u;
+constexpr std::uint16_t kLfFuncId = 0x1601u;
+constexpr std::uint16_t kLfMFuncId = 0x1602u;
 
 // CodeView variable-length numeric leaf tags.
 constexpr std::uint16_t kLfNumericThreshold = 0x8000u;
@@ -112,7 +114,9 @@ constexpr std::uint16_t kSPub32 = 0x110eu;
 constexpr std::uint16_t kSLProc32 = 0x110fu;
 constexpr std::uint16_t kSGProc32 = 0x1110u;
 constexpr std::uint16_t kSRegRel32 = 0x1111u;
+constexpr std::uint16_t kSTrampoline = 0x112cu;
 constexpr std::uint16_t kSSepCode = 0x1132u;
+constexpr std::uint16_t kSCallSiteInfo = 0x1139u;
 constexpr std::uint16_t kSLocal = 0x113eu;
 constexpr std::uint16_t kSDefRangeRegister = 0x1141u;
 constexpr std::uint16_t kSDefRangeFramePointerRel = 0x1142u;
@@ -125,6 +129,8 @@ constexpr std::uint16_t kSInlineSiteEnd = 0x114eu;
 constexpr std::uint16_t kSProcIdEnd = 0x114fu;
 constexpr std::uint16_t kSLProc32Dpc = 0x1155u;
 constexpr std::uint16_t kSLProc32DpcId = 0x1156u;
+constexpr std::uint16_t kSCallees = 0x115au;
+constexpr std::uint16_t kSCallers = 0x115bu;
 constexpr std::uint16_t kSInlineSite2 = 0x115du;
 
 constexpr std::uint32_t kPubSymFlagFunction = 0x0000'0002u;
@@ -896,6 +902,23 @@ struct ResolvedTypeDesc {
     return ResolvedTypeDesc{.name = std::move(base), .byte_size = size};
 }
 
+[[nodiscard]] std::string_view cv_calling_convention(std::uint8_t convention) {
+    switch (convention) {
+    case 0x00u:
+        return "__cdecl";
+    case 0x04u:
+        return "__fastcall";
+    case 0x07u:
+        return "__stdcall";
+    case 0x0bu:
+        return "__thiscall";
+    case 0x18u:
+        return "__vectorcall";
+    default:
+        return {};
+    }
+}
+
 class TpiTable {
 public:
     struct RawRecord {
@@ -1072,25 +1095,7 @@ public:
         const std::uint32_t return_ti = load_u32_le(payload, 0u);
         prototype.return_type = name_of(return_ti);
         prototype.return_storage_type = storage_type_name(return_ti, output);
-        switch (payload[member ? 12u : 4u]) {
-        case 0x00u:
-            prototype.calling_convention = "__cdecl";
-            break;
-        case 0x04u:
-            prototype.calling_convention = "__fastcall";
-            break;
-        case 0x07u:
-            prototype.calling_convention = "__stdcall";
-            break;
-        case 0x0bu:
-            prototype.calling_convention = "__thiscall";
-            break;
-        case 0x18u:
-            prototype.calling_convention = "__vectorcall";
-            break;
-        default:
-            break;
-        }
+        prototype.calling_convention = cv_calling_convention(payload[member ? 12u : 4u]);
         if (member) {
             // A static member function has no `this`.
             if (const std::uint32_t this_ti = load_u32_le(payload, 8u); this_ti != 0u) {
@@ -1259,6 +1264,7 @@ private:
         return &records_[ti - ti_begin_];
     }
 
+  public:
     static Result<AggregateHeader> parse_struct_like_header(
         std::uint16_t kind,
         std::span<const std::uint8_t> payload) {
@@ -1334,6 +1340,7 @@ private:
         return hdr;
     }
 
+  private:
     [[nodiscard]] ResolvedTypeDesc resolve_type_impl(
         std::uint32_t ti,
         std::size_t depth,
@@ -2659,6 +2666,7 @@ void merge_and_deduplicate_pdb_symbols(std::vector<PdbSymbol>& symbols,
 constexpr std::size_t kIndexTableBytes = 32u * 1024u * 1024u;
 constexpr std::size_t kIndexPathBytes = 64u * 1024u;
 constexpr std::size_t kIndexScopeDepth = 1024u;
+constexpr std::size_t kIndexSignatureBytes = 1024u * 1024u;
 
 template <class T> [[nodiscard]] bool append_index_entry(std::vector<T>& table, T entry) {
     constexpr auto limit = kIndexTableBytes / sizeof(T);
@@ -2805,12 +2813,21 @@ struct PdbScope {
     }
 };
 
-// TPI and IPI have identical framing. Only IPI needs a sparse directory for inlinee lookups.
+// Keep offsets, never the type streams. Call evidence needs frequent random lookups in
+// both streams; use a dense directory while it fits and a bounded stride beyond that.
 class PdbTypeRecords {
   public:
-    explicit PdbTypeRecords(const MsfMemoryReader& msf) : msf_(msf) {}
+    struct Record {
+        std::uint16_t kind{};
+        std::span<const std::uint8_t> data;
+    };
+    struct FunctionId {
+        std::string name;
+        std::uint32_t type{};
+    };
 
-    void scan(std::uint32_t stream, index::Sink& sink) {
+    PdbTypeRecords(const MsfMemoryReader& msf, std::uint32_t stream, index::Sink& sink, bool calls)
+        : msf_(msf), stream_(stream) {
         const bool ipi = stream == 4u;
         const PdbScope scope(sink, stream);
         auto counts = scope.counts(ipi ? "pdb.ipi" : "pdb.tpi", "TypeIndexEnd - TypeIndexBegin");
@@ -2846,6 +2863,12 @@ class PdbTypeRecords {
             return;
         }
         const std::size_t end = static_cast<std::size_t>(header_size) + bytes;
+        if (calls) {
+            constexpr auto capacity = kIndexTableBytes / sizeof(std::uint32_t);
+            if (*counts.expected)
+                stride_ = static_cast<std::uint32_t>(1u + (*counts.expected - 1u) / capacity);
+            counts.basis += " (lookup, not type layout expansion)";
+        }
         std::size_t off = header_size;
         while (off < end) {
             const auto record = msf_.window(stream, off, 4u, scratch);
@@ -2854,9 +2877,9 @@ class PdbTypeRecords {
                 fail(off, "truncated-type-record");
                 break;
             }
-            if (ipi && counts.read % stride == 0u &&
+            if ((ipi || calls) && counts.read < *counts.expected && counts.read % stride_ == 0u &&
                 !append_index_entry(offsets_, static_cast<std::uint32_t>(off))) {
-                scope.resource(counts.family, off, "Larger IPI lookup directory");
+                scope.resource(counts.family, off, "Larger CodeView type lookup directory");
                 counts.unsupported = counts.read;
                 sink.counts(counts);
                 return;
@@ -2866,7 +2889,7 @@ class PdbTypeRecords {
         }
         if (counts.read != *counts.expected && !counts.malformed)
             fail(off, "type-count-mismatch");
-        if (ipi) {
+        if (ipi || calls) {
             if (!counts.malformed)
                 count_ = last - first_;
             counts.emitted = count_; // Indexed for lookup, not type layout expansion.
@@ -2878,37 +2901,274 @@ class PdbTypeRecords {
         sink.counts(counts);
     }
 
-    [[nodiscard]] std::string inlinee(std::uint32_t id) const {
+    [[nodiscard]] Record lookup(std::uint32_t id, std::vector<std::uint8_t>& scratch) const {
         if (id < first_ || id - first_ >= count_)
             return {};
         const auto index = id - first_;
-        std::size_t pos = offsets_[index / stride];
-        std::vector<std::uint8_t> scratch;
-        for (auto n = index % stride; n > 0u; --n) {
-            pos += 2u + load_u16_le(msf_.window(4u, pos, 2u, scratch), 0u);
+        std::size_t pos = offsets_[index / stride_];
+        for (auto n = index % stride_; n > 0u; --n) {
+            pos += 2u + load_u16_le(msf_.window(stream_, pos, 2u, scratch), 0u);
         }
-        const auto header = msf_.window(4u, pos, 4u, scratch);
+        const auto header = msf_.window(stream_, pos, 4u, scratch);
+        const auto length = load_u16_le(header, 0u);
         const auto kind = load_u16_le(header, 2u);
-        if (kind != 0x1601u && kind != 0x1602u)
-            return {}; // LF_FUNC_ID / LF_MFUNC_ID
-        const auto data = msf_.window(4u, pos, 2u + load_u16_le(header, 0u), scratch);
-        std::size_t name = 12u;
-        return read_cstr(data, name).value_or(std::string{});
+        return {kind, msf_.window(stream_, pos + 4u, length - 2u, scratch)};
+    }
+
+    [[nodiscard]] FunctionId function(std::uint32_t id) const {
+        std::vector<std::uint8_t> scratch;
+        const auto [kind, data] = lookup(id, scratch);
+        if (kind != kLfFuncId && kind != kLfMFuncId)
+            return {};
+        std::size_t name = 8u;
+        auto text = read_cstr(data, name);
+        if (!text)
+            return {};
+        return {std::move(*text), load_u32_le(data, 4u)};
     }
 
   private:
-    // Even a maximal MSF stream of minimum-size records fits a 32 MiB lookup table.
-    static constexpr std::uint32_t stride = 128u;
-    static_assert(kIndexTableBytes / sizeof(std::uint32_t) * stride >= kNilStreamSize / 4u);
     const MsfMemoryReader& msf_;
-    std::uint32_t first_{}, count_{};
+    std::uint32_t stream_, first_{}, count_{}, stride_{128u};
     std::vector<std::uint32_t> offsets_;
 };
 
-[[nodiscard]] std::optional<std::pair<std::uint32_t, std::uint32_t>>
-inline_extent(std::span<const std::uint8_t> annotations) {
-    // Accept only a single explicit CodeView binary annotation extent. Multiple ranges,
-    // implicit lengths and separated-code bases cannot be represented by one Function.
+struct PdbTypeIndex {
+    index::CallRecordSink* calls;
+    PdbTypeRecords tpi, ipi;
+
+    PdbTypeIndex(const MsfMemoryReader& msf, index::Sink& sink)
+        : calls(sink.calls()), tpi(msf, 2u, sink, calls != nullptr),
+          ipi(msf, 4u, sink, calls != nullptr) {}
+};
+
+// Only follow types reachable from this signature. In particular, never walk a
+// class's field list, and bound both depth and fan-out of nested callback types.
+class PdbCallDecoder {
+  public:
+    enum class Status { Complete, Unsupported, Malformed, Limited };
+
+    explicit PdbCallDecoder(const PdbTypeRecords& tpi) : tpi_(tpi) {}
+
+    [[nodiscard]] Status read(std::uint32_t id, index::CallSignature& sig) {
+        sig.type_id = std::format("tpi:{}", id);
+        std::vector<std::uint8_t> scratch;
+        for (std::size_t depth = 0; depth < kMaxTypeResolveDepth; ++depth) {
+            const auto [kind, data] = tpi_.lookup(id, scratch);
+            if (kind == kLfProcedure || kind == kLfMFunction) {
+                procedure(sig, kind, data, depth);
+                if (sig.parameter_count && sig.parameters.size() != *sig.parameter_count) {
+                    sig.parameter_count.reset();
+                    sig.parameters.clear();
+                }
+                return work_.exhausted() ? Status::Limited : status_;
+            }
+            if (kind != kLfPointer && kind != kLfModifier)
+                return Status::Unsupported;
+            if (data.size() < (kind == kLfPointer ? 8u : 6u))
+                return Status::Malformed;
+            sig.pointer = sig.pointer || kind == kLfPointer;
+            id = load_u32_le(data, 0u);
+        }
+        return Status::Limited;
+    }
+
+  private:
+    const PdbTypeRecords& tpi_;
+    detail::ParseBudget work_{kIndexSignatureBytes};
+    Status status_{Status::Complete};
+
+    void loss(Status reason) { status_ = std::max(status_, reason); }
+
+    void procedure(index::CallSignature& sig, std::uint16_t kind,
+                   std::span<const std::uint8_t> data, std::size_t depth) {
+        sig.member = kind == kLfMFunction;
+        if (data.size() < (sig.member ? 24u : 12u)) {
+            loss(Status::Malformed);
+            return;
+        }
+        const auto convention = data[sig.member ? 12u : 4u];
+        sig.convention = cv_calling_convention(convention);
+        if (sig.convention.empty()) {
+            sig.convention = std::format("cv_call_{:#x}", convention);
+            loss(Status::Unsupported);
+        }
+        sig.return_type = name(load_u32_le(data, 0u), depth + 1u);
+        if (sig.member)
+            sig.class_name = name(load_u32_le(data, 4u), depth + 1u);
+
+        // LF_MFUNCTION's implicit object has its own field, outside LF_ARGLIST.
+        const auto declared = load_u16_le(data, sig.member ? 14u : 6u);
+        const auto list = load_u32_le(data, sig.member ? 16u : 8u);
+        std::vector<std::uint8_t> scratch;
+        const auto args = tpi_.lookup(list, scratch);
+        if (args.kind != kLfArgList) {
+            loss(Status::Unsupported);
+            return;
+        }
+        if (args.data.size() < 4u || load_u32_le(args.data, 0u) > (args.data.size() - 4u) / 4u) {
+            loss(Status::Malformed);
+            return;
+        }
+        const auto count = load_u32_le(args.data, 0u);
+        sig.variadic = count && !load_u32_le(args.data, count * 4u);
+        const auto fixed = count - (sig.variadic ? 1u : 0u);
+        if (declared != count && declared != fixed) {
+            loss(Status::Malformed);
+            return;
+        }
+        sig.parameter_count = fixed;
+        if (!work_.charge(32u * fixed + args.data.size()))
+            return;
+        sig.parameters.reserve(fixed);
+        for (std::uint32_t i = 0; i < fixed; ++i) {
+            const auto type = load_u32_le(args.data, 4u + i * 4u);
+            if (!type) {
+                sig.parameter_count.reset();
+                sig.parameters.clear();
+                loss(Status::Malformed);
+                return;
+            }
+            auto text = name(type, depth + 1u);
+            if (status_ == Status::Limited || !work_.charge(text.size()))
+                return;
+            sig.parameters.push_back(std::move(text));
+        }
+    }
+
+    [[nodiscard]] std::string name(std::uint32_t id, std::size_t depth) {
+        if (status_ == Status::Limited || depth >= kMaxTypeResolveDepth || !work_.charge(16u)) {
+            loss(Status::Limited);
+            return {};
+        }
+        if (!id) {
+            loss(Status::Unsupported);
+            return {};
+        }
+        if (id < 0x1000u) {
+            auto builtin = resolve_builtin_cv_type(id);
+            if (builtin.name.starts_with("cv_builtin_"))
+                loss(Status::Unsupported);
+            return std::move(builtin.name);
+        }
+
+        std::vector<std::uint8_t> scratch;
+        const auto [kind, data] = tpi_.lookup(id, scratch);
+        if (!work_.charge(data.size()))
+            return {};
+        switch (kind) {
+        case kLfModifier:
+            if (data.size() >= 6u) {
+                const auto flags = load_u16_le(data, 4u);
+                std::string qualifiers;
+                if (flags & 1u)
+                    qualifiers += "const ";
+                if (flags & 2u)
+                    qualifiers += "volatile ";
+                return qualifiers + name(load_u32_le(data, 0u), depth + 1u);
+            }
+            break;
+        case kLfPointer:
+            if (data.size() >= 8u) {
+                const auto mode = (load_u32_le(data, 4u) >> 5u) & 7u;
+                const auto* suffix = mode == 1u ? "&" : mode == 4u ? "&&" : "*";
+                return name(load_u32_le(data, 0u), depth + 1u) + suffix;
+            }
+            break;
+        case kLfArray: {
+            std::size_t pos = 8u;
+            if (read_cv_numeric(data, pos) && read_cstr(data, pos))
+                return name(load_u32_le(data, 0u), depth + 1u) + "[]";
+            break;
+        }
+        case kLfClass:
+        case kLfStructure:
+        case kLfInterface:
+        case kLfUnion: {
+            auto hdr = kind == kLfUnion ? TpiTable::parse_union_header(data)
+                                        : TpiTable::parse_struct_like_header(kind, data);
+            if (hdr && !hdr->name.empty())
+                return std::move(hdr->name);
+            break;
+        }
+        case kLfEnum: {
+            auto hdr = TpiTable::parse_enum_header(data);
+            if (hdr && !hdr->name.empty())
+                return std::move(hdr->name);
+            break;
+        }
+        case kLfProcedure:
+        case kLfMFunction: {
+            index::CallSignature nested;
+            procedure(nested, kind, data, depth);
+            if (!nested.parameter_count || nested.parameters.size() != *nested.parameter_count)
+                return std::format("tpi:{}", id);
+            auto text = nested.return_type + "(";
+            for (std::size_t i = 0; i < nested.parameters.size(); ++i) {
+                if (i)
+                    text += ", ";
+                text += nested.parameters[i];
+            }
+            if (nested.variadic)
+                text += nested.parameters.empty() ? "..." : ", ...";
+            return text + ")";
+        }
+        default:
+            loss(Status::Unsupported);
+            return std::format("tpi:{}", id);
+        }
+        loss(Status::Malformed);
+        return std::format("tpi:{}", id);
+    }
+};
+
+struct PdbExtent {
+    std::uint32_t start, limit; // Half-open offsets relative to the physical PROC.
+};
+
+struct PdbOwner {
+    std::uint32_t record, end;
+    std::uint64_t base;
+    PdbExtent first;
+    std::vector<PdbExtent> more;
+    std::uint32_t inlinee{};
+
+    [[nodiscard]] std::size_t size() const { return 1u + more.size(); }
+
+    [[nodiscard]] const PdbExtent& extent(std::size_t n) const { return n ? more[n - 1u] : first; }
+
+    [[nodiscard]] std::string locator(const PdbScope& scope, std::size_t n) const {
+        if (more.empty())
+            return scope.at(record);
+        return std::format("{}:range:{}", scope.at(record), n);
+    }
+
+    [[nodiscard]] std::optional<std::size_t> containing(std::uint64_t start,
+                                                        std::uint64_t limit) const {
+        if (first.start <= start && limit <= first.limit)
+            return 0u;
+        const auto next = std::ranges::upper_bound(more, start, {}, &PdbExtent::start);
+        if (next == more.begin() || (next - 1)->limit < limit)
+            return {};
+        return static_cast<std::size_t>(next - more.begin());
+    }
+
+    void cover(std::uint32_t start, std::uint32_t limit) {
+        // Consecutive line rows are one physical instance. Never bridge a hole.
+        auto& last = more.empty() ? first : more.back();
+        if (!last.limit)
+            last = {start, limit};
+        else if (start <= last.limit)
+            last.limit = std::max(last.limit, limit);
+        else
+            more.push_back({start, limit});
+    }
+};
+
+enum class InlineProgram { Complete, Malformed, Unsupported, Separated, Incomplete };
+
+[[nodiscard]] InlineProgram inline_extents(std::span<const std::uint8_t> annotations,
+                                           PdbOwner& owner) {
     std::size_t cursor = 0u;
     const auto operand = [&]() -> std::optional<std::uint32_t> {
         if (cursor == annotations.size())
@@ -2926,34 +3186,71 @@ inline_extent(std::span<const std::uint8_t> annotations) {
             value = (value << 8u) | annotations[cursor++];
         return value;
     };
-    std::uint32_t start = 0u;
-    bool have_start = false;
+    std::uint32_t offset = 0u;
+    bool open = false;
+    std::uint32_t range_kind = 1u;
+    constexpr auto maximum = std::numeric_limits<std::uint32_t>::max();
     while (cursor < annotations.size()) {
+        if (!annotations[cursor]) {
+            if (!std::ranges::all_of(annotations.subspan(cursor), [](auto b) { return !b; }))
+                return InlineProgram::Malformed;
+            break;
+        }
         const auto op = operand();
+        if (!op || !*op)
+            return InlineProgram::Malformed;
+        if (*op > 13u)
+            return InlineProgram::Unsupported;
         const auto arg = operand();
-        if (!op || !arg)
-            return {};
-        if (*op == 1u || *op == 3u || *op == 11u) {
-            if (have_start)
-                return {};
-            start = *op == 11u ? *arg & 0xfu : *arg;
-            have_start = true;
-        } else if (*op == 4u || *op == 12u) {
-            if (*op == 12u) {
-                const auto delta = operand();
-                if (!delta || have_start)
-                    return {};
-                start = *delta;
+        if (!arg)
+            return InlineProgram::Malformed;
+        switch (*op) {
+        case 1u: // CodeOffset sets the initial cursor but does not emit a line.
+            if (open || offset || owner.first.limit)
+                return InlineProgram::Unsupported;
+            offset = *arg;
+            break;
+        case 2u: // ChangeCodeOffsetBase is a separated-code chunk index, not an RVA.
+            if (*arg)
+                return InlineProgram::Separated;
+            break;
+        case 3u:    // ChangeCodeOffset
+        case 11u:   // ChangeCodeOffsetAndLineOffset
+        case 12u: { // ChangeCodeLengthAndCodeOffset: length, then offset delta.
+            const auto delta =
+                *op == 12u ? operand() : std::optional{*op == 11u ? *arg & 15u : *arg};
+            if (!delta || *delta > maximum - offset)
+                return InlineProgram::Malformed;
+            // An open line defaults to the next line's start. A combined length
+            // describes the new row without advancing the delta base past it.
+            if (open && *delta)
+                owner.cover(offset, offset + *delta);
+            offset += *delta;
+            open = *op != 12u;
+            if (!open) {
+                if (!*arg || *arg > maximum - offset)
+                    return InlineProgram::Malformed;
+                owner.cover(offset, offset + *arg);
             }
-            if (!*arg || !std::ranges::all_of(annotations.subspan(cursor),
-                                              [](auto byte) { return byte == 0u; }))
-                return {};
-            return std::pair{start, *arg};
-        } else if ((*op < 5u || *op > 10u) && *op != 13u) {
-            return {};
+            break;
+        }
+        case 4u: // ChangeCodeLength ends the current row and advances the delta base.
+            if (!*arg || *arg > maximum - offset || (!open && owner.first.limit))
+                return InlineProgram::Malformed;
+            owner.cover(offset, offset + *arg);
+            offset += *arg;
+            open = false;
+            break;
+        case 8u: // Do not infer a statement length from an expression row, or vice versa.
+            if (*arg > 1u || (open && range_kind != *arg))
+                return InlineProgram::Unsupported;
+            range_kind = *arg;
+            break;
+        default: // File, line and column state does not change the PC.
+            break;
         }
     }
-    return {};
+    return !open && owner.first.limit ? InlineProgram::Complete : InlineProgram::Incomplete;
 }
 
 struct PdbAddressMap {
@@ -2983,6 +3280,88 @@ struct PdbAddressMap {
         return rva;
     }
 };
+
+// Incremental links can describe the entire ILT in the publics stream instead
+// of emitting S_TRAMPOLINE records. Its target offsets use the PSI section map,
+// not PE RVAs. Only the small section directory needs to stay resident.
+void visit_public_thunks(const PdbScope& scope, MsfSlice psi, const PdbAddressMap& addresses,
+                         index::CallRecordSink& calls) {
+    auto counts = scope.counts("pdb.ilt", "Publics stream NumThunks");
+    const auto invalid = [&](std::size_t off) {
+        ++counts.malformed;
+        scope.gap(counts.family, off, "invalid-ilt-map",
+                  "Complete PSI thunk table and ordered section map");
+        scope.sink.counts(counts);
+    };
+    if (psi.size() < 28u)
+        return invalid(0u);
+    const auto count = load_u32_le(psi, 8u);
+    counts.expected = count;
+    if (!count)
+        return scope.sink.counts(counts);
+    const auto width = load_u32_le(psi, 12u);
+    const auto segment = load_u16_le(psi, 16u);
+    const auto offset = load_u32_le(psi, 20u);
+    const auto sections = load_u32_le(psi, 24u);
+    const auto hashes = load_u32_le(psi, 0u);
+    const auto address_bytes = load_u32_le(psi, 4u);
+    const auto map = 28ull + hashes + address_bytes;
+    const auto table_size = static_cast<std::uint64_t>(count) * width;
+    if (!width || table_size > 0xffff'ffffu || !sections || sections > 0xffffu || hashes % 4u ||
+        address_bytes % 4u || map + 4ull * count + 8ull * sections != psi.size())
+        return invalid(8u);
+    if (addresses.omap) {
+        counts.unsupported = count;
+        scope.gap(counts.family, 16u, "omap-unmapped", "Range-aware OMAP translation");
+        return scope.sink.counts(counts);
+    }
+    const auto table = addresses.range(segment, offset, static_cast<std::uint32_t>(table_size));
+    if (!table)
+        return invalid(16u);
+
+    struct SectionBase {
+        std::uint32_t base;
+        std::uint16_t section;
+    };
+    std::vector<SectionBase> bases;
+    bases.reserve(sections);
+    const auto start = static_cast<std::size_t>(map);
+    for (std::uint32_t i = 0; i < sections; ++i) {
+        const auto pos = start + 4u * count + 8u * i;
+        const auto base = load_u32_le(psi, pos);
+        if (i && base <= bases.back().base)
+            return invalid(pos);
+        bases.push_back({base, load_u16_le(psi, pos + 4u)});
+    }
+
+    index::DebugThunk thunk;
+    thunk.kind = "incremental";
+    thunk.unit = scope.unit;
+    thunk.size = width;
+    for (std::uint32_t i = 0; i < count; ++i) {
+        ++counts.read;
+        const auto pos = start + 4u * i;
+        thunk.start = *table + i * width;
+        const auto value = load_u32_le(psi, pos);
+        auto section = std::ranges::upper_bound(bases, value, {}, &SectionBase::base);
+        thunk.target.reset();
+        if (value && section != bases.begin()) {
+            --section;
+            thunk.target = addresses.range(section->section, value - section->base, 1u);
+        }
+        if (!thunk.target) {
+            ++counts.skipped;
+            scope.gap(counts.family, pos, "unmapped-ilt-target",
+                      "Nonzero PSI target mapped into a known image section", thunk.start,
+                      thunk.start + width);
+            continue;
+        }
+        thunk.locator = scope.at(pos);
+        calls.thunk(thunk);
+        ++counts.emitted;
+    }
+    scope.sink.counts(counts);
+}
 
 class PdbC13 {
     using Bytes = MsfSlice;
@@ -3350,21 +3729,232 @@ class PdbC13 {
     }
 };
 
+class PdbCallVisitor {
+    using Bytes = std::span<const std::uint8_t>;
+
+    const PdbScope& scope_;
+    const PdbAddressMap& addresses_;
+    const PdbTypeIndex& types_;
+    index::Counts functions_, signatures_, sites_, callers_, callees_, thunks_;
+
+    void signature(std::uint32_t off, std::uint64_t start, std::uint64_t size, std::uint32_t id,
+                   index::CallSignature& result) {
+        ++signatures_.read;
+        const auto end = size ? std::optional{start + size} : std::nullopt;
+        if (!id) {
+            ++signatures_.skipped;
+            scope_.gap(signatures_.family, off, "missing-call-type",
+                       "CodeView procedure type or IPI function ID with a type", start, end);
+            return;
+        }
+        switch (PdbCallDecoder(types_.tpi).read(id, result)) {
+        case PdbCallDecoder::Status::Complete:
+            ++signatures_.emitted;
+            break;
+        case PdbCallDecoder::Status::Unsupported:
+            ++signatures_.unsupported;
+            scope_.gap(signatures_.family, off, "unresolved-call-type",
+                       "Supported TPI callable, convention and argument types", start, end);
+            break;
+        case PdbCallDecoder::Status::Malformed:
+            ++signatures_.malformed;
+            scope_.gap(signatures_.family, off, "invalid-call-type",
+                       "Complete CodeView type records and consistent argument list", start, end);
+            break;
+        case PdbCallDecoder::Status::Limited:
+            ++signatures_.unsupported;
+            scope_.gap(signatures_.family, off, "resource-limit",
+                       "Acyclic callable types within signature expansion budget", start, end);
+            break;
+        }
+    }
+
+    [[nodiscard]] bool malformed(index::Counts& counts, std::uint32_t off, const char* code) {
+        ++counts.malformed;
+        scope_.gap(counts.family, off, code, "Complete CodeView record and valid image address");
+        return false;
+    }
+
+    [[nodiscard]] bool call_site(std::uint32_t off, Bytes data, const PdbOwner* owner) {
+        ++sites_.read;
+        if (data.size() < 12u || load_u16_le(data, 6u))
+            return malformed(sites_, off, "invalid-call-site");
+        if (addresses_.omap) {
+            ++sites_.unsupported;
+            scope_.gap(sites_.family, off, "omap-unmapped", "OMAP call site translation");
+            return false;
+        }
+        const auto rva = addresses_.range(load_u16_le(data, 4u), load_u32_le(data, 0u), 1u);
+        if (!rva)
+            return malformed(sites_, off, "invalid-call-site-rva");
+
+        index::DebugCallSite site;
+        site.locator = scope_.at(off);
+        site.unit = scope_.unit;
+        site.site = *rva;
+        if (owner && *rva >= owner->base) {
+            const auto offset = *rva - owner->base;
+            if (const auto n = owner->containing(offset, offset + 1u))
+                site.function = owner->locator(scope_, *n);
+        }
+        if (site.function.empty())
+            scope_.gap(sites_.family, off, "missing-call-owner",
+                       "Enclosing CodeView function scope covering the site", *rva, *rva + 1u);
+        signature(off, *rva, 1u, load_u32_le(data, 8u), site.signature);
+        types_.calls->call_site(site);
+        ++sites_.emitted;
+        return true;
+    }
+
+    [[nodiscard]] bool relations(std::uint32_t off, Bytes data, const PdbOwner* owner,
+                                 bool callers) {
+        auto& counts = callers ? callers_ : callees_;
+        if (data.size() < 4u || data.size() % 4u)
+            return malformed(counts, off, "invalid-function-list");
+        const auto count = load_u32_le(data, 0u);
+        const auto words = (data.size() - 4u) / 4u;
+        if (count > words || words - count > count)
+            return malformed(counts, off, "invalid-function-list");
+        index::CompilerRelation relation;
+        relation.unit = scope_.unit;
+        relation.kind = callers ? "callers" : "callees";
+        if (owner && owner->size() == 1u)
+            relation.function = owner->locator(scope_, 0u);
+        else if (owner && owner->inlinee)
+            relation.owner_compiler_id = std::format("ipi:{}", owner->inlinee);
+        else if (count)
+            scope_.gap(counts.family, off, "missing-relation-owner",
+                       "Enclosing procedure or inline definition; lists have no site address");
+        for (std::uint32_t i = 0; i < count; ++i) {
+            ++counts.read;
+            const auto field = 4u + i * 4u;
+            const auto id = load_u32_le(data, field);
+            const auto entry = off + 4u + field;
+            relation.locator = scope_.at(entry);
+            relation.type_id = std::format("ipi:{}", id);
+            relation.name = types_.ipi.function(id).name;
+            if (relation.name.empty())
+                scope_.gap(counts.family, entry, "missing-relation-name", "IPI function ID");
+            // The parallel invocation array can be absent or shorter than the ID list.
+            relation.invocations.reset();
+            if (i < words - count)
+                relation.invocations = load_u32_le(data, field + count * 4u);
+            types_.calls->compiler_relation(relation);
+            ++counts.emitted;
+        }
+        return true;
+    }
+
+    [[nodiscard]] bool thunk(std::uint32_t off, Bytes data, bool trampoline) {
+        ++thunks_.read;
+        if (data.size() < (trampoline ? 16u : 22u))
+            return malformed(thunks_, off, "truncated-thunk");
+        if (addresses_.omap) {
+            ++thunks_.unsupported;
+            scope_.gap(thunks_.family, off, "omap-unmapped", "Range-aware OMAP translation");
+            return false;
+        }
+        const auto size = load_u16_le(data, trampoline ? 2u : 18u);
+        const auto rva = addresses_.range(load_u16_le(data, trampoline ? 12u : 16u),
+                                          load_u32_le(data, trampoline ? 4u : 12u), size);
+        if (!rva)
+            return malformed(thunks_, off, "invalid-thunk-rva");
+
+        index::DebugThunk result;
+        result.locator = scope_.at(off);
+        result.unit = scope_.unit;
+        result.start = *rva;
+        result.size = size;
+        if (trampoline) {
+            const auto subtype = load_u16_le(data, 0u);
+            if (subtype > 1u) {
+                ++thunks_.unsupported;
+                scope_.gap(thunks_.family, off, "unsupported-trampoline",
+                           "Incremental or branch-island trampoline", *rva, *rva + size);
+                return false;
+            }
+            result.kind = subtype ? "branch-island" : "incremental";
+            result.target = addresses_.range(load_u16_le(data, 14u), load_u32_le(data, 8u), 1u);
+            if (!result.target)
+                scope_.gap(thunks_.family, off, "invalid-trampoline-target",
+                           "Mapped trampoline target section and offset", *rva, *rva + size);
+        } else {
+            std::size_t pos = 21u;
+            auto name = read_cstr(data, pos);
+            if (!name)
+                return malformed(thunks_, off, "invalid-thunk-name");
+            result.name = std::move(*name);
+            static constexpr std::array kinds{"standard", "adjustor",    "vcall",        "pcode",
+                                              "load",     "incremental", "branch-island"};
+            const auto ordinal = data[20u];
+            if (ordinal < kinds.size()) {
+                result.kind = kinds[ordinal];
+            } else {
+                result.kind = std::format("ordinal:{}", ordinal);
+                scope_.gap(thunks_.family, off, "unsupported-thunk-kind", "Known THUNK_ORDINAL",
+                           *rva, *rva + size);
+            }
+        }
+        types_.calls->thunk(result);
+        ++thunks_.emitted;
+        return true;
+    }
+
+  public:
+    PdbCallVisitor(const PdbScope& scope, const PdbAddressMap& addresses, const PdbTypeIndex& types)
+        : scope_(scope), addresses_(addresses), types_(types),
+          functions_(scope.counts("pdb.function_type", "Emitted PROC and inline instances")),
+          signatures_(scope.counts("pdb.signature", "Function and call site signature decodes")),
+          sites_(scope.counts("pdb.callsite", "CodeView S_CALLSITEINFO records")),
+          callers_(scope.counts("pdb.callers", "CodeView S_CALLERS IPI entries")),
+          callees_(scope.counts("pdb.callees", "CodeView S_CALLEES IPI entries")),
+          thunks_(scope.counts("pdb.thunk", "CodeView S_THUNK32 and S_TRAMPOLINE records")) {}
+
+    void function(const index::Function& fn, std::uint32_t off, std::uint32_t type) {
+        ++functions_.read;
+        index::FunctionType result;
+        signature(off, fn.start, fn.size, type, result.signature);
+        if (!type) {
+            ++functions_.skipped;
+            return;
+        }
+        result.locator = fn.locator + ":type";
+        result.unit = fn.unit;
+        result.function = fn.locator;
+        types_.calls->function_type(result);
+        ++functions_.emitted;
+    }
+
+    [[nodiscard]] bool symbol(std::uint32_t off, std::uint16_t kind, Bytes data,
+                              const PdbOwner* owner) {
+        if (kind == kSCallSiteInfo)
+            return call_site(off, data, owner);
+        if (kind == kSCallers || kind == kSCallees)
+            return relations(off, data, owner, kind == kSCallers);
+        return thunk(off, data, kind == kSTrampoline);
+    }
+
+    void finish() const {
+        for (const auto* counts :
+             {&functions_, &signatures_, &sites_, &callers_, &callees_, &thunks_})
+            scope_.sink.counts(*counts);
+    }
+};
+
 class PdbSymbolVisitor {
     using Bytes = std::span<const std::uint8_t>;
-    struct Owner {
-        std::uint32_t record, end;
-        std::uint64_t start, limit;
-    };
 
     const MsfMemoryReader& msf_;
     const PdbAddressMap& addresses_;
-    const PdbTypeRecords& ipi_;
+    const PdbTypeIndex& types_;
     const DbiModule& module_;
     PdbC13* c13_;
     PdbScope scope_;
-    index::Counts procedures_, publics_, sites_, fragments_;
-    std::vector<Owner> owners_;
+    index::Counts procedures_, publics_, sites_, extents_, fragments_;
+    std::vector<PdbOwner> owners_;
+    std::size_t active_extents_{};
+    std::uint32_t unresolved_inline_end_{};
+    std::optional<PdbCallVisitor> calls_;
     struct Physical {
         std::uint32_t record;
         std::uint64_t start;
@@ -3394,8 +3984,8 @@ class PdbSymbolVisitor {
         return site ? kind == kSInlineSiteEnd : (kind == kSEnd || kind == kSProcIdEnd);
     }
 
-    void emit(index::Function& fn, std::uint32_t off, index::Counts& counts) const {
-        fn.locator = scope_.at(off);
+    void emit(index::Function& fn, std::string locator, index::Counts& counts) const {
+        fn.locator = std::move(locator);
         fn.unit = scope_.unit;
         fn.object = module_.name;
         if (has_archive_library_extension(module_.object))
@@ -3416,12 +4006,19 @@ class PdbSymbolVisitor {
         const auto parent = load_u32_le(data, 0u);
         const auto end = load_u32_le(data, 4u);
         const auto id = load_u32_le(data, 8u);
-        const auto extent = inline_extent(data.subspan(header));
-        if (owners_.empty() || owners_.back().record != parent || end >= owners_.back().end ||
-            !scope_end(end, next, true) || !extent) {
+        if (off < unresolved_inline_end_ || owners_.empty() || end >= owners_.back().end ||
+            owners_.back().end - end < 4u || !scope_end(end, next, true)) {
             ++sites_.unsupported;
             scope_.gap(sites_.family, off, "unresolved-inline-site",
-                       "Direct CodeView parent, scope end and one explicit annotation extent");
+                       "Direct CodeView parent and matching inline scope end");
+            return;
+        }
+        // Until this site is published, its nested records cannot be attributed
+        // to the outer scope merely because the site's ranges were unavailable.
+        unresolved_inline_end_ = end;
+        if (owners_.back().record != parent) {
+            ++sites_.unsupported;
+            scope_.gap(sites_.family, off, "unresolved-inline-site", "Direct CodeView parent");
             return;
         }
         if (owners_.size() >= kIndexScopeDepth) {
@@ -3429,33 +4026,78 @@ class PdbSymbolVisitor {
             scope_.resource(sites_.family, off, "Inline scope depth over 1024 including procedure");
             return;
         }
-        index::Function fn;
-        fn.kind = "inline";
-        fn.parent = scope_.at(parent);
-        fn.start = owners_.front().start + extent->first;
-        fn.size = extent->second;
-        if (fn.start < owners_.back().start || fn.start + fn.size > owners_.back().limit) {
-            ++sites_.unsupported;
-            scope_.gap(sites_.family, off, "inline-outside-parent",
-                       "Annotation extent proven within one contiguous parent range");
+        PdbOwner child{off, end, owners_.back().base, {}, {}, id};
+        const auto program = inline_extents(data.subspan(header), child);
+        if (program == InlineProgram::Malformed) {
+            malformed(sites_, off, "invalid-inline-annotations");
             return;
         }
-        fn.name = ipi_.inlinee(id);
+        if (program != InlineProgram::Complete) {
+            ++sites_.unsupported;
+            if (program == InlineProgram::Separated)
+                scope_.gap(sites_.family, off, "separated-inline-base",
+                           "Verified separated-code chunk mapping");
+            else if (program == InlineProgram::Incomplete)
+                scope_.gap(sites_.family, off, "incomplete-inline-annotations",
+                           "Explicit end of the last inline range");
+            else
+                scope_.gap(sites_.family, off, "unsupported-inline-annotations",
+                           "Supported CodeView binary annotation program");
+            return;
+        }
+        extents_.read += child.size();
+        if (child.more.capacity() > kIndexTableBytes / sizeof(PdbExtent) - active_extents_) {
+            ++sites_.unsupported;
+            extents_.unsupported += child.size();
+            scope_.resource(sites_.family, off, "Active disjoint inline extents over 32 MiB");
+            return;
+        }
+        // Validate the entire program before publishing any instance. In particular,
+        // a child's range may not straddle disjoint instances of its lexical parent.
+        const auto& enclosing = owners_.back();
+        for (std::size_t i = 0; i < child.size(); ++i) {
+            const auto range = child.extent(i);
+            if (!enclosing.containing(range.start, range.limit)) {
+                ++sites_.unsupported;
+                extents_.unsupported += child.size();
+                scope_.gap(sites_.family, off, "inline-outside-parent",
+                           "Each annotation extent within one contiguous parent range");
+                return;
+            }
+        }
+        index::Function fn;
+        fn.kind = "inline";
+        auto inlinee = types_.ipi.function(id);
+        fn.name = std::move(inlinee.name);
         if (fn.name.empty()) {
             ++sites_.unsupported;
-            scope_.gap(sites_.family, off, "missing-inlinee", "IPI LF_FUNC_ID or LF_MFUNC_ID",
-                       fn.start, fn.start + fn.size);
+            extents_.unsupported += child.size();
+            for (std::size_t i = 0; i < child.size(); ++i) {
+                const auto range = child.extent(i);
+                scope_.gap(sites_.family, off, "missing-inlinee", "IPI LF_FUNC_ID or LF_MFUNC_ID",
+                           child.base + range.start, child.base + range.limit);
+            }
             return;
         }
         fn.compiler_id = std::format("ipi:{}", id);
         if (c13_)
             c13_->inline_source(id, fn);
-        if (!fn.line) {
-            scope_.gap(sites_.family, off, "missing-inlinee-source", "C13 DEBUG_S_INLINEELINES",
-                       fn.start, fn.start + fn.size);
+        for (std::size_t i = 0; i < child.size(); ++i) {
+            const auto range = child.extent(i);
+            fn.start = child.base + range.start;
+            fn.size = range.limit - range.start;
+            fn.parent = enclosing.locator(scope_, *enclosing.containing(range.start, range.limit));
+            if (!fn.line)
+                scope_.gap(sites_.family, off, "missing-inlinee-source", "C13 DEBUG_S_INLINEELINES",
+                           fn.start, fn.start + fn.size);
+            emit(fn, child.locator(scope_, i), extents_);
+            if (calls_)
+                calls_->function(fn, off, inlinee.type);
         }
-        emit(fn, off, sites_);
-        owners_.push_back({off, end, fn.start, fn.start + fn.size});
+        ++sites_.emitted;
+        active_extents_ += child.more.capacity();
+        owners_.push_back(std::move(child));
+        unresolved_inline_end_ = 0u;
     }
 
     void separated(std::uint32_t off, Bytes data) {
@@ -3488,7 +4130,7 @@ class PdbSymbolVisitor {
         fn.compiler_id = physical_->compiler_id;
         if (c13_)
             c13_->procedure(segment, offset, off, fn);
-        emit(fn, off, fragments_);
+        emit(fn, scope_.at(off), fragments_);
     }
 
     void symbol(std::uint32_t off, std::uint32_t next, std::uint16_t kind, Bytes data) {
@@ -3497,6 +4139,8 @@ class PdbSymbolVisitor {
         ++counts.read;
         if (!pub) {
             owners_.clear();
+            active_extents_ = 0;
+            unresolved_inline_end_ = 0u;
             physical_.reset();
         }
         std::size_t name_pos = pub ? 10u : 35u;
@@ -3540,21 +4184,29 @@ class PdbSymbolVisitor {
             physical_ = Physical{off, *rva, fn.name, fn.compiler_id};
             const auto end = load_u32_le(data, 4u);
             if (scope_end(end, next, false))
-                owners_.push_back({off, end, *rva, *rva + size});
+                owners_.push_back({off, end, *rva, {0u, size}, {}});
         }
-        emit(fn, off, counts);
+        emit(fn, scope_.at(off), counts);
+        if (calls_ && !pub) {
+            const auto id = load_u32_le(data, 24u);
+            calls_->function(fn, off, fn.compiler_id.empty() ? id : types_.ipi.function(id).type);
+        }
     }
 
   public:
     PdbSymbolVisitor(const MsfMemoryReader& msf, const PdbAddressMap& addresses,
-                     const PdbTypeRecords& ipi, const DbiModule& module, PdbC13* c13,
+                     const PdbTypeIndex& types, const DbiModule& module, PdbC13* c13,
                      index::Sink& sink)
-        : msf_(msf), addresses_(addresses), ipi_(ipi), module_(module), c13_(c13),
+        : msf_(msf), addresses_(addresses), types_(types), module_(module), c13_(c13),
           scope_(sink, module.stream),
           procedures_(scope_.counts("pdb.proc", "CodeView PROC records")),
           publics_(scope_.counts("pdb.public", "CodeView S_PUB32 records")),
           sites_(scope_.counts("pdb.inline", "CodeView S_INLINESITE and S_INLINESITE2 records")),
-          fragments_(scope_.counts("pdb.fragment", "CodeView S_SEPCODE records")) {}
+          extents_(scope_.counts("pdb.inline_extent", "Disjoint decoded inline extents")),
+          fragments_(scope_.counts("pdb.fragment", "CodeView S_SEPCODE records")) {
+        if (types_.calls)
+            calls_.emplace(scope_, addresses_, types_);
+    }
 
     void walk() {
         std::vector<std::uint8_t> scratch;
@@ -3594,8 +4246,10 @@ class PdbSymbolVisitor {
             ++framing.read;
             const auto kind = load_u16_le(header, 2u);
             cursor += length + 2u;
-            while (!owners_.empty() && off >= owners_.back().end)
+            while (!owners_.empty() && off >= owners_.back().end) {
+                active_extents_ -= owners_.back().more.capacity();
                 owners_.pop_back();
+            }
             if (kind == kSPub32 || procedure(kind)) {
                 symbol(off, cursor, kind,
                        msf_.window(module_.stream, off + 4u, length - 2u, scratch));
@@ -3604,20 +4258,31 @@ class PdbSymbolVisitor {
                      msf_.window(module_.stream, off + 4u, length - 2u, scratch));
             } else if (kind == kSSepCode) {
                 separated(off, msf_.window(module_.stream, off + 4u, length - 2u, scratch));
+            } else if (calls_ && (kind == kSCallSiteInfo || kind == kSCallers ||
+                                  kind == kSCallees || kind == kSThunk32 || kind == kSTrampoline)) {
+                const auto data = msf_.window(module_.stream, off + 4u, length - 2u, scratch);
+                const PdbOwner* owner = nullptr;
+                if (off >= unresolved_inline_end_ && !owners_.empty() &&
+                    cursor <= owners_.back().end)
+                    owner = &owners_.back();
+                if (calls_->symbol(off, kind, data, owner))
+                    ++framing.emitted;
             } else if (kind == kSThunk32) {
                 ++framing.unsupported;
                 scope_.gap("pdb.symbol", off, "unsupported-code-fragment", "Thunk range decoder");
             }
         }
-        framing.emitted =
+        framing.emitted +=
             procedures_.emitted + publics_.emitted + sites_.emitted + fragments_.emitted;
         scope_.sink.counts(framing);
-        for (auto* counts : {&procedures_, &publics_, &sites_, &fragments_}) {
+        for (auto* counts : {&procedures_, &publics_, &sites_, &extents_, &fragments_}) {
             if (addresses_.omap && counts->unsupported) {
                 scope_.gap(counts->family, 0u, "omap-unmapped", "Range-aware OMAP translation");
             }
             scope_.sink.counts(*counts);
         }
+        if (calls_)
+            calls_->finish();
     }
 };
 
@@ -3635,9 +4300,7 @@ Result<void> index::visit_pdb(std::span<const std::uint8_t> bytes, const IBinary
         return {};
     }
     const PdbScope dbi_scope(sink, 3u);
-    PdbTypeRecords{*msf}.scan(2u, sink);
-    PdbTypeRecords ipi(*msf);
-    ipi.scan(4u, sink);
+    const PdbTypeIndex types(*msf, sink);
 
     MsfSlice names;
     bool names_limited = false;
@@ -3711,7 +4374,7 @@ Result<void> index::visit_pdb(std::span<const std::uint8_t> bytes, const IBinary
             DbiModule global;
             global.stream = globals;
             global.symbols = msf->stream_size(globals);
-            PdbSymbolVisitor(*msf, addresses, ipi, global, nullptr, sink).walk();
+            PdbSymbolVisitor(*msf, addresses, types, global, nullptr, sink).walk();
         } else {
             dbi_scope.gap("pdb.public", 20u, "missing-symbol-stream", "DBI SymRecordStream");
         }
@@ -3759,11 +4422,19 @@ Result<void> index::visit_pdb(std::span<const std::uint8_t> bytes, const IBinary
         const auto base = module->symbols + module->c11;
         PdbC13 c13(scope, base, MsfSlice(*msf, stream).subspan(base, module->c13), names,
                    names_limited);
-        PdbSymbolVisitor(*msf, addresses, ipi, *module, &c13, sink).walk();
+        PdbSymbolVisitor(*msf, addresses, types, *module, &c13, sink).walk();
         c13.emit(addresses);
         ++modules.emitted;
     }
     sink.counts(modules);
+    const auto publics = load_u16_le(dbi, 16u);
+    if (types.calls && valid(publics)) {
+        if (publics > 3u && msf->has_stream(publics) && !claimed[publics])
+            visit_public_thunks(PdbScope(sink, publics), MsfSlice(*msf, publics), addresses,
+                                *types.calls);
+        else
+            dbi_scope.gap("pdb.ilt", 16u, "invalid-publics-stream", "Distinct DBI publics stream");
+    }
     return {};
 }
 

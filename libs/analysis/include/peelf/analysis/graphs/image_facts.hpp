@@ -1,0 +1,139 @@
+#pragma once
+
+#include <peelf/images/common/binary_image.hpp>
+
+#include <cstdint>
+#include <optional>
+#include <span>
+#include <string_view>
+
+namespace peelf::index {
+
+enum class ImageFamily : std::uint8_t {
+    Entry,
+    Exports,
+    TlsCallbacks,
+    Initializers,
+    ExceptionHandlers,
+    Imports,
+    DelayImports,
+    GuardCf,
+    Relocations,
+    DataSlots
+};
+enum class ImageStatus : std::uint8_t { Missing, Empty, Complete, Unsupported, Malformed, Budget };
+enum class ImageRootKind : std::uint8_t {
+    Entry,
+    Export,
+    TlsCallback,
+    Initializer,
+    ExceptionHandler
+};
+enum class ImageUseKind : std::uint8_t { Export, ExceptionTable, Relocation, DataSlot };
+
+// Input record, not output order. Detail distinguishes records sharing a file
+// offset (e.g. RELR bitmap bits or thunks shared by multiple descriptors).
+struct ImageSource {
+    ImageFamily family{};
+    std::uint64_t file_offset{};
+    std::uint64_t detail{};
+};
+
+struct ImageRoot {
+    ImageSource source;
+    ImageRootKind kind{};
+    std::uint64_t target_rva{};
+    std::string_view name{};
+    std::optional<std::uint32_t> ordinal{};
+};
+
+struct ImageImport {
+    ImageSource source;
+    std::optional<std::uint64_t> slot_rva{}; // absent for an ELF symbol declaration
+    std::string_view library{};
+    std::string_view name{};
+    std::optional<std::uint16_t> ordinal{};
+    bool delay_load{};
+};
+
+struct ImageGuardTable {
+    ImageSource source;
+    std::optional<bool> present{}; // unknown if unreadable or not applicable
+    std::optional<std::uint64_t> table_rva{};
+    std::optional<std::uint64_t> declared_count{};
+    std::optional<std::uint32_t> guard_flags{};
+};
+
+struct ImageGuardTarget {
+    ImageSource source;
+    std::uint64_t entry_rva{};
+    std::uint64_t target_rva{};
+    std::span<const std::uint8_t> flags{}; // all extra bytes, including suppression flags
+};
+
+struct ImageRelocation {
+    ImageSource source;
+    std::uint64_t site_rva{};
+    std::uint32_t type{};
+    std::optional<std::uint64_t> symbol_index{};
+    std::string_view symbol_name{};
+    std::optional<std::int64_t> addend{};
+    std::optional<std::uint64_t> target_rva{}; // only when supported and locally determined
+    bool packed_relative{};                    // ELF RELR has no explicit relocation type
+};
+
+// A recorded address, not a call or a function classification. Join target_rva
+// to an exact function start before promoting a use to function address_taken.
+struct ImageAddressUse {
+    ImageSource source;
+    ImageUseKind kind{};
+    std::uint64_t site_rva{};
+    std::uint64_t target_rva{};
+};
+
+struct ImageLoss {
+    ImageSource source;
+    ImageStatus status{};
+    std::string_view reason{};
+    std::string_view needed{};
+    std::optional<std::uint64_t> begin_rva{};
+    std::optional<std::uint64_t> end_rva{}; // exclusive
+    std::optional<std::uint64_t> affected_records{};
+    std::optional<std::uint64_t> limit{};
+    std::optional<std::uint64_t> observed{}; // attempted, including refused work
+    std::string_view budget_unit{};
+};
+
+struct ImageCoverage {
+    ImageFamily family{};
+    ImageStatus status{};
+    std::uint64_t raw_records{}; // input records examined, before filtering
+    std::uint64_t emitted{};     // facts, excluding losses and table presence
+    std::uint64_t losses{};      // diagnostic events, not records
+    std::optional<std::uint64_t> expected_records{};
+    std::optional<std::uint64_t> affected_records{}; // null if not quantifiable
+    std::string_view unit{};
+    std::string_view derivation{};
+};
+
+// All views are borrowed for one callback. A sink error stops the visit
+// immediately. Input losses are nonfatal and summarized once per family.
+struct ImageFactSink {
+    virtual ~ImageFactSink() = default;
+    virtual Result<void> root(const ImageRoot&) = 0;
+    virtual Result<void> import(const ImageImport&) = 0;
+    virtual Result<void> guard_table(const ImageGuardTable&) = 0;
+    virtual Result<void> guard_target(const ImageGuardTarget&) = 0;
+    virtual Result<void> relocation(const ImageRelocation&) = 0;
+    virtual Result<void> address_use(const ImageAddressUse&) = 0;
+    virtual Result<void> loss(const ImageLoss&) = 0;
+    virtual Result<void> coverage(const ImageCoverage&) = 0;
+};
+
+// Pass the original offline file bytes matching image. RVAs are byte offsets
+// from image.image_base(); a zero RVA is distinct from missing evidence.
+[[nodiscard]] Result<void> visit_image_facts(const IBinaryImage& image,
+                                             std::span<const std::uint8_t> bytes,
+                                             ImageFactSink& sink);
+
+} // namespace peelf::index

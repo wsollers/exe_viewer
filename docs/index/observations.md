@@ -34,7 +34,7 @@ values with the actual exported IDs and hashes:
 }
 ```
 
-All keys shown are required. The only optional fields are `exclusions` and
+All keys shown are required. The only optional top-level fields are `exclusions` and
 `uninstrumented`, described below. Use unique JSON keys.
 Strings must be nonempty and NUL-free except that `variant` can be `""` if
 that is the recorded build variant. `logical_digest` identifies the index,
@@ -45,8 +45,8 @@ and query time. `test_id` identifies this particular run.
 
 `method` is `counter` or `sample`; `granularity` is `body` or `coarse`.
 `completed` and `event_loss` are JSON booleans. `probes` is an array of up
-to 100,000 distinct `body.id` values in that image, each with an explicit
-integer `hits` in `[0, 9223372036854775807]`. List **instrumented** bodies,
+to 100,000 distinct `body.id` values in that image. The normal `hits` value
+is an integer in `[0, 9223372036854775807]`. List **instrumented** bodies,
 including measured zeros. Omission does not mean zero. For coarse data a
 listed body is associated with a wider bucket, not individually measured.
 
@@ -62,17 +62,41 @@ Exclusion from measurement is not exclusion from compilation.
 }
 ```
 
+### Separately finalized counters
+
+Keep `completed` and `event_loss` truthful for the **whole run**. A probe
+inherits both flags by default. If the collector independently certifies
+an individual counter, add **both** `collection` and `collection_evidence`
+to that probe. For example, these entries can coexist in a partial report:
+
+```json
+[
+  {"body_id":"A","hits":0,"collection":"complete","collection_evidence":"final counter A, record 7"},
+  {"body_id":"B","hits":null,"collection":"loss","collection_evidence":"drop log B, record 8"},
+  {"body_id":"C","hits":0}
+]
+```
+
+* `complete` asserts a finalized, lossless counter **for this body only**.
+  `collection_evidence` must identify the independent measurement scope
+  and record. A numeric count alone does not justify this assertion. It
+  cannot make a sample or coarse probe precise or identify a shared owner.
+* `loss` requires `hits:null`, nonempty evidence and `event_loss:true`.
+  A drop indicator is not a hit count. For an incomplete run with event
+  loss, only A's precise counter can establish zero; B and C stay unknown.
+
 Use a new dataset filename in an existing directory. Import publishes one
 SQLite file, never appends or replaces it. It contains a single `run` row
 (non-array report fields, plus `report_sha256` over the exact input
 bytes), `probe(body_id,hits)` and a `seal` checksum over the normalized
-facts. Counter-only reports still produce dataset version 1. Reports with
-either optional array use version 2 and also seal
-`omission(body_id,kind,reason)`. Reopening checks the dataset version,
+facts. Original counter-only reports still produce version 1. Reports with
+either omission array use version 2 and also seal
+`omission(body_id,kind,reason)`. Per-probe collection records use version
+3, with nullable `hits` for loss and sealed `collection` and
+`collection_evidence` columns. Reopening checks the dataset version,
 checksum and pins in a read transaction. This detects accidental changes;
 it does not authenticate the producer or prove that its probe mapping is
-correct. Retain the original
-report for independent verification.
+correct. Retain the original report for independent verification.
 
 ## JSONL requests
 
@@ -94,7 +118,9 @@ error. A completed query is not a completeness claim about the evidence.
 `scope` must match the dataset. Both records include `logical_digest`. The
 result identifies `entity:"body"`, `body_id`, `body_evidence_id`, all run
 metadata, `report_sha256`, the raw `reported_hits` (null if absent),
-`measurement` (`measured`, `excluded`, `uninstrumented` or `unlisted`),
+`measurement` (`measured`, `lost`, `excluded`, `uninstrumented` or `unlisted`),
+`collection` (`run`, `complete`, `loss` or null when no probe exists),
+`collection_evidence` (null unless separately supplied),
 `reason` (null unless explicitly supplied) and `function_status:"unknown"`.
 `measured` means there is a probe record, not that its count is reliable.
 
@@ -178,11 +204,14 @@ index; each paired request checks the selected datasets.
 
 `left.run` and `right.run` (null when omitted) include the run metadata,
 pins, report digest, `reported_bodies`, `positive_bodies`, `excluded_bodies`,
-`uninstrumented_bodies`, `unlisted_bodies`, `shared_bodies` and `status`.
+`uninstrumented_bodies`, `unlisted_bodies`, `lost_bodies`, `shared_bodies`
+and `status`.
 The selected population is the distinct, exactly linked
 **physical bodies** for this digest in each verified pair. To compare, each
 side needs a nonempty population, no shared definitions and a completed
-lossless body counter for **every** member. At least one positive count
+lossless body counter for **every** member. Unlike an individual body
+query, this aggregate still requires a complete, lossless **run**.
+At least one positive count
 means `observed`; all explicit zeros mean `not_observed_in_run`. The
 comparison reports whether those two statuses agree, not a hit-count
 delta. Incomplete evidence yields `observation_unknown` plus side-specific
@@ -194,3 +223,19 @@ Runs may have different test IDs. Choosing comparable workloads is the
 caller's responsibility. Results apply only to the indexed body populations,
 which can differ; they establish neither function execution nor a behavioral
 regression. Static dimensions do not depend on either run.
+
+## Offline counter acceptance
+
+`check_counter_oracle(exe, output, oracle_file)` in
+[index_observations.py](../../tests/integration/index_observations.py)
+consumes the [fixture bundle](../../tests/fixtures/build_index/README.md)
+and a completed export. Pass `expected.json` or its sibling `coverage.json`.
+The helper checks the pinned report, image and companion hashes and matches
+exported owner names and body starts against independent map RVAs. Only the
+ordinary report contract above reaches the CLI. The first three digits of
+the seed-3 report are independently finalized hits, zero and shared entries;
+the fourth is a simulated drop. The run remains partial. The helper also
+withholds the zero's independent evidence and requires `unknown`.
+With `missing_metadata` set to a second export of the same image without
+usable symbols, it checks that lost attribution does not imply lost code and
+that the first export's dataset cannot be reused for the second.

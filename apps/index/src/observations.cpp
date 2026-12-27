@@ -34,7 +34,7 @@ void verify_image(sqlite3* db, std::string_view scope, std::string_view build,
 
 // Hash the typed, ordered facts, not page layout. A report digest alone cannot detect
 // an edit to a normalized counter after import.
-std::string checksum(Database& data, bool extended) {
+std::string checksum(Database& data, std::string_view version) {
     Sha256Hasher hash;
     const auto append = [&](std::string_view sql) {
         Statement row(data.get(), sql);
@@ -42,6 +42,10 @@ std::string checksum(Database& data, bool extended) {
             hash.update(";");
             for (int i = 0; i < sqlite3_column_count(row.get()); ++i) {
                 const auto type = sqlite3_column_type(row.get(), i);
+                if (version == "3" && type == SQLITE_NULL) {
+                    hash.update("null:");
+                    continue;
+                }
                 if (type != SQLITE_TEXT && type != SQLITE_INTEGER)
                     throw std::runtime_error("invalid observation column");
                 const auto value = row.text(i);
@@ -51,8 +55,10 @@ std::string checksum(Database& data, bool extended) {
         }
     };
     append("SELECT * FROM run ORDER BY logical_digest");
+    if (version == "3")
+        hash.update("scoped:");
     append("SELECT * FROM probe ORDER BY body_id");
-    if (extended) {
+    if (version != "1") {
         if (data.scalar("SELECT EXISTS(SELECT 1 FROM probe JOIN omission USING(body_id))") != "0")
             throw std::runtime_error("body both measured and omitted");
         hash.update("omission:");
@@ -61,9 +67,44 @@ std::string checksum(Database& data, bool extended) {
     return hash.finalize_hex();
 }
 
-void insert_probes(Database& dataset, sqlite3* db, std::string_view scope, const Fields& report) {
+std::string_view dataset_version(const Fields& report) {
+    const auto* probes = find_field(report, "probes");
+    if (!probes || !probes->as_array() || probes->as_array()->size() > 100000)
+        throw std::runtime_error("expected at most 100000 probes");
+    for (const auto& item : *probes->as_array()) {
+        if (object(item).contains("collection"))
+            return "3";
+    }
+    return report.contains("exclusions") || report.contains("uninstrumented") ? "2" : "1";
+}
+
+void insert_counter(Database& dataset, std::string_view id, const Fields& probe, bool scoped,
+                    bool event_loss) {
+    const auto* count = find_field(probe, "hits");
+    const bool independent = probe.contains("collection");
+    if (!count || probe.size() != (independent ? 4u : 2u))
+        throw std::runtime_error("expected body_id, hits and optional collection with evidence");
+    const auto collection = independent ? field(probe, "collection", true) : "run";
+    const auto evidence = independent ? field(probe, "collection_evidence", true) : std::string{};
+    if (independent && collection != "complete" && collection != "loss")
+        throw std::runtime_error("invalid probe collection status");
+    if (collection == "loss") {
+        if (!event_loss || !count->is_null())
+            throw std::runtime_error("a lost probe requires event_loss and null hits");
+    } else if (count->as_i64().value_or(-1) < 0) {
+        throw std::runtime_error("expected a nonnegative 64-bit hit count");
+    }
+    if (scoped)
+        dataset.run("INSERT INTO probe VALUES(?,?,?,?)", id, count->as_u64(), collection, evidence);
+    else
+        dataset.run("INSERT INTO probe VALUES(?,?)", id, *count->as_u64());
+}
+
+void insert_probes(Database& dataset, sqlite3* db, std::string_view scope, const Fields& report,
+                   bool scoped) {
     Statement body(db, "SELECT 1 FROM body WHERE image_id=? AND id=?");
     body.bind(1, scope);
+    const bool event_loss = flag(report, "event_loss");
     std::size_t remaining = 100000;
     for (const std::string_view name : {"probes", "exclusions", "uninstrumented"}) {
         const auto* entry = find_field(report, name);
@@ -76,19 +117,16 @@ void insert_probes(Database& dataset, sqlite3* db, std::string_view scope, const
         for (const auto& item : *items) {
             const auto& probe = object(item);
             const auto id = field(probe, "body_id", true);
-            if (probe.size() != 2)
-                throw std::runtime_error("expected body_id and either hits or reason");
             body.bind(2, id);
             if (!body.next())
                 throw std::runtime_error("probe body outside the reported image");
             if (sqlite3_reset(body.get()) != SQLITE_OK)
                 throw std::runtime_error(sqlite3_errmsg(db));
             if (name == "probes") {
-                const auto* count = find_field(probe, "hits");
-                if (!count || count->as_i64().value_or(-1) < 0)
-                    throw std::runtime_error("expected a nonnegative 64-bit hit count");
-                dataset.run("INSERT INTO probe VALUES(?,?)", id, *count->as_u64());
+                insert_counter(dataset, id, probe, scoped, event_loss);
             } else {
+                if (probe.size() != 2)
+                    throw std::runtime_error("expected body_id and reason");
                 dataset.run("INSERT INTO omission VALUES(?,?,?)", id,
                             name == "exclusions" ? "excluded" : "uninstrumented",
                             field(probe, "reason", true));
@@ -172,7 +210,7 @@ void serve(std::istream& input, std::ostream& output, std::string_view question,
 
 struct Measurement {
     std::optional<sqlite3_int64> hits;
-    std::string kind{"unlisted"}, reason;
+    std::string kind{"unlisted"}, reason, collection, evidence;
 };
 
 struct Run {
@@ -190,15 +228,19 @@ struct Run {
     static std::string_view probe_query(Database& dataset) {
         dataset.exec("BEGIN");
         const auto version = dataset.scalar("PRAGMA user_version");
-        if ((version != "1" && version != "2") ||
+        if ((version != "1" && version != "2" && version != "3") ||
             dataset.scalar("SELECT count(*) FROM run") != "1" ||
             dataset.scalar("SELECT count(*) FROM seal") != "1" ||
-            dataset.scalar("SELECT sha256 FROM seal") != checksum(dataset, version == "2"))
+            dataset.scalar("SELECT sha256 FROM seal") != checksum(dataset, version))
             throw std::runtime_error("invalid observation dataset or checksum mismatch");
         if (version == "1")
-            return "SELECT hits,'measured',NULL FROM probe WHERE body_id=?1";
-        return "SELECT hits,'measured',NULL FROM probe WHERE body_id=?1 UNION ALL "
-               "SELECT NULL,kind,reason FROM omission WHERE body_id=?1";
+            return "SELECT hits,'measured',NULL,'run',NULL FROM probe WHERE body_id=?1";
+        if (version == "2")
+            return "SELECT hits,'measured',NULL,'run',NULL FROM probe WHERE body_id=?1 UNION ALL "
+                   "SELECT NULL,kind,reason,NULL,NULL FROM omission WHERE body_id=?1";
+        return "SELECT hits,CASE collection WHEN 'loss' THEN 'lost' ELSE 'measured' END,"
+               "NULL,collection,collection_evidence FROM probe WHERE body_id=?1 UNION ALL "
+               "SELECT NULL,kind,reason,NULL,NULL FROM omission WHERE body_id=?1";
     }
 
     std::string metadata() const {
@@ -210,11 +252,11 @@ struct Run {
             quote(row.text(10)));
     }
 
-    bool precise(Answer& answer, const std::string& prefix) const {
+    bool precise(Answer& answer, const std::string& prefix, bool independent = false) const {
         const bool counter = row.text(6) == "counter";
         const bool exact = row.text(7) == "body";
-        const bool completed = row.text(8) == "1";
-        const bool lossless = row.text(9) == "0";
+        const bool completed = independent || row.text(8) == "1";
+        const bool lossless = independent || row.text(9) == "0";
         if (!counter)
             answer.gap(prefix + "sampling", "A deterministic counter, not samples");
         if (!exact)
@@ -232,6 +274,10 @@ struct Run {
         if (probe.next()) {
             result.kind = probe.text(1);
             result.reason = probe.text(2);
+            result.collection = probe.text(3);
+            result.evidence = probe.text(4);
+            if (result.collection == "complete" && result.evidence.empty())
+                throw std::runtime_error("missing independent counter evidence");
             if (result.kind == "measured") {
                 if (sqlite3_column_type(probe.get(), 0) != SQLITE_INTEGER ||
                     sqlite3_column_int64(probe.get(), 0) < 0)
@@ -241,7 +287,9 @@ struct Run {
         }
         if (sqlite3_reset(probe.get()) != SQLITE_OK)
             throw std::runtime_error(sqlite3_errmsg(data.get()));
-        if (result.kind == "excluded")
+        if (result.kind == "lost")
+            answer.gap(prefix + "event_loss", "A finalized counter without loss for this body");
+        else if (result.kind == "excluded")
             answer.gap(prefix + "measurement_excluded",
                        "A run including this body in its probe scope");
         else if (result.kind == "uninstrumented")
@@ -266,8 +314,8 @@ Answer observe_body(sqlite3* db, Run& run, const Fields& fields) {
     body.bind(2, id);
     Answer answer;
     const bool known = body.next();
-    const bool precise = run.precise(answer, {});
     const auto measurement = known ? run.measure(id, answer, {}) : Measurement{};
+    const bool precise = run.precise(answer, {}, measurement.collection == "complete");
     if (!known)
         answer.gap("unknown_body", "A recorded body ID in the selected image");
     else if (precise && measurement.hits)
@@ -278,9 +326,12 @@ Answer observe_body(sqlite3* db, Run& run, const Fields& fields) {
     }
     answer.fields = std::format(
         R"("entity":"body",{},"measurement":{},"reason":{},)"
+        R"("collection":{},"collection_evidence":{},)"
         R"("body_id":{},"body_evidence_id":{},"reported_hits":{},"function_status":"unknown")",
         run.metadata(), quote(measurement.kind),
-        measurement.reason.empty() ? "null" : quote(measurement.reason), quote(id),
+        measurement.reason.empty() ? "null" : quote(measurement.reason),
+        measurement.collection.empty() ? "null" : quote(measurement.collection),
+        measurement.evidence.empty() ? "null" : quote(measurement.evidence), quote(id),
         known && !body.text(0).empty() ? quote(body.text(0)) : "null",
         measurement.hits ? std::to_string(*measurement.hits) : "null");
     return answer;
@@ -362,7 +413,8 @@ std::string run_evidence(sqlite3* db, Run& run, std::string_view scope, std::str
     if (run.row.text(3) != scope)
         throw std::runtime_error("dataset pinned to a different image scope");
     bool measurable = run.precise(answer, prefix);
-    sqlite3_int64 measured{}, positive{}, shared{}, excluded{}, uninstrumented{}, unlisted{};
+    sqlite3_int64 measured{}, positive{}, shared{}, excluded{}, uninstrumented{}, unlisted{},
+        lost{};
     if (result.matched && result.bodies > 0) {
         Statement bodies(db, std::string(source_links) + R"sql(
             SELECT b.id,(SELECT count(DISTINCT definition_id) FROM instance WHERE body_id=b.id)
@@ -381,6 +433,8 @@ std::string run_evidence(sqlite3* db, Run& run, std::string_view scope, std::str
                     ++positive;
             } else if (probe.kind == "excluded")
                 ++excluded;
+            else if (probe.kind == "lost")
+                ++lost;
             else if (probe.kind == "uninstrumented")
                 ++uninstrumented;
             else
@@ -396,9 +450,9 @@ std::string run_evidence(sqlite3* db, Run& run, std::string_view scope, std::str
         result.observation = positive ? "observed" : "not_observed_in_run";
     return std::format(R"({{"logical_digest":{},{},"reported_bodies":{},"positive_bodies":{},)"
                        R"("excluded_bodies":{},"uninstrumented_bodies":{},"unlisted_bodies":{},)"
-                       R"("shared_bodies":{},"status":{}}})",
+                       R"("lost_bodies":{},"shared_bodies":{},"status":{}}})",
                        quote(run.row.text(0)), run.metadata(), measured, positive, excluded,
-                       uninstrumented, unlisted, shared, quote(result.observation));
+                       uninstrumented, unlisted, lost, shared, quote(result.observation));
 }
 
 Snapshot snapshot(sqlite3* db, std::string_view scope, std::string_view digest, Answer& answer,
@@ -462,7 +516,6 @@ void import_run(sqlite3* db, std::string_view digest, const fs::path& report,
         throw std::runtime_error(parsed.error().message);
     const auto& fields = object(*parsed);
     const auto expected = 11u + fields.contains("exclusions") + fields.contains("uninstrumented");
-    const bool extended = expected != 11;
     if (fields.size() != expected || !fields.contains("variant") ||
         field(fields, "logical_digest", true) != digest)
         throw std::runtime_error("wrong index or invalid report fields");
@@ -477,22 +530,31 @@ void import_run(sqlite3* db, std::string_view digest, const fs::path& report,
         (granularity != "body" && granularity != "coarse"))
         throw std::runtime_error("unsupported measurement method or probe granularity");
     verify_image(db, scope, build, variant, image);
+    const auto version = dataset_version(fields);
     Database data(":memory:", true);
-    data.exec(R"(BEGIN; PRAGMA user_version=1;
+    data.exec(R"(BEGIN;
         CREATE TABLE run(logical_digest TEXT PRIMARY KEY,build_id TEXT,variant TEXT,scope TEXT,
                          image_sha256 TEXT,test_id TEXT,method TEXT,granularity TEXT,
                          completed INTEGER,event_loss INTEGER,report_sha256 TEXT) WITHOUT ROWID;
-        CREATE TABLE probe(body_id TEXT PRIMARY KEY,hits INTEGER NOT NULL CHECK(hits>=0)) WITHOUT ROWID;
         CREATE TABLE seal(sha256 TEXT PRIMARY KEY) WITHOUT ROWID;)");
-    if (extended)
-        data.exec(R"(PRAGMA user_version=2;
-            CREATE TABLE omission(body_id TEXT PRIMARY KEY,kind TEXT NOT NULL,reason TEXT NOT NULL)
+    data.exec(std::format("PRAGMA user_version={}", version));
+    if (version == "3")
+        data.exec(R"(CREATE TABLE probe(body_id TEXT PRIMARY KEY,hits INTEGER,
+            collection TEXT NOT NULL,collection_evidence TEXT NOT NULL,
+            CHECK((collection='loss' AND hits IS NULL) OR
+                  (collection IN ('run','complete') AND hits IS NOT NULL AND hits>=0))) WITHOUT ROWID;)");
+    else
+        data.exec(
+            R"(CREATE TABLE probe(body_id TEXT PRIMARY KEY,hits INTEGER NOT NULL CHECK(hits>=0))
             WITHOUT ROWID;)");
+    if (version != "1")
+        data.exec(R"(CREATE TABLE omission(body_id TEXT PRIMARY KEY,kind TEXT NOT NULL,
+            reason TEXT NOT NULL) WITHOUT ROWID;)");
     data.run("INSERT INTO run VALUES(?,?,?,?,?,?,?,?,?,?,?)", digest, build, variant, scope, image,
              test, method, granularity, flag(fields, "completed"), flag(fields, "event_loss"),
              sha256_hex(bytes->bytes()));
-    insert_probes(data, db, scope, fields);
-    data.run("INSERT INTO seal VALUES(?)", checksum(data, extended));
+    insert_probes(data, db, scope, fields, version == "3");
+    data.run("INSERT INTO seal VALUES(?)", checksum(data, version));
     data.finish();
     sqlite3_int64 size{};
     std::unique_ptr<unsigned char, decltype(&sqlite3_free)> serialized(

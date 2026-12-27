@@ -53,6 +53,10 @@ constexpr std::uint64_t kDW_TAG_partial_unit          = 0x3c;
 constexpr std::uint64_t kDW_TAG_type_unit             = 0x41;
 constexpr std::uint64_t kDW_TAG_rvalue_reference_type = 0x42;
 constexpr std::uint64_t kDW_TAG_atomic_type           = 0x47;
+constexpr std::uint64_t kDW_TAG_ptr_to_member_type = 0x1f;
+constexpr std::uint64_t kDW_TAG_unspecified_type = 0x3b;
+constexpr std::uint64_t kDW_TAG_call_site = 0x48;
+constexpr std::uint64_t kDW_TAG_GNU_call_site = 0x4109;
 
 // DWARF attributes
 constexpr std::uint64_t kDW_AT_location             = 0x02;
@@ -86,6 +90,19 @@ constexpr std::uint64_t kDW_AT_rnglists_base = 0x74;
 constexpr std::uint64_t kDW_AT_dwo_name = 0x76;
 constexpr std::uint64_t kDW_AT_GNU_dwo_name = 0x2130;
 constexpr std::uint64_t kDW_AT_GNU_addr_base        = 0x2133;
+constexpr std::uint64_t kDW_AT_containing_type = 0x1d;
+constexpr std::uint64_t kDW_AT_prototyped = 0x27;
+constexpr std::uint64_t kDW_AT_artificial = 0x34;
+constexpr std::uint64_t kDW_AT_object_pointer = 0x64;
+constexpr std::uint64_t kDW_AT_call_return_pc = 0x7d;
+constexpr std::uint64_t kDW_AT_call_origin = 0x7f;
+constexpr std::uint64_t kDW_AT_call_pc = 0x81;
+constexpr std::uint64_t kDW_AT_call_tail_call = 0x82;
+constexpr std::uint64_t kDW_AT_call_target = 0x83;
+constexpr std::uint64_t kDW_AT_call_target_clobbered = 0x84;
+constexpr std::uint64_t kDW_AT_GNU_call_site_target = 0x2113;
+constexpr std::uint64_t kDW_AT_GNU_call_site_target_clobbered = 0x2114;
+constexpr std::uint64_t kDW_AT_GNU_tail_call = 0x2115;
 
 // DWARF forms
 constexpr std::uint64_t kDW_FORM_addr           = 0x01;
@@ -1670,6 +1687,7 @@ struct DwarfIssue {
 struct DwarfStream {
     index::Sink& sink;
     const IBinaryImage& image;
+    index::CallRecordSink* calls = sink.calls();
 
     void gap(const index::Counts& counts, const std::string& locator, const char* code,
              const char* needed, std::optional<std::uint64_t> start = {},
@@ -1682,11 +1700,12 @@ struct DwarfStream {
         gap(counts, locator, issue.code, issue.needed);
     }
 
-    [[nodiscard]] bool mapped(std::uint64_t start, std::uint64_t end) const {
-        if (start < image.image_base() || start >= end)
+    [[nodiscard]] bool mapped(std::uint64_t start, std::uint64_t end, bool endpoint = false) const {
+        if (start < image.image_base() || start > end || (!endpoint && start == end))
             return false;
         const auto covers = [&](const auto& region) {
-            return region.executable && start >= region.virtual_address &&
+            return region.executable && region.virtual_size != 0 &&
+                   start >= region.virtual_address &&
                    end - region.virtual_address <= region.virtual_size;
         };
         return std::ranges::any_of(image.segments(),
@@ -1757,7 +1776,10 @@ struct Contribution {
 
 [[nodiscard]] std::optional<std::string> index_string(const auto& views,
                                                       const CompileUnitContext& cu,
-                                                      std::uint64_t form, const AttrValue& value) {
+                                                      std::uint64_t form, const AttrValue& value,
+                                                      std::size_t limit = SIZE_MAX) {
+    if (value.str.size() > limit)
+        return {};
     if (form == kDW_FORM_string)
         return value.str;
     const DwarfBytes table = form == kDW_FORM_line_strp ? views.debug_line_str : views.debug_str;
@@ -1770,7 +1792,8 @@ struct Contribution {
     if (!offset || *offset >= table.size())
         return {};
     auto cursor = static_cast<std::size_t>(*offset);
-    return read_c_string(table, cursor, table.size());
+    const auto end = limit < table.size() - cursor ? cursor + limit + 1 : table.size();
+    return read_c_string(table.first(end), cursor, end);
 }
 
 struct LineFileEntry {
@@ -2409,21 +2432,77 @@ void parse_debug_line_units(const DwarfSectionViews& views, DwarfDebugData& out)
     return out;
 }
 
+[[nodiscard]] std::string die_locator(std::uint64_t offset) {
+    return std::format(".debug_info:{:x}", offset);
+}
+
 struct IndexFunction {
     struct Extent {
         std::uint64_t low{}, high{};
         std::string locator;
+        std::size_t farthest{};
+        std::uint64_t second_high{};
     };
     std::size_t offset{};
     std::optional<std::size_t> parent;
-    bool inlined{}, declaration{}, is_abstract{}, indexed_ranges{}, has_inline_children{};
+    bool inlined{}, declaration{}, is_abstract{}, indexed_ranges{}, has_inline_children{},
+        has_calls{};
     std::string name, linkage;
     std::optional<std::uint64_t> origin, file, low, high, ranges;
     std::uint32_t line{}, column{};
     DwarfIssue issue;
     std::vector<Extent> extents;
 
-    [[nodiscard]] std::string locator() const { return std::format(".debug_info:{:x}", offset); }
+    [[nodiscard]] std::string locator() const { return die_locator(offset); }
+
+    // For each prefix ordered by start, keep the two largest ends. A PC is covered
+    // uniquely iff the largest reaches past it and the second does not.
+    void index_call_extents() {
+        if (!has_calls || extents.size() < 2)
+            return;
+        std::ranges::sort(extents, {}, &Extent::low);
+        for (std::size_t i = 1; i < extents.size(); ++i) {
+            const auto& prev = extents[i - 1];
+            auto& current = extents[i];
+            const auto far_end = extents[prev.farthest].high;
+            current.farthest = current.high > far_end ? i : prev.farthest;
+            current.second_high = std::max(prev.second_high, std::min(far_end, current.high));
+        }
+    }
+};
+
+// DIE references are section offsets. Zero cannot name a DIE (it is in the CU header);
+// UINT64_MAX distinguishes an invalid or ambiguous reference from an absent attribute.
+constexpr unsigned kMaxReferenceDepth = 32;
+constexpr std::size_t kMaxParameters = 1024;
+constexpr std::size_t kMaxTypeName = 16384;
+constexpr std::size_t kMaxSignatureBytes = 65536;
+
+struct IndexType {
+    std::uint64_t offset{}, tag{}, type{}, origin{}, object{}, enclosing{};
+    std::optional<std::uint64_t> convention;
+    std::string_view name;
+    std::vector<std::size_t> parameters;
+    bool prototyped{}, artificial{}, variadic{}, oversized{}, incomplete{};
+
+    [[nodiscard]] bool callable() const {
+        return tag == kDW_TAG_subprogram || tag == kDW_TAG_inlined_subroutine ||
+               tag == kDW_TAG_subroutine_type;
+    }
+    [[nodiscard]] bool aggregate() const {
+        return tag == kDW_TAG_class_type || tag == kDW_TAG_structure_type ||
+               tag == kDW_TAG_union_type;
+    }
+};
+
+struct IndexCall {
+    std::size_t offset{};
+    std::optional<std::size_t> owner;
+    std::optional<std::uint64_t> pc, return_pc;
+    std::optional<bool> tail;
+    std::uint64_t origin{}, type{};
+    bool target_expression{}, invalid_tail{};
+    DwarfIssue issue;
 };
 
 struct IndexUnit {
@@ -2432,6 +2511,15 @@ struct IndexUnit {
     std::string unit;
     LineTable table;
     std::vector<IndexFunction> functions;
+    // Repeated strp/strx references must not multiply a large type spelling per DIE.
+    std::unordered_set<std::string> type_names;
+    std::vector<IndexType> types;
+    std::vector<IndexCall> calls;
+
+    [[nodiscard]] const IndexType* type_at(std::uint64_t offset) const {
+        const auto it = std::ranges::lower_bound(types, offset, {}, &IndexType::offset);
+        return it != types.end() && it->offset == offset ? &*it : nullptr;
+    }
 };
 
 [[nodiscard]] std::optional<std::uint64_t>
@@ -2727,6 +2815,136 @@ void read_index_function(const MappedDwarf& views, const IndexUnit& unit, IndexF
     }
 }
 
+[[nodiscard]] bool signature_tag(std::uint64_t tag) {
+    switch (tag) {
+    case kDW_TAG_subprogram:
+    case kDW_TAG_inlined_subroutine:
+    case kDW_TAG_subroutine_type:
+    case kDW_TAG_formal_parameter:
+    case kDW_TAG_unspecified_parameters:
+    case kDW_TAG_variable:
+    case kDW_TAG_member:
+    case kDW_TAG_array_type:
+    case kDW_TAG_class_type:
+    case kDW_TAG_structure_type:
+    case kDW_TAG_union_type:
+    case kDW_TAG_enumeration_type:
+    case kDW_TAG_base_type:
+    case kDW_TAG_unspecified_type:
+    case kDW_TAG_typedef:
+    case kDW_TAG_pointer_type:
+    case kDW_TAG_ptr_to_member_type:
+    case kDW_TAG_reference_type:
+    case kDW_TAG_rvalue_reference_type:
+    case kDW_TAG_const_type:
+    case kDW_TAG_volatile_type:
+    case kDW_TAG_restrict_type:
+    case kDW_TAG_atomic_type:
+        return true;
+    default:
+        return false;
+    }
+}
+
+void record_reference(std::uint64_t& ref, const AttrValue& value) {
+    ref = !ref && value.kind == AttrValue::Kind::DieRef && value.uval ? value.uval : UINT64_MAX;
+}
+
+[[nodiscard]] std::optional<std::size_t> read_index_type(const MappedDwarf& views, IndexUnit& unit,
+                                                         std::uint64_t offset,
+                                                         const AbbrevDecl& decl,
+                                                         std::optional<std::size_t> parent,
+                                                         std::span<const IndexAttribute> attrs) {
+    if (decl.tag == kDW_TAG_unspecified_parameters) {
+        if (parent && unit.types[*parent].callable())
+            unit.types[*parent].variadic = true;
+        return {};
+    }
+    if (decl.tag == kDW_TAG_formal_parameter && parent && unit.types[*parent].callable()) {
+        auto& scope = unit.types[*parent];
+        if (scope.parameters.size() == kMaxParameters) {
+            scope.oversized = true;
+            return {};
+        }
+        scope.parameters.push_back(unit.types.size());
+    }
+    const auto id = unit.types.size();
+    auto& die = unit.types.emplace_back();
+    die.offset = offset;
+    die.tag = decl.tag;
+    die.incomplete = decl.has_children;
+    for (const auto& attr : attrs) {
+        const auto& value = attr.value;
+        switch (attr.name) {
+        case kDW_AT_name:
+            if (!die.callable() && die.tag != kDW_TAG_variable && die.tag != kDW_TAG_member) {
+                if (auto text = index_string(views, unit.cu, attr.form, value, kMaxTypeName))
+                    die.name = *unit.type_names.insert(std::move(*text)).first;
+            }
+            break;
+        case kDW_AT_type:
+            record_reference(die.type, value);
+            break;
+        case kDW_AT_abstract_origin:
+        case kDW_AT_specification:
+            record_reference(die.origin, value);
+            break;
+        case kDW_AT_object_pointer:
+            record_reference(die.object, value);
+            break;
+        case kDW_AT_containing_type:
+            record_reference(die.enclosing, value);
+            break;
+        case kDW_AT_calling_convention:
+            if (attr.constant())
+                die.convention = value.uval;
+            break;
+        case kDW_AT_prototyped:
+            die.prototyped = value.kind == AttrValue::Kind::Flag && value.uval;
+            break;
+        case kDW_AT_artificial:
+            die.artificial = value.kind == AttrValue::Kind::Flag && value.uval;
+            break;
+        }
+    }
+    if (parent && die.callable() && !die.enclosing && unit.types[*parent].aggregate())
+        die.enclosing = unit.types[*parent].offset;
+    return id;
+}
+
+void read_index_call(const MappedDwarf& views, IndexUnit& unit, bool gnu,
+                     std::span<const IndexAttribute> attrs) {
+    auto& call = unit.calls.back();
+    if (call.owner)
+        unit.functions[*call.owner].has_calls = true;
+    for (const auto& attr : attrs) {
+        const auto& value = attr.value;
+        // GNU's low_pc names the continuation, not the instruction.
+        if (attr.name == kDW_AT_call_pc || attr.name == kDW_AT_call_return_pc ||
+            (gnu && attr.name == kDW_AT_low_pc)) {
+            auto& pc = attr.name == kDW_AT_call_pc ? call.pc : call.return_pc;
+            const auto address = index_address(views, unit.cu, value);
+            pc = !pc && address ? *address : UINT64_MAX;
+        } else if (attr.name == kDW_AT_call_origin ||
+                   (gnu && attr.name == kDW_AT_abstract_origin)) {
+            record_reference(call.origin, value);
+        } else if (attr.name == kDW_AT_type) {
+            record_reference(call.type, value);
+        } else if (attr.name == kDW_AT_call_tail_call || attr.name == kDW_AT_GNU_tail_call) {
+            if (call.tail || value.kind != AttrValue::Kind::Flag) {
+                call.invalid_tail = true;
+                call.tail.reset();
+            } else if (!call.invalid_tail) {
+                call.tail = value.uval != 0;
+            }
+        } else if (attr.name == kDW_AT_call_target || attr.name == kDW_AT_call_target_clobbered ||
+                   attr.name == kDW_AT_GNU_call_site_target ||
+                   attr.name == kDW_AT_GNU_call_site_target_clobbered) {
+            call.target_expression = true;
+        }
+    }
+}
+
 [[nodiscard]] DwarfIssue read_index_dies(const MappedDwarf& views, const UnitHeader& header,
                                          IndexUnit& unit, const DwarfStream& stream,
                                          const index::Counts& units) {
@@ -2741,7 +2959,10 @@ void read_index_function(const MappedDwarf& views, const IndexUnit& unit, IndexF
     const auto bytes = views.debug_info.first(cu.cu_end);
     const EndianReader reader(bytes, views.endian);
     auto cursor = header.entries_offset;
-    std::vector<std::optional<std::size_t>> scopes;
+    struct Scope {
+        std::optional<std::size_t> owner, type;
+    };
+    std::vector<Scope> scopes;
     std::vector<IndexAttribute> attrs;
     bool root = true;
     while (cursor < cu.cu_end) {
@@ -2752,6 +2973,8 @@ void read_index_function(const MappedDwarf& views, const IndexUnit& unit, IndexF
         if (*code == 0) {
             if (scopes.empty())
                 return bad;
+            if (scopes.back().type)
+                unit.types[*scopes.back().type].incomplete = false;
             scopes.pop_back();
             continue;
         }
@@ -2766,15 +2989,23 @@ void read_index_function(const MappedDwarf& views, const IndexUnit& unit, IndexF
             return bad;
         const bool function =
             decl.tag == kDW_TAG_subprogram || decl.tag == kDW_TAG_inlined_subroutine;
-        auto owner = scopes.empty() ? std::optional<std::size_t>{} : scopes.back();
+        const bool type = stream.calls && signature_tag(decl.tag);
+        const bool call =
+            stream.calls && (decl.tag == kDW_TAG_call_site || decl.tag == kDW_TAG_GNU_call_site);
+        const auto parent = scopes.empty() ? Scope{} : scopes.back();
+        Scope scope{parent.owner, {}};
         if (function) {
             auto& fn = unit.functions.emplace_back();
             fn.offset = offset;
             fn.inlined = decl.tag == kDW_TAG_inlined_subroutine;
-            fn.parent = owner;
-            if (fn.inlined && owner)
-                unit.functions[*owner].has_inline_children = true;
-            owner = unit.functions.size() - 1;
+            fn.parent = parent.owner;
+            if (fn.inlined && parent.owner)
+                unit.functions[*parent.owner].has_inline_children = true;
+            scope.owner = unit.functions.size() - 1;
+        } else if (call) {
+            auto& site = unit.calls.emplace_back();
+            site.offset = offset;
+            site.owner = parent.owner;
         }
         attrs.clear();
         for (const auto& spec : decl.attrs) {
@@ -2789,9 +3020,11 @@ void read_index_function(const MappedDwarf& views, const IndexUnit& unit, IndexF
                         : bad;
                 if (function)
                     unit.functions.back().issue = issue;
+                if (call)
+                    unit.calls.back().issue = issue;
                 return issue;
             }
-            if (root || function)
+            if (root || function || type || call)
                 attrs.push_back({spec.name, form, std::move(*value)});
         }
         if (root) {
@@ -2799,11 +3032,250 @@ void read_index_function(const MappedDwarf& views, const IndexUnit& unit, IndexF
             root = false;
         } else if (function) {
             read_index_function(views, unit, unit.functions.back(), attrs, stream, units);
+        } else if (call) {
+            read_index_call(views, unit, decl.tag == kDW_TAG_GNU_call_site, attrs);
         }
+        if (type)
+            scope.type = read_index_type(views, unit, offset, decl, parent.type, attrs);
         if (decl.has_children)
-            scopes.push_back(owner);
+            scopes.push_back(scope);
     }
     return root || !scopes.empty() ? bad : DwarfIssue{};
+}
+
+// Keep source type spellings, not the viewer's ABI/storage approximations. Follow only
+// unary type wrappers; recursive aggregates and nested prototypes are not expanded.
+[[nodiscard]] std::string type_spelling(const IndexUnit& unit, std::uint64_t ref,
+                                        bool object = false) {
+    std::string suffix;
+    for (unsigned depth = 0; depth < kMaxReferenceDepth; ++depth) {
+        const auto* die = unit.type_at(ref);
+        if (!die)
+            return {};
+        if (die->aggregate() || die->tag == kDW_TAG_base_type ||
+            die->tag == kDW_TAG_enumeration_type || die->tag == kDW_TAG_unspecified_type ||
+            (die->tag == kDW_TAG_typedef && !die->name.empty() && !object)) {
+            if (die->name.empty() || (object && !die->aggregate()))
+                return {};
+            return object ? std::string(die->name) : std::string(die->name) + suffix;
+        }
+        switch (die->tag) {
+        case kDW_TAG_typedef:
+            break;
+        case kDW_TAG_pointer_type:
+            suffix.insert(0, "*");
+            if (!die->type && !object)
+                return "void" + suffix;
+            break;
+        case kDW_TAG_reference_type:
+            suffix.insert(0, "&");
+            break;
+        case kDW_TAG_rvalue_reference_type:
+            suffix.insert(0, "&&");
+            break;
+        case kDW_TAG_const_type:
+            suffix.insert(0, " const");
+            break;
+        case kDW_TAG_volatile_type:
+            suffix.insert(0, " volatile");
+            break;
+        case kDW_TAG_restrict_type:
+            suffix.insert(0, " restrict");
+            break;
+        case kDW_TAG_atomic_type:
+            suffix.insert(0, " _Atomic");
+            break;
+        case kDW_TAG_array_type:
+            suffix.insert(0, "[]");
+            break;
+        case kDW_TAG_subroutine_type:
+            return object ? std::string{} : "subroutine" + suffix;
+        default:
+            return {};
+        }
+        ref = die->type;
+    }
+    return {};
+}
+
+[[nodiscard]] std::string convention_name(std::uint64_t code) {
+    switch (code) {
+    case 1:
+        return "DW_CC_normal";
+    case 2:
+        return "DW_CC_program";
+    case kDW_CC_nocall:
+        return "DW_CC_nocall";
+    case 4:
+        return "DW_CC_pass_by_reference";
+    case 5:
+        return "DW_CC_pass_by_value";
+    default:
+        return std::format("DW_CC_0x{:x}", code);
+    }
+}
+
+constexpr DwarfIssue kMissingSignature{DwarfIssue::skipped, "missing-signature",
+                                       "A recorded subprogram or subroutine type"};
+constexpr DwarfIssue kBadType{DwarfIssue::unsupported, "unresolved-signature-type",
+                              "A supported acyclic type or origin in this compilation unit"};
+constexpr DwarfIssue kOversizedSignature{DwarfIssue::unsupported, "oversized-signature",
+                                         "At most 1024 formal parameters and 64 KiB of type text"};
+
+[[nodiscard]] DwarfIssue read_parameters(const IndexUnit& unit, const IndexType& list,
+                                         std::uint64_t object, index::CallSignature& sig) {
+    if (list.oversized)
+        return kOversizedSignature;
+    if (list.incomplete)
+        return {DwarfIssue::malformed, "incomplete-parameters", "A complete parameter list"};
+    DwarfIssue issue;
+    bool found_object = false;
+    auto bytes = sig.class_name.size() + sig.return_type.size();
+    for (const auto id : list.parameters) {
+        const auto* param = &unit.types[id];
+        std::uint64_t type = 0;
+        bool implicit = false;
+        for (unsigned depth = 0; depth < kMaxReferenceDepth; ++depth) {
+            if (!param || param->tag != kDW_TAG_formal_parameter) {
+                issue = kBadType;
+                break;
+            }
+            if (!type)
+                type = param->type;
+            implicit =
+                implicit || object == param->offset || (param->artificial && param->name == "this");
+            if (!param->origin)
+                break;
+            if (depth + 1 == kMaxReferenceDepth)
+                issue = kBadType;
+            param = unit.type_at(param->origin);
+        }
+        if (implicit) {
+            found_object = true;
+            sig.member = true;
+            if (sig.class_name.empty()) {
+                sig.class_name = type_spelling(unit, type, true);
+                bytes += sig.class_name.size();
+                if (sig.class_name.empty())
+                    issue = kBadType;
+            }
+            continue;
+        }
+        auto text = type_spelling(unit, type);
+        if (text.empty()) {
+            issue = kBadType;
+            text = "?";
+        }
+        bytes += text.size();
+        if (bytes > kMaxSignatureBytes) {
+            sig.parameters.clear();
+            return kOversizedSignature;
+        }
+        sig.parameters.push_back(std::move(text));
+    }
+    if (object && !found_object) {
+        sig.parameters.clear();
+        return {DwarfIssue::malformed, "unresolved-object-pointer",
+                "DW_AT_object_pointer identifying a formal parameter"};
+    }
+    sig.parameter_count = static_cast<std::uint32_t>(sig.parameters.size());
+    return issue;
+}
+
+[[nodiscard]] DwarfIssue read_signature(const IndexUnit& unit, std::uint64_t ref,
+                                        index::CallSignature& sig) {
+    if (!ref)
+        return kMissingSignature;
+    const IndexType* list = nullptr;
+    std::uint64_t result = 0, object = 0, enclosing = 0;
+    for (unsigned depth = 0;; ++depth) {
+        if (depth == kMaxReferenceDepth)
+            return kBadType;
+        const auto* die = unit.type_at(ref);
+        if (!die)
+            return kBadType;
+        if (!die->callable()) {
+            if (!sig.type_id.empty())
+                return kBadType;
+            switch (die->tag) {
+            case kDW_TAG_ptr_to_member_type:
+                enclosing = die->enclosing;
+                sig.member = true;
+                [[fallthrough]];
+            case kDW_TAG_pointer_type:
+            case kDW_TAG_reference_type:
+            case kDW_TAG_rvalue_reference_type:
+                sig.pointer = true;
+                break;
+            case kDW_TAG_variable:
+            case kDW_TAG_member:
+            case kDW_TAG_formal_parameter:
+            case kDW_TAG_typedef:
+            case kDW_TAG_const_type:
+            case kDW_TAG_volatile_type:
+            case kDW_TAG_restrict_type:
+                break;
+            default:
+                return kBadType;
+            }
+            ref = die->type ? die->type : die->origin;
+            continue;
+        }
+        sig.type_id = die_locator(die->offset);
+        if (!result)
+            result = die->type;
+        if (!enclosing)
+            enclosing = die->enclosing;
+        if (die->object)
+            object = die->object;
+        if (die->convention && sig.convention.empty())
+            sig.convention = convention_name(*die->convention);
+        // Concrete inlines may contain only the subset of parameters that survived
+        // optimization. Prefer the source declaration's list when present.
+        if (!die->parameters.empty() || die->variadic || (die->prototyped && !list))
+            list = die;
+        if (!die->origin)
+            break;
+        ref = die->origin;
+    }
+    if (!result && !list && !object && sig.convention.empty())
+        return kMissingSignature;
+    if (enclosing)
+        sig.class_name = type_spelling(unit, enclosing, true);
+    sig.member = sig.member || object != 0;
+    if (result)
+        sig.return_type = type_spelling(unit, result);
+    else if (list)
+        sig.return_type = "void";
+    if (result && sig.return_type.empty() && !list)
+        return kBadType;
+    if (!list)
+        return {DwarfIssue::skipped, "missing-parameter-list",
+                "Formal parameters or an explicit prototype"};
+    sig.variadic = list->variadic;
+    if (const auto issue = read_parameters(unit, *list, object, sig))
+        return issue;
+    if ((result && sig.return_type.empty()) || (enclosing && sig.class_name.empty()))
+        return kBadType;
+    return {};
+}
+
+[[nodiscard]] bool has_signature(const index::CallSignature& sig) {
+    return sig.parameter_count || !sig.return_type.empty() || !sig.convention.empty();
+}
+
+[[nodiscard]] bool count_signature(const DwarfStream& stream, index::Counts& counts,
+                                   const std::string& locator, const index::CallSignature& sig,
+                                   DwarfIssue issue) {
+    ++counts.read;
+    if (issue && !has_signature(sig)) {
+        stream.reject(counts, locator, issue);
+        return false;
+    }
+    if (issue)
+        stream.gap(counts, locator, issue.code, issue.needed);
+    ++counts.emitted;
+    return true;
 }
 
 [[nodiscard]] index::Function definition(const IndexUnit& unit, const IndexFunction& fn,
@@ -2834,7 +3306,7 @@ void read_index_function(const MappedDwarf& views, const IndexUnit& unit, IndexF
         const auto found =
             std::ranges::lower_bound(unit.functions, origin, {}, &IndexFunction::offset);
         if (found == unit.functions.end() || found->offset != origin ||
-            !seen.insert(current->offset).second) {
+            seen.size() >= kMaxReferenceDepth || !seen.insert(current->offset).second) {
             stream.gap(counts, record.locator, "unresolved-origin",
                        "An acyclic specification or abstract origin in this compilation unit");
             break;
@@ -2881,6 +3353,7 @@ void emit_index_functions(const MappedDwarf& views, IndexUnit& unit, const Dwarf
     auto inlines = dwarf_counts("dwarf.inline", unit.unit, "DW_TAG_inlined_subroutine DIEs");
     auto ranges =
         dwarf_counts("dwarf.ranges", unit.unit, "Function low/high pairs and range-list extents");
+    auto types = dwarf_counts("dwarf.function_type", unit.unit, "Concrete function instances");
     for (auto& fn : unit.functions) {
         auto& counts = fn.inlined ? inlines : procedures;
         ++counts.read;
@@ -2905,6 +3378,16 @@ void emit_index_functions(const MappedDwarf& views, IndexUnit& unit, const Dwarf
         }
         const auto primary = record.locator;
         bool emitted = false;
+        const auto publish = [&] {
+            stream.sink.function(record);
+            emitted = true;
+            if (!stream.calls)
+                return;
+            index::FunctionType type{record.locator + ":type", unit.unit, record.locator, {}};
+            const auto issue = read_signature(unit, fn.offset, type.signature);
+            if (count_signature(stream, types, type.locator, type.signature, issue))
+                stream.calls->function_type(type);
+        };
         const auto emit = [&](std::uint64_t low, std::uint64_t high, std::size_t entry) {
             ++ranges.read;
             const auto locator = std::format("{}:range:{:x}", primary, entry);
@@ -2929,10 +3412,9 @@ void emit_index_functions(const MappedDwarf& views, IndexUnit& unit, const Dwarf
             record.size = high - low;
             if (fn.inlined)
                 set_inline_parent(unit, fn, record, stream, counts);
-            if (fn.has_inline_children)
+            if (fn.has_inline_children || fn.has_calls)
                 fn.extents.push_back({low, high, record.locator});
-            stream.sink.function(record);
-            emitted = true;
+            publish();
             ++ranges.emitted;
         };
         if (fn.ranges) {
@@ -2952,9 +3434,11 @@ void emit_index_functions(const MappedDwarf& views, IndexUnit& unit, const Dwarf
                 set_inline_parent(unit, fn, record, stream, counts);
             stream.gap(counts, primary, "unknown-function-end", "DW_AT_high_pc or ranges",
                        record.start);
-            stream.sink.function(record);
-            emitted = true;
+            if (fn.has_calls)
+                fn.extents.push_back({*fn.low, *fn.low, primary});
+            publish();
         }
+        fn.index_call_extents();
         if (emitted)
             ++counts.emitted;
         else
@@ -2965,6 +3449,84 @@ void emit_index_functions(const MappedDwarf& views, IndexUnit& unit, const Dwarf
     stream.sink.counts(procedures);
     stream.sink.counts(inlines);
     stream.sink.counts(ranges);
+    if (stream.calls)
+        stream.sink.counts(types);
+}
+
+[[nodiscard]] std::string call_owner(const IndexUnit& unit, const IndexCall& call) {
+    if (!call.owner)
+        return {};
+    const auto& extents = unit.functions[*call.owner].extents;
+    // Lexical ownership is sufficient for a single instance. Never use a return PC
+    // to pick a split instance, nor fall back to a containing physical function.
+    if (!call.pc || (extents.size() == 1 && extents.front().low == extents.front().high))
+        return extents.size() == 1 ? extents.front().locator : std::string{};
+    const auto end = std::ranges::upper_bound(extents, *call.pc, {}, &IndexFunction::Extent::low);
+    if (end == extents.begin())
+        return {};
+    const auto& prefix = *std::prev(end);
+    const auto& match = extents[prefix.farthest];
+    if (*call.pc >= match.high || *call.pc < prefix.second_high)
+        return {};
+    return match.locator;
+}
+
+void emit_index_calls(const IndexUnit& unit, const DwarfStream& stream) {
+    auto sites = dwarf_counts("dwarf.call_site", unit.unit, "DW_TAG_call_site and GNU call sites");
+    auto types = dwarf_counts("dwarf.call_signature", unit.unit, "Call-site type or origin");
+    const auto base = stream.image.image_base();
+    for (const auto& call : unit.calls) {
+        ++sites.read;
+        index::DebugCallSite row;
+        row.locator = die_locator(call.offset);
+        row.unit = unit.unit;
+        if (call.issue) {
+            stream.reject(sites, row.locator, call.issue);
+            continue;
+        }
+        if (call.pc && *call.pc != UINT64_MAX && stream.mapped(*call.pc, *call.pc + 1))
+            row.site = *call.pc - base;
+        else
+            stream.gap(sites, row.locator, call.pc ? "invalid-call-pc" : "missing-call-pc",
+                       "DW_AT_call_pc in executable image bytes");
+        if (call.return_pc) {
+            const auto pc = *call.return_pc;
+            if (pc != UINT64_MAX && stream.mapped(pc, pc, true))
+                row.return_site = pc - base;
+            else
+                stream.gap(sites, row.locator, "invalid-return-pc",
+                           "A mapped continuation address or executable range endpoint");
+        }
+        row.tail = call.tail;
+        if (call.invalid_tail)
+            stream.gap(sites, row.locator, "invalid-tail-flag", "A unique tail-call flag");
+        if (call.target_expression)
+            stream.gap(sites, row.locator, "unsupported-call-target-expression",
+                       "Evaluation of the recorded DWARF call target expression");
+        row.function = call_owner(unit, call);
+        if (row.function.empty())
+            stream.gap(sites, row.locator, "unresolved-call-owner",
+                       "One concrete instance of the enclosing subprogram or inline DIE", row.site);
+        if (call.origin && call.origin < kSupplementaryBase)
+            row.origin = die_locator(call.origin);
+        if (call.origin && !unit.type_at(call.origin))
+            stream.gap(sites, row.locator, "unresolved-call-origin",
+                       "A call origin DIE in this compilation unit");
+
+        auto issue = read_signature(unit, call.type ? call.type : call.origin, row.signature);
+        if (call.type && call.origin && issue && !has_signature(row.signature)) {
+            stream.gap(types, row.locator, "unresolved-call-type",
+                       "A callable DW_AT_type in this compilation unit");
+            row.signature = {};
+            issue = read_signature(unit, call.origin, row.signature);
+        }
+        if (!count_signature(stream, types, row.locator, row.signature, issue))
+            row.signature = {};
+        stream.calls->call_site(row);
+        ++sites.emitted;
+    }
+    stream.sink.counts(sites);
+    stream.sink.counts(types);
 }
 
 struct DwarfIndex {
@@ -3065,6 +3627,8 @@ struct DwarfIndex {
                        "DW_AT_stmt_list on the compilation unit");
         }
         emit_index_functions(views, unit, stream, rnglists);
+        if (stream.calls)
+            emit_index_calls(unit, stream);
     }
 
     void walk() {
