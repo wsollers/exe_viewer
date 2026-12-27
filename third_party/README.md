@@ -16,6 +16,7 @@ subdirectories to populate, and no vendoring step to run.
 | Dear ImGui | `docking` @ `2af6dd96` (pinned) | Built here as a static `imgui` target with the GLFW + Vulkan backends; links `glfw` and `Vulkan::Vulkan`. |
 | nativefiledialog-extended (NFD) | `v1.2.1` | Native open/save file dialogs (`nfd` target). |
 | Capstone | `5.0.6` | Disassembler. Static only; X86, ARM, ARM64, MIPS, PowerPC, and RISC-V enabled. |
+| SQLite | `3.50.4` | Public domain amalgamation, pinned by SHA-256; static, extension loading omitted. Only for `PEELF_BUILD_INDEX`. |
 | zlib | `1.3.1` | Expands compressed debug sections. Only the sources that inflate are built, statically (`debug_compression.cmake`). |
 | Zstandard | `1.5.6` | Same purpose. Only the decompressor is built, statically (`debug_compression.cmake`). BSD licence. |
 | AsmJit | `0bd5787b` | Optional assembly-to-bytes dependency when `PEELF_ENABLE_ASMTK=ON`; built static with tests/install disabled. |

@@ -4,6 +4,7 @@ One short file per decision that later work must respect. Open only the one your
 
 | Topic | Where |
 |---|---|
+| Whole-image build evidence: static attribution and observations are independent | [Index design](../index/README.md#data-flow-and-evidence) |
 | Decompiler engine: bundle Ghidra's, not Rizin | [2026-12-24](2026-12-24-ghidra-engine-over-rizin.md) |
 | Symbol downloads: only on request, through `curl` | [2026-12-24](2026-12-24-symbol-downloads-on-request.md) |
 | Process sampling: one foundation for all monitoring | [2026-12-24](2026-12-24-one-process-sampling-foundation.md) |

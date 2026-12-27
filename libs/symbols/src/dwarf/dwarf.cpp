@@ -1,6 +1,7 @@
+#include "section_bytes.hpp"
 #include <peelf/storage/catalog.hpp>
 #include <peelf/symbols/dwarf/dwarf.hpp>
-#include "section_bytes.hpp"
+#include <peelf/symbols/index/records.hpp>
 
 #include <peelf/foundation/endian_reader.hpp>
 
@@ -9,9 +10,10 @@
 #include <cstddef>
 #include <cstdint>
 #include <format>
-#include <peelf/storage/bytes.hpp>
+#include <iterator>
 #include <limits>
 #include <optional>
+#include <peelf/storage/bytes.hpp>
 #include <span>
 #include <string>
 #include <string_view>
@@ -40,6 +42,7 @@ constexpr std::uint64_t kDW_TAG_structure_type        = 0x13;
 constexpr std::uint64_t kDW_TAG_subroutine_type       = 0x15;
 constexpr std::uint64_t kDW_TAG_typedef               = 0x16;
 constexpr std::uint64_t kDW_TAG_union_type            = 0x17;
+constexpr std::uint64_t kDW_TAG_inlined_subroutine = 0x1d;
 constexpr std::uint64_t kDW_TAG_subrange_type         = 0x21;
 constexpr std::uint64_t kDW_TAG_base_type             = 0x24;
 constexpr std::uint64_t kDW_TAG_const_type            = 0x26;
@@ -55,12 +58,17 @@ constexpr std::uint64_t kDW_TAG_atomic_type           = 0x47;
 constexpr std::uint64_t kDW_AT_location             = 0x02;
 constexpr std::uint64_t kDW_AT_name                 = 0x03;
 constexpr std::uint64_t kDW_AT_byte_size            = 0x0b;
+constexpr std::uint64_t kDW_AT_stmt_list = 0x10;
 constexpr std::uint64_t kDW_AT_low_pc               = 0x11;
 constexpr std::uint64_t kDW_AT_high_pc              = 0x12;
+constexpr std::uint64_t kDW_AT_comp_dir = 0x1b;
+constexpr std::uint64_t kDW_AT_inline = 0x20;
 constexpr std::uint64_t kDW_AT_upper_bound          = 0x2f;
 constexpr std::uint64_t kDW_AT_abstract_origin      = 0x31;
 constexpr std::uint64_t kDW_AT_count                = 0x37;
 constexpr std::uint64_t kDW_AT_data_member_location = 0x38;
+constexpr std::uint64_t kDW_AT_decl_column = 0x39;
+constexpr std::uint64_t kDW_AT_decl_file = 0x3a;
 constexpr std::uint64_t kDW_AT_decl_line            = 0x3b;
 constexpr std::uint64_t kDW_AT_declaration          = 0x3c;
 constexpr std::uint64_t kDW_AT_calling_convention = 0x36;
@@ -68,10 +76,15 @@ constexpr std::uint64_t kDW_AT_external = 0x3f;
 constexpr std::uint64_t kDW_CC_nocall = 0x03;
 constexpr std::uint64_t kDW_AT_specification        = 0x47;
 constexpr std::uint64_t kDW_AT_type                 = 0x49;
+constexpr std::uint64_t kDW_AT_entry_pc = 0x52;
+constexpr std::uint64_t kDW_AT_ranges = 0x55;
 constexpr std::uint64_t kDW_AT_MIPS_linkage_name    = 0x2007;
 constexpr std::uint64_t kDW_AT_linkage_name         = 0x6e;
 constexpr std::uint64_t kDW_AT_str_offsets_base     = 0x72;
 constexpr std::uint64_t kDW_AT_addr_base            = 0x73;
+constexpr std::uint64_t kDW_AT_rnglists_base = 0x74;
+constexpr std::uint64_t kDW_AT_dwo_name = 0x76;
+constexpr std::uint64_t kDW_AT_GNU_dwo_name = 0x2130;
 constexpr std::uint64_t kDW_AT_GNU_addr_base        = 0x2133;
 
 // DWARF forms
@@ -134,6 +147,7 @@ constexpr std::uint8_t kDW_UT_split_type    = 0x06;
 // DWARF v5 line content types
 constexpr std::uint64_t kDW_LNCT_path            = 0x01;
 constexpr std::uint64_t kDW_LNCT_directory_index = 0x02;
+constexpr std::uint64_t kDW_LNCT_MD5 = 0x05;
 
 // DWARF line standard/extended opcodes
 constexpr std::uint8_t kDW_LNS_copy               = 1;
@@ -382,8 +396,10 @@ struct AbbrevDecl {
 using AbbrevTable = std::unordered_map<std::uint64_t, AbbrevDecl>;
 
 [[nodiscard]] AbbrevTable parse_abbrev_table(std::span<const std::uint8_t> debug_abbrev,
-                                             std::uint64_t offset) {
+                                             std::uint64_t offset, bool* complete = nullptr) {
     AbbrevTable table;
+    if (complete)
+        *complete = false;
     if (offset >= debug_abbrev.size()) {
         return table;
     }
@@ -391,11 +407,17 @@ using AbbrevTable = std::unordered_map<std::uint64_t, AbbrevDecl>;
     while (cursor < debug_abbrev.size()) {
         const auto code = read_uleb128(debug_abbrev, cursor);
         if (!code || *code == 0) {
+            if (complete)
+                *complete = code.has_value();
             break;
         }
         const auto tag = read_uleb128(debug_abbrev, cursor);
         if (!tag || cursor >= debug_abbrev.size()) {
             break;
+        }
+        if (complete != nullptr &&
+            (*tag == 0 || debug_abbrev[cursor] > 1 || table.contains(*code))) {
+            return table;
         }
         const bool has_children = (debug_abbrev[cursor++] != 0);
 
@@ -413,6 +435,8 @@ using AbbrevTable = std::unordered_map<std::uint64_t, AbbrevDecl>;
             if (*attr_name == 0 && *attr_form == 0) {
                 break;
             }
+            if (complete != nullptr && (*attr_name == 0 || *attr_form == 0))
+                return table;
             AbbrevAttrSpec spec{.name = *attr_name, .form = *attr_form, .implicit_const = 0};
             if (*attr_form == kDW_FORM_implicit_const) {
                 const auto ic = read_sleb128(debug_abbrev, cursor);
@@ -439,6 +463,19 @@ struct CompileUnitContext {
     std::uint64_t addr_base = 0;
     std::uint64_t key_base = 0; ///< Keeps entries of the supplementary file apart.
     std::string comp_unit_name{};
+    bool indexing = false;
+};
+
+// The index borrows uncompressed sections directly from the verified mapping. Only
+// SHF_COMPRESSED contributions need ownership, retained by the calling visitor.
+using DwarfBytes = std::span<const std::uint8_t>;
+struct MappedDwarf {
+    Endianness endian{};
+    std::uint8_t default_address_size{};
+    std::uint64_t static_image_base{};
+    DwarfBytes debug_info, debug_abbrev, debug_str, debug_line, debug_line_str;
+    DwarfBytes debug_str_offsets, debug_addr, debug_ranges, debug_rnglists;
+    const DwarfSectionViews* supplementary = nullptr;
 };
 
 /// Identifies an entry across both files. Invalid offsets never match one.
@@ -504,8 +541,7 @@ struct AttrValue {
     return base + index * entry_size;
 }
 
-[[nodiscard]] std::string resolve_strx(const DwarfSectionViews& views,
-                                       const CompileUnitContext& cu,
+[[nodiscard]] std::string resolve_strx(const auto& views, const CompileUnitContext& cu,
                                        std::uint64_t index) {
     const std::uint64_t entry_size = cu.offset_size;
     // In DWARF v5, if `DW_AT_str_offsets_base` was omitted on a single-CU file,
@@ -528,9 +564,8 @@ struct AttrValue {
     return read_str_table(views.debug_str, *str_off);
 }
 
-[[nodiscard]] std::optional<std::uint64_t> resolve_addrx(const DwarfSectionViews& views,
-                                                         const CompileUnitContext& cu,
-                                                         std::uint64_t index) noexcept {
+[[nodiscard]] std::optional<std::uint64_t>
+resolve_addrx(const auto& views, const CompileUnitContext& cu, std::uint64_t index) noexcept {
     std::uint64_t base = cu.addr_base;
     // DWARF v5 `.debug_addr` has an 8-byte (DWARF32) or 16-byte (DWARF64) header when `addr_base == 0` in v5.
     if (base == 0 && cu.version >= 5 && views.debug_addr.size() >= (cu.offset_size == 8 ? 16u : 8u)) {
@@ -546,13 +581,10 @@ struct AttrValue {
     return read_sized_uint(r, cursor, cu.address_size);
 }
 
-[[nodiscard]] std::optional<AttrValue> read_form_value(const DwarfSectionViews& views,
-                                                       const EndianReader& info_reader,
-                                                       std::size_t& cursor,
-                                                       std::size_t limit,
-                                                       const CompileUnitContext& cu,
-                                                       std::uint64_t form,
-                                                       std::int64_t implicit_const) {
+[[nodiscard]] std::optional<AttrValue>
+read_form_value(const auto& views, const EndianReader& info_reader, std::size_t& cursor,
+                std::size_t limit, const CompileUnitContext& cu, std::uint64_t form,
+                std::int64_t implicit_const, std::uint64_t* actual_form = nullptr) {
     std::span<const std::uint8_t> raw = info_reader.bytes();
     limit = std::min(limit, raw.size());
     if (cursor > limit) {
@@ -562,7 +594,15 @@ struct AttrValue {
         const auto actual = read_uleb128(raw.subspan(0, limit), cursor);
         if (!actual || cursor > limit) return std::nullopt;
         form = *actual;
+        if (form == kDW_FORM_implicit_const && cu.indexing) {
+            const auto value = read_sleb128(raw.first(limit), cursor);
+            if (!value)
+                return std::nullopt;
+            implicit_const = *value;
+        }
     }
+    if (actual_form)
+        *actual_form = form;
 
     AttrValue val;
     switch (form) {
@@ -644,7 +684,7 @@ struct AttrValue {
         return val;
     }
     case kDW_FORM_string: {
-        auto s = read_c_string(raw, cursor);
+        auto s = read_c_string(raw.first(limit), cursor, cu.indexing ? limit : 4096u);
         if (!s || cursor > limit) return std::nullopt;
         val.kind = AttrValue::Kind::String;
         val.str = std::move(*s);
@@ -654,7 +694,10 @@ struct AttrValue {
         const auto off = read_sized_uint(info_reader, cursor, cu.offset_size);
         if (!off || cursor > limit) return std::nullopt;
         val.kind = AttrValue::Kind::String;
-        val.str = read_str_table(views.debug_str, *off);
+        if (cu.indexing)
+            val.uval = *off;
+        else
+            val.str = read_str_table(views.debug_str, *off);
         return val;
     }
     case kDW_FORM_strp_sup:
@@ -671,7 +714,10 @@ struct AttrValue {
         const auto off = read_sized_uint(info_reader, cursor, cu.offset_size);
         if (!off || cursor > limit) return std::nullopt;
         val.kind = AttrValue::Kind::String;
-        val.str = read_str_table(views.debug_line_str, *off);
+        if (cu.indexing)
+            val.uval = *off;
+        else
+            val.str = read_str_table(views.debug_line_str, *off);
         return val;
     }
     case kDW_FORM_strx:
@@ -688,7 +734,8 @@ struct AttrValue {
         if (!idx || cursor > limit) return std::nullopt;
         val.kind = AttrValue::Kind::StrxIndex;
         val.uval = *idx;
-        val.str = resolve_strx(views, cu, *idx);
+        if (!cu.indexing)
+            val.str = resolve_strx(views, cu, *idx);
         return val;
     }
     case kDW_FORM_addrx:
@@ -705,6 +752,8 @@ struct AttrValue {
         if (!idx || cursor > limit) return std::nullopt;
         val.kind = AttrValue::Kind::AddrxIndex;
         val.uval = *idx;
+        if (cu.indexing)
+            return val;
         if (const auto resolved = resolve_addrx(views, cu, *idx)) {
             val.kind = AttrValue::Kind::Address;
             val.uval = *resolved;
@@ -1074,10 +1123,8 @@ struct UnitHeader {
 
 // Reads the header that starts at `cu_start` and ends no later than `cu_end`. `cursor` is just past the
 // unit length. Returns nothing for a truncated header or an unsupported version.
-[[nodiscard]] std::optional<UnitHeader> read_unit_header(const DwarfSectionViews& views,
-                                                         std::size_t cu_start,
-                                                         std::size_t cursor,
-                                                         std::size_t cu_end,
+[[nodiscard]] std::optional<UnitHeader> read_unit_header(const auto& views, std::size_t cu_start,
+                                                         std::size_t cursor, std::size_t cu_end,
                                                          std::uint8_t offset_size) {
     const EndianReader reader(std::span<const std::uint8_t>(views.debug_info).first(cu_end), views.endian);
     const auto version = reader.read_u16(cursor);
@@ -1599,9 +1646,137 @@ void parse_debug_info_units(const DwarfSectionViews& main_views, DwarfDebugData&
         out.functions.end());
 }
 
+struct DwarfIssue {
+    enum Kind { malformed, unsupported, skipped } kind = malformed;
+    const char* code = nullptr;
+    const char* needed = nullptr;
+    explicit operator bool() const noexcept { return code != nullptr; }
+
+    void count(index::Counts& counts) const {
+        switch (kind) {
+        case malformed:
+            ++counts.malformed;
+            break;
+        case unsupported:
+            ++counts.unsupported;
+            break;
+        case skipped:
+            ++counts.skipped;
+            break;
+        }
+    }
+};
+
+struct DwarfStream {
+    index::Sink& sink;
+    const IBinaryImage& image;
+
+    void gap(const index::Counts& counts, const std::string& locator, const char* code,
+             const char* needed, std::optional<std::uint64_t> start = {},
+             std::optional<std::uint64_t> end = {}) const {
+        sink.gap({counts.family, counts.unit, locator, code, needed, start, end});
+    }
+
+    void reject(index::Counts& counts, const std::string& locator, DwarfIssue issue) const {
+        issue.count(counts);
+        gap(counts, locator, issue.code, issue.needed);
+    }
+
+    [[nodiscard]] bool mapped(std::uint64_t start, std::uint64_t end) const {
+        if (start < image.image_base() || start >= end)
+            return false;
+        const auto covers = [&](const auto& region) {
+            return region.executable && start >= region.virtual_address &&
+                   end - region.virtual_address <= region.virtual_size;
+        };
+        return std::ranges::any_of(image.segments(),
+                                   [&](const Segment& seg) {
+                                       return seg.type == 1 && covers(seg); // PT_LOAD
+                                   }) ||
+               std::ranges::any_of(image.sections(), covers);
+    }
+};
+
+[[nodiscard]] index::Counts dwarf_counts(std::string family, const std::string& unit,
+                                         std::string basis) {
+    index::Counts counts;
+    counts.family = std::move(family);
+    counts.unit = unit;
+    counts.basis = std::move(basis);
+    return counts;
+}
+
+struct Contribution {
+    std::size_t start{}, body{}, end{};
+    std::uint8_t width{};
+};
+
+[[nodiscard]] std::optional<Contribution> contribution(const EndianReader& reader,
+                                                       std::size_t start) {
+    const auto length32 = reader.read_u32(start);
+    if (!length32 || *length32 == 0 || (*length32 >= 0xfffffff0u && *length32 != 0xffffffffu))
+        return {};
+    std::size_t cursor = start + 4;
+    std::uint64_t length = *length32;
+    std::uint8_t width = 4;
+    if (length == 0xffffffffu) {
+        const auto length64 = reader.read_u64(cursor);
+        if (!length64 || *length64 == 0)
+            return {};
+        length = *length64;
+        cursor += 8;
+        width = 8;
+    }
+    if (length > reader.size() - cursor)
+        return {};
+    return Contribution{start, cursor, cursor + static_cast<std::size_t>(length), width};
+}
+
+// Validate against this CU's contribution, not the remainder of a multi-CU section.
+[[nodiscard]] std::optional<std::uint64_t> indexed_value(DwarfBytes table, Endianness endian,
+                                                         const CompileUnitContext& cu,
+                                                         std::uint64_t index, bool address) {
+    const auto base = address ? cu.addr_base : cu.str_offsets_base;
+    const auto width = address ? cu.address_size : cu.offset_size;
+    const auto header = cu.offset_size == 8 ? 16u : 8u;
+    if (base > table.size() || base < header)
+        return {};
+    const EndianReader reader(table, endian);
+    const auto bounds = contribution(reader, static_cast<std::size_t>(base - header));
+    if (!bounds || bounds->width != cu.offset_size || bounds->end < base ||
+        reader.read_u16(bounds->body).value_or(0) != 5 ||
+        (address && (table[bounds->body + 2] != cu.address_size || table[bounds->body + 3] != 0))) {
+        return {};
+    }
+    const auto pos = checked_entry_offset(base, index, width, bounds->end);
+    if (!pos)
+        return {};
+    auto cursor = static_cast<std::size_t>(*pos);
+    return read_sized_uint(reader, cursor, width);
+}
+
+[[nodiscard]] std::optional<std::string> index_string(const auto& views,
+                                                      const CompileUnitContext& cu,
+                                                      std::uint64_t form, const AttrValue& value) {
+    if (form == kDW_FORM_string)
+        return value.str;
+    const DwarfBytes table = form == kDW_FORM_line_strp ? views.debug_line_str : views.debug_str;
+    std::optional<std::uint64_t> offset;
+    if (form == kDW_FORM_strp || form == kDW_FORM_line_strp) {
+        offset = value.uval;
+    } else if (value.kind == AttrValue::Kind::StrxIndex) {
+        offset = indexed_value(views.debug_str_offsets, views.endian, cu, value.uval, false);
+    }
+    if (!offset || *offset >= table.size())
+        return {};
+    auto cursor = static_cast<std::size_t>(*offset);
+    return read_c_string(table, cursor, table.size());
+}
+
 struct LineFileEntry {
     std::string path{};
     std::uint64_t dir_index = 0;
+    std::string digest{};
 };
 
 [[nodiscard]] std::pair<std::string, std::string> compose_line_file_paths(
@@ -1655,367 +1830,559 @@ struct LineFileEntry {
     return {std::move(full), std::move(base)};
 }
 
-void parse_debug_line_units(const DwarfSectionViews& views, DwarfDebugData& out) {
-    if (views.debug_line.empty()) {
-        return;
+struct LineTable {
+    std::vector<std::string> directories;
+    std::vector<LineFileEntry> files;
+    std::uint16_t version{};
+    std::string comp_dir;
+    bool header_complete{};
+
+    [[nodiscard]] bool source(std::uint64_t file, std::string& path, std::string& digest) const {
+        if (!header_complete || (version < 5 && file == 0))
+            return false;
+        const auto idx = version >= 5 ? file : file - 1;
+        if (idx >= files.size())
+            return false;
+        const auto& entry = files[static_cast<std::size_t>(idx)];
+        const auto absolute = [](const std::string& s) {
+            return s.starts_with('/') || s.starts_with('\\') || (s.size() > 1 && s[1] == ':');
+        };
+        if (entry.path.empty())
+            return false;
+        if (!absolute(entry.path) && entry.dir_index != 0 &&
+            (version >= 5 ? entry.dir_index >= directories.size()
+                          : entry.dir_index > directories.size())) {
+            return false;
+        }
+        path = compose_line_file_paths(directories, files, version, file).first;
+        if (!absolute(path) && !comp_dir.empty() &&
+            !(version >= 5 && entry.dir_index == 0 && !directories.empty())) {
+            const auto sep = comp_dir.find('\\') != std::string::npos ? '\\' : '/';
+            path =
+                comp_dir +
+                (comp_dir.ends_with('/') || comp_dir.ends_with('\\') ? "" : std::string(1, sep)) +
+                path;
+        }
+        digest = entry.digest;
+        return true;
+    }
+};
+
+struct LineRegs {
+    std::uint64_t address = 0;
+    std::uint64_t op_index = 0;
+    std::uint64_t file = 1;
+    std::int64_t line = 1;
+    std::uint64_t column = 0;
+    bool is_stmt = false;
+    std::uint64_t discriminator = 0;
+};
+
+struct IndexLines {
+    const DwarfStream& stream;
+    const CompileUnitContext& cu;
+    index::Counts rows;
+    std::optional<index::Line> pending;
+
+    void close(std::optional<std::uint64_t> next) {
+        if (!pending)
+            return;
+        auto& line = *pending;
+        const auto base = stream.image.image_base();
+        const auto va = line.start + base;
+        if (next && *next < va) {
+            stream.reject(rows, line.locator,
+                          {DwarfIssue::malformed, "decreasing-address",
+                           "Monotone addresses within one line sequence"});
+        } else if (va == UINT64_MAX || !stream.mapped(va, next && *next > va ? *next : va + 1)) {
+            stream.reject(
+                rows, line.locator,
+                {DwarfIssue::skipped, "unmapped-line", "Line span in executable image bytes"});
+        } else {
+            if (next && *next > va) {
+                line.end = *next - base;
+            } else {
+                stream.gap(rows, line.locator, next ? "zero-width-line" : "unknown-line-end",
+                           "A distinct next address or end_sequence in this sequence", line.start);
+            }
+            stream.sink.line(line);
+            ++rows.emitted;
+        }
+        pending.reset();
     }
 
-    EndianReader reader(views.debug_line, views.endian);
-    std::size_t cursor = 0;
+    void row(const LineTable& table, const LineRegs& regs, std::size_t offset) {
+        close(regs.address);
+        ++rows.read;
+        index::Line line;
+        line.locator = std::format(".debug_line:{:x}", offset);
+        line.unit = rows.unit;
+        if (regs.line == 0 || regs.address < stream.image.image_base()) {
+            stream.reject(rows, line.locator,
+                          {DwarfIssue::skipped, "no-line-attribution",
+                           "Nonzero source line and image address"});
+            return;
+        }
+        if (!std::in_range<std::uint32_t>(regs.line) ||
+            !std::in_range<std::uint32_t>(regs.column) ||
+            !std::in_range<std::uint32_t>(regs.discriminator) ||
+            !table.source(regs.file, line.source, line.source_digest)) {
+            stream.reject(rows, line.locator,
+                          {DwarfIssue::malformed, "invalid-line",
+                           "Valid file, directory, line, column and discriminator"});
+            return;
+        }
+        line.start = regs.address - stream.image.image_base();
+        line.line = static_cast<std::uint32_t>(regs.line);
+        line.column = static_cast<std::uint32_t>(regs.column);
+        line.discriminator = static_cast<std::uint32_t>(regs.discriminator);
+        pending = std::move(line);
+    }
+};
 
-    while (cursor <= views.debug_line.size() && views.debug_line.size() - cursor >= 4u) {
-        const auto init32 = reader.read_u32(cursor);
-        if (!init32 || *init32 == 0) {
-            break;
-        }
-        cursor += 4;
-        bool is_dwarf64 = false;
-        std::uint64_t unit_len = *init32;
-        if (*init32 == 0xFFFF'FFFFu) {
-            const auto len64 = reader.read_u64(cursor);
-            if (!len64) break;
-            cursor += 8;
-            is_dwarf64 = true;
-            unit_len = *len64;
-        }
-        if (cursor > views.debug_line.size() || unit_len > views.debug_line.size() - cursor) {
-            break;
-        }
-        const std::size_t unit_end = cursor + static_cast<std::size_t>(unit_len);
-        const std::span<const std::uint8_t> unit_bytes =
-            std::span<const std::uint8_t>(views.debug_line).first(unit_end);
-        const EndianReader unit_reader(unit_bytes, views.endian);
+[[nodiscard]] std::string bytes_to_lower_hex(std::span<const std::uint8_t> bytes);
 
-        if (cursor > unit_end || unit_end - cursor < 2u) {
-            cursor = unit_end;
-            continue;
-        }
-        const auto version = unit_reader.read_u16(cursor);
-        if (!version || *version < 2 || *version > 5) {
-            cursor = unit_end;
-            continue;
-        }
+[[nodiscard]] DwarfIssue parse_line_unit(const auto& views, Contribution bounds, LineTable& table,
+                                         DwarfDebugData* out, IndexLines* index) {
+    constexpr DwarfIssue bad{DwarfIssue::malformed, "malformed-line-unit",
+                             "A complete line header and valid opcode operands"};
+    constexpr DwarfIssue unsupported{
+        DwarfIssue::unsupported, "unsupported-line-unit",
+        "DWARF v2-v5, flat addresses and one operation per instruction"};
+    auto cursor = bounds.body;
+    const auto unit_end = bounds.end;
+    const std::span<const std::uint8_t> unit_bytes =
+        std::span<const std::uint8_t>(views.debug_line).first(unit_end);
+    const EndianReader unit_reader(unit_bytes, views.endian);
+
+    const auto version = unit_reader.read_u16(cursor);
+    if (!version)
+        return bad;
+    if (*version < 2 || *version > 5)
+        return unsupported;
+    cursor += 2;
+
+    const std::uint8_t offset_size = bounds.width;
+    std::uint8_t address_size =
+        index && index->cu.cu_end ? index->cu.address_size : views.default_address_size;
+    if (*version >= 5) {
+        if (unit_end - cursor < 2u)
+            return bad;
+        const auto addr_sz = unit_reader.read_u8(cursor);
+        const auto seg_sz = unit_reader.read_u8(cursor + 1);
+        if (!addr_sz || !seg_sz)
+            return bad;
+        if (index && (*seg_sz != 0 || (*addr_sz != 4 && *addr_sz != 8)))
+            return unsupported;
         cursor += 2;
+        address_size = *addr_sz;
+    }
 
-        const std::uint8_t offset_size = is_dwarf64 ? 8 : 4;
-        std::uint8_t address_size = views.default_address_size;
-        if (*version >= 5) {
-            if (cursor > unit_end || unit_end - cursor < 2u) {
-                cursor = unit_end;
-                continue;
+    const auto header_len = read_sized_uint(unit_reader, cursor, offset_size);
+    if (!header_len || cursor > unit_end || *header_len > unit_end - cursor) {
+        return bad;
+    }
+    const std::size_t program_start = cursor + static_cast<std::size_t>(*header_len);
+    const std::span<const std::uint8_t> header_bytes = unit_bytes.subspan(0, program_start);
+    const EndianReader header_reader(header_bytes, views.endian);
+
+    const auto min_inst_len = header_reader.read_u8(cursor++);
+    std::uint8_t max_ops_per_inst = 1;
+    if (*version >= 4) {
+        const auto mops = header_reader.read_u8(cursor++);
+        if (!mops || (index && *mops == 0))
+            return bad;
+        if (index && *mops > 1)
+            return unsupported;
+        max_ops_per_inst = (*mops == 0) ? 1 : *mops;
+    }
+    const auto default_is_stmt = header_reader.read_u8(cursor++);
+    const auto line_base_u8 = header_reader.read_u8(cursor++);
+    const auto line_range = header_reader.read_u8(cursor++);
+    const auto opcode_base = header_reader.read_u8(cursor++);
+    if (!min_inst_len || !default_is_stmt || !line_base_u8 || !line_range || !opcode_base ||
+        *min_inst_len == 0 || *line_range == 0 || *opcode_base == 0) {
+        return bad;
+    }
+    const auto line_base = static_cast<std::int8_t>(*line_base_u8);
+
+    std::vector<std::uint8_t> std_opcode_lengths(*opcode_base, 0);
+    bool opcodes_ok = true;
+    for (std::uint8_t i = 1; i < *opcode_base; ++i) {
+        const auto n = header_reader.read_u8(cursor++);
+        if (!n) {
+            opcodes_ok = false;
+            break;
+        }
+        std_opcode_lengths[i] = *n;
+    }
+    if (!opcodes_ok || cursor > program_start)
+        return bad;
+
+    auto& directories = table.directories;
+    auto& files = table.files;
+    table.version = *version;
+
+    CompileUnitContext line_cu;
+    line_cu.indexing = index != nullptr;
+    if (index)
+        line_cu.str_offsets_base = index->cu.str_offsets_base;
+    line_cu.version = *version;
+    line_cu.offset_size = offset_size;
+    line_cu.address_size = address_size;
+
+    if (*version >= 5) {
+        // Directory format + entries
+        const auto dir_fmt_cnt = header_reader.read_u8(cursor++);
+        if (!dir_fmt_cnt)
+            return bad;
+        std::vector<std::pair<std::uint64_t, std::uint64_t>> dir_fmt;
+        bool ok = true;
+        for (std::uint8_t i = 0; i < *dir_fmt_cnt; ++i) {
+            const auto ct = read_uleb128(header_bytes, cursor);
+            const auto fm = read_uleb128(header_bytes, cursor);
+            if (!ct || !fm) {
+                ok = false;
+                break;
             }
-            const auto addr_sz = unit_reader.read_u8(cursor);
-            const auto seg_sz = unit_reader.read_u8(cursor + 1);
-            if (!addr_sz || !seg_sz) {
-                cursor = unit_end;
-                continue;
-            }
-            cursor += 2;
-            address_size = *addr_sz;
+            dir_fmt.emplace_back(*ct, *fm);
         }
-
-        const auto header_len = read_sized_uint(unit_reader, cursor, offset_size);
-        if (!header_len || cursor > unit_end || *header_len > unit_end - cursor) {
-            cursor = unit_end;
-            continue;
-        }
-        const std::size_t program_start = cursor + static_cast<std::size_t>(*header_len);
-        const std::span<const std::uint8_t> header_bytes = unit_bytes.subspan(0, program_start);
-        const EndianReader header_reader(header_bytes, views.endian);
-
-        const auto min_inst_len = header_reader.read_u8(cursor++);
-        std::uint8_t max_ops_per_inst = 1;
-        if (*version >= 4) {
-            const auto mops = header_reader.read_u8(cursor++);
-            if (!mops) { cursor = unit_end; continue; }
-            max_ops_per_inst = (*mops == 0) ? 1 : *mops;
-        }
-        const auto default_is_stmt = header_reader.read_u8(cursor++);
-        const auto line_base_u8 = header_reader.read_u8(cursor++);
-        const auto line_range = header_reader.read_u8(cursor++);
-        const auto opcode_base = header_reader.read_u8(cursor++);
-        if (!min_inst_len || !default_is_stmt || !line_base_u8 || !line_range || !opcode_base ||
-            *min_inst_len == 0 || *line_range == 0 || *opcode_base == 0) {
-            cursor = unit_end;
-            continue;
-        }
-        const auto line_base = static_cast<std::int8_t>(*line_base_u8);
-
-        std::vector<std::uint8_t> std_opcode_lengths(*opcode_base, 0);
-        bool opcodes_ok = true;
-        for (std::uint8_t i = 1; i < *opcode_base; ++i) {
-            const auto n = header_reader.read_u8(cursor++);
-            if (!n) { opcodes_ok = false; break; }
-            std_opcode_lengths[i] = *n;
-        }
-        if (!opcodes_ok || cursor > program_start) {
-            cursor = unit_end;
-            continue;
-        }
-
-        std::vector<std::string> directories;
-        std::vector<LineFileEntry> files;
-
-        CompileUnitContext line_cu;
-        line_cu.version = *version;
-        line_cu.offset_size = offset_size;
-        line_cu.address_size = address_size;
-
-        if (*version >= 5) {
-            // Directory format + entries
-            const auto dir_fmt_cnt = header_reader.read_u8(cursor++);
-            if (!dir_fmt_cnt) { cursor = unit_end; continue; }
-            std::vector<std::pair<std::uint64_t, std::uint64_t>> dir_fmt;
-            bool ok = true;
-            for (std::uint8_t i = 0; i < *dir_fmt_cnt; ++i) {
-                const auto ct = read_uleb128(header_bytes, cursor);
-                const auto fm = read_uleb128(header_bytes, cursor);
-                if (!ct || !fm) { ok = false; break; }
-                dir_fmt.emplace_back(*ct, *fm);
-            }
-            const auto dir_cnt = ok ? read_uleb128(header_bytes, cursor) : std::nullopt;
-            if (!dir_cnt || (*dir_cnt > 0 && dir_fmt.empty()) || *dir_cnt > 65536u) {
-                cursor = unit_end;
-                continue;
-            }
-            for (std::uint64_t d = 0; d < *dir_cnt && ok; ++d) {
-                std::string dpath;
-                for (const auto& [ct, fm] : dir_fmt) {
-                    const auto v = read_form_value(views, header_reader, cursor, program_start, line_cu, fm, 0);
-                    if (!v) { ok = false; break; }
-                    if (ct == kDW_LNCT_path) dpath = v->str;
+        const auto dir_cnt = ok ? read_uleb128(header_bytes, cursor) : std::nullopt;
+        if (!dir_cnt || (*dir_cnt > 0 && dir_fmt.empty()))
+            return bad;
+        if (*dir_cnt > 65536u)
+            return {DwarfIssue::unsupported, "directory-limit",
+                    "At most 65536 directories per line unit"};
+        for (std::uint64_t d = 0; d < *dir_cnt && ok; ++d) {
+            std::string dpath;
+            for (const auto& [ct, fm] : dir_fmt) {
+                const auto v =
+                    read_form_value(views, header_reader, cursor, program_start, line_cu, fm, 0);
+                if (!v) {
+                    ok = false;
+                    break;
                 }
-                directories.push_back(std::move(dpath));
-            }
-
-            // File format + entries
-            if (!ok) { cursor = unit_end; continue; }
-            const auto file_fmt_cnt = header_reader.read_u8(cursor++);
-            if (!file_fmt_cnt) { cursor = unit_end; continue; }
-            std::vector<std::pair<std::uint64_t, std::uint64_t>> file_fmt;
-            for (std::uint8_t i = 0; i < *file_fmt_cnt; ++i) {
-                const auto ct = read_uleb128(header_bytes, cursor);
-                const auto fm = read_uleb128(header_bytes, cursor);
-                if (!ct || !fm) { ok = false; break; }
-                file_fmt.emplace_back(*ct, *fm);
-            }
-            const auto file_cnt = ok ? read_uleb128(header_bytes, cursor) : std::nullopt;
-            if (!file_cnt || (*file_cnt > 0 && file_fmt.empty()) || *file_cnt > 262144u) {
-                cursor = unit_end;
-                continue;
-            }
-            for (std::uint64_t f = 0; f < *file_cnt && ok; ++f) {
-                LineFileEntry fe;
-                for (const auto& [ct, fm] : file_fmt) {
-                    const auto v = read_form_value(views, header_reader, cursor, program_start, line_cu, fm, 0);
-                    if (!v) { ok = false; break; }
-                    if (ct == kDW_LNCT_path) fe.path = v->str;
-                    else if (ct == kDW_LNCT_directory_index) fe.dir_index = v->uval;
+                if (ct == kDW_LNCT_path) {
+                    if (!index)
+                        dpath = v->str;
+                    else if (auto path = index_string(views, line_cu, fm, *v))
+                        dpath = std::move(*path);
+                    else
+                        return bad;
                 }
-                files.push_back(std::move(fe));
             }
-            if (!ok) {
-                cursor = unit_end;
-                continue;
-            }
-        } else {
-            while (cursor < program_start) {
-                const auto d = read_c_string(header_bytes, cursor);
-                if (!d || d->empty()) break;
-                directories.push_back(*d);
-            }
-            while (cursor < program_start) {
-                const auto fn = read_c_string(header_bytes, cursor);
-                if (!fn || fn->empty()) break;
-                const auto dir_idx = read_uleb128(header_bytes, cursor);
-                const auto mtime = read_uleb128(header_bytes, cursor);
-                const auto fsz = read_uleb128(header_bytes, cursor);
-                if (!dir_idx || !mtime || !fsz) break;
-                files.push_back(LineFileEntry{.path = *fn, .dir_index = *dir_idx});
-            }
+            directories.push_back(std::move(dpath));
         }
 
-        // Execute the `.debug_line` bytecode program.
-        cursor = program_start;
-        struct LineRegs {
-            std::uint64_t address = 0;
-            std::uint64_t op_index = 0;
-            std::uint64_t file = 1;
-            std::int64_t line = 1;
-            std::uint64_t column = 0;
-            bool is_stmt = false;
+        // File format + entries
+        if (!ok)
+            return bad;
+        const auto file_fmt_cnt = header_reader.read_u8(cursor++);
+        if (!file_fmt_cnt)
+            return bad;
+        std::vector<std::pair<std::uint64_t, std::uint64_t>> file_fmt;
+        for (std::uint8_t i = 0; i < *file_fmt_cnt; ++i) {
+            const auto ct = read_uleb128(header_bytes, cursor);
+            const auto fm = read_uleb128(header_bytes, cursor);
+            if (!ct || !fm) {
+                ok = false;
+                break;
+            }
+            file_fmt.emplace_back(*ct, *fm);
+        }
+        const auto file_cnt = ok ? read_uleb128(header_bytes, cursor) : std::nullopt;
+        if (!file_cnt || (*file_cnt > 0 && file_fmt.empty()))
+            return bad;
+        if (*file_cnt > 262144u)
+            return {DwarfIssue::unsupported, "file-limit", "At most 262144 files per line unit"};
+        for (std::uint64_t f = 0; f < *file_cnt && ok; ++f) {
+            LineFileEntry fe;
+            for (const auto& [ct, fm] : file_fmt) {
+                const auto v =
+                    read_form_value(views, header_reader, cursor, program_start, line_cu, fm, 0);
+                if (!v) {
+                    ok = false;
+                    break;
+                }
+                if (ct == kDW_LNCT_path) {
+                    if (!index)
+                        fe.path = v->str;
+                    else if (auto path = index_string(views, line_cu, fm, *v))
+                        fe.path = std::move(*path);
+                    else
+                        return bad;
+                } else if (ct == kDW_LNCT_directory_index) {
+                    if (index && v->kind != AttrValue::Kind::Uint)
+                        return bad;
+                    fe.dir_index = v->uval;
+                } else if (index && ct == kDW_LNCT_MD5) {
+                    if (fm != kDW_FORM_data16)
+                        return bad;
+                    const auto hash = header_bytes.subspan(cursor - 16, 16);
+                    if (std::ranges::any_of(hash, [](std::uint8_t byte) { return byte != 0; }))
+                        fe.digest = "md5:" + bytes_to_lower_hex(hash);
+                }
+            }
+            files.push_back(std::move(fe));
+        }
+        if (!ok)
+            return bad;
+    } else {
+        bool dirs_done = false;
+        bool files_done = false;
+        while (cursor < program_start) {
+            const auto d = read_c_string(header_bytes, cursor, index ? program_start : 4096u);
+            if (!d || d->empty()) {
+                dirs_done = d.has_value();
+                break;
+            }
+            directories.push_back(*d);
+        }
+        while (cursor < program_start) {
+            const auto fn = read_c_string(header_bytes, cursor, index ? program_start : 4096u);
+            if (!fn || fn->empty()) {
+                files_done = fn.has_value();
+                break;
+            }
+            const auto dir_idx = read_uleb128(header_bytes, cursor);
+            const auto mtime = read_uleb128(header_bytes, cursor);
+            const auto fsz = read_uleb128(header_bytes, cursor);
+            if (!dir_idx || !mtime || !fsz)
+                break;
+            files.push_back(LineFileEntry{.path = *fn, .dir_index = *dir_idx});
+        }
+        if (index && (!dirs_done || !files_done))
+            return bad;
+    }
+    if (index && cursor != program_start)
+        return bad;
+    table.header_complete = true;
+
+    // Execute the `.debug_line` bytecode program.
+    cursor = program_start;
+    const auto reset_regs = [&]() -> LineRegs {
+        return LineRegs{
+            .address = 0,
+            .op_index = 0,
+            .file = 1,
+            .line = 1,
+            .column = 0,
+            .is_stmt = (*default_is_stmt != 0),
         };
-        const auto reset_regs = [&]() -> LineRegs {
-            return LineRegs{
-                .address = 0,
-                .op_index = 0,
-                .file = 1,
-                .line = 1,
-                .column = 0,
-                .is_stmt = (*default_is_stmt != 0),
-            };
-        };
-        LineRegs regs = reset_regs();
+    };
+    LineRegs regs = reset_regs();
+    bool overflow = false;
+    bool in_sequence = false;
 
-        const auto advance_addr = [&](std::uint64_t op_advance) {
-            const std::uint64_t total_ops =
-                checked_add_u64(regs.op_index, op_advance)
-                    .value_or(std::numeric_limits<std::uint64_t>::max());
-            const std::uint64_t addr_delta =
-                checked_mul_u64(*min_inst_len, total_ops / max_ops_per_inst).value_or(0u);
-            regs.address = checked_add_u64(regs.address, addr_delta).value_or(0u);
-            regs.op_index = total_ops % max_ops_per_inst;
-        };
+    const auto advance_addr = [&](std::uint64_t op_advance) {
+        const auto total = checked_add_u64(regs.op_index, op_advance);
+        const auto ops = total.value_or(std::numeric_limits<std::uint64_t>::max());
+        const auto delta = checked_mul_u64(*min_inst_len, ops / max_ops_per_inst);
+        const auto address = checked_add_u64(regs.address, delta.value_or(0));
+        regs.address = address.value_or(0);
+        regs.op_index = ops % max_ops_per_inst;
+        overflow = !total || !delta || !address ||
+                   (address_size == 4 && !std::in_range<std::uint32_t>(regs.address));
+    };
 
-        const auto advance_line_checked = [&](std::int64_t delta) {
-            // Perform addition in unsigned domain to avoid signed integer overflow UB on hostile SLEB128.
-            regs.line = static_cast<std::int64_t>(
-                static_cast<std::uint64_t>(regs.line) + static_cast<std::uint64_t>(delta));
-        };
+    const auto advance_line_checked = [&](std::int64_t delta) {
+        if ((delta > 0 && regs.line > std::numeric_limits<std::int64_t>::max() - delta) ||
+            (delta < 0 && regs.line < std::numeric_limits<std::int64_t>::min() - delta)) {
+            overflow = true;
+        }
+        // Perform addition in unsigned domain to avoid signed integer overflow UB on hostile
+        // SLEB128.
+        regs.line = static_cast<std::int64_t>(static_cast<std::uint64_t>(regs.line) +
+                                              static_cast<std::uint64_t>(delta));
+    };
 
-        const auto emit_row = [&]() {
-            if (regs.address == 0 || regs.line <= 0) {
-                return;
+    const auto emit_row = [&]() {
+        if (index) {
+            if (!overflow)
+                index->row(table, regs, cursor - 1);
+            regs.discriminator = 0;
+            return;
+        }
+        if (regs.address == 0 || regs.line <= 0) {
+            return;
+        }
+        auto [full_path, base_name] =
+            compose_line_file_paths(directories, files, *version, regs.file);
+        if (full_path.empty() && base_name.empty()) {
+            return;
+        }
+        DwarfLineEntry entry;
+        entry.address = regs.address;
+        entry.relative_address = (regs.address >= views.static_image_base)
+                                     ? (regs.address - views.static_image_base)
+                                     : regs.address;
+        entry.file_path = std::move(full_path);
+        entry.file_name = std::move(base_name);
+        entry.line = static_cast<std::uint32_t>(regs.line);
+        entry.column = static_cast<std::uint32_t>(regs.column);
+        entry.is_stmt = regs.is_stmt;
+        out->lines.push_back(std::move(entry));
+    };
+
+    while (cursor < unit_end) {
+        in_sequence = true;
+        const std::uint8_t op = unit_bytes[cursor++];
+        if (op == 0) {
+            // Extended opcode
+            const auto ext_len = read_uleb128(unit_bytes, cursor);
+            if (!ext_len || *ext_len == 0 || cursor > unit_end || *ext_len > unit_end - cursor) {
+                return bad;
             }
-            auto [full_path, base_name] = compose_line_file_paths(directories, files, *version, regs.file);
-            if (full_path.empty() && base_name.empty()) {
-                return;
+            const std::size_t ext_end = cursor + static_cast<std::size_t>(*ext_len);
+            const std::span<const std::uint8_t> ext_bytes = unit_bytes.subspan(0, ext_end);
+            const EndianReader ext_reader(ext_bytes, views.endian);
+            const std::uint8_t ext_op = ext_bytes[cursor++];
+            switch (ext_op) {
+            case kDW_LNE_end_sequence:
+                if (index && cursor != ext_end)
+                    return bad;
+                if (index)
+                    index->close(regs.address);
+                in_sequence = false;
+                regs = reset_regs();
+                break;
+            case kDW_LNE_set_address: {
+                const auto addr = read_sized_uint(ext_reader, cursor, address_size);
+                if (index && (!addr || cursor != ext_end))
+                    return bad;
+                if (addr && cursor <= ext_end) {
+                    regs.address = *addr;
+                    regs.op_index = 0;
+                }
+                break;
             }
-            DwarfLineEntry entry;
-            entry.address = regs.address;
-            entry.relative_address = (regs.address >= views.static_image_base)
-                ? (regs.address - views.static_image_base)
-                : regs.address;
-            entry.file_path = std::move(full_path);
-            entry.file_name = std::move(base_name);
-            entry.line = static_cast<std::uint32_t>(regs.line);
-            entry.column = static_cast<std::uint32_t>(regs.column);
-            entry.is_stmt = regs.is_stmt;
-            out.lines.push_back(std::move(entry));
-        };
-
-        while (cursor < unit_end) {
-            const std::uint8_t op = unit_bytes[cursor++];
-            if (op == 0) {
-                // Extended opcode
-                const auto ext_len = read_uleb128(unit_bytes, cursor);
-                if (!ext_len || *ext_len == 0 || cursor > unit_end || *ext_len > unit_end - cursor) {
-                    break;
+            case kDW_LNE_define_file: {
+                if (index && *version >= 5)
+                    return unsupported;
+                const auto fn = read_c_string(ext_bytes, cursor, index ? ext_end : 4096u);
+                const auto dir_idx = read_uleb128(ext_bytes, cursor);
+                const auto mtime = read_uleb128(ext_bytes, cursor);
+                const auto fsz = read_uleb128(ext_bytes, cursor);
+                if (index && (!fn || !dir_idx || !mtime || !fsz || cursor != ext_end))
+                    return bad;
+                if (fn && dir_idx && mtime && fsz && cursor <= ext_end) {
+                    files.push_back(LineFileEntry{.path = *fn, .dir_index = *dir_idx});
                 }
-                const std::size_t ext_end = cursor + static_cast<std::size_t>(*ext_len);
-                const std::span<const std::uint8_t> ext_bytes = unit_bytes.subspan(0, ext_end);
-                const EndianReader ext_reader(ext_bytes, views.endian);
-                const std::uint8_t ext_op = ext_bytes[cursor++];
-                switch (ext_op) {
-                case kDW_LNE_end_sequence:
-                    regs = reset_regs();
-                    break;
-                case kDW_LNE_set_address: {
-                    const auto addr = read_sized_uint(ext_reader, cursor, address_size);
-                    if (addr && cursor <= ext_end) {
-                        regs.address = *addr;
-                        regs.op_index = 0;
-                    }
-                    break;
+                break;
+            }
+            case kDW_LNE_set_discriminator: {
+                const auto value = read_uleb128(ext_bytes, cursor);
+                if (index && (!value || cursor != ext_end))
+                    return bad;
+                regs.discriminator = value.value_or(0);
+                break;
+            }
+            default:
+                if (index)
+                    return {DwarfIssue::unsupported, "unknown-extended-opcode",
+                            "A supported DW_LNE opcode"};
+                break;
+            }
+            cursor = ext_end;
+        } else if (op < *opcode_base) {
+            bool std_ok = true;
+            switch (op) {
+            case kDW_LNS_copy:
+                emit_row();
+                break;
+            case kDW_LNS_advance_pc:
+                if (const auto adv = read_uleb128(unit_bytes, cursor)) {
+                    advance_addr(*adv);
+                } else {
+                    std_ok = false;
                 }
-                case kDW_LNE_define_file: {
-                    const auto fn = read_c_string(ext_bytes, cursor);
-                    const auto dir_idx = read_uleb128(ext_bytes, cursor);
-                    const auto mtime = read_uleb128(ext_bytes, cursor);
-                    const auto fsz = read_uleb128(ext_bytes, cursor);
-                    if (fn && dir_idx && mtime && fsz && cursor <= ext_end) {
-                        files.push_back(LineFileEntry{.path = *fn, .dir_index = *dir_idx});
-                    }
-                    break;
+                break;
+            case kDW_LNS_advance_line:
+                if (const auto dline = read_sleb128(unit_bytes, cursor)) {
+                    advance_line_checked(*dline);
+                } else {
+                    std_ok = false;
                 }
-                case kDW_LNE_set_discriminator:
-                    (void)read_uleb128(ext_bytes, cursor);
-                    break;
-                default:
-                    break;
+                break;
+            case kDW_LNS_set_file:
+                if (const auto f = read_uleb128(unit_bytes, cursor)) {
+                    regs.file = *f;
+                } else {
+                    std_ok = false;
                 }
-                cursor = ext_end;
-            } else if (op < *opcode_base) {
-                bool std_ok = true;
-                switch (op) {
-                case kDW_LNS_copy:
-                    emit_row();
-                    break;
-                case kDW_LNS_advance_pc:
-                    if (const auto adv = read_uleb128(unit_bytes, cursor)) {
-                        advance_addr(*adv);
-                    } else {
-                        std_ok = false;
-                    }
-                    break;
-                case kDW_LNS_advance_line:
-                    if (const auto dline = read_sleb128(unit_bytes, cursor)) {
-                        advance_line_checked(*dline);
-                    } else {
-                        std_ok = false;
-                    }
-                    break;
-                case kDW_LNS_set_file:
-                    if (const auto f = read_uleb128(unit_bytes, cursor)) {
-                        regs.file = *f;
-                    } else {
-                        std_ok = false;
-                    }
-                    break;
-                case kDW_LNS_set_column:
-                    if (const auto c = read_uleb128(unit_bytes, cursor)) {
-                        regs.column = *c;
-                    } else {
-                        std_ok = false;
-                    }
-                    break;
-                case kDW_LNS_negate_stmt:
-                    regs.is_stmt = !regs.is_stmt;
-                    break;
-                case kDW_LNS_set_basic_block:
-                case kDW_LNS_set_prologue_end:
-                case kDW_LNS_set_epilogue_begin:
-                    break;
-                case kDW_LNS_const_add_pc:
-                    advance_addr((255u - *opcode_base) / *line_range);
-                    break;
-                case kDW_LNS_fixed_advance_pc:
-                    if (const auto delta = unit_reader.read_u16(cursor)) {
-                        cursor += 2;
-                        regs.address = checked_add_u64(regs.address, *delta).value_or(0u);
-                        regs.op_index = 0;
-                    } else {
-                        std_ok = false;
-                    }
-                    break;
-                case kDW_LNS_set_isa:
+                break;
+            case kDW_LNS_set_column:
+                if (const auto c = read_uleb128(unit_bytes, cursor)) {
+                    regs.column = *c;
+                } else {
+                    std_ok = false;
+                }
+                break;
+            case kDW_LNS_negate_stmt:
+                regs.is_stmt = !regs.is_stmt;
+                break;
+            case kDW_LNS_set_basic_block:
+            case kDW_LNS_set_prologue_end:
+            case kDW_LNS_set_epilogue_begin:
+                break;
+            case kDW_LNS_const_add_pc:
+                advance_addr((255u - *opcode_base) / *line_range);
+                break;
+            case kDW_LNS_fixed_advance_pc:
+                if (const auto delta = unit_reader.read_u16(cursor)) {
+                    cursor += 2;
+                    const auto address = checked_add_u64(regs.address, *delta);
+                    if (index && (!address ||
+                                  (address_size == 4 && !std::in_range<std::uint32_t>(*address))))
+                        return bad;
+                    regs.address = address.value_or(0u);
+                    regs.op_index = 0;
+                } else {
+                    std_ok = false;
+                }
+                break;
+            case kDW_LNS_set_isa:
+                if (!read_uleb128(unit_bytes, cursor)) {
+                    std_ok = false;
+                }
+                break;
+            default:
+                if (index)
+                    return {DwarfIssue::unsupported, "unknown-standard-opcode",
+                            "A supported DW_LNS opcode"};
+                for (std::uint8_t a = 0; a < std_opcode_lengths[op]; ++a) {
                     if (!read_uleb128(unit_bytes, cursor)) {
                         std_ok = false;
+                        break;
                     }
-                    break;
-                default:
-                    for (std::uint8_t a = 0; a < std_opcode_lengths[op]; ++a) {
-                        if (!read_uleb128(unit_bytes, cursor)) {
-                            std_ok = false;
-                            break;
-                        }
-                    }
-                    break;
                 }
-                if (!std_ok) {
-                    break;
-                }
-            } else {
-                // Special opcode
-                const std::uint8_t adj = static_cast<std::uint8_t>(op - *opcode_base);
-                advance_addr(adj / *line_range);
-                advance_line_checked(static_cast<std::int64_t>(line_base) +
-                                     static_cast<std::int64_t>(adj % *line_range));
-                emit_row();
+                break;
             }
+            if (!std_ok)
+                return bad;
+        } else {
+            // Special opcode
+            const std::uint8_t adj = static_cast<std::uint8_t>(op - *opcode_base);
+            advance_addr(adj / *line_range);
+            advance_line_checked(static_cast<std::int64_t>(line_base) +
+                                 static_cast<std::int64_t>(adj % *line_range));
+            emit_row();
         }
+        if (index && overflow)
+            return bad;
+    }
+    if (index && in_sequence)
+        return {DwarfIssue::malformed, "unterminated-line-sequence", "DW_LNE_end_sequence"};
+    return {};
+}
 
-        cursor = unit_end;
+void parse_debug_line_units(const DwarfSectionViews& views, DwarfDebugData& out) {
+    const EndianReader reader(views.debug_line, views.endian);
+    std::size_t cursor = 0;
+    while (const auto bounds = contribution(reader, cursor)) {
+        LineTable table;
+        (void)parse_line_unit(views, *bounds, table, &out, nullptr);
+        cursor = bounds->end;
     }
 
     // Sort and deduplicate line rows by address (prefer statement rows on ties).
@@ -2041,6 +2408,717 @@ void parse_debug_line_units(const DwarfSectionViews& views, DwarfDebugData& out)
     }
     return out;
 }
+
+struct IndexFunction {
+    struct Extent {
+        std::uint64_t low{}, high{};
+        std::string locator;
+    };
+    std::size_t offset{};
+    std::optional<std::size_t> parent;
+    bool inlined{}, declaration{}, is_abstract{}, indexed_ranges{}, has_inline_children{};
+    std::string name, linkage;
+    std::optional<std::uint64_t> origin, file, low, high, ranges;
+    std::uint32_t line{}, column{};
+    DwarfIssue issue;
+    std::vector<Extent> extents;
+
+    [[nodiscard]] std::string locator() const { return std::format(".debug_info:{:x}", offset); }
+};
+
+struct IndexUnit {
+    CompileUnitContext cu;
+    std::optional<std::uint64_t> base, rnglists_base, stmt_list;
+    std::string unit;
+    LineTable table;
+    std::vector<IndexFunction> functions;
+};
+
+[[nodiscard]] std::optional<std::uint64_t>
+index_address(const MappedDwarf& views, const CompileUnitContext& cu, const AttrValue& value) {
+    if (value.kind == AttrValue::Kind::Address)
+        return value.uval;
+    if (value.kind == AttrValue::Kind::AddrxIndex) {
+        return indexed_value(views.debug_addr, views.endian, cu, value.uval, true);
+    }
+    return {};
+}
+
+constexpr DwarfIssue kBadRange{DwarfIssue::malformed, "invalid-address-range",
+                               "A complete, non-overflowing DWARF address range"};
+constexpr DwarfIssue kMissingBase{DwarfIssue::skipped, "missing-range-base",
+                                  "CU low_pc, entry_pc or explicit range-list base"};
+constexpr DwarfIssue kBadAddress{DwarfIssue::malformed, "invalid-address",
+                                 "Address or valid index in this CU's .debug_addr contribution"};
+
+[[nodiscard]] DwarfIssue read_ranges(const MappedDwarf& views, const IndexUnit& unit,
+                                     const IndexFunction& fn, std::span<const Contribution> tables,
+                                     const auto& emit) {
+    const auto& cu = unit.cu;
+    const bool legacy = cu.version < 5;
+    auto bytes = legacy ? views.debug_ranges : views.debug_rnglists;
+    if (bytes.empty()) {
+        return {DwarfIssue::skipped, "missing-range-section",
+                legacy ? ".debug_ranges" : ".debug_rnglists"};
+    }
+    auto offset = *fn.ranges;
+    if (!legacy) {
+        const auto anchor = fn.indexed_ranges ? unit.rnglists_base : fn.ranges;
+        if (!anchor)
+            return {DwarfIssue::skipped, "missing-rnglists-base", "DW_AT_rnglists_base"};
+        const auto it = std::ranges::upper_bound(tables, *anchor, {}, &Contribution::end);
+        if (it == tables.end() || it->end - it->body < 8)
+            return kBadRange;
+        bytes = bytes.first(it->end);
+        const EndianReader reader(bytes, views.endian);
+        if (reader.read_u16(it->body).value_or(0) != 5 || bytes[it->body + 3] != 0) {
+            return {DwarfIssue::unsupported, "unsupported-rnglists-header",
+                    "DWARF 5 range lists without segment selectors"};
+        }
+        if (it->width != cu.offset_size || bytes[it->body + 2] != cu.address_size)
+            return kBadRange;
+        const auto base = it->body + 8;
+        const auto count = reader.read_u32(it->body + 4).value_or(0);
+        if (count > (it->end - base) / it->width)
+            return kBadRange;
+        const auto entries = base + static_cast<std::size_t>(count) * it->width;
+        if (fn.indexed_ranges) {
+            if (*anchor != base || offset >= count)
+                return kBadRange;
+            auto pos = base + static_cast<std::size_t>(offset) * it->width;
+            const auto relative = read_sized_uint(reader, pos, it->width);
+            if (!relative || *relative >= it->end - base)
+                return kBadRange;
+            offset = base + *relative;
+        }
+        if (offset < entries)
+            return kBadRange;
+    }
+    if (offset >= bytes.size())
+        return kBadRange;
+    const EndianReader reader(bytes, views.endian);
+    auto cursor = static_cast<std::size_t>(offset);
+    auto base = unit.base;
+    const auto address = [&] { return read_sized_uint(reader, cursor, cu.address_size); };
+    const auto addrx = [&]() -> std::optional<std::uint64_t> {
+        const auto id = read_uleb128(bytes, cursor);
+        if (!id)
+            return {};
+        return indexed_value(views.debug_addr, views.endian, cu, *id, true);
+    };
+    const auto relative = [&](std::optional<std::uint64_t> start) -> std::optional<std::uint64_t> {
+        const auto delta = read_uleb128(bytes, cursor);
+        if (!start || !delta)
+            return {};
+        return checked_add_u64(*start, *delta);
+    };
+    while (cursor < bytes.size()) {
+        const auto entry = cursor;
+        std::optional<std::uint64_t> low, high;
+        if (legacy) {
+            const auto begin = address();
+            const auto end = address();
+            if (!begin || !end)
+                return kBadRange;
+            if (*begin == 0 && *end == 0)
+                return {};
+            if (*begin == (cu.address_size == 8 ? UINT64_MAX : UINT32_MAX)) {
+                base = *end;
+                continue;
+            }
+            if (!base)
+                return kMissingBase;
+            low = checked_add_u64(*base, *begin);
+            high = checked_add_u64(*base, *end);
+        } else {
+            switch (bytes[cursor++]) {
+            case 0x00:
+                return {}; // DW_RLE_end_of_list
+            case 0x01:     // DW_RLE_base_addressx
+                base = addrx();
+                if (!base)
+                    return kBadAddress;
+                continue;
+            case 0x02: // DW_RLE_startx_endx
+                low = addrx();
+                high = addrx();
+                break;
+            case 0x03: // DW_RLE_startx_length
+                low = addrx();
+                high = relative(low);
+                break;
+            case 0x04: // DW_RLE_offset_pair
+                if (!base)
+                    return kMissingBase;
+                low = relative(base);
+                high = relative(base);
+                break;
+            case 0x05: // DW_RLE_base_address
+                base = address();
+                if (!base)
+                    return kBadRange;
+                continue;
+            case 0x06: // DW_RLE_start_end
+                low = address();
+                high = address();
+                break;
+            case 0x07: // DW_RLE_start_length
+                low = address();
+                high = relative(low);
+                break;
+            default:
+                return {DwarfIssue::unsupported, "unsupported-range-opcode",
+                        "A DWARF v5 DW_RLE opcode"};
+            }
+        }
+        if (!low || !high)
+            return kBadRange;
+        emit(*low, *high, entry);
+    }
+    return kBadRange;
+}
+
+struct IndexAttribute {
+    std::uint64_t name{}, form{};
+    AttrValue value;
+
+    [[nodiscard]] bool constant() const noexcept {
+        return (value.kind == AttrValue::Kind::Int && value.sval >= 0) || form == kDW_FORM_data1 ||
+               form == kDW_FORM_data2 || form == kDW_FORM_data4 || form == kDW_FORM_data8 ||
+               form == kDW_FORM_udata;
+    }
+
+    [[nodiscard]] bool offset() const noexcept {
+        return form == kDW_FORM_sec_offset || form == kDW_FORM_data4 || form == kDW_FORM_data8;
+    }
+};
+
+void read_index_root(const MappedDwarf& views, IndexUnit& unit,
+                     std::span<const IndexAttribute> attrs, const DwarfStream& stream,
+                     const index::Counts& units) {
+    auto& cu = unit.cu;
+    // Root attributes have no ordering requirement: indexed strings and addresses can precede
+    // the attributes naming their bases.
+    for (const auto& attr : attrs) {
+        if (!attr.offset())
+            continue;
+        switch (attr.name) {
+        case kDW_AT_str_offsets_base:
+            cu.str_offsets_base = attr.value.uval;
+            break;
+        case kDW_AT_addr_base:
+        case kDW_AT_GNU_addr_base:
+            cu.addr_base = attr.value.uval;
+            break;
+        case kDW_AT_rnglists_base:
+            unit.rnglists_base = attr.value.uval;
+            break;
+        case kDW_AT_stmt_list:
+            unit.stmt_list = attr.value.uval;
+            break;
+        }
+    }
+    for (const auto& attr : attrs) {
+        switch (attr.name) {
+        case kDW_AT_name:
+        case kDW_AT_comp_dir: {
+            auto text = index_string(views, cu, attr.form, attr.value);
+            if (!text) {
+                stream.gap(units, unit.unit, "missing-cu-string",
+                           "Valid CU name or compilation directory");
+            } else if (attr.name == kDW_AT_name) {
+                cu.comp_unit_name = std::move(*text);
+            } else {
+                unit.table.comp_dir = std::move(*text);
+            }
+            break;
+        }
+        case kDW_AT_low_pc:
+        case kDW_AT_entry_pc: {
+            const auto address = index_address(views, cu, attr.value);
+            if (!address)
+                stream.gap(units, unit.unit, kBadAddress.code, kBadAddress.needed);
+            else if (attr.name == kDW_AT_low_pc || !unit.base)
+                unit.base = address;
+            break;
+        }
+        case kDW_AT_dwo_name:
+        case kDW_AT_GNU_dwo_name:
+            stream.gap(units, unit.unit, "split-dwarf", "An explicitly matched split DWARF unit");
+            break;
+        }
+    }
+    if (!cu.comp_unit_name.empty())
+        unit.unit += ":" + cu.comp_unit_name;
+}
+
+void read_index_function(const MappedDwarf& views, const IndexUnit& unit, IndexFunction& fn,
+                         std::span<const IndexAttribute> attrs, const DwarfStream& stream,
+                         const index::Counts& counts) {
+    const auto& cu = unit.cu;
+    const IndexAttribute* high = nullptr;
+    for (const auto& attr : attrs) {
+        const auto& value = attr.value;
+        switch (attr.name) {
+        case kDW_AT_name:
+        case kDW_AT_linkage_name:
+        case kDW_AT_MIPS_linkage_name: {
+            auto text = index_string(views, cu, attr.form, value);
+            if (!text) {
+                stream.gap(counts, fn.locator(), "unresolved-string",
+                           "Valid name or linkage string");
+            } else if (attr.name == kDW_AT_name) {
+                fn.name = std::move(*text);
+            } else {
+                fn.linkage = std::move(*text);
+            }
+            break;
+        }
+        case kDW_AT_declaration:
+            fn.declaration = value.uval != 0;
+            break;
+        case kDW_AT_inline:
+            fn.is_abstract = true;
+            break;
+        case kDW_AT_abstract_origin:
+        case kDW_AT_specification:
+            if (value.kind == AttrValue::Kind::DieRef)
+                fn.origin = value.uval;
+            else
+                stream.gap(counts, fn.locator(), "invalid-origin", "A DIE reference");
+            break;
+        case kDW_AT_decl_file:
+        case kDW_AT_decl_line:
+        case kDW_AT_decl_column:
+            if (!attr.constant() || !std::in_range<std::uint32_t>(value.uval)) {
+                stream.gap(counts, fn.locator(), "invalid-declaration",
+                           "Representable source coordinates");
+            } else if (attr.name == kDW_AT_decl_file)
+                fn.file = value.uval;
+            else if (attr.name == kDW_AT_decl_line)
+                fn.line = static_cast<std::uint32_t>(value.uval);
+            else
+                fn.column = static_cast<std::uint32_t>(value.uval);
+            break;
+        case kDW_AT_low_pc:
+            fn.low = index_address(views, cu, value);
+            if (!fn.low)
+                fn.issue = kBadAddress;
+            break;
+        case kDW_AT_high_pc:
+            high = &attr;
+            break;
+        case kDW_AT_ranges:
+            fn.indexed_ranges = attr.form == kDW_FORM_rnglistx;
+            if (attr.offset() || (fn.indexed_ranges && cu.version >= 5))
+                fn.ranges = value.uval;
+            else
+                fn.issue = kBadRange;
+            break;
+        }
+    }
+    if (high && !fn.issue) {
+        fn.high = cu.version >= 4 && high->constant() && fn.low
+                      ? checked_add_u64(*fn.low, high->value.uval)
+                      : index_address(views, cu, high->value);
+        if (!fn.high || !fn.low || fn.ranges || *fn.high < *fn.low ||
+            (cu.address_size == 4 && *fn.high > UINT32_MAX))
+            fn.issue = kBadRange;
+    }
+}
+
+[[nodiscard]] DwarfIssue read_index_dies(const MappedDwarf& views, const UnitHeader& header,
+                                         IndexUnit& unit, const DwarfStream& stream,
+                                         const index::Counts& units) {
+    constexpr DwarfIssue bad{DwarfIssue::malformed, "malformed-die",
+                             "A complete CU tree with valid abbreviations and attributes"};
+    bool complete = false;
+    const auto abbrevs = parse_abbrev_table(views.debug_abbrev, header.abbrev_offset, &complete);
+    if (!complete)
+        return {DwarfIssue::malformed, "invalid-abbreviation-table",
+                "A complete .debug_abbrev table at the unit header offset"};
+    const auto& cu = unit.cu;
+    const auto bytes = views.debug_info.first(cu.cu_end);
+    const EndianReader reader(bytes, views.endian);
+    auto cursor = header.entries_offset;
+    std::vector<std::optional<std::size_t>> scopes;
+    std::vector<IndexAttribute> attrs;
+    bool root = true;
+    while (cursor < cu.cu_end) {
+        const auto offset = cursor;
+        const auto code = read_uleb128(bytes, cursor);
+        if (!code)
+            return bad;
+        if (*code == 0) {
+            if (scopes.empty())
+                return bad;
+            scopes.pop_back();
+            continue;
+        }
+        if (!root && scopes.empty())
+            return bad;
+        const auto it = abbrevs.find(*code);
+        if (it == abbrevs.end())
+            return bad;
+        const auto& decl = it->second;
+        if (root && decl.tag != kDW_TAG_compile_unit && decl.tag != kDW_TAG_partial_unit &&
+            decl.tag != kDW_TAG_type_unit && decl.tag != 0x4a /* DW_TAG_skeleton_unit */)
+            return bad;
+        const bool function =
+            decl.tag == kDW_TAG_subprogram || decl.tag == kDW_TAG_inlined_subroutine;
+        auto owner = scopes.empty() ? std::optional<std::size_t>{} : scopes.back();
+        if (function) {
+            auto& fn = unit.functions.emplace_back();
+            fn.offset = offset;
+            fn.inlined = decl.tag == kDW_TAG_inlined_subroutine;
+            fn.parent = owner;
+            if (fn.inlined && owner)
+                unit.functions[*owner].has_inline_children = true;
+            owner = unit.functions.size() - 1;
+        }
+        attrs.clear();
+        for (const auto& spec : decl.attrs) {
+            auto form = spec.form;
+            auto value = read_form_value(views, reader, cursor, cu.cu_end, cu, spec.form,
+                                         spec.implicit_const, &form);
+            if (!value) {
+                const auto issue =
+                    form == 0x02 || form > kDW_FORM_addrx4
+                        ? DwarfIssue{DwarfIssue::unsupported, "unsupported-form",
+                                     "A supported DW_FORM encoding for the remaining DIEs"}
+                        : bad;
+                if (function)
+                    unit.functions.back().issue = issue;
+                return issue;
+            }
+            if (root || function)
+                attrs.push_back({spec.name, form, std::move(*value)});
+        }
+        if (root) {
+            read_index_root(views, unit, attrs, stream, units);
+            root = false;
+        } else if (function) {
+            read_index_function(views, unit, unit.functions.back(), attrs, stream, units);
+        }
+        if (decl.has_children)
+            scopes.push_back(owner);
+    }
+    return root || !scopes.empty() ? bad : DwarfIssue{};
+}
+
+[[nodiscard]] index::Function definition(const IndexUnit& unit, const IndexFunction& fn,
+                                         const DwarfStream& stream, const index::Counts& counts) {
+    index::Function record;
+    record.unit = unit.unit;
+    record.locator = fn.locator();
+    if (fn.inlined)
+        record.kind = "inline";
+    std::optional<std::uint64_t> file;
+    const auto* current = &fn;
+    std::unordered_set<std::size_t> seen;
+    for (;;) {
+        if (record.name.empty())
+            record.name = current->name;
+        if (record.linkage.empty())
+            record.linkage = current->linkage;
+        if (!record.line)
+            record.line = current->line;
+        if (!record.column)
+            record.column = current->column;
+        if (!file)
+            file = current->file;
+        record.compiler_id = current->locator();
+        if (!current->origin)
+            break;
+        const auto origin = *current->origin;
+        const auto found =
+            std::ranges::lower_bound(unit.functions, origin, {}, &IndexFunction::offset);
+        if (found == unit.functions.end() || found->offset != origin ||
+            !seen.insert(current->offset).second) {
+            stream.gap(counts, record.locator, "unresolved-origin",
+                       "An acyclic specification or abstract origin in this compilation unit");
+            break;
+        }
+        current = &*found;
+    }
+    if (record.name.empty() && record.linkage.empty()) {
+        stream.gap(counts, record.locator, "unnamed-function", "DW_AT_name or linkage_name");
+    }
+    if (!file || !unit.table.source(*file, record.source, record.source_digest) || !record.line) {
+        stream.gap(counts, record.locator, "missing-declaration-source",
+                   "DW_AT_decl_file and decl_line with a matching line-program file table");
+    }
+    return record;
+}
+
+// A split enclosing DIE has multiple instances. Picking its first instance would
+// incorrectly attach an inline in a cold fragment to the hot body.
+void set_inline_parent(const IndexUnit& unit, const IndexFunction& fn, index::Function& record,
+                       const DwarfStream& stream, const index::Counts& counts) {
+    record.parent.clear();
+    if (fn.parent) {
+        const auto va = record.start + stream.image.image_base();
+        for (const auto& extent : unit.functions[*fn.parent].extents) {
+            if (va >= extent.low && va < extent.high && record.size <= extent.high - va) {
+                if (!record.parent.empty()) {
+                    record.parent.clear();
+                    break;
+                }
+                record.parent = extent.locator;
+            }
+        }
+    }
+    if (record.parent.empty()) {
+        stream.gap(counts, record.locator, "missing-inline-parent",
+                   "One containing instance of the enclosing subprogram or inline DIE",
+                   record.start);
+    }
+}
+
+void emit_index_functions(const MappedDwarf& views, IndexUnit& unit, const DwarfStream& stream,
+                          std::span<const Contribution> rnglists) {
+    auto procedures = dwarf_counts("dwarf.subprogram", unit.unit, "DW_TAG_subprogram DIEs");
+    auto inlines = dwarf_counts("dwarf.inline", unit.unit, "DW_TAG_inlined_subroutine DIEs");
+    auto ranges =
+        dwarf_counts("dwarf.ranges", unit.unit, "Function low/high pairs and range-list extents");
+    for (auto& fn : unit.functions) {
+        auto& counts = fn.inlined ? inlines : procedures;
+        ++counts.read;
+        if (fn.issue) {
+            stream.reject(counts, fn.locator(), fn.issue);
+            continue;
+        }
+        if (fn.inlined && (fn.declaration || (!fn.low && !fn.ranges))) {
+            stream.reject(counts, fn.locator(),
+                          {DwarfIssue::skipped, "no-concrete-address", "A concrete inline extent"});
+            continue;
+        }
+        auto record = definition(unit, fn, stream, counts);
+        if (fn.declaration || (!fn.low && !fn.ranges)) {
+            if (!fn.declaration && !fn.is_abstract)
+                stream.gap(counts, record.locator, "no-concrete-address",
+                           "A concrete subprogram extent or explicit declaration");
+            record.kind = "declaration";
+            stream.sink.function(record);
+            ++counts.emitted;
+            continue;
+        }
+        const auto primary = record.locator;
+        bool emitted = false;
+        const auto emit = [&](std::uint64_t low, std::uint64_t high, std::size_t entry) {
+            ++ranges.read;
+            const auto locator = std::format("{}:range:{:x}", primary, entry);
+            if (high < low || (unit.cu.address_size == 4 && high > UINT32_MAX)) {
+                stream.reject(ranges, locator, kBadRange);
+                return;
+            }
+            if (high == low || !stream.mapped(low, high)) {
+                stream.reject(ranges, locator,
+                              {DwarfIssue::skipped, "empty-or-unmapped-range",
+                               "A nonempty extent in executable image bytes"});
+                return;
+            }
+            if (emitted) {
+                record.locator = locator;
+                if (!fn.inlined) {
+                    record.kind = "fragment";
+                    record.parent = primary;
+                }
+            }
+            record.start = low - stream.image.image_base();
+            record.size = high - low;
+            if (fn.inlined)
+                set_inline_parent(unit, fn, record, stream, counts);
+            if (fn.has_inline_children)
+                fn.extents.push_back({low, high, record.locator});
+            stream.sink.function(record);
+            emitted = true;
+            ++ranges.emitted;
+        };
+        if (fn.ranges) {
+            if (const auto issue = read_ranges(views, unit, fn, rnglists, emit)) {
+                ++ranges.read;
+                stream.reject(ranges, primary, issue);
+                if (!emitted) {
+                    issue.count(counts);
+                    continue;
+                }
+            }
+        } else if (fn.high) {
+            emit(*fn.low, *fn.high, fn.offset);
+        } else if (*fn.low != UINT64_MAX && stream.mapped(*fn.low, *fn.low + 1)) {
+            record.start = *fn.low - stream.image.image_base();
+            if (fn.inlined)
+                set_inline_parent(unit, fn, record, stream, counts);
+            stream.gap(counts, primary, "unknown-function-end", "DW_AT_high_pc or ranges",
+                       record.start);
+            stream.sink.function(record);
+            emitted = true;
+        }
+        if (emitted)
+            ++counts.emitted;
+        else
+            stream.reject(counts, primary,
+                          {DwarfIssue::skipped, "no-mapped-extent",
+                           "An address in the original executable image"});
+    }
+    stream.sink.counts(procedures);
+    stream.sink.counts(inlines);
+    stream.sink.counts(ranges);
+}
+
+struct DwarfIndex {
+    const MappedDwarf& views;
+    DwarfStream stream;
+    std::vector<Contribution> lines, rnglists;
+    std::unordered_set<std::size_t> used_lines;
+    index::Counts units = dwarf_counts("dwarf.units", {}, ".debug_info contributions");
+    index::Counts programs = dwarf_counts("dwarf.line_units", {}, ".debug_line contributions");
+
+    DwarfIndex(const MappedDwarf& input, DwarfStream output) : views(input), stream(output) {}
+
+    void line_program(IndexUnit& unit, const Contribution& bounds) {
+        const auto locator = std::format(".debug_line:unit:{:x}", bounds.start);
+        if (!used_lines.insert(bounds.start).second) {
+            stream.gap(programs, locator, "shared-line-program",
+                       "Unambiguous CU ownership of this line program and its files");
+            return;
+        }
+        ++programs.read;
+        IndexLines output{stream,
+                          unit.cu,
+                          dwarf_counts("dwarf.line", unit.unit, "Line rows excluding end_sequence"),
+                          {}};
+        const auto issue = parse_line_unit(views, bounds, unit.table, nullptr, &output);
+        output.close({});
+        if (issue)
+            stream.reject(programs, locator, issue);
+        else
+            ++programs.emitted;
+        if (!output.rows.read) {
+            ++output.rows.skipped;
+            stream.gap(output.rows, locator, "no-line-rows", "Source line rows");
+        }
+        stream.sink.counts(output.rows);
+        if (unit.table.header_complete) {
+            auto digests =
+                dwarf_counts("dwarf.source_digest", unit.unit, "Line-program file entries");
+            digests.read = unit.table.files.size();
+            digests.skipped = static_cast<std::uint64_t>(std::ranges::count_if(
+                unit.table.files, [](const LineFileEntry& entry) { return entry.digest.empty(); }));
+            digests.emitted = digests.read - digests.skipped;
+            if (digests.skipped)
+                stream.gap(digests, locator, "missing-source-digests",
+                           "DW_LNCT_MD5 or an authoritative compilation inventory");
+            stream.sink.counts(digests);
+        }
+    }
+
+    void info_unit(const Contribution& bounds) {
+        ++units.read;
+        IndexUnit unit;
+        unit.unit = std::format(".debug_info:cu:{:x}", bounds.start);
+        const auto version =
+            EndianReader(views.debug_info.first(bounds.end), views.endian).read_u16(bounds.body);
+        if (version && (*version < 2 || *version > 5)) {
+            stream.reject(
+                units, unit.unit,
+                {DwarfIssue::unsupported, "unsupported-unit-version", "DWARF v2 through v5"});
+            return;
+        }
+        const auto header =
+            read_unit_header(views, bounds.start, bounds.body, bounds.end, bounds.width);
+        if (!header) {
+            stream.reject(units, unit.unit,
+                          {DwarfIssue::malformed, "invalid-unit-header",
+                           "A complete CU header with 4- or 8-byte addresses"});
+            return;
+        }
+        if (header->context.version == 5) {
+            const auto type = views.debug_info[bounds.body + 2];
+            if (type == 0 || type >= kDW_UT_split_compile) {
+                stream.reject(units, unit.unit,
+                              {DwarfIssue::unsupported, "unsupported-unit-type",
+                               "A nonsplit DWARF compilation unit"});
+                return;
+            }
+            if (type == kDW_UT_skeleton) {
+                stream.gap(units, unit.unit, "skeleton-unit", "Matching split DWARF information");
+            }
+        }
+        unit.cu = header->context;
+        unit.cu.indexing = true;
+        if (const auto problem = read_index_dies(views, *header, unit, stream, units)) {
+            stream.reject(units, unit.unit, problem);
+        } else {
+            ++units.emitted;
+        }
+        if (unit.stmt_list) {
+            const auto it =
+                std::ranges::lower_bound(lines, *unit.stmt_list, {}, &Contribution::start);
+            if (it != lines.end() && it->start == *unit.stmt_list)
+                line_program(unit, *it);
+            else
+                stream.gap(units, unit.unit, "invalid-stmt-list", "A matching .debug_line unit");
+        } else if (!unit.functions.empty()) {
+            stream.gap(units, unit.unit, "missing-stmt-list",
+                       "DW_AT_stmt_list on the compilation unit");
+        }
+        emit_index_functions(views, unit, stream, rnglists);
+    }
+
+    void walk() {
+        const auto visit = [&](DwarfBytes bytes, index::Counts& counts, const auto& process) {
+            const EndianReader reader(bytes, views.endian);
+            std::size_t cursor = 0;
+            while (cursor < bytes.size()) {
+                const auto bounds = contribution(reader, cursor);
+                if (!bounds) {
+                    ++counts.read;
+                    stream.reject(
+                        counts, std::format("{}:{:x}", counts.family, cursor),
+                        {DwarfIssue::malformed, "invalid-unit-length",
+                         "A complete initial length and contribution before section end"});
+                    break;
+                }
+                process(*bounds);
+                cursor = bounds->end;
+            }
+        };
+        if (views.debug_info.empty() || views.debug_abbrev.empty()) {
+            if (views.debug_info.empty())
+                ++units.skipped;
+            stream.gap(units, ".debug_info", "missing-function-info",
+                       ".debug_info and .debug_abbrev");
+        }
+        if (views.debug_line.empty()) {
+            ++programs.skipped;
+            stream.gap(programs, ".debug_line", "missing-line-info", ".debug_line");
+        }
+        if (!views.debug_rnglists.empty()) {
+            auto tables = dwarf_counts("dwarf.rnglists", {}, ".debug_rnglists contributions");
+            visit(views.debug_rnglists, tables, [&](Contribution c) {
+                rnglists.push_back(c);
+                ++tables.read;
+                ++tables.emitted;
+            });
+            stream.sink.counts(tables);
+        }
+        visit(views.debug_line, programs, [&](Contribution c) { lines.push_back(c); });
+        visit(views.debug_info, units, [&](Contribution c) { info_unit(c); });
+        for (const auto& c : lines) {
+            if (used_lines.contains(c.start))
+                continue;
+            IndexUnit orphan;
+            orphan.unit = std::format(".debug_line:unit:{:x}", c.start);
+            stream.gap(programs, orphan.unit, "unowned-line-program",
+                       "A matching CU DW_AT_stmt_list");
+            line_program(orphan, c);
+        }
+        stream.sink.counts(units);
+        stream.sink.counts(programs);
+    }
+};
 
 [[nodiscard]] consteval std::array<std::uint32_t, 256> make_debug_link_crc_table() noexcept {
     std::array<std::uint32_t, 256> table{};
@@ -2089,6 +3167,105 @@ struct CodeSection {
 }
 
 } // namespace
+
+Result<void> index::visit_dwarf(std::span<const std::uint8_t> bytes,
+                                const IBinaryImage& debug_image, const IBinaryImage& image,
+                                index::Sink& sink) {
+    if (image.format() != Format::ELF || debug_image.format() != Format::ELF ||
+        image.architecture() != debug_image.architecture() ||
+        image.is_64bit() != debug_image.is_64bit() ||
+        image.endianness() != debug_image.endianness()) {
+        return make_error("DWARF index requires a matched ELF image and ELF debug input");
+    }
+    const DwarfStream stream{sink, image};
+    auto sections = dwarf_counts("dwarf.sections", {}, "Relevant ELF debug sections");
+    if (image.kind() == ImageKind::Object || debug_image.kind() == ImageKind::Object) {
+        ++sections.read;
+        stream.reject(sections, "ELF",
+                      {DwarfIssue::unsupported, "relocatable-elf",
+                       "Linked DWARF addresses, not unapplied relocations"});
+        sink.counts(sections);
+        return {};
+    }
+    MappedDwarf views;
+    views.endian = debug_image.endianness();
+    views.default_address_size = debug_image.is_64bit() ? 8 : 4;
+    views.static_image_base = image.image_base();
+    struct SectionInput {
+        std::string_view name;
+        DwarfBytes& data;
+        std::vector<std::uint8_t> expanded{};
+        std::size_t occurrences{};
+    };
+    SectionInput inputs[] = {
+        {".debug_info", views.debug_info},         {".debug_abbrev", views.debug_abbrev},
+        {".debug_line", views.debug_line},         {".debug_str", views.debug_str},
+        {".debug_line_str", views.debug_line_str}, {".debug_str_offsets", views.debug_str_offsets},
+        {".debug_addr", views.debug_addr},         {".debug_ranges", views.debug_ranges},
+        {".debug_rnglists", views.debug_rnglists},
+    };
+    for (auto& input : inputs) {
+        input.occurrences = static_cast<std::size_t>(
+            std::ranges::count(debug_image.sections(), input.name, &Section::name));
+    }
+    for (const auto& sec : debug_image.sections()) {
+        const auto input = std::ranges::find(inputs, sec.name, &SectionInput::name);
+        if (input == std::end(inputs)) {
+            if (sec.name.starts_with(".zdebug_") || sec.name == ".gnu_debugaltlink" ||
+                sec.name == ".debug_sup" || sec.name.ends_with(".dwo") ||
+                sec.name == ".debug_cu_index" || sec.name == ".debug_tu_index") {
+                ++sections.read;
+                stream.reject(sections, sec.name,
+                              {DwarfIssue::unsupported, "unsupported-debug-section",
+                               "Self-contained ELF DWARF or SHF_COMPRESSED sections"});
+            }
+            continue;
+        }
+        ++sections.read;
+        if (input->occurrences != 1) {
+            stream.reject(sections, sec.name,
+                          {DwarfIssue::unsupported, "duplicate-debug-section",
+                           "A unique ELF contribution for this named section"});
+            continue;
+        }
+        if (!sec.file_size || sec.file_offset > bytes.size() ||
+            sec.file_size > bytes.size() - sec.file_offset) {
+            stream.reject(sections, sec.name,
+                          {DwarfIssue::malformed, "invalid-section-bounds",
+                           "An intact debug section within the mapped input"});
+            continue;
+        }
+        const auto stored = bytes.subspan(static_cast<std::size_t>(sec.file_offset),
+                                          static_cast<std::size_t>(sec.file_size));
+        if ((sec.raw_flags & 0x800u) != 0) {
+            constexpr std::size_t limit = 128u * 1024u * 1024u;
+            input->expanded = dwarf::section_bytes(debug_image, sec, bytes, limit);
+            if (input->expanded.empty()) {
+                const EndianReader header(stored, views.endian);
+                const auto type = header.read_u32(0);
+                const auto size = debug_image.is_64bit() ? header.read_u64(8).value_or(0)
+                                                         : header.read_u32(4).value_or(0);
+                if ((type && *type != 1 && *type != 2) || size > limit) {
+                    stream.reject(sections, sec.name,
+                                  {DwarfIssue::unsupported, "unsupported-compression",
+                                   "ELF zlib/zstd compression expanding to at most 128 MiB"});
+                } else {
+                    stream.reject(sections, sec.name,
+                                  {DwarfIssue::malformed, "invalid-compressed-section",
+                                   "A complete, valid compressed ELF debug section"});
+                }
+                continue;
+            }
+            input->data = input->expanded;
+        } else {
+            input->data = stored;
+        }
+        ++sections.emitted;
+    }
+    sink.counts(sections);
+    DwarfIndex(views, stream).walk();
+    return {};
+}
 
 ElfDebugLinkInfo extract_elf_debug_link_info(const IBinaryImage& image) {
     ElfDebugLinkInfo info;

@@ -7,6 +7,7 @@
 #include <gtest/gtest.h>
 
 #include <peelf/images/common/binary_image.hpp>
+#include <peelf/images/common/shared_image.hpp>
 
 #include <algorithm>
 #include <array>
@@ -98,6 +99,22 @@ TEST(BinaryImage, DetectFormat) {
     EXPECT_EQ(peelf::detect_format(elf), peelf::Format::ELF);
     EXPECT_EQ(peelf::detect_format(pe), peelf::Format::PE);
     EXPECT_EQ(peelf::detect_format(junk), peelf::Format::Unknown);
+}
+
+TEST(BinaryImage, SharedImageRetainsTheInputLeaseForDeferredByteReads) {
+    auto file = std::make_shared<std::vector<std::uint8_t>>(read_all(fixture_path("hello.elf")));
+    ASSERT_FALSE(file->empty());
+    const std::weak_ptr lease(file);
+    auto image = peelf::parse_shared_image({file, file->data()}, file->size());
+    ASSERT_TRUE(image) << image.error().message;
+    file.reset();
+    ASSERT_FALSE(lease.expired());
+    const auto magic = (*image)->read_bytes_at_offset(0, 4);
+    ASSERT_TRUE(magic);
+    EXPECT_EQ(*magic, (std::vector<std::uint8_t>{0x7f, 'E', 'L', 'F'}));
+    image->reset();
+    EXPECT_TRUE(lease.expired());
+    EXPECT_FALSE(peelf::parse_shared_image({}, 10));
 }
 
 TEST(BinaryImage, ParsesElfFixtureIdentity) {

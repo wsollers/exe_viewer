@@ -1,0 +1,126 @@
+// SPDX-License-Identifier: BSD-2-Clause
+#include "database.hpp"
+#include "schema.hpp"
+
+#include <charconv>
+#include <iostream>
+#include <set>
+
+namespace peelf::index {
+namespace {
+std::uint64_t number(std::string_view input, std::uint64_t maximum = UINT64_MAX) {
+    std::uint64_t value{};
+    const auto result = std::from_chars(input.data(), input.data() + input.size(), value);
+    if (result.ec != std::errc{} || result.ptr != input.data() + input.size() || value > maximum)
+        throw std::runtime_error("invalid numeric option");
+    return value;
+}
+
+int run(const std::vector<std::string>& args) {
+    if (args.size() == 2 && args[1] == "--version") {
+        std::cout << "{\"schema_version\":1,\"backend\":\"builtin\",\"version\":" << quote(version)
+                  << ",\"commit\":" << quote(commit)
+                  << ",\"sqlite_version\":" << quote(sqlite3_libversion())
+                  << ",\"capstone_version\":\"5.0.6\"}\n";
+        return 0;
+    }
+    if (args.size() < 2 || args[1] == "--help") {
+        std::cout << "peelf-index export|merge --output DIR (--image FILE [--debug FILE] | "
+                     "--manifest FILE)\n"
+                     "    [--threads N] [--shards N] [--output-map JSON] [--shard K/N] "
+                     "[--max-records N]\n"
+                     "peelf-index query --output DIR < requests.jsonl\n"
+                     "peelf-index import-run --output DIR --dataset DB --report FILE\n"
+                     "peelf-index test-observation --output DIR --dataset DB < requests.jsonl\n"
+                     "peelf-index compare --output DIR --other DIR < requests.jsonl\n";
+        return args.size() < 2 ? 1 : 0;
+    }
+    Options opts;
+    const auto& command = args[1];
+    opts.merge = command == "merge";
+    const bool producing = command == "export" || opts.merge;
+    std::set<std::string> seen;
+    std::optional<unsigned> denominator;
+    for (std::size_t i = 2; i < args.size(); i += 2) {
+        const auto& option = args[i];
+        if (i + 1 >= args.size() || !seen.insert(option).second)
+            throw std::runtime_error("missing value or repeated option: " + option);
+        const std::string_view value = args[i + 1];
+        const fs::path path(
+            std::u8string_view(reinterpret_cast<const char8_t*>(value.data()), value.size()));
+        if (option == "--output")
+            opts.output = path;
+        else if (producing && option == "--image")
+            opts.image = path;
+        else if (producing && option == "--debug")
+            opts.debug = path;
+        else if (producing && option == "--manifest")
+            opts.manifest = path;
+        else if (producing && option == "--output-map")
+            opts.map = path;
+        else if (producing && option == "--threads")
+            opts.threads = static_cast<unsigned>(number(value, 256));
+        else if (producing && option == "--shards")
+            opts.shards = static_cast<unsigned>(number(value, 256));
+        else if (producing && option == "--max-records")
+            opts.max_records = number(value);
+        else if (command == "export" && option == "--shard") {
+            const auto slash = value.find('/');
+            if (slash == value.npos)
+                throw std::runtime_error("expected zero-based shard K/N");
+            opts.single = static_cast<unsigned>(number(value.substr(0, slash), 255));
+            denominator = static_cast<unsigned>(number(value.substr(slash + 1), 256));
+        } else if ((command == "import-run" || command == "test-observation") &&
+                   option == "--dataset")
+            opts.dataset = path;
+        else if (command == "import-run" && option == "--report")
+            opts.report = path;
+        else if (command == "compare" && option == "--other")
+            opts.other = path;
+        else
+            throw std::runtime_error("unknown or inapplicable option: " + option);
+    }
+    if (opts.output.empty())
+        throw std::runtime_error("--output required");
+    if (producing) {
+        if (denominator && !seen.contains("--shards"))
+            opts.shards = *denominator;
+        if (opts.image.empty() == opts.manifest.empty() ||
+            (!opts.manifest.empty() && !opts.debug.empty()) || !opts.threads || !opts.shards ||
+            (denominator && (*denominator != opts.shards || *opts.single >= *denominator)))
+            throw std::runtime_error(
+                "invalid input selection, thread count or shard specification");
+        return export_index(opts);
+    }
+    Published index(opts.output);
+    if (command == "query")
+        query(index.db.get(), index.digest, std::cin, std::cout);
+    else if (command == "import-run" && !opts.dataset.empty() && !opts.report.empty())
+        import_run(index.db.get(), index.digest, opts.report, opts.dataset);
+    else if (command == "test-observation" && !opts.dataset.empty())
+        observation(index.db.get(), index.digest, opts.dataset, std::cin, std::cout);
+    else if (command == "compare" && !opts.other.empty()) {
+        Published other(opts.other);
+        compare(index.db.get(), other.db.get(), std::cin, std::cout);
+    } else
+        throw std::runtime_error("unknown command or missing argument");
+    return std::cin.bad() || !std::cout.flush() ? 1 : 0;
+}
+} // namespace
+} // namespace peelf::index
+
+#ifdef _WIN32
+int wmain(int argc, wchar_t** argv) {
+#else
+int main(int argc, char** argv) {
+#endif
+    try {
+        std::vector<std::string> args;
+        for (int i = 0; i < argc; ++i)
+            args.push_back(peelf::index::utf8(argv[i]));
+        return peelf::index::run(args);
+    } catch (const std::exception& error) {
+        std::cerr << "peelf-index: " << error.what() << '\n';
+        return 1;
+    }
+}

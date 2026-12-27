@@ -4,6 +4,7 @@
 
 #include <peelf/foundation/parse_budget.hpp>
 #include <peelf/foundation/sha256.hpp>
+#include <peelf/symbols/index/records.hpp>
 
 #include <algorithm>
 #include <array>
@@ -121,6 +122,10 @@ constexpr std::uint16_t kSLProc32Id = 0x1146u;
 constexpr std::uint16_t kSGProc32Id = 0x1147u;
 constexpr std::uint16_t kSInlineSite = 0x114du;
 constexpr std::uint16_t kSInlineSiteEnd = 0x114eu;
+constexpr std::uint16_t kSProcIdEnd = 0x114fu;
+constexpr std::uint16_t kSLProc32Dpc = 0x1155u;
+constexpr std::uint16_t kSLProc32DpcId = 0x1156u;
+constexpr std::uint16_t kSInlineSite2 = 0x115du;
 
 constexpr std::uint32_t kPubSymFlagFunction = 0x0000'0002u;
 
@@ -128,6 +133,7 @@ constexpr std::uint32_t kPubSymFlagFunction = 0x0000'0002u;
 constexpr std::uint32_t kCvSignatureC13 = 4u;
 constexpr std::uint32_t kDebugSLines = 0x0000'00F2u;
 constexpr std::uint32_t kDebugSFileChksms = 0x0000'00F4u;
+constexpr std::uint32_t kDebugSInlineeLines = 0x0000'00F6u;
 constexpr std::uint32_t kDebugSIgnoreFlag = 0x8000'0000u;
 constexpr std::uint16_t kCvLinesHaveColumns = 0x0001u;
 
@@ -282,9 +288,11 @@ struct MsfDirectory {
     std::vector<std::uint32_t> block_indices{};
 };
 
-[[nodiscard]] Result<MsfSuperBlock> parse_msf7_superblock(
-    std::span<const std::uint8_t> header_bytes,
-    std::uint64_t total_file_bytes) {
+enum class MsfAccess { Materialize, Windowed };
+
+[[nodiscard]] Result<MsfSuperBlock>
+parse_msf7_superblock(std::span<const std::uint8_t> header_bytes, std::uint64_t total_file_bytes,
+                      bool* resource_limit = nullptr) {
     if (header_bytes.size() < kMsf7SuperBlockSize || total_file_bytes < kMsf7SuperBlockSize) {
         return make_error("PDB buffer is smaller than MSF 7.00 SuperBlock (56 bytes)");
     }
@@ -309,8 +317,8 @@ struct MsfDirectory {
     if (sb.block_map_addr == 0u || sb.block_map_addr >= sb.num_blocks) {
         return make_error("MSF 7.00 block_map_addr is out of bounds");
     }
-    if (sb.num_directory_bytes < 4u || sb.num_directory_bytes > kMaxDirectoryBytes) {
-        return make_error("MSF 7.00 num_directory_bytes is invalid or exceeds safety cap");
+    if (sb.num_directory_bytes < 4u) {
+        return make_error("MSF 7.00 num_directory_bytes is invalid");
     }
 
     const std::uint64_t num_dir_blocks =
@@ -322,24 +330,33 @@ struct MsfDirectory {
         num_dir_blocks > (total_file_bytes - block_map_offset) / 4ull) {
         return make_error("MSF 7.00 directory block map extends past end of file");
     }
+    if (sb.num_directory_bytes > kMaxDirectoryBytes) {
+        if (resource_limit)
+            *resource_limit = true;
+        return make_error("MSF resource limit: directory exceeds 64 MiB");
+    }
 
     return sb;
 }
 
-[[nodiscard]] Result<MsfDirectory> parse_msf7_directory_bytes(
-    const MsfSuperBlock& sb,
-    std::span<const std::uint8_t> dir_bytes) {
+[[nodiscard]] Result<MsfDirectory>
+parse_msf7_directory_bytes(const MsfSuperBlock& sb, std::span<const std::uint8_t> dir_bytes,
+                           MsfAccess access = MsfAccess::Materialize,
+                           bool* resource_limit = nullptr) {
     if (dir_bytes.size() < 4u) {
         return make_error("MSF 7.00 stream directory is truncated");
     }
 
     const std::uint32_t num_streams = load_u32_le(dir_bytes, 0u);
-    if (num_streams < 2u || num_streams > kMaxStreams) {
-        return make_error(
-            std::format("MSF 7.00 num_streams ({}) is invalid or exceeds cap", num_streams));
-    }
+    if (num_streams < 2u)
+        return make_error("MSF 7.00 stream count is invalid");
     if (static_cast<std::uint64_t>(num_streams) > (dir_bytes.size() - 4u) / 4u) {
         return make_error("MSF 7.00 stream size table extends past directory buffer");
+    }
+    if (num_streams > kMaxStreams) {
+        if (resource_limit)
+            *resource_limit = true;
+        return make_error("MSF resource limit: more than 262144 streams");
     }
 
     MsfDirectory dir{};
@@ -356,7 +373,7 @@ struct MsfDirectory {
             entry.block_count = 0u;
             continue;
         }
-        if (raw_size > kMaxSingleStreamBytes) {
+        if (access == MsfAccess::Materialize && raw_size > kMaxSingleStreamBytes) {
             return make_error(
                 std::format("MSF 7.00 stream {} size ({}) exceeds safety cap", i, raw_size));
         }
@@ -399,40 +416,42 @@ struct MsfDirectory {
 
 class MsfMemoryReader {
 public:
-    static Result<MsfMemoryReader> open(std::span<const std::uint8_t> bytes) {
-        auto sb = parse_msf7_superblock(bytes, bytes.size());
-        if (!sb) {
-            return std::unexpected(sb.error());
-        }
+  static Result<MsfMemoryReader> open(std::span<const std::uint8_t> bytes,
+                                      MsfAccess access = MsfAccess::Materialize,
+                                      bool* resource_limit = nullptr) {
+      auto sb = parse_msf7_superblock(bytes, bytes.size(), resource_limit);
+      if (!sb) {
+          return std::unexpected(sb.error());
+      }
 
-        const std::size_t num_dir_blocks = static_cast<std::size_t>(
-            (static_cast<std::uint64_t>(sb->num_directory_bytes) + sb->block_size - 1ull) /
-            sb->block_size);
-        const std::size_t block_map_off =
-            static_cast<std::size_t>(static_cast<std::uint64_t>(sb->block_map_addr) * sb->block_size);
+      const std::size_t num_dir_blocks = static_cast<std::size_t>(
+          (static_cast<std::uint64_t>(sb->num_directory_bytes) + sb->block_size - 1ull) /
+          sb->block_size);
+      const std::size_t block_map_off =
+          static_cast<std::size_t>(static_cast<std::uint64_t>(sb->block_map_addr) * sb->block_size);
 
-        std::vector<std::uint8_t> dir_bytes(sb->num_directory_bytes);
-        std::size_t copied = 0u;
-        for (std::size_t i = 0; i < num_dir_blocks; ++i) {
-            const std::uint32_t blk = load_u32_le(bytes, block_map_off + i * 4u);
-            if (blk == 0u || blk >= sb->num_blocks) {
-                return make_error("MSF 7.00 directory block map contains out-of-bounds block index");
-            }
-            const std::size_t blk_byte_off =
-                static_cast<std::size_t>(static_cast<std::uint64_t>(blk) * sb->block_size);
-            const std::size_t chunk =
-                std::min<std::size_t>(sb->block_size, dir_bytes.size() - copied);
-            std::memcpy(dir_bytes.data() + copied, bytes.data() + blk_byte_off, chunk);
-            copied += chunk;
-        }
+      std::vector<std::uint8_t> dir_bytes(sb->num_directory_bytes);
+      std::size_t copied = 0u;
+      for (std::size_t i = 0; i < num_dir_blocks; ++i) {
+          const std::uint32_t blk = load_u32_le(bytes, block_map_off + i * 4u);
+          if (blk == 0u || blk >= sb->num_blocks) {
+              return make_error("MSF 7.00 directory block map contains out-of-bounds block index");
+          }
+          const std::size_t blk_byte_off =
+              static_cast<std::size_t>(static_cast<std::uint64_t>(blk) * sb->block_size);
+          const std::size_t chunk =
+              std::min<std::size_t>(sb->block_size, dir_bytes.size() - copied);
+          std::memcpy(dir_bytes.data() + copied, bytes.data() + blk_byte_off, chunk);
+          copied += chunk;
+      }
 
-        auto dir = parse_msf7_directory_bytes(*sb, dir_bytes);
-        if (!dir) {
-            return std::unexpected(dir.error());
-        }
+      auto dir = parse_msf7_directory_bytes(*sb, dir_bytes, access, resource_limit);
+      if (!dir) {
+          return std::unexpected(dir.error());
+      }
 
-        return MsfMemoryReader(bytes, std::move(*dir));
-    }
+      return MsfMemoryReader(bytes, std::move(*dir));
+  }
 
     [[nodiscard]] std::uint32_t num_streams() const noexcept {
         return static_cast<std::uint32_t>(dir_.streams.size());
@@ -461,23 +480,13 @@ public:
         if (entry.byte_size == 0u) {
             return std::vector<std::uint8_t>{};
         }
-        if (entry.byte_size > kMaxTotalMaterializedBytes - materialized_bytes_) {
+        if (entry.byte_size > kMaxSingleStreamBytes ||
+            entry.byte_size > kMaxTotalMaterializedBytes - materialized_bytes_) {
             return make_error("PDB cumulative materialized stream bytes exceed memory safety cap");
         }
         materialized_bytes_ += entry.byte_size;
 
-        std::vector<std::uint8_t> out(entry.byte_size);
-        std::size_t copied = 0u;
-        const std::uint32_t block_size = dir_.super.block_size;
-        for (std::size_t i = 0; i < entry.block_count; ++i) {
-            const std::uint32_t blk = dir_.block_indices[entry.first_block_index + i];
-            const std::size_t blk_off =
-                static_cast<std::size_t>(static_cast<std::uint64_t>(blk) * block_size);
-            const std::size_t chunk = std::min<std::size_t>(block_size, out.size() - copied);
-            std::memcpy(out.data() + copied, bytes_.data() + blk_off, chunk);
-            copied += chunk;
-        }
-        return out;
+        return read_stream_prefix(stream_idx, entry.byte_size);
     }
 
     [[nodiscard]] Result<std::vector<std::uint8_t>> read_stream_prefix(std::uint32_t stream_idx,
@@ -487,18 +496,47 @@ public:
         }
         const MsfStreamEntry& entry = dir_.streams[stream_idx];
         const std::size_t target = std::min<std::size_t>(entry.byte_size, max_bytes);
-        std::vector<std::uint8_t> out(target);
-        std::size_t copied = 0u;
-        const std::uint32_t block_size = dir_.super.block_size;
-        for (std::size_t i = 0; i < entry.block_count && copied < target; ++i) {
-            const std::uint32_t blk = dir_.block_indices[entry.first_block_index + i];
-            const std::size_t blk_off =
-                static_cast<std::size_t>(static_cast<std::uint64_t>(blk) * block_size);
-            const std::size_t chunk = std::min<std::size_t>(block_size, target - copied);
-            std::memcpy(out.data() + copied, bytes_.data() + blk_off, chunk);
-            copied += chunk;
-        }
+        if (target > kMaxSingleStreamBytes)
+            return make_error("MSF stream prefix exceeds safety cap");
+        std::vector<std::uint8_t> out;
+        const auto view = window(stream_idx, 0u, target, out);
+        if (out.empty() && !view.empty())
+            out.assign(view.begin(), view.end());
         return out;
+    }
+
+    [[nodiscard]] std::span<const std::uint8_t> chunk(std::uint32_t stream, std::size_t off,
+                                                      std::size_t size) const noexcept {
+        if (off >= stream_size(stream))
+            return {};
+        const auto& entry = dir_.streams[stream];
+        const std::size_t block_size = dir_.super.block_size;
+        const auto block = dir_.block_indices[entry.first_block_index + off / block_size];
+        const auto within = off % block_size;
+        const auto bytes = std::min({size, block_size - within, entry.byte_size - off});
+        return bytes_.subspan(block * block_size + within, bytes);
+    }
+
+    // A window borrows the mapping, or scratch for a record straddling MSF blocks.
+    [[nodiscard]] std::span<const std::uint8_t> window(std::uint32_t stream, std::size_t off,
+                                                       std::size_t size,
+                                                       std::vector<std::uint8_t>& scratch) const {
+        if (!has_stream(stream) || off > stream_size(stream) || size > stream_size(stream) - off ||
+            size > kMaxSingleStreamBytes) {
+            return {};
+        }
+        std::size_t copied = 0u;
+        while (copied < size) {
+            const auto data = chunk(stream, off, size - copied);
+            if (data.size() == size)
+                return data;
+            if (!copied)
+                scratch.resize(size);
+            std::memcpy(scratch.data() + copied, data.data(), data.size());
+            copied += data.size();
+            off += data.size();
+        }
+        return std::span<const std::uint8_t>(scratch).first(size);
     }
 
 private:
@@ -519,7 +557,8 @@ struct ParsedPdbInfo {
     std::optional<std::uint32_t> names_stream_index{};
 };
 
-[[nodiscard]] Result<ParsedPdbInfo> parse_pdb_info_stream(std::span<const std::uint8_t> s1) {
+[[nodiscard]] Result<ParsedPdbInfo> parse_pdb_info_stream(auto s1, auto read_key,
+                                                          bool* resource_limit = nullptr) {
     if (s1.size() < 28u) {
         return make_error("PDB Info Stream (Stream 1) is smaller than 28-byte header");
     }
@@ -528,7 +567,8 @@ struct ParsedPdbInfo {
     out.identity.version = load_u32_le(s1, 0u);
     out.identity.signature = load_u32_le(s1, 4u);
     out.identity.info_age = load_u32_le(s1, 8u);
-    std::copy_n(s1.data() + 12u, 16u, out.identity.guid.data());
+    for (std::size_t i = 0u; i < out.identity.guid.size(); ++i)
+        out.identity.guid[i] = s1[12u + i];
 
     if (s1.size() == 28u) {
         return out;
@@ -543,7 +583,7 @@ struct ParsedPdbInfo {
         return make_error("PDB Named Stream Map string buffer extends past Stream 1");
     }
 
-    const std::span<const std::uint8_t> str_buf = s1.subspan(cursor, *str_buf_size);
+    const auto str_buf = s1.subspan(cursor, *str_buf_size);
     cursor += *str_buf_size;
 
     // Allow zero-padded minimal synthetic Stream 1 without a trailing hash table.
@@ -556,14 +596,23 @@ struct ParsedPdbInfo {
     if (!ht_size || !ht_capacity) {
         return make_error("Truncated PDB Named Stream Map hash header");
     }
-    if (*ht_size > *ht_capacity || *ht_capacity > kMaxNamedStreamBuckets) {
+    if (*ht_size > *ht_capacity) {
         return make_error("Invalid PDB Named Stream Map hash capacity");
+    }
+    if (*ht_capacity > kMaxNamedStreamBuckets) {
+        if (resource_limit)
+            *resource_limit = true;
+        return make_error("PDB Named Stream Map exceeds 65536 buckets");
     }
 
     const auto present_words_cnt = read_u32(s1, cursor);
-    if (!present_words_cnt || *present_words_cnt > 4096u ||
-        *present_words_cnt > (s1.size() - cursor) / 4u) {
+    if (!present_words_cnt || *present_words_cnt > (s1.size() - cursor) / 4u) {
         return make_error("Invalid or truncated PDB Named Stream Map present bitset");
+    }
+    if (*present_words_cnt > 4096u) {
+        if (resource_limit)
+            *resource_limit = true;
+        return make_error("PDB Named Stream Map present bitset exceeds 4096 words");
     }
     std::vector<std::uint32_t> present_words(*present_words_cnt);
     for (std::uint32_t i = 0; i < *present_words_cnt; ++i) {
@@ -572,9 +621,13 @@ struct ParsedPdbInfo {
     }
 
     const auto deleted_words_cnt = read_u32(s1, cursor);
-    if (!deleted_words_cnt || *deleted_words_cnt > 4096u ||
-        *deleted_words_cnt > (s1.size() - cursor) / 4u) {
+    if (!deleted_words_cnt || *deleted_words_cnt > (s1.size() - cursor) / 4u) {
         return make_error("Invalid or truncated PDB Named Stream Map deleted bitset");
+    }
+    if (*deleted_words_cnt > 4096u) {
+        if (resource_limit)
+            *resource_limit = true;
+        return make_error("PDB Named Stream Map deleted bitset exceeds 4096 words");
     }
     cursor += static_cast<std::size_t>(*deleted_words_cnt) * 4u;
 
@@ -600,7 +653,7 @@ struct ParsedPdbInfo {
                 return make_error("PDB Named Stream Map key offset exceeds string buffer");
             }
             std::size_t name_cursor = *key_off;
-            const auto stream_name = read_cstr(str_buf, name_cursor);
+            const auto stream_name = read_key(str_buf, name_cursor);
             if (!stream_name) {
                 return std::unexpected(stream_name.error());
             }
@@ -615,27 +668,34 @@ struct ParsedPdbInfo {
 
 class PdbNamesTable {
 public:
-    static Result<PdbNamesTable> parse(std::span<const std::uint8_t> raw) {
-        if (raw.size() < 12u) {
-            return make_error("PDB /names stream is smaller than 12-byte header");
-        }
-        const std::uint32_t magic = load_u32_le(raw, 0u);
-        if (magic != kPdbNamesMagic) {
-            return make_error("PDB /names stream has invalid signature");
-        }
-        const std::uint32_t hash_ver = load_u32_le(raw, 4u);
-        if (hash_ver != 1u && hash_ver != 2u) {
-            return make_error("Unsupported PDB /names hash version");
-        }
-        const std::uint32_t byte_size = load_u32_le(raw, 8u);
-        if (byte_size > raw.size() - 12u) {
-            return make_error("PDB /names string buffer extends past stream end");
-        }
+  static Result<std::uint32_t> string_bytes(const auto& raw) {
+      if (raw.size() < 12u) {
+          return make_error("PDB /names stream is smaller than 12-byte header");
+      }
+      const std::uint32_t magic = load_u32_le(raw, 0u);
+      if (magic != kPdbNamesMagic) {
+          return make_error("PDB /names stream has invalid signature");
+      }
+      const std::uint32_t hash_ver = load_u32_le(raw, 4u);
+      if (hash_ver != 1u && hash_ver != 2u) {
+          return make_error("Unsupported PDB /names hash version");
+      }
+      const std::uint32_t byte_size = load_u32_le(raw, 8u);
+      if (byte_size > raw.size() - 12u) {
+          return make_error("PDB /names string buffer extends past stream end");
+      }
+      return byte_size;
+  }
 
-        PdbNamesTable table{};
-        table.buffer_.assign(raw.begin() + 12, raw.begin() + 12 + static_cast<std::ptrdiff_t>(byte_size));
-        return table;
-    }
+  static Result<PdbNamesTable> parse(std::span<const std::uint8_t> raw) {
+      const auto byte_size = string_bytes(raw);
+      if (!byte_size)
+          return std::unexpected(byte_size.error());
+      PdbNamesTable table{};
+      table.buffer_.assign(raw.begin() + 12,
+                           raw.begin() + 12 + static_cast<std::ptrdiff_t>(*byte_size));
+      return table;
+  }
 
     [[nodiscard]] Result<std::string> lookup(std::uint32_t offset) const {
         if (buffer_.empty() && offset == 0u) {
@@ -1767,6 +1827,62 @@ private:
 // Section Header & OMAP RVA Translation
 // ============================================================================
 
+template <class Bytes> struct DbiLayout {
+    Bytes modules, debug;
+
+    [[nodiscard]] std::uint16_t stream(std::size_t slot) const noexcept {
+        return slot < debug.size() / 2u ? load_u16_le(debug, slot * 2u) : kInvalidStreamIndex16;
+    }
+};
+
+template <class Bytes> [[nodiscard]] Result<DbiLayout<Bytes>> parse_dbi_layout(Bytes dbi) {
+    if (dbi.size() < 64u) {
+        return make_error("PDB DBI stream (Stream 3) is smaller than 64-byte DbiStreamHeader");
+    }
+    std::uint64_t total = 64u;
+    // The EC substream precedes the optional debug header, despite their header field order.
+    for (const auto field : {24u, 28u, 32u, 36u, 40u, 52u, 48u}) {
+        const auto size = load_u32_le(dbi, field);
+        if (size > 0x7fff'ffffu) {
+            return make_error("PDB DbiStreamHeader contains negative substream size");
+        }
+        total += size;
+    }
+    if (total > dbi.size()) {
+        return make_error("PDB DBI substreams extend past end of Stream 3");
+    }
+    const auto debug_size = load_u32_le(dbi, 48u);
+    return DbiLayout<Bytes>{dbi.subspan(64u, load_u32_le(dbi, 24u)),
+                            dbi.subspan(static_cast<std::size_t>(total) - debug_size, debug_size)};
+}
+
+struct DbiModule {
+    std::uint16_t stream{};
+    std::uint32_t symbols{}, c11{}, c13{};
+    std::string name, object;
+
+    [[nodiscard]] std::uint64_t size() const noexcept {
+        return static_cast<std::uint64_t>(symbols) + c11 + c13;
+    }
+};
+
+[[nodiscard]] Result<DbiModule> read_dbi_module(auto modules, std::size_t& cursor, auto read_name) {
+    if (cursor > modules.size() || modules.size() - cursor < 64u) {
+        return make_error("Truncated DBI ModInfo record header");
+    }
+    const auto header = modules.subspan(cursor, 64u);
+    cursor += 64u;
+    auto name = read_name(modules, cursor);
+    if (!name)
+        return std::unexpected(name.error());
+    auto object = read_name(modules, cursor);
+    if (!object)
+        return std::unexpected(object.error());
+    cursor = std::min(modules.size(), (cursor + 3u) & ~std::size_t{3u});
+    return DbiModule{load_u16_le(header, 34u), load_u32_le(header, 36u), load_u32_le(header, 40u),
+                     load_u32_le(header, 44u), std::move(*name),         std::move(*object)};
+}
+
 struct OmapEntry {
     std::uint32_t rva_from = 0;
     std::uint32_t rva_to = 0;
@@ -2539,7 +2655,1117 @@ void merge_and_deduplicate_pdb_symbols(std::vector<PdbSymbol>& symbols,
     return {};
 }
 
+// The index walks physical records, not the viewer's deduplicated, budgeted debug data.
+constexpr std::size_t kIndexTableBytes = 32u * 1024u * 1024u;
+constexpr std::size_t kIndexPathBytes = 64u * 1024u;
+constexpr std::size_t kIndexScopeDepth = 1024u;
+
+template <class T> [[nodiscard]] bool append_index_entry(std::vector<T>& table, T entry) {
+    constexpr auto limit = kIndexTableBytes / sizeof(T);
+    if (table.size() == limit)
+        return false;
+    if (table.size() == table.capacity()) {
+        table.reserve(std::min(limit, std::max<std::size_t>(16u, table.size() * 2u)));
+    }
+    table.push_back(entry);
+    return true;
+}
+
+// Checked logical MSF slice: even a multi-gigabyte C13 substream needs no contiguous
+// copy. A fixed-width field can straddle at most two validated physical blocks.
+class MsfSlice {
+  public:
+    MsfSlice() = default;
+    MsfSlice(const MsfMemoryReader& msf, std::uint32_t stream)
+        : msf_(&msf), stream_(stream), size_(msf.stream_size(stream)) {}
+
+    [[nodiscard]] std::size_t size() const noexcept { return size_; }
+    [[nodiscard]] bool empty() const noexcept { return !size_; }
+    [[nodiscard]] MsfSlice subspan(std::size_t off,
+                                   std::size_t length = std::dynamic_extent) const {
+        if (off > size_)
+            return {};
+        if (length == std::dynamic_extent)
+            length = size_ - off;
+        if (length > size_ - off)
+            return {};
+        auto view = *this;
+        view.base_ += off;
+        view.size_ = length;
+        return view;
+    }
+
+    [[nodiscard]] std::span<const std::uint8_t> chunk(std::size_t off, std::size_t length) const {
+        if (off >= size_)
+            return {};
+        return msf_->chunk(stream_, base_ + off, std::min(length, size_ - off));
+    }
+
+    [[nodiscard]] std::uint8_t operator[](std::size_t off) const { return chunk(off, 1u).front(); }
+
+    [[nodiscard]] std::size_t align4(std::size_t off) const {
+        const auto padding = (4u - (off & 3u)) & 3u;
+        return off + std::min(padding, size_ - off);
+    }
+
+    [[nodiscard]] bool zero() const {
+        for (std::size_t i = 0; i < size_; ++i) {
+            if ((*this)[i])
+                return false;
+        }
+        return true;
+    }
+
+    template <std::size_t N>
+    [[nodiscard]] std::span<const std::uint8_t> field(std::size_t off,
+                                                      std::array<std::uint8_t, N>& scratch) const {
+        const auto first = chunk(off, N);
+        if (first.size() == N)
+            return first;
+        const auto second = chunk(off + first.size(), N - first.size());
+        const auto tail = std::ranges::copy(first, scratch.begin()).out;
+        std::ranges::copy(second, tail);
+        return scratch;
+    }
+
+  private:
+    const MsfMemoryReader* msf_{};
+    std::uint32_t stream_{};
+    std::size_t base_{}, size_{};
+};
+
+[[nodiscard]] std::uint32_t load_u32_le(MsfSlice bytes, std::size_t off) {
+    std::array<std::uint8_t, 4> field{};
+    return load_u32_le(bytes.field(off, field), 0u);
+}
+
+[[nodiscard]] std::uint16_t load_u16_le(MsfSlice bytes, std::size_t off) {
+    std::array<std::uint8_t, 2> field{};
+    return load_u16_le(bytes.field(off, field), 0u);
+}
+
+[[nodiscard]] Result<std::uint32_t> read_u32(MsfSlice bytes, std::size_t& cursor) {
+    if (cursor > bytes.size() || bytes.size() - cursor < 4u) {
+        return make_error("Unexpected EOF reading uint32 in PDB record");
+    }
+    const auto value = load_u32_le(bytes, cursor);
+    cursor += 4u;
+    return value;
+}
+
+enum class PdbSource { Found, Invalid, Resource };
+
+[[nodiscard]] PdbSource index_path(MsfSlice bytes, std::size_t& cursor, std::string& path,
+                                   bool skip_long = false) {
+    std::string value;
+    bool limited = false;
+    while (cursor < bytes.size()) {
+        const auto block = bytes.chunk(cursor, bytes.size() - cursor);
+        const auto end = std::ranges::find(block, std::uint8_t{});
+        const auto length = static_cast<std::size_t>(end - block.begin());
+        cursor += length;
+        if (length > kIndexPathBytes - value.size())
+            limited = true;
+        if (limited && !skip_long)
+            return PdbSource::Resource;
+        if (!limited)
+            value.append(reinterpret_cast<const char*>(block.data()), length);
+        if (end != block.end()) {
+            ++cursor;
+            if (limited)
+                return PdbSource::Resource;
+            path = std::move(value);
+            return PdbSource::Found;
+        }
+    }
+    return PdbSource::Invalid;
+}
+
+struct PdbScope {
+    index::Sink& sink;
+    std::string unit;
+
+    PdbScope(index::Sink& target, std::uint32_t stream)
+        : sink(target), unit(std::format("pdb:{}", stream)) {}
+
+    [[nodiscard]] std::string at(std::size_t off) const { return std::format("{}:{}", unit, off); }
+
+    [[nodiscard]] index::Counts counts(std::string family, std::string basis) const {
+        return {std::move(family), unit, std::move(basis), std::nullopt};
+    }
+
+    void gap(std::string family, std::size_t off, std::string code, std::string needed,
+             std::optional<std::uint64_t> start = {}, std::optional<std::uint64_t> end = {}) const {
+        sink.gap(
+            {std::move(family), unit, at(off), std::move(code), std::move(needed), start, end});
+    }
+
+    void resource(std::string family, std::size_t off, std::string needed) const {
+        gap(std::move(family), off, "resource-limit", std::move(needed));
+    }
+};
+
+// TPI and IPI have identical framing. Only IPI needs a sparse directory for inlinee lookups.
+class PdbTypeRecords {
+  public:
+    explicit PdbTypeRecords(const MsfMemoryReader& msf) : msf_(msf) {}
+
+    void scan(std::uint32_t stream, index::Sink& sink) {
+        const bool ipi = stream == 4u;
+        const PdbScope scope(sink, stream);
+        auto counts = scope.counts(ipi ? "pdb.ipi" : "pdb.tpi", "TypeIndexEnd - TypeIndexBegin");
+        std::vector<std::uint8_t> scratch;
+        const auto header = msf_.window(stream, 0u, 56u, scratch);
+        if (ipi && (header.empty() || load_u32_le(header, 0u) != 20040203u)) {
+            return; // Stream 4 may be an ordinary stream in a PDB without an IPI.
+        }
+        if (msf_.stream_size(stream) == 0u) {
+            counts.expected = 0u;
+            sink.counts(counts);
+            return;
+        }
+        const auto fail = [&](std::size_t off, const char* code) {
+            ++counts.malformed;
+            scope.gap(counts.family, off, code, "Complete CodeView type stream");
+        };
+        if (header.empty()) {
+            fail(0u, "truncated-type-header");
+            sink.counts(counts);
+            return;
+        }
+        const auto header_size = load_u32_le(header, 4u);
+        first_ = load_u32_le(header, 8u);
+        const auto last = load_u32_le(header, 12u);
+        const auto bytes = load_u32_le(header, 16u);
+        if (first_ >= 0x1000u && last >= first_)
+            counts.expected = last - first_;
+        if (!counts.expected || header_size < 56u || header_size > msf_.stream_size(stream) ||
+            bytes > msf_.stream_size(stream) - header_size) {
+            fail(0u, "invalid-type-header");
+            sink.counts(counts);
+            return;
+        }
+        const std::size_t end = static_cast<std::size_t>(header_size) + bytes;
+        std::size_t off = header_size;
+        while (off < end) {
+            const auto record = msf_.window(stream, off, 4u, scratch);
+            const auto length = record.empty() ? 0u : load_u16_le(record, 0u);
+            if (length < 2u || length + 2u > end - off) {
+                fail(off, "truncated-type-record");
+                break;
+            }
+            if (ipi && counts.read % stride == 0u &&
+                !append_index_entry(offsets_, static_cast<std::uint32_t>(off))) {
+                scope.resource(counts.family, off, "Larger IPI lookup directory");
+                counts.unsupported = counts.read;
+                sink.counts(counts);
+                return;
+            }
+            ++counts.read;
+            off += length + 2u;
+        }
+        if (counts.read != *counts.expected && !counts.malformed)
+            fail(off, "type-count-mismatch");
+        if (ipi) {
+            if (!counts.malformed)
+                count_ = last - first_;
+            counts.emitted = count_; // Indexed for lookup, not type layout expansion.
+        } else if (counts.read) {
+            counts.unsupported = counts.read;
+            scope.gap(counts.family, header_size, "type-layout-not-indexed",
+                      "Type layout producer; physical records counted only");
+        }
+        sink.counts(counts);
+    }
+
+    [[nodiscard]] std::string inlinee(std::uint32_t id) const {
+        if (id < first_ || id - first_ >= count_)
+            return {};
+        const auto index = id - first_;
+        std::size_t pos = offsets_[index / stride];
+        std::vector<std::uint8_t> scratch;
+        for (auto n = index % stride; n > 0u; --n) {
+            pos += 2u + load_u16_le(msf_.window(4u, pos, 2u, scratch), 0u);
+        }
+        const auto header = msf_.window(4u, pos, 4u, scratch);
+        const auto kind = load_u16_le(header, 2u);
+        if (kind != 0x1601u && kind != 0x1602u)
+            return {}; // LF_FUNC_ID / LF_MFUNC_ID
+        const auto data = msf_.window(4u, pos, 2u + load_u16_le(header, 0u), scratch);
+        std::size_t name = 12u;
+        return read_cstr(data, name).value_or(std::string{});
+    }
+
+  private:
+    // Even a maximal MSF stream of minimum-size records fits a 32 MiB lookup table.
+    static constexpr std::uint32_t stride = 128u;
+    static_assert(kIndexTableBytes / sizeof(std::uint32_t) * stride >= kNilStreamSize / 4u);
+    const MsfMemoryReader& msf_;
+    std::uint32_t first_{}, count_{};
+    std::vector<std::uint32_t> offsets_;
+};
+
+[[nodiscard]] std::optional<std::pair<std::uint32_t, std::uint32_t>>
+inline_extent(std::span<const std::uint8_t> annotations) {
+    // Accept only a single explicit CodeView binary annotation extent. Multiple ranges,
+    // implicit lengths and separated-code bases cannot be represented by one Function.
+    std::size_t cursor = 0u;
+    const auto operand = [&]() -> std::optional<std::uint32_t> {
+        if (cursor == annotations.size())
+            return {};
+        std::uint32_t value = annotations[cursor++];
+        if (value < 0x80u)
+            return value;
+        if (value >= 0xe0u)
+            return {};
+        const auto extra = value < 0xc0u ? 1u : 3u;
+        if (extra > annotations.size() - cursor)
+            return {};
+        value &= extra == 1u ? 0x3fu : 0x1fu;
+        for (auto n = extra; n != 0u; --n)
+            value = (value << 8u) | annotations[cursor++];
+        return value;
+    };
+    std::uint32_t start = 0u;
+    bool have_start = false;
+    while (cursor < annotations.size()) {
+        const auto op = operand();
+        const auto arg = operand();
+        if (!op || !arg)
+            return {};
+        if (*op == 1u || *op == 3u || *op == 11u) {
+            if (have_start)
+                return {};
+            start = *op == 11u ? *arg & 0xfu : *arg;
+            have_start = true;
+        } else if (*op == 4u || *op == 12u) {
+            if (*op == 12u) {
+                const auto delta = operand();
+                if (!delta || have_start)
+                    return {};
+                start = *delta;
+            }
+            if (!*arg || !std::ranges::all_of(annotations.subspan(cursor),
+                                              [](auto byte) { return byte == 0u; }))
+                return {};
+            return std::pair{start, *arg};
+        } else if ((*op < 5u || *op > 10u) && *op != 13u) {
+            return {};
+        }
+    }
+    return {};
+}
+
+struct PdbAddressMap {
+    const SectionRvaTranslator& translator;
+    const IBinaryImage& image;
+    bool omap;
+
+    [[nodiscard]] std::optional<std::uint64_t> range(std::uint16_t segment, std::uint32_t offset,
+                                                     std::uint32_t size) const {
+        // Point translation cannot establish that an entire range survived OMAP folding.
+        if (omap || !segment || segment > image.sections().size())
+            return {};
+        const auto rva = translator.to_rva(segment, offset);
+        if (!rva || !*rva || *rva > 0xffff'ffffu || size > 0x1'0000'0000ull - *rva)
+            return {};
+        const auto& section = image.sections()[segment - 1u];
+        const auto base = section.virtual_address >= image.image_base()
+                              ? section.virtual_address - image.image_base()
+                              : section.virtual_address;
+        const auto length = std::max(section.virtual_size, section.file_size);
+        if (*rva < base || *rva - base >= length || size > length - (*rva - base))
+            return {};
+        if (const auto* pe = image.pe_header();
+            pe && pe->size_of_image &&
+            (*rva >= pe->size_of_image || size > pe->size_of_image - *rva))
+            return {};
+        return rva;
+    }
+};
+
+class PdbC13 {
+    using Bytes = MsfSlice;
+    struct Fragment {
+        std::uint32_t offset{}, owner{};
+    };
+
+    const PdbScope& scope_;
+    std::size_t base_;
+    Bytes bytes_, checksums_, names_;
+    bool files_limited_{}, inlinees_limited_{}, fragments_limited_{}, names_limited_{};
+    std::vector<std::uint32_t> files_, inlinees_;
+    std::vector<Fragment> fragments_;
+    index::Counts lines_;
+
+    void malformed(std::size_t off, const char* code) {
+        ++lines_.malformed;
+        scope_.gap(lines_.family, base_ + off, code, "Complete C13 source line data");
+    }
+
+    [[nodiscard]] Bytes fragment(const Fragment& f) const {
+        return bytes_.subspan(f.offset, load_u32_le(bytes_, f.offset - 4u));
+    }
+
+    [[nodiscard]] static std::uint64_t key(std::uint16_t segment, std::uint32_t off) {
+        return (static_cast<std::uint64_t>(segment) << 32u) | off;
+    }
+
+    [[nodiscard]] std::uint64_t key_of(const Fragment& f) const {
+        return key(load_u16_le(bytes_, f.offset + 4u), load_u32_le(bytes_, f.offset));
+    }
+
+    void checksums(Bytes data, std::size_t off) {
+        if (!checksums_.empty()) {
+            malformed(off, "duplicate-checksum-table");
+            return;
+        }
+        checksums_ = data;
+        for (std::size_t i = 0; i < data.size();) {
+            if (data.size() - i < 6u || data[i + 4u] > data.size() - i - 6u) {
+                malformed(off + i, "truncated-checksum");
+                return;
+            }
+            if (!append_index_entry(files_, static_cast<std::uint32_t>(i))) {
+                files_limited_ = true;
+                scope_.resource(lines_.family, base_ + off + i, "Checksum directory over 32 MiB");
+                break;
+            }
+            i += (6u + data[i + 4u] + 3u) & ~3u;
+        }
+    }
+
+    void inlinees(Bytes data, std::size_t off) {
+        if (inlinees_limited_)
+            return;
+        if (data.size() < 4u || load_u32_le(data, 0u) > 1u) {
+            scope_.gap("pdb.inline", base_ + off, "invalid-inlinee-header",
+                       "C13 inlinee signature");
+            return;
+        }
+        const bool extended = load_u32_le(data, 0u) == 1u;
+        std::size_t i = 4u;
+        while (i < data.size()) {
+            const auto fixed = extended ? 16u : 12u;
+            if (data.size() - i < fixed)
+                break;
+            const auto extra = extended ? load_u32_le(data, i + 12u) : 0u;
+            if (extra > (data.size() - i - fixed) / 4u)
+                break;
+            if (!append_index_entry(inlinees_, static_cast<std::uint32_t>(off + i))) {
+                inlinees_limited_ = true;
+                scope_.resource("pdb.inline", base_ + off + i, "Inlinee directory over 32 MiB");
+                return;
+            }
+            i += fixed + extra * 4u;
+        }
+        if (i != data.size()) {
+            scope_.gap("pdb.inline", base_ + off + i, "truncated-inlinee", "C13 inlinee source");
+        }
+    }
+
+    [[nodiscard]] PdbSource source(std::uint32_t file, std::string& path,
+                                   std::string& digest) const {
+        if ((files_limited_ && file > files_.back()) || names_limited_)
+            return PdbSource::Resource;
+        if (!std::ranges::binary_search(files_, file))
+            return PdbSource::Invalid;
+        std::size_t offset = load_u32_le(checksums_, file);
+        const auto resolved = index_path(names_, offset, path);
+        if (resolved != PdbSource::Found)
+            return resolved;
+        if (path.empty())
+            return PdbSource::Invalid;
+        const auto length = checksums_[file + 4u];
+        const auto kind = checksums_[file + 5u];
+        if (kind == 0u && !length)
+            return PdbSource::Found;
+        if (kind == 1u && length == 16u)
+            digest = "md5:";
+        else if (kind == 2u && length == 20u)
+            digest = "sha1:";
+        else if (kind == 3u && length == 32u)
+            digest = "sha256:";
+        else
+            return PdbSource::Found; // Unknown or malformed checksum, not an unknown file.
+        constexpr std::string_view hex = "0123456789abcdef";
+        for (std::uint32_t i = 0; i < length; ++i) {
+            const auto byte = checksums_[file + 6u + i];
+            digest.push_back(hex[byte >> 4u]);
+            digest.push_back(hex[byte & 0xfu]);
+        }
+        return PdbSource::Found;
+    }
+
+    [[nodiscard]] static bool marker(std::uint32_t line) {
+        return !line || line == 0x00fe'efeeu || line == 0x00f0'0f00u;
+    }
+
+    // Check block framing before using either the line array or the trailing column array.
+    [[nodiscard]] static bool valid_block(Bytes block, bool columns) {
+        if (block.size() < 12u)
+            return false;
+        const auto size = load_u32_le(block, 8u);
+        return size >= 12u && size <= block.size() &&
+               load_u32_le(block, 4u) <= (size - 12u) / (columns ? 12u : 8u);
+    }
+
+    void rows(const Fragment& f, const PdbAddressMap& addresses) {
+        const auto data = fragment(f);
+        const auto size = load_u32_le(data, 8u);
+        const auto flags = load_u16_le(data, 6u);
+        const bool columns = (flags & kCvLinesHaveColumns) != 0u;
+        const auto rva = addresses.range(load_u16_le(data, 4u), load_u32_le(data, 0u), size);
+        // A single sorted block needs only lookahead. For interleaved file blocks
+        // retain just this contribution's deltas, never the expanded line records.
+        std::vector<std::uint32_t> boundaries;
+        bool ordered = true;
+        bool limited = false;
+        std::size_t end = 12u;
+        while (end < data.size()) {
+            const auto block = data.subspan(end);
+            if (block.size() < 12u)
+                lines_.expected.reset();
+            else if (lines_.expected)
+                *lines_.expected += load_u32_le(block, 4u);
+            if (!valid_block(block, columns)) {
+                malformed(f.offset + end, "invalid-line-block");
+                break;
+            }
+            const auto count = load_u32_le(block, 4u);
+            if (!rva || flags > 1u) {
+                lines_.read += count;
+                if (addresses.omap || flags > 1u)
+                    lines_.unsupported += count;
+                else
+                    lines_.malformed += count;
+            } else {
+                ordered = ordered && block.size() == load_u32_le(block, 8u);
+                for (std::uint32_t i = 1u; ordered && i < count; ++i) {
+                    ordered = load_u32_le(block, 12u + i * 8u) >= load_u32_le(block, 4u + i * 8u);
+                }
+                if (!ordered && !limited) {
+                    for (std::uint32_t i = 0u; i < count; ++i) {
+                        const auto delta = load_u32_le(block, 12u + i * 8u);
+                        if (delta < size && !append_index_entry(boundaries, delta)) {
+                            limited = true;
+                            scope_.resource(
+                                lines_.family, base_ + f.offset,
+                                "Line boundaries over 32 MiB; end addresses unavailable");
+                            break;
+                        }
+                    }
+                }
+            }
+            end += load_u32_le(block, 8u);
+        }
+        if (!rva || flags > 1u) {
+            scope_.gap(lines_.family, base_ + f.offset,
+                       addresses.omap
+                           ? "omap-unmapped"
+                           : (flags > 1u ? "unsupported-line-flags" : "invalid-line-rva"),
+                       "Known C13 format and contiguous image range");
+            return;
+        }
+        if (!limited)
+            std::ranges::sort(boundaries);
+        for (std::size_t pos = 12u; pos < end;) {
+            const auto block = data.subspan(pos);
+            const auto block_offset = base_ + f.offset + pos;
+            pos += load_u32_le(block, 8u);
+            const auto file = load_u32_le(block, 0u);
+            const auto count = load_u32_le(block, 4u);
+            lines_.read += count;
+            index::Line line;
+            line.unit = scope_.unit;
+            if (f.owner && f.owner != kNilStreamSize)
+                line.function = scope_.at(f.owner);
+            const auto resolved = source(file, line.source, line.source_digest);
+            if (resolved != PdbSource::Found) {
+                if (resolved == PdbSource::Resource) {
+                    lines_.unsupported += count;
+                    scope_.resource(lines_.family, block_offset,
+                                    "Available source directory and path up to 64 KiB");
+                } else {
+                    lines_.malformed += count;
+                    scope_.gap(lines_.family, block_offset, "missing-line-source",
+                               "Valid C13 file checksum and /names entry", *rva, *rva + size);
+                }
+                continue;
+            }
+            if (line.source_digest.empty() && (checksums_[file + 4u] || checksums_[file + 5u])) {
+                scope_.gap(lines_.family, block_offset, "unknown-checksum",
+                           "MD5, SHA1 or SHA256 digest");
+            }
+            std::uint32_t lookahead = 0u;
+            for (std::uint32_t i = 0u; i < count; ++i) {
+                const auto off = 12u + i * 8u;
+                const auto delta = load_u32_le(block, off);
+                const auto packed = load_u32_le(block, off + 4u);
+                line.line = packed & 0x00ff'ffffu;
+                if (marker(line.line)) {
+                    ++lines_.skipped;
+                    scope_.gap(lines_.family, block_offset + off, "line-marker",
+                               "Nonsynthetic line number");
+                    continue;
+                }
+                if (delta >= size) {
+                    malformed(block_offset - base_ + off, "invalid-line-offset");
+                    continue;
+                }
+                line.locator = scope_.at(block_offset + off);
+                line.start = *rva + delta;
+                line.end.reset();
+                if (ordered) {
+                    while (lookahead < count && load_u32_le(block, 12u + lookahead * 8u) <= delta) {
+                        ++lookahead;
+                    }
+                    const auto next =
+                        lookahead == count ? size : load_u32_le(block, 12u + lookahead * 8u);
+                    line.end = *rva + std::min(next, size);
+                } else if (!limited && end == data.size()) {
+                    const auto next = std::ranges::upper_bound(boundaries, delta);
+                    line.end = *rva + (next == boundaries.end() ? size : *next);
+                }
+                line.end_line = line.line + ((packed >> 24u) & 0x7fu);
+                if (columns) {
+                    const auto column = 12u + count * 8u + i * 4u;
+                    line.column = load_u16_le(block, column);
+                    line.end_column = load_u16_le(block, column + 2u);
+                }
+                scope_.sink.line(line);
+                ++lines_.emitted;
+            }
+        }
+    }
+
+  public:
+    PdbC13(const PdbScope& scope, std::size_t base, Bytes bytes, Bytes names, bool names_limited)
+        : scope_(scope), base_(base), bytes_(bytes), names_(names), names_limited_(names_limited),
+          lines_(scope.counts("pdb.line", "C13 DEBUG_S_LINES block nLines")) {
+        lines_.expected = 0u;
+        for (std::size_t pos = 0u; pos < bytes.size();) {
+            const auto tail = bytes.subspan(pos);
+            if (tail.size() < 8u && tail.zero())
+                break;
+            if (tail.size() < 8u || load_u32_le(tail, 4u) > tail.size() - 8u) {
+                malformed(pos, "truncated-c13-subsection");
+                lines_.expected.reset();
+                break;
+            }
+            const auto kind = load_u32_le(tail, 0u);
+            const auto data = tail.subspan(8u, load_u32_le(tail, 4u));
+            const auto off = pos + 8u;
+            pos = bytes.align4(off + data.size());
+            if (kind == kDebugSFileChksms)
+                checksums(data, off);
+            else if (kind == kDebugSInlineeLines)
+                inlinees(data, off);
+            else if (kind == kDebugSLines) {
+                if (data.size() < 12u) {
+                    malformed(off, "truncated-line-fragment");
+                    lines_.expected.reset();
+                } else if (!fragments_limited_ &&
+                           !append_index_entry(fragments_,
+                                               Fragment{static_cast<std::uint32_t>(off), 0u})) {
+                    fragments_limited_ = true;
+                    scope_.resource(
+                        lines_.family, base_ + off,
+                        "Contribution directory over 32 MiB; procedure association unavailable");
+                    fragments_.clear();
+                }
+            }
+        }
+        std::ranges::sort(fragments_, {}, [this](const auto& f) { return key_of(f); });
+        std::ranges::sort(inlinees_, {}, [this](auto off) { return load_u32_le(bytes_, off); });
+    }
+
+    void inline_source(std::uint32_t id, index::Function& fn) const {
+        if (inlinees_limited_)
+            return;
+        const auto it = std::ranges::lower_bound(
+            inlinees_, id, {}, [this](auto off) { return load_u32_le(bytes_, off); });
+        if (it == inlinees_.end() || load_u32_le(bytes_, *it) != id)
+            return;
+        if (it + 1 != inlinees_.end() && load_u32_le(bytes_, *(it + 1)) == id)
+            return;
+        const auto line = load_u32_le(bytes_, *it + 8u);
+        if (!marker(line) && source(load_u32_le(bytes_, *it + 4u), fn.source, fn.source_digest) ==
+                                 PdbSource::Found) {
+            fn.line = line;
+        }
+    }
+
+    void procedure(std::uint16_t segment, std::uint32_t offset, std::uint32_t record,
+                   index::Function& fn) {
+        const auto address = key(segment, offset);
+        const auto it = std::ranges::lower_bound(fragments_, address, {},
+                                                 [this](const auto& f) { return key_of(f); });
+        if (it == fragments_.end() || key_of(*it) != address)
+            return;
+        if (it + 1 != fragments_.end() && key_of(*(it + 1)) == address)
+            return;
+        const auto data = fragment(*it);
+        const auto size = load_u32_le(data, 8u);
+        if (!size || size > fn.size || load_u16_le(data, 6u) > 1u)
+            return;
+        it->owner = it->owner ? kNilStreamSize : record;
+        const auto block = data.subspan(12u);
+        const bool columns = load_u16_le(data, 6u) != 0u;
+        if (!valid_block(block, columns) || !load_u32_le(block, 4u) || load_u32_le(block, 12u))
+            return;
+        const auto line = load_u32_le(block, 16u) & 0x00ff'ffffu;
+        if (marker(line) ||
+            source(load_u32_le(block, 0u), fn.source, fn.source_digest) != PdbSource::Found)
+            return;
+        fn.line = line;
+        if (columns)
+            fn.column = load_u16_le(block, 12u + load_u32_le(block, 4u) * 8u);
+    }
+
+    void emit(const PdbAddressMap& addresses) {
+        // With too many contributions to retain an attribution directory, rescan the
+        // physical headers and retain every line without inventing a function link.
+        if (fragments_limited_) {
+            for (std::size_t pos = 0u; pos < bytes_.size();) {
+                const auto tail = bytes_.subspan(pos);
+                if (tail.size() < 8u || load_u32_le(tail, 4u) > tail.size() - 8u)
+                    break;
+                const auto size = load_u32_le(tail, 4u);
+                if (load_u32_le(tail, 0u) == kDebugSLines && size >= 12u) {
+                    rows({static_cast<std::uint32_t>(pos + 8u), 0u}, addresses);
+                }
+                pos = bytes_.align4(pos + 8u + size);
+            }
+        }
+        for (const auto& f : fragments_) {
+            if (!f.owner || f.owner == kNilStreamSize) {
+                scope_.gap(lines_.family, base_ + f.offset,
+                           f.owner ? "ambiguous-procedure" : "no-matching-procedure",
+                           "Unique procedure for this C13 contribution");
+            }
+            rows(f, addresses);
+        }
+        scope_.sink.counts(lines_);
+    }
+};
+
+class PdbSymbolVisitor {
+    using Bytes = std::span<const std::uint8_t>;
+    struct Owner {
+        std::uint32_t record, end;
+        std::uint64_t start, limit;
+    };
+
+    const MsfMemoryReader& msf_;
+    const PdbAddressMap& addresses_;
+    const PdbTypeRecords& ipi_;
+    const DbiModule& module_;
+    PdbC13* c13_;
+    PdbScope scope_;
+    index::Counts procedures_, publics_, sites_, fragments_;
+    std::vector<Owner> owners_;
+    struct Physical {
+        std::uint32_t record;
+        std::uint64_t start;
+        std::string name, compiler_id;
+    };
+    std::optional<Physical> physical_;
+
+    [[nodiscard]] static bool procedure(std::uint16_t kind) {
+        return kind == kSGProc32 || kind == kSLProc32 || kind == kSGProc32Id ||
+               kind == kSLProc32Id || kind == kSLProc32Dpc || kind == kSLProc32DpcId;
+    }
+
+    void malformed(index::Counts& counts, std::uint32_t off, const char* code) const {
+        ++counts.malformed;
+        scope_.gap(counts.family, off, code,
+                   "Complete CodeView symbol record and valid image range");
+    }
+
+    [[nodiscard]] bool scope_end(std::uint32_t end, std::uint32_t next, bool site) const {
+        if (end < next || end > module_.symbols || module_.symbols - end < 4u)
+            return false;
+        std::vector<std::uint8_t> scratch;
+        const auto header = msf_.window(module_.stream, end, 4u, scratch);
+        if (header.empty() || load_u16_le(header, 0u) != 2u)
+            return false;
+        const auto kind = load_u16_le(header, 2u);
+        return site ? kind == kSInlineSiteEnd : (kind == kSEnd || kind == kSProcIdEnd);
+    }
+
+    void emit(index::Function& fn, std::uint32_t off, index::Counts& counts) const {
+        fn.locator = scope_.at(off);
+        fn.unit = scope_.unit;
+        fn.object = module_.name;
+        if (has_archive_library_extension(module_.object))
+            fn.library = module_.object;
+        else if (fn.object.empty())
+            fn.object = module_.object;
+        scope_.sink.function(fn);
+        ++counts.emitted;
+    }
+
+    void site(std::uint32_t off, std::uint32_t next, std::uint16_t kind, Bytes data) {
+        ++sites_.read;
+        const auto header = kind == kSInlineSite ? 12u : 16u;
+        if (data.size() < header) {
+            malformed(sites_, off, "truncated-inline-site");
+            return;
+        }
+        const auto parent = load_u32_le(data, 0u);
+        const auto end = load_u32_le(data, 4u);
+        const auto id = load_u32_le(data, 8u);
+        const auto extent = inline_extent(data.subspan(header));
+        if (owners_.empty() || owners_.back().record != parent || end >= owners_.back().end ||
+            !scope_end(end, next, true) || !extent) {
+            ++sites_.unsupported;
+            scope_.gap(sites_.family, off, "unresolved-inline-site",
+                       "Direct CodeView parent, scope end and one explicit annotation extent");
+            return;
+        }
+        if (owners_.size() >= kIndexScopeDepth) {
+            ++sites_.unsupported;
+            scope_.resource(sites_.family, off, "Inline scope depth over 1024 including procedure");
+            return;
+        }
+        index::Function fn;
+        fn.kind = "inline";
+        fn.parent = scope_.at(parent);
+        fn.start = owners_.front().start + extent->first;
+        fn.size = extent->second;
+        if (fn.start < owners_.back().start || fn.start + fn.size > owners_.back().limit) {
+            ++sites_.unsupported;
+            scope_.gap(sites_.family, off, "inline-outside-parent",
+                       "Annotation extent proven within one contiguous parent range");
+            return;
+        }
+        fn.name = ipi_.inlinee(id);
+        if (fn.name.empty()) {
+            ++sites_.unsupported;
+            scope_.gap(sites_.family, off, "missing-inlinee", "IPI LF_FUNC_ID or LF_MFUNC_ID",
+                       fn.start, fn.start + fn.size);
+            return;
+        }
+        fn.compiler_id = std::format("ipi:{}", id);
+        if (c13_)
+            c13_->inline_source(id, fn);
+        if (!fn.line) {
+            scope_.gap(sites_.family, off, "missing-inlinee-source", "C13 DEBUG_S_INLINEELINES",
+                       fn.start, fn.start + fn.size);
+        }
+        emit(fn, off, sites_);
+        owners_.push_back({off, end, fn.start, fn.start + fn.size});
+    }
+
+    void separated(std::uint32_t off, Bytes data) {
+        ++fragments_.read;
+        if (data.size() < 28u) {
+            malformed(fragments_, off, "truncated-separated-code");
+            return;
+        }
+        const auto parent = load_u32_le(data, 0u);
+        const auto size = load_u32_le(data, 8u);
+        const auto offset = load_u32_le(data, 16u);
+        const auto segment = load_u16_le(data, 24u);
+        const auto start = addresses_.range(segment, offset, size);
+        const auto origin = addresses_.range(load_u16_le(data, 26u), load_u32_le(data, 20u), 0u);
+        // SEPCODE describes both a lexical owner and an address. Do not attach
+        // by proximity or by RVA alone (several folded procedures can share it).
+        if (!physical_ || physical_->record != parent || origin != physical_->start || !size ||
+            !start) {
+            ++fragments_.unsupported;
+            scope_.gap(fragments_.family, off, "unresolved-separated-code",
+                       "Matching PROC parent record and address, and contiguous fragment range");
+            return;
+        }
+        index::Function fn;
+        fn.kind = "fragment";
+        fn.parent = scope_.at(parent);
+        fn.start = *start;
+        fn.size = size;
+        fn.name = physical_->name;
+        fn.compiler_id = physical_->compiler_id;
+        if (c13_)
+            c13_->procedure(segment, offset, off, fn);
+        emit(fn, off, fragments_);
+    }
+
+    void symbol(std::uint32_t off, std::uint32_t next, std::uint16_t kind, Bytes data) {
+        const bool pub = kind == kSPub32;
+        auto& counts = pub ? publics_ : procedures_;
+        ++counts.read;
+        if (!pub) {
+            owners_.clear();
+            physical_.reset();
+        }
+        std::size_t name_pos = pub ? 10u : 35u;
+        auto name = read_cstr(data, name_pos);
+        if (!name || name->empty()) {
+            malformed(counts, off, "invalid-symbol-name");
+            return;
+        }
+        if (pub && !(load_u32_le(data, 0u) & (kPubSymFlagFunction | 1u))) {
+            ++counts.skipped;
+            scope_.gap(counts.family, off, "noncode-public", "Code or function flag on S_PUB32");
+            return;
+        }
+        const auto segment = load_u16_le(data, pub ? 8u : 32u);
+        const auto offset = load_u32_le(data, pub ? 4u : 28u);
+        const auto size = pub ? 0u : load_u32_le(data, 12u);
+        if (addresses_.omap) {
+            ++counts.unsupported;
+            return;
+        }
+        const auto rva = addresses_.range(segment, offset, size);
+        if (!rva) {
+            malformed(counts, off, "invalid-symbol-rva");
+            return;
+        }
+        index::Function fn;
+        fn.name = std::move(*name);
+        fn.start = *rva;
+        fn.size = size;
+        if (pub) {
+            fn.kind = "public";
+            fn.linkage = fn.name;
+        } else {
+            if (kind == kSGProc32Id || kind == kSLProc32Id || kind == kSLProc32DpcId) {
+                const auto id = load_u32_le(data, 24u);
+                if (id)
+                    fn.compiler_id = std::format("ipi:{}", id);
+            }
+            if (c13_)
+                c13_->procedure(segment, offset, off, fn);
+            physical_ = Physical{off, *rva, fn.name, fn.compiler_id};
+            const auto end = load_u32_le(data, 4u);
+            if (scope_end(end, next, false))
+                owners_.push_back({off, end, *rva, *rva + size});
+        }
+        emit(fn, off, counts);
+    }
+
+  public:
+    PdbSymbolVisitor(const MsfMemoryReader& msf, const PdbAddressMap& addresses,
+                     const PdbTypeRecords& ipi, const DbiModule& module, PdbC13* c13,
+                     index::Sink& sink)
+        : msf_(msf), addresses_(addresses), ipi_(ipi), module_(module), c13_(c13),
+          scope_(sink, module.stream),
+          procedures_(scope_.counts("pdb.proc", "CodeView PROC records")),
+          publics_(scope_.counts("pdb.public", "CodeView S_PUB32 records")),
+          sites_(scope_.counts("pdb.inline", "CodeView S_INLINESITE and S_INLINESITE2 records")),
+          fragments_(scope_.counts("pdb.fragment", "CodeView S_SEPCODE records")) {}
+
+    void walk() {
+        std::vector<std::uint8_t> scratch;
+        std::uint32_t cursor = c13_ ? 4u : 0u;
+        auto framing = scope_.counts("pdb.symbol", "Framed CodeView symbol records");
+        if (c13_ && module_.symbols) {
+            const auto sig = msf_.window(module_.stream, 0u, 4u, scratch);
+            if (module_.symbols < 4u || sig.empty() || load_u32_le(sig, 0u) != kCvSignatureC13) {
+                scope_.gap("pdb.symbol", 0u, "invalid-cv-signature", "C13 module signature");
+                cursor = module_.symbols;
+                ++framing.malformed;
+            }
+        }
+        while (cursor < module_.symbols) {
+            const auto off = cursor;
+            const auto left = module_.symbols - off;
+            const auto header = msf_.window(module_.stream, off, std::min(left, 4u), scratch);
+            const auto length = header.size() < 4u ? 0u : load_u16_le(header, 0u);
+            if (length < 2u || length + 2u > left) {
+                if (!length) {
+                    while (cursor < module_.symbols) {
+                        const auto chunk =
+                            msf_.window(module_.stream, cursor,
+                                        std::min(4096u, module_.symbols - cursor), scratch);
+                        if (chunk.empty() || !std::ranges::all_of(chunk, [](auto b) { return !b; }))
+                            break;
+                        cursor += static_cast<std::uint32_t>(chunk.size());
+                    }
+                    if (cursor == module_.symbols)
+                        break;
+                }
+                scope_.gap("pdb.symbol", off, "truncated-symbol-stream",
+                           "Complete CodeView framing; remaining record counts unknown");
+                ++framing.malformed;
+                break;
+            }
+            ++framing.read;
+            const auto kind = load_u16_le(header, 2u);
+            cursor += length + 2u;
+            while (!owners_.empty() && off >= owners_.back().end)
+                owners_.pop_back();
+            if (kind == kSPub32 || procedure(kind)) {
+                symbol(off, cursor, kind,
+                       msf_.window(module_.stream, off + 4u, length - 2u, scratch));
+            } else if (kind == kSInlineSite || kind == kSInlineSite2) {
+                site(off, cursor, kind,
+                     msf_.window(module_.stream, off + 4u, length - 2u, scratch));
+            } else if (kind == kSSepCode) {
+                separated(off, msf_.window(module_.stream, off + 4u, length - 2u, scratch));
+            } else if (kind == kSThunk32) {
+                ++framing.unsupported;
+                scope_.gap("pdb.symbol", off, "unsupported-code-fragment", "Thunk range decoder");
+            }
+        }
+        framing.emitted =
+            procedures_.emitted + publics_.emitted + sites_.emitted + fragments_.emitted;
+        scope_.sink.counts(framing);
+        for (auto* counts : {&procedures_, &publics_, &sites_, &fragments_}) {
+            if (addresses_.omap && counts->unsupported) {
+                scope_.gap(counts->family, 0u, "omap-unmapped", "Range-aware OMAP translation");
+            }
+            scope_.sink.counts(*counts);
+        }
+    }
+};
+
 } // namespace
+
+Result<void> index::visit_pdb(std::span<const std::uint8_t> bytes, const IBinaryImage& image,
+                              index::Sink& sink) {
+    bool resource_limit = false;
+    auto msf = MsfMemoryReader::open(bytes, MsfAccess::Windowed, &resource_limit);
+    if (!msf) {
+        if (!resource_limit)
+            return std::unexpected(msf.error());
+        sink.gap({"pdb.msf", {}, "msf:directory", "resource-limit", msf.error().message, {}, {}});
+        sink.counts({"pdb.msf", {}, "MSF directory", 1u, 0u, 0u, 0u, 0u, 1u});
+        return {};
+    }
+    const PdbScope dbi_scope(sink, 3u);
+    PdbTypeRecords{*msf}.scan(2u, sink);
+    PdbTypeRecords ipi(*msf);
+    ipi.scan(4u, sink);
+
+    MsfSlice names;
+    bool names_limited = false;
+    const auto info = parse_pdb_info_stream(
+        MsfSlice(*msf, 1u),
+        [&](MsfSlice data, std::size_t& cursor) -> Result<std::string> {
+            std::string key;
+            const auto status = index_path(data, cursor, key);
+            if (status == PdbSource::Resource) {
+                names_limited = true;
+                return make_error("Named stream key exceeds 64 KiB");
+            }
+            if (status == PdbSource::Invalid)
+                return make_error("Unterminated PDB named stream key");
+            return key;
+        },
+        &names_limited);
+    if (!info) {
+        if (!names_limited)
+            return std::unexpected(info.error());
+        PdbScope(sink, 1u).resource("pdb.line", 28u, info.error().message);
+    } else if (info->names_stream_index) {
+        const auto id = *info->names_stream_index;
+        const MsfSlice raw(*msf, id);
+        if (!id || raw.empty()) {
+            PdbScope(sink, 1u).gap("pdb.line", 28u, "missing-names", "PDB /names stream");
+        } else {
+            const auto size = PdbNamesTable::string_bytes(raw);
+            if (size)
+                names = raw.subspan(12u, *size);
+            else
+                PdbScope(sink, id).gap("pdb.line", 0u, "invalid-names", size.error().message);
+        }
+    }
+
+    const MsfSlice dbi(*msf, 3u);
+    if (!msf->has_stream(3u)) {
+        dbi_scope.gap("pdb.module", 0u, "missing-dbi", "DBI module directory");
+        return make_error("Missing DBI module directory");
+    }
+    const auto layout = parse_dbi_layout(dbi);
+    if (!layout) {
+        dbi_scope.gap("pdb.module", 0u, "invalid-dbi", layout.error().message);
+        return std::unexpected(layout.error());
+    }
+    const auto valid = [](std::uint16_t s) { return s && s != kInvalidStreamIndex16; };
+    const bool omap = valid(layout->stream(3u)) || valid(layout->stream(4u));
+    if (omap)
+        dbi_scope.gap("pdb.address", 48u, "omap-present", "Range-aware OMAP translation");
+    std::vector<std::uint64_t> sections;
+    if (const auto id = layout->stream(5u); valid(id)) {
+        if (msf->stream_size(id) % 40u)
+            return make_error("Invalid PDB section header stream length");
+        // CodeView addresses use one-based 16-bit segment indices.
+        const auto raw = msf->read_stream_prefix(id, 40u * 0xffffu);
+        if (!raw)
+            return std::unexpected(raw.error());
+        auto parsed = SectionRvaTranslator::parse_section_header_stream(*raw);
+        if (!parsed)
+            return std::unexpected(parsed.error());
+        sections = std::move(*parsed);
+    }
+    const auto translator = SectionRvaTranslator::from_streams_or_fallback(
+        std::move(sections), {}, {}, image.sections(), image.image_base());
+    const PdbAddressMap addresses{translator, image, omap};
+    std::vector<bool> claimed(msf->num_streams());
+    const auto globals = load_u16_le(dbi, 20u);
+    if (valid(globals)) {
+        if (globals > 3u && msf->has_stream(globals)) {
+            claimed[globals] = true;
+            DbiModule global;
+            global.stream = globals;
+            global.symbols = msf->stream_size(globals);
+            PdbSymbolVisitor(*msf, addresses, ipi, global, nullptr, sink).walk();
+        } else {
+            dbi_scope.gap("pdb.public", 20u, "missing-symbol-stream", "DBI SymRecordStream");
+        }
+    }
+
+    auto modules = dbi_scope.counts("pdb.module", "DBI ModInfo records");
+    for (std::size_t pos = 0u; pos < layout->modules.size();) {
+        const auto record = 64u + pos;
+        const auto module = read_dbi_module(
+            layout->modules, pos, [&](MsfSlice data, std::size_t& cursor) -> Result<std::string> {
+                const auto off = cursor;
+                std::string path;
+                const auto status = index_path(data, cursor, path, true);
+                if (status == PdbSource::Invalid)
+                    return make_error("Unterminated DBI module path");
+                if (status == PdbSource::Resource) {
+                    dbi_scope.resource(modules.family, 64u + off, "DBI module path over 64 KiB");
+                }
+                return path;
+            });
+        if (!module) {
+            ++modules.malformed;
+            dbi_scope.gap(modules.family, record, "truncated-modinfo", module.error().message);
+            break;
+        }
+        ++modules.read;
+        const auto stream = module->stream;
+        if (!valid(stream) && !module->size()) {
+            ++modules.skipped;
+            dbi_scope.gap(modules.family, record, "no-module-stream", "Module CodeView data");
+            continue;
+        }
+        if (stream <= 3u || !valid(stream) || !msf->has_stream(stream) || claimed[stream] ||
+            module->size() > msf->stream_size(stream)) {
+            ++modules.malformed;
+            dbi_scope.gap(modules.family, record, "invalid-module-stream",
+                          "Distinct module stream covering declared symbol, C11 and C13 bytes");
+            continue;
+        }
+        claimed[stream] = true;
+        const PdbScope scope(sink, stream);
+        if (module->c11) {
+            scope.gap("pdb.line", module->symbols, "unsupported-c11", "C11 source line decoder");
+        }
+        const auto base = module->symbols + module->c11;
+        PdbC13 c13(scope, base, MsfSlice(*msf, stream).subspan(base, module->c13), names,
+                   names_limited);
+        PdbSymbolVisitor(*msf, addresses, ipi, *module, &c13, sink).walk();
+        c13.emit(addresses);
+        ++modules.emitted;
+    }
+    sink.counts(modules);
+    return {};
+}
 
 bool has_msf7_signature(std::span<const std::uint8_t> bytes) noexcept {
     if (bytes.size() < kMsf7Magic.size()) {
@@ -2580,7 +3806,7 @@ IdentityVerdict compare_pdb_identity(const PdbIdentity& id, const ImageIdentity&
 }
 
 Result<PdbIdentity> read_pdb_identity(std::span<const std::uint8_t> bytes) {
-    auto msf = MsfMemoryReader::open(bytes);
+    auto msf = MsfMemoryReader::open(bytes, MsfAccess::Windowed);
     if (!msf) {
         return std::unexpected(msf.error());
     }
@@ -2725,7 +3951,7 @@ Result<PdbDebugData> parse_pdb_bytes(std::span<const std::uint8_t> bytes,
     if (!s1_bytes) {
         return std::unexpected(s1_bytes.error());
     }
-    auto pdb_info = parse_pdb_info_stream(*s1_bytes);
+    auto pdb_info = parse_pdb_info_stream(std::span<const std::uint8_t>(*s1_bytes), read_cstr);
     if (!pdb_info) {
         return std::unexpected(pdb_info.error());
     }
@@ -2787,54 +4013,17 @@ Result<PdbDebugData> parse_pdb_bytes(std::span<const std::uint8_t> bytes,
     if (!s3_bytes) {
         return std::unexpected(s3_bytes.error());
     }
-    if (s3_bytes->size() < 64u) {
-        return make_error("PDB DBI stream (Stream 3) is smaller than 64-byte DbiStreamHeader");
-    }
-
     const std::span<const std::uint8_t> dbi = *s3_bytes;
+    const auto layout = parse_dbi_layout(dbi);
+    if (!layout)
+        return std::unexpected(layout.error());
     result.identity.dbi_age = load_u32_le(dbi, 8u);
     const std::uint16_t sym_record_stream = load_u16_le(dbi, 20u);
-    const auto mod_info_size = static_cast<std::int32_t>(load_u32_le(dbi, 24u));
-    const auto sec_contr_size = static_cast<std::int32_t>(load_u32_le(dbi, 28u));
-    const auto sec_map_size = static_cast<std::int32_t>(load_u32_le(dbi, 32u));
-    const auto src_info_size = static_cast<std::int32_t>(load_u32_le(dbi, 36u));
-    const auto ts_map_size = static_cast<std::int32_t>(load_u32_le(dbi, 40u));
-    const auto opt_dbg_hdr_size = static_cast<std::int32_t>(load_u32_le(dbi, 48u));
-    const auto ec_substream_size = static_cast<std::int32_t>(load_u32_le(dbi, 52u));
     result.machine = load_u16_le(dbi, 58u);
     result.identity.machine=result.machine;
-
-    if (mod_info_size < 0 || sec_contr_size < 0 || sec_map_size < 0 || src_info_size < 0 ||
-        ts_map_size < 0 || opt_dbg_hdr_size < 0 || ec_substream_size < 0) {
-        return make_error("PDB DbiStreamHeader contains negative substream size");
-    }
-
-    const std::uint64_t substreams_total =
-        64ull + static_cast<std::uint64_t>(mod_info_size) +
-        static_cast<std::uint64_t>(sec_contr_size) +
-        static_cast<std::uint64_t>(sec_map_size) +
-        static_cast<std::uint64_t>(src_info_size) +
-        static_cast<std::uint64_t>(ts_map_size) +
-        static_cast<std::uint64_t>(ec_substream_size) +
-        static_cast<std::uint64_t>(opt_dbg_hdr_size);
-    if (substreams_total > dbi.size()) {
-        return make_error("PDB DBI substreams extend past end of Stream 3");
-    }
-
-    const std::size_t mod_info_off = 64u;
-    const std::size_t opt_dbg_off = static_cast<std::size_t>(
-        substreams_total - static_cast<std::uint64_t>(opt_dbg_hdr_size));
-
-    const auto read_opt_dbg_stream_idx = [&](std::size_t slot) noexcept -> std::uint16_t {
-        if (static_cast<std::size_t>(opt_dbg_hdr_size) < (slot + 1u) * 2u) {
-            return kInvalidStreamIndex16;
-        }
-        return load_u16_le(dbi, opt_dbg_off + slot * 2u);
-    };
-
-    const std::uint16_t omap_from_src_idx = read_opt_dbg_stream_idx(4u);
-    const std::uint16_t section_hdr_idx = read_opt_dbg_stream_idx(5u);
-    const std::uint16_t section_hdr_orig_idx = read_opt_dbg_stream_idx(10u);
+    const std::uint16_t omap_from_src_idx = layout->stream(4u);
+    const std::uint16_t section_hdr_idx = layout->stream(5u);
+    const std::uint16_t section_hdr_orig_idx = layout->stream(10u);
 
     std::vector<std::uint64_t> section_hdr_rvas{};
     if (section_hdr_idx != 0u && section_hdr_idx != kInvalidStreamIndex16) {
@@ -2896,33 +4085,14 @@ Result<PdbDebugData> parse_pdb_bytes(std::span<const std::uint8_t> bytes,
     }
 
     // 5. Module Info Substream -> per-module symbol streams and C13 line info.
-    const std::span<const std::uint8_t> mod_sub =
-        dbi.subspan(mod_info_off, static_cast<std::size_t>(mod_info_size));
+    const auto mod_sub = layout->modules;
     std::size_t mod_cursor = 0u;
     while (mod_cursor < mod_sub.size() && !output.exhausted()) {
-        if (mod_sub.size() - mod_cursor < 64u) {
-            return make_error("Truncated DBI ModInfo record header");
-        }
-
-        const std::uint16_t mod_stream_idx = load_u16_le(mod_sub, mod_cursor + 34u);
-        const std::uint32_t sym_byte_size = load_u32_le(mod_sub, mod_cursor + 36u);
-        const std::uint32_t c11_byte_size = load_u32_le(mod_sub, mod_cursor + 40u);
-        const std::uint32_t c13_byte_size = load_u32_le(mod_sub, mod_cursor + 44u);
-
-        mod_cursor += 64u;
-        const auto mod_name = read_cstr(mod_sub, mod_cursor);
-        if (!mod_name) {
-            return std::unexpected(mod_name.error());
-        }
-        const auto obj_name = read_cstr(mod_sub, mod_cursor);
-        if (!obj_name) {
-            return std::unexpected(obj_name.error());
-        }
-        mod_cursor = (mod_cursor + 3u) & ~std::size_t{3u};
-        if (mod_cursor > mod_sub.size()) {
-            mod_cursor = mod_sub.size();
-        }
-
+        const auto mod = read_dbi_module(mod_sub, mod_cursor, read_cstr);
+        if (!mod)
+            return std::unexpected(mod.error());
+        const auto& [mod_stream_idx, sym_byte_size, c11_byte_size, c13_byte_size, mod_name,
+                     obj_name] = *mod;
         if (mod_stream_idx == 0u || mod_stream_idx == kInvalidStreamIndex16) {
             continue;
         }
@@ -2932,25 +4102,21 @@ Result<PdbDebugData> parse_pdb_bytes(std::span<const std::uint8_t> bytes,
             return std::unexpected(mod_raw.error());
         }
 
-        const std::uint64_t required_mod_bytes =
-            static_cast<std::uint64_t>(sym_byte_size) +
-            static_cast<std::uint64_t>(c11_byte_size) +
-            static_cast<std::uint64_t>(c13_byte_size);
-        if (required_mod_bytes > mod_raw->size()) {
+        if (mod->size() > mod_raw->size()) {
             return make_error("DBI ModInfo sym/c11/c13 byte sizes exceed module stream length");
         }
 
         const std::string lib_name =
-            has_archive_library_extension(*obj_name) ? *obj_name : std::string{};
+            has_archive_library_extension(obj_name) ? obj_name : std::string{};
 
         if (sym_byte_size >= 4u) {
             const std::uint32_t cv_sig = load_u32_le(*mod_raw, 0u);
             if (cv_sig == kCvSignatureC13 && sym_byte_size > 4u) {
                 const auto mod_syms = std::span<const std::uint8_t>(*mod_raw).subspan(
                     4u, sym_byte_size - 4u);
-                if (auto sym_res = parse_cv_symbol_stream(
-                        mod_syms, rva_translator, tpi, result.machine, *mod_name, lib_name,
-                        result.symbols, output);
+                if (auto sym_res =
+                        parse_cv_symbol_stream(mod_syms, rva_translator, tpi, result.machine,
+                                               mod_name, lib_name, result.symbols, output);
                     !sym_res) {
                     return std::unexpected(sym_res.error());
                 }

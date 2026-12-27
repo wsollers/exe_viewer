@@ -1,0 +1,55 @@
+// SPDX-License-Identifier: BSD-2-Clause
+#pragma once
+
+#include <peelf/images/common/binary_image.hpp>
+
+#include <cstdint>
+#include <optional>
+#include <span>
+#include <string>
+
+namespace peelf::index {
+
+// Stable record locators are unique within a debug input. Addresses are RVAs.
+struct Function {
+    std::string locator, unit, object, library, name, linkage;
+    std::uint64_t start{}, size{};
+    std::string kind{"standalone"}, parent, source, source_digest;
+    std::uint32_t line{}, column{};
+    std::string compiler_id;
+};
+
+struct Line {
+    std::string locator, unit, source, source_digest;
+    std::uint64_t start{};
+    std::optional<std::uint64_t> end;
+    std::uint32_t line{}, column{}, end_line{}, end_column{}, discriminator{};
+    std::string function;
+};
+
+struct Counts {
+    std::string family, unit, basis;
+    std::optional<std::uint64_t> expected;
+    std::uint64_t read{}, emitted{}, coalesced{}, skipped{}, unsupported{}, malformed{};
+};
+
+struct Loss {
+    std::string family, unit, locator, code, needed;
+    std::optional<std::uint64_t> start, end;
+};
+
+class Sink {
+  public:
+    virtual ~Sink() = default;
+    virtual void function(const Function&) = 0;
+    virtual void line(const Line&) = 0;
+    virtual void counts(const Counts&) = 0;
+    virtual void gap(const Loss&) = 0;
+};
+
+// Inputs are already matched. Do not search for or substitute companions.
+Result<void> visit_pdb(std::span<const std::uint8_t> bytes, const IBinaryImage& image, Sink& sink);
+Result<void> visit_dwarf(std::span<const std::uint8_t> bytes, const IBinaryImage& debug_image,
+                         const IBinaryImage& image, Sink& sink);
+
+} // namespace peelf::index

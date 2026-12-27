@@ -1,0 +1,8 @@
+{
+  "id": "sample-debug",
+  "variant": "debug",
+  "revision": "example-revision",
+  "images": [
+    {"id": "image-1", "path": "sample.exe", "debug": "sample.pdb"}
+  ]
+}

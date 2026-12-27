@@ -7,6 +7,7 @@
 #include <windows.h>
 #else
 #include <fcntl.h>
+#include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #ifdef __linux__
@@ -124,6 +125,44 @@ StorageResult<Stamp> inspect(Handle h) {
 #endif
 
 } // namespace
+
+Result<ByteLease> map_file(const fs::path& path) {
+#ifdef _WIN32
+    auto file = open_disk(path);
+#else
+    auto file = ::open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK | O_NOCTTY);
+#endif
+    if (file == invalid)
+        return make_error("cannot open data mapping: " + last_error().message());
+    const auto info = inspect(file);
+    if (!info || info->size > PTRDIFF_MAX || !info->size) {
+        release(file);
+        if (info && !info->size)
+            return ByteLease{};
+        return make_error("invalid data mapping extent");
+    }
+    const auto length = static_cast<std::size_t>(info->size);
+    ByteLease lease;
+#ifdef _WIN32
+    const auto mapping = CreateFileMappingW(file, nullptr, PAGE_READONLY, 0, 0, nullptr);
+    release(file);
+    if (!mapping)
+        return make_error("cannot create read-only file mapping");
+    const auto* data = MapViewOfFile(mapping, FILE_MAP_READ, 0, 0, 0);
+    CloseHandle(mapping);
+    if (!data)
+        return make_error("cannot map read-only data");
+    lease.owner_.reset(data, [](const void* p) { UnmapViewOfFile(p); });
+#else
+    auto* data = ::mmap(nullptr, length, PROT_READ, MAP_PRIVATE, file, 0);
+    release(file);
+    if (data == MAP_FAILED)
+        return make_error("cannot map read-only data");
+    lease.owner_.reset(data, [length](void* p) { ::munmap(p, length); });
+#endif
+    lease.view_ = {static_cast<const std::uint8_t*>(data), length};
+    return lease;
+}
 
 class DiskSource final : public IByteSource {
   public:

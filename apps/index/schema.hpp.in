@@ -1,0 +1,7 @@
+#pragma once
+#include <string_view>
+namespace peelf::index {
+inline constexpr std::string_view schema = R"schema(@index_schema@)schema";
+inline constexpr std::string_view version = "@PEELF_INDEX_VERSION@";
+inline constexpr std::string_view commit = "@index_commit@";
+}

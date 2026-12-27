@@ -1,0 +1,351 @@
+// SPDX-License-Identifier: BSD-2-Clause
+#include "export.hpp"
+#include "schema.hpp"
+
+#include <peelf/storage/bytes.hpp>
+
+#include <algorithm>
+#include <array>
+#include <cwctype>
+#include <format>
+#include <set>
+
+namespace peelf::index {
+namespace {
+constexpr auto split = schema.find("-- Secondary");
+constexpr auto queries = schema.find("-- Query indexes");
+static_assert(split < queries && queries != schema.npos);
+constexpr std::array tables{
+    "build",         "image",      "companion",  "unit",           "source",
+    "remap",         "definition", "name",       "instance",       "line_span",
+    "line_instance", "body",       "body_range", "build_decision", "transfer",
+    "transfer_body", "evidence",   "gap",        "coverage",       "decoded_range"};
+
+fs::path relative_to(const fs::path& file, const std::string& path) {
+    if (path.empty())
+        return {};
+    return file.parent_path() /
+           fs::path(std::u8string_view(reinterpret_cast<const char8_t*>(path.data()), path.size()));
+}
+
+std::string input_hash(const fs::path& path) {
+    if (path.empty() || !fs::exists(path))
+        return {};
+    if (!fs::is_regular_file(path))
+        throw std::runtime_error("expected regular input file");
+    return file_digest(path);
+}
+
+fs::path sidecar(const fs::path& path) { return fs::path(path) += ".json"; }
+fs::path stage(const fs::path& path) { return fs::path(path) += ".stage"; }
+
+void begin_output(const fs::path& path) {
+    fs::create_directories(fs::absolute(path).parent_path());
+    if (fs::exists(path) || !fs::create_directory(stage(path)))
+        throw std::runtime_error("output or staging directory exists; use a fresh destination");
+}
+
+void install(const fs::path& path) {
+    const auto temp = stage(path) / "data.sqlite";
+    // Link creation fails rather than replacing an existing destination.
+    fs::create_hard_link(temp, path);
+    fs::remove(temp);
+    fs::remove(stage(path));
+}
+
+Plan make_plan(const Options& opts) {
+    Plan plan;
+    if (opts.manifest.empty()) {
+        Input image;
+        image.id = "image-1";
+        image.path = opts.image;
+        image.debug = opts.debug;
+        plan.images.push_back(std::move(image));
+    } else {
+        const auto bytes = storage::load_file(opts.manifest, storage::text_limit);
+        if (!bytes)
+            throw std::runtime_error(bytes.error().message);
+        plan.manifest_digest = sha256_hex(bytes->bytes());
+        const auto parsed = parse_json(bytes->text());
+        if (!parsed)
+            throw std::runtime_error(parsed.error().message);
+        const auto& manifest = object(*parsed);
+        plan.id = field(manifest, "id", true);
+        plan.variant = field(manifest, "variant", true);
+        plan.revision = field(manifest, "revision", true);
+        if (const auto* map = find_field(manifest, "remap")) {
+            for (const auto& [from, to] : object(*map)) {
+                if (!to.as_string() || from.empty())
+                    throw std::runtime_error("invalid source remap");
+                plan.remaps.emplace(from, *to.as_string());
+            }
+        }
+        const auto* images = find_field(manifest, "images");
+        if (!images || !images->as_array() || images->as_array()->empty())
+            throw std::runtime_error("a build needs an explicit image inventory");
+        std::set<std::string> ids;
+        for (const auto& entry : *images->as_array()) {
+            const auto& row = object(entry);
+            Input image;
+            image.id = field(row, "id", true);
+            if (image.id == "build" || image.id.contains(':') || !ids.insert(image.id).second)
+                throw std::runtime_error("invalid or duplicate image id");
+            image.path = relative_to(opts.manifest, field(row, "path", true));
+            image.debug = relative_to(opts.manifest, field(row, "debug"));
+            image.expected = field(row, "sha256");
+            image.expected_debug = field(row, "debug_sha256");
+            image.identity = field(row, "identity");
+            image.records = row;
+            plan.images.push_back(std::move(image));
+        }
+    }
+    Sha256Hasher hash;
+    hash.update(std::format("v1:{}:{}:{}:{}:{}", commit, version, opts.shards, opts.max_records,
+                            plan.manifest_digest));
+    for (auto& image : plan.images) {
+        image.digest = input_hash(image.path);
+        image.debug_digest = input_hash(image.debug);
+        hash.update(std::format("|{}:{}:{}:{}", image.id, image.digest, !image.debug.empty(),
+                                image.debug_digest));
+        if (const auto* decisions = find_field(image.records, "decisions");
+            decisions && decisions->as_array()) {
+            for (const auto& d : *decisions->as_array()) {
+                const auto path = field(object(d), "artifact", true);
+                if (!image.artifacts.contains(path)) {
+                    auto digest = input_hash(relative_to(opts.manifest, path));
+                    hash.update("|artifact:");
+                    hash.update(digest);
+                    image.artifacts.emplace(path, std::move(digest));
+                }
+            }
+        }
+    }
+    plan.fingerprint = hash.finalize_hex();
+    if (plan.id.empty())
+        plan.id = plan.images.front().digest.empty() ? "missing" : plan.images.front().digest;
+    const auto map = opts.map.empty() ? JsonValue{} : read_json(opts.map);
+    if (!opts.map.empty() && object(map).size() != opts.shards)
+        throw std::runtime_error("output map must cover each shard exactly once");
+    std::set<fs::path> used;
+    auto reserve = [&used](const fs::path& path) {
+        auto key = fs::weakly_canonical(fs::absolute(path));
+#ifdef _WIN32
+        auto name = key.native();
+        std::ranges::transform(name, name.begin(),
+                               [](wchar_t ch) { return static_cast<wchar_t>(std::towlower(ch)); });
+        key = name;
+#endif
+        if (!used.insert(key).second)
+            throw std::runtime_error("duplicate output destination");
+    };
+    reserve(opts.output / "manifest.json");
+    reserve(opts.output / "index.sqlite");
+    reserve(stage(opts.output / "index.sqlite"));
+    for (unsigned i = 0; i < opts.shards; ++i) {
+        auto path = opts.map.empty()
+                        ? opts.output / std::format("shard-{}.sqlite", i)
+                        : relative_to(opts.map, field(object(map), std::to_string(i), true));
+        reserve(path);
+        reserve(sidecar(path));
+        reserve(stage(path));
+        if (!opts.merge && (!opts.single || *opts.single == i) &&
+            (fs::exists(path) || fs::exists(sidecar(path)) || fs::exists(stage(path))))
+            throw std::runtime_error("shard destination is not fresh");
+        plan.paths.push_back(std::move(path));
+    }
+    return plan;
+}
+
+std::string counts(Database& db) {
+    std::string result = "{";
+    for (const auto* table : tables) {
+        if (result.size() != 1)
+            result += ',';
+        result += quote(table) + ":" + db.scalar(std::string("SELECT count(*) FROM ") + table);
+    }
+    return result + "}";
+}
+
+std::string family_summary(Database& db) {
+    Statement rows(db.get(), R"sql(
+        SELECT json_object('image',image_id,'family',family,'units',units,
+                           'expected',expected,'read',read,'emitted',emitted,
+                           'coalesced',coalesced,'skipped',skipped,'unsupported',unsupported,
+                           'malformed',malformed,'gaps',gaps,
+                           'complete',json(CASE WHEN complete THEN 'true' ELSE 'false' END))
+        FROM family_status ORDER BY image_id,family,units
+    )sql");
+    std::string result = "[";
+    while (rows.next()) {
+        if (result.size() > 1)
+            result += ',';
+        result += rows.text(0);
+    }
+    return result + ']';
+}
+
+std::string merge(const Options& opts, const Plan& plan, Database& db) {
+    std::string shards = "[";
+    for (unsigned i = 0; i < opts.shards; ++i) {
+        const auto& path = plan.paths.at(i);
+        const auto receipt = read_json(sidecar(path));
+        const auto& values = object(receipt);
+        const auto digest = file_digest(path);
+        if (field(values, "plan", true) != plan.fingerprint ||
+            field(values, "id", true) != std::to_string(i) ||
+            field(values, "sha256", true) != digest)
+            throw std::runtime_error("missing, stale, duplicated or mixed shard");
+        Database shard(path);
+        if (shard.scalar("SELECT plan FROM shard") != plan.fingerprint ||
+            shard.scalar("SELECT id FROM shard") != std::to_string(i) ||
+            shard.scalar("PRAGMA user_version") != "1" ||
+            field(values, "totals", true) != sha256_hex(counts(shard)))
+            throw std::runtime_error("shard inventory does not match plan");
+        Statement units(shard.get(), "SELECT id FROM unit");
+        while (units.next())
+            if (owner(units.text(0), opts.shards) != i)
+                throw std::runtime_error("wrong compilation unit owner");
+        if (i &&
+            shard.scalar("SELECT (SELECT count(*) FROM image)+(SELECT count(*) FROM build)") != "0")
+            throw std::runtime_error("misplaced image metadata");
+        if (i)
+            shards += ',';
+        shards += std::format(R"({{"id":{},"sha256":"{}"}})", i, digest);
+        db.run("ATTACH DATABASE ? AS part", utf8(path));
+        db.exec("BEGIN");
+        for (const auto* table : tables)
+            db.exec(std::format("INSERT INTO main.{} SELECT * FROM part.{}", table, table));
+        db.exec("COMMIT; DETACH DATABASE part");
+        if (file_digest(path) != digest)
+            throw std::runtime_error("shard changed during merge");
+    }
+    return shards + "]";
+}
+} // namespace
+
+unsigned owner(std::string_view key, unsigned shards) {
+    std::uint32_t hash = 2166136261u;
+    for (char c : key)
+        hash = (hash ^ static_cast<unsigned char>(c)) * 16777619u;
+    return hash % shards;
+}
+
+void Writers::Lane::flush() {
+    if (active.valid())
+        active.get();
+    if (!pending.empty())
+        active = std::async(std::launch::async, [jobs = std::exchange(pending, {})] {
+            for (const auto& job : jobs)
+                job();
+        });
+}
+
+Writers::Writers(const Options& opts, const Plan& plan)
+    : opts_(opts), plan_(plan), databases_(opts.shards),
+      lanes_(std::min(opts.threads - 1, opts.shards)) {
+    for (unsigned i = 0; i < count(); ++i) {
+        if (!enabled(i))
+            continue;
+        const auto& path = plan.paths[i];
+        begin_output(path);
+        auto& db = databases_[i];
+        db = std::make_unique<Database>(stage(path) / "data.sqlite", true);
+        db->exec(schema.substr(0, split));
+        db->exec("CREATE TABLE shard(id INTEGER PRIMARY KEY,plan TEXT); BEGIN");
+        db->run("INSERT INTO shard VALUES(?,?)", i, plan.fingerprint);
+    }
+}
+
+void Writers::add(unsigned shard, std::function<void(Database&)> write) {
+    if (!enabled(shard))
+        return;
+    auto* db = databases_.at(shard).get();
+    if (lanes_.empty()) {
+        write(*db);
+        return;
+    }
+    auto& lane = lanes_[shard % lanes_.size()];
+    lane.pending.emplace_back([db, write = std::move(write)] { write(*db); });
+    if (lane.pending.size() >= 2048)
+        lane.flush();
+}
+
+void Writers::finish() {
+    for (auto& lane : lanes_)
+        lane.flush();
+    for (auto& lane : lanes_)
+        lane.flush();
+    for (unsigned i = 0; i < count(); ++i) {
+        auto& db = databases_[i];
+        if (!db)
+            continue;
+        db->finish();
+        const auto totals = sha256_hex(counts(*db));
+        db.reset();
+        const auto& path = plan_.paths[i];
+        install(path);
+        publish(sidecar(path),
+                std::format(R"({{"id":"{}","plan":"{}","sha256":"{}","totals":"{}"}})", i,
+                            plan_.fingerprint, file_digest(path), totals));
+    }
+}
+
+int export_index(const Options& opts) {
+    const auto index = opts.output / "index.sqlite";
+    const auto manifest = opts.output / "manifest.json";
+    if (fs::exists(manifest) || fs::exists(index) || fs::exists(stage(index)))
+        throw std::runtime_error("use a fresh output directory");
+    const auto plan = make_plan(opts);
+    if (!opts.merge) {
+        Writers writers(opts, plan);
+        extract(opts, plan, writers);
+        writers.finish();
+        if (opts.single)
+            return 3;
+    }
+    begin_output(index);
+    std::string shards, logical, totals, losses, coverage;
+    bool complete{};
+    {
+        Database db(stage(index) / "data.sqlite", true);
+        db.exec(schema.substr(0, split));
+        shards = merge(opts, plan, db);
+        db.exec("BEGIN");
+        db.exec(schema.substr(split, queries - split));
+        associate(db);
+        db.exec(schema.substr(queries));
+        db.finish();
+        if (Statement(db.get(), "PRAGMA foreign_key_check").next())
+            throw std::runtime_error("unresolved references after merge");
+        totals = counts(db);
+        losses = db.scalar("SELECT count(*) FROM gap");
+        coverage = family_summary(db);
+        complete =
+            losses == "0" && db.scalar("SELECT count(*) FROM coverage WHERE NOT complete") == "0";
+        logical = db.digest();
+    }
+    std::string inputs = "[";
+    for (const auto& input : plan.images) {
+        if (inputs.size() > 1)
+            inputs += ',';
+        inputs += std::format(R"({{"id":{},"sha256":"{}","debug_sha256":"{}"}})", quote(input.id),
+                              input.digest, input.debug_digest);
+    }
+    install(index);
+    publish(
+        manifest,
+        std::format(
+            R"({{"schema_version":1,"version":"{}","commit":"{}","plan":"{}","inputs":{}],)"
+            R"("manifest_sha256":"{}","backend":"builtin:1","sqlite_version":"{}",)"
+            R"("capstone_version":"5.0.6","address":"image-relative-byte-rva-hex16",)"
+            R"("families":["identity","symbols","lines","inline","transfers","inventory","decisions"],)"
+            R"("coverage":{},"caller_evidence_complete":false,)"
+            R"("caller_evidence_requires":["no_unscanned_ranges","call","indirect_call","address_taken"],)"
+            R"("threads":{},"max_records":{},"shards":{},"counts":{},"gaps":{},"sha256":"{}",)"
+            R"("logical_digest":"{}","finished":true,"complete":{}}})",
+            version, commit, plan.fingerprint, inputs, plan.manifest_digest, sqlite3_libversion(),
+            coverage, opts.threads, opts.max_records, shards, totals, losses, file_digest(index),
+            logical, complete));
+    return complete ? 0 : 3;
+}
+} // namespace peelf::index

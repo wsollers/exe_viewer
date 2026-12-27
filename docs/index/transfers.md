@@ -1,0 +1,141 @@
+# Native transfer evidence
+
+[`scan_transfers`](../../libs/analysis/include/peelf/analysis/graphs/transfers.hpp) walks
+the executable sections of **one image**, not a list of known functions. It uses the
+project's Capstone 5.0.6 backends in detail mode. A row is evidence of an instruction
+at a possible boundary, **not** a proven call graph edge, executed path, source-level
+call, or compiler optimization decision.
+
+## What a row means
+
+`site` and non-null `target` are image-relative byte offsets. The decoder runs at the
+section's virtual address; the scanner subtracts `image_base()` after interpreting the
+instruction. A representable direct target need not be in a known function, mapped,
+or itself an instruction boundary. The scanner never uses a pointer slot, displacement
+on a register operand, bit number, stack adjustment or segment selector as a callee.
+`mnemonic` preserves Capstone's spelling. `resolution` records the addressing form or
+the reason a classification could not be made.
+
+For x86/x64 register and memory calls and jumps, the following fields describe the
+operand independently of the transfer kind:
+
+* `base_register` holds the indirect register itself (e.g. `rax` for `call rax`)
+  or the memory base (`rip` for `[rip+32]`). `index_register` holds the memory index,
+  if present. Missing register names are empty. These fields are not a complete
+  effective address expression: scale and segment are not recorded.
+* `displacement` is the signed memory displacement reported by the decoder, including
+  zero for `[rax]`. It is null for a register-only or direct transfer, **not** a
+  direct branch's relative immediate.
+* `slot` is the RVA of a statically addressable pointer location, **never its contents**.
+  Unindexed, unsegmented absolute memory operands use the encoded address width.
+  RIP-relative slots use checked addition of the signed displacement to the next
+  instruction VA; EIP-relative addressing uses the architectural 32-bit wrap.
+  Overflow, an address below the image base, a segment override, an index or a
+  runtime-dependent base leaves `slot` null. A zero RVA is valid. No mapping,
+  import, pointer value or callee identity is inferred. These fields are empty/null
+  on other ISAs.
+
+| `kind` | Evidence | Not established |
+|---|---|---|
+| `direct_call` | Immediate call or branch with link. `direct` normally has a target; `segmented`, `below_image_base`, `target_overflow` and `missing_operand` do not. | Destination identity, execution of a predicated call, or whether a link idiom is really making a call. |
+| `indirect_call` | Register or memory call (`register`, `conditional_register`, `memory`, `indexed_memory`). | Target; no register propagation, import binding, pointer read or virtual dispatch recovery. |
+| `intra_body_jump` | Direct unconditional jump; the whole instruction and target belong uniquely to the same physical extent. | Whether this is a loop, branch to an epilogue or jump to an alias. |
+| `tail_candidate` | Direct unconditional jump from one uniquely owned instruction to the **start** of a different uniquely owned extent. | A true tail call. Thunks, split/cold bodies and mistaken boundaries can look identical. No requirement that it be the last instruction: optimized code can have multiple exits. |
+| `indirect_tail_candidate` | x86/x64 near register or unindexed memory `jmp` ending **exactly** at the exclusive end of one known body. Resolution stays `register` or `memory`; target stays null. | Target or a proven tail. No promotion across a gap, section boundary, or indexed addressing in the body, including an indexed load followed by a register jump. This conservative filter can miss real tails; switches not using indexed operands can still look like tails. |
+| `conditional_jump` | Predicate, counter, compare, bit test or conditional control transfer. May have a target; never promoted to a tail. | Taken path or fall-through. |
+| `dispatch` | Unresolved indirect jump, table branch or PC write. Resolution names the operand (`register`, `memory`, `indexed_memory`, `pc_write`). | Switch cases, vtable identity, indirect target or tail status. |
+| `unknown_jump` | Unconditional jump with `unowned`, `ambiguous_ownership` or `other_body_interior` evidence, or an unrepresentable target. A usable target is retained. | Unique caller/callee relationship. |
+| `return` | Return opcode or conventional link-register/stack return idiom, including conditional and system variants. | Continuation address or stack discipline. |
+| `unknown` | Interrupt/system group, unclassified control group or missing/unrecognized operand. | A normal function call, jump or return. |
+
+The caller supplies **distinct**, half-open physical ranges sorted by starting RVA.
+An empty list is valid. Nested extents are not collapsed and the nearest preceding
+start does not win. Two owners intersecting even one instruction byte preclude
+promotion; exact aliases sharing a single physical range are the caller's responsibility
+to deduplicate. Calls do not require body membership. Source-level instances, inlines
+and names are separate evidence.
+
+## ISA review matrix
+
+Tests below are the exact GoogleTest names in
+[`index_transfers_test.cpp`](../../tests/unit/index_transfers_test.cpp). All 20 ran on
+a Windows x64 host with the built-in Capstone backends. These are synthetic instruction
+streams, not certification of every encoding, OS ABI, compiler or execution host. LE/BE
+refer to instruction bytes unless noted. Native Linux remains unverified.
+
+The [optimized compiler fixture](../../tests/fixtures/build_index/README.md) independently
+verified 11 x64 sites on Windows: direct and indirect calls, direct and indirect tail
+candidates, local and conditional jumps and returns. Its compiler did not reproduce
+split code. Stub and import resolution, address uses, call-site types and virtual
+candidates require separate evidence beyond these instruction classifications.
+
+| ISA / mode | Calls | Jumps, dispatch and returns | Capability boundary / untested variants | Test and status |
+|---|---|---|---|---|
+| x86, 32-bit LE | Near relative, register and memory `call`; far immediate `lcall` is segmented, not a flat RVA. | Near `jmp`, far `ljmp`, Jcc/JCXZ family, LOOP family, XBEGIN abort target, RET/RETF/IRET and system exits. Same indirect-tail filter as x64. | No 16-bit mode, segment translation or indirect target recovery. High-bit 32-bit addresses preserved. | `IndexTransfers.X86HighAddressesLoopsAndFarTransfers` — passed (Windows x64) |
+| x86-64, LE | Relative `call`, register, RIP-relative and other memory calls. | Direct near jump classification, Jcc, loops, register/memory dispatch, returns. | No IAT/PLT dereference, switch expansion or proof of code boundaries. | `IndexTransfers.X64RelativeCallsSlotsAndTailEvidence`, `IndexTransfers.UnrepresentableTargetDoesNotWrapIntoAnRva` — passed (Windows x64) |
+| x86/x64 indirect tail heuristic | Does not change calls. | Only a terminal, uniquely owned near `jmp` with an unresolved register or unindexed memory operand. | Indexed branches, possible indexed switch sequences, incomplete bodies, overlaps and ordinary unresolved jumps remain `dispatch`. Synthetic case runs in x64 mode. | `IndexTransfers.IndirectTailsNeedCleanUniqueBodyEnds` — passed (Windows x64) |
+| x86/x64 operand facts | Register, memory displacement and statically computable pointer-slot RVA. | Same facts on indirect jumps; `target` remains null. | x86 absolute slot, x64 positive/negative RIP-relative slots, indexed, segmented, below-base and overflow cases. | `IndexTransfers.X86HighAddressesLoopsAndFarTransfers`, `IndexTransfers.X64RelativeCallsSlotsAndTailEvidence`, `IndexTransfers.X64OperandFactsNeverDereferenceSlotsOrRegisters`, `IndexTransfers.RipSlotArithmeticRejectsWrapAndBelowBaseButKeepsZeroRva` — passed (Windows x64) |
+| ARM A32, LE/BE (BE8 uses LE instructions) | BL, BLX immediate/register; BLXNS register when decoded. | B/Bcc, BX family, conventional BX LR, MOV PC,LR, POP/LDM with PC, other identified PC writes. | `$a`, `$t`, `$d` ELF mapping symbols select mode/data. Without marks, entry bit or PE ARMNT selects Thumb, otherwise A32. Stripped mixed-mode code and literal pools remain uncertain. BE/BE8 not exercised. | `IndexTransfers.ArmMappingSymbolsSwitchModeAndExcludeLiterals` — passed (Windows x64) |
+| ARM Thumb / Thumb-2 | BL, BLX. | B/Bcc, CBZ/CBNZ, BX, TBB/TBH dispatch and return idioms. | Same mapping assumptions as A32. No following runtime mode changes or jump-table entries. | `IndexTransfers.ArmMappingSymbolsSwitchModeAndExcludeLiterals` — passed (Windows x64) |
+| AArch64, LE instructions | BL, BLR and authenticated BLR variants. | B/B.cond, BC, CBZ/CBNZ, TBZ/TBNZ, BR, RET, ERET and authenticated variants. | Uses the last operand for target, not the tested bit. `$x`/`$d` honored. Authenticated forms not exercised; pointers not resolved. | `IndexTransfers.Arm64UsesTargetRatherThanTestedBit` — passed (Windows x64) |
+| MIPS32, LE/BE | JAL/JALX, BAL, classic conditional link branches, JALR including hazard-barrier form. | J, B, grouped conditional branches, JR/JALR-to-zero, JR RA and ERET. | BE case. No delay-slot execution analysis. MIPS16, microMIPS and Release 6 flags rejected, not silently decoded as classic MIPS. | `IndexTransfers.BigEndianMipsAndPowerPcLinkAndRegisterBranches` — passed (Windows x64) |
+| MIPS64, LE/BE | Same classic link forms. | Same classic jumps and return idioms. | Same exclusions; BE case, not high-region pseudo-direct addressing. | `IndexTransfers.BigEndianMipsAndPowerPcLinkAndRegisterBranches` — passed (Windows x64) |
+| PowerPC32, LE/BE | Immediate B/BC with LK, linked LR/CTR/TAR branches. | Unlinked B/BC, branch-option tests, CTR/TAR dispatch, LR return idiom. | Opcode, BO and LK bits disambiguate aliases. BE case; no VLE, pointer or descriptor resolution. | `IndexTransfers.BigEndianMipsAndPowerPcLinkAndRegisterBranches` — passed (Windows x64) |
+| PowerPC64, LE/BE | Same LK forms. | Same B/BC and indirect branch families. | BE case. No ELFv1 descriptor following or TOC tracking. | `IndexTransfers.BigEndianMipsAndPowerPcLinkAndRegisterBranches` — passed (Windows x64) |
+| RISC-V RV32 + C, LE | JAL/JALR with nonzero destination, C.JAL/C.JALR. | JAL/JALR with x0 destination, C.J/C.JR, Bxx, C.BEQZ/C.BNEZ, zero-offset link-register return and privileged returns. | PC-relative operands are displacements. Link writes are a convention, not proof. No AUIPC/JALR folding. | `IndexTransfers.RiscvLinksAliasReturnsAndJalrDisplacements` — passed (Windows x64) |
+| RISC-V RV64 + C, LE | JAL/JALR with nonzero destination, C.JALR. | Same branch and return rules; compressed JR exercised. | No BE or unsupported extension decoding. No claim that every nonzero destination is an ABI link register. | `IndexTransfers.RiscvLinksAliasReturnsAndJalrDisplacements` — passed (Windows x64) |
+| Unknown, unsupported mode or missing backend | None inferred. | No fallback decoder or fabricated transfer. | File-backed executable section ranges become `unsupported_isa` gaps. Test covers Unknown and BE x86/RV64; no executable ranges is a separate gap. | `IndexTransfers.UnsupportedIsaAndAbsentSectionsAreNotCoverage` — passed (Windows x64) |
+| ELF executable `PT_LOAD`, any ISA | No calls inferred outside executable sections. | No fallback disassembly of headers, padding or other unclassified bytes. | Report disjoint uncovered ranges even with partial section coverage or overlapping segments. Distinguish a sectionless load from an empty image. | `IndexTransfers.ExecutableLoadsReportOnlyTheDisjointSectionComplement`, `IndexTransfers.SectionlessLoadsDistinguishBackedTruncatedAndEmptyRanges` — passed (Windows x64) |
+
+## Coverage and failure semantics
+
+The scanner uses one reusable `cs_insn` per continuous decoding region over a borrowed
+file span. There is no instruction, transfer, function or byte limit inherited from
+display, reference or neighborhood scans. It stores section/load boundaries, ARM mapping
+markers and a sampled ownership index (at most 65,536 prefix summaries), **not** a
+copy of the code or a growing list of decoded instructions or results. Callbacks run
+synchronously in increasing site order. Copy any row needed after the callback.
+An exception aborts the scan and propagates; consumers must discard partial output.
+
+The optional final callback `processed_range(start, end)` receives maximal half-open
+RVA spans of successfully decoded instructions, including non-transfers. The scanner
+keeps one pending span and flushes it on a gap, a nonadjacent instruction or successful
+completion. Adjacent sections coalesce. A gap or unmapped hole is never bridged.
+On success, the sum of reported lengths equals `processed`; an empty or wholly
+undecodable image reports no processed spans. Omitting the callback does not change
+the counters, gaps or transfers.
+
+* `processed` counts successfully decoded bytes; `instructions` includes non-transfers.
+  `unread` counts skipped bytes. Their byte sum covers the **union** of nonempty
+  executable section ranges (virtual size, or file size when virtual size is zero)
+  and declared file-backed executable ELF `PT_LOAD` ranges (`p_filesz`, not `p_memsz`).
+  Section file padding and load zero-fill do not independently contribute bytes.
+* Subtract the executable-section union from the executable-load union. Each remaining
+  file-backed interval yields `uncovered_executable_segment` and contributes to `unread`
+  once, even without section headers. Missing file bytes yield `truncated` unless
+  another load supplies the same address. Segment boundaries never split a section
+  instruction. Only an empty union yields `no_executable_sections` at `[0,0)`, a
+  zero-byte diagnostic, not proof of absence of code.
+* Gaps are half-open RVAs. `overlapping_sections` skips multiply mapped ranges once;
+  `truncated` means missing declared file bytes, `not_file_backed` a virtual-only tail.
+  `mapped_data` skips ARM data marks, `ambiguous_mode` conflicting mapping symbols,
+  `misaligned_code` an unaligned prefix, `unsupported_isa` an unavailable decoder/mode.
+* `undecodable` coalesces failed attempts, advancing one byte on x86, two on Thumb
+  and RISC-V, four on other fixed-width ISAs, clipped to remaining input. A successful
+  resynchronization is not evidence that the new boundary is correct. Linear decoding
+  can also accept data, padding, stale relocations or code in the wrong mode without
+  reporting a gap. **Decoded byte coverage is not semantic completeness.**
+* Empty/reversed body ranges, out-of-order starts, unavailable callbacks,
+  unrepresentable section/load addresses and executable loads with `p_filesz > p_memsz`
+  fail with a typed error. Decoder initialization
+  or allocation failures are errors rather than successful empty scans.
+
+| Cross-cutting check (x64 synthetic input) | Test and status |
+|---|---|
+| Ambiguous source/target ownership, straddling instruction and interior targets | `IndexTransfers.NestedRangesAndStraddlingInstructionsDoNotProveTails` — passed (Windows x64) |
+| Invalid bytes, recovery, truncation and virtual tails | `IndexTransfers.DecodeRecoveryAndMissingBytesAreAccountedOnce` — passed (Windows x64) |
+| Exact recovered spans, adjacent sections, holes and ELF executable-load complement | `IndexTransfers.ProcessedRangesCoalesceAdjacentCodeButNotRecoveryGaps`, `IndexTransfers.ExecutableLoadsReportOnlyTheDisjointSectionComplement` — passed (Windows x64) |
+| Overlaps, raw padding, non-executable sections and malformed file offset | `IndexTransfers.SweepsOverlapsWithoutDuplicateSitesOrRawPadding` — passed (Windows x64) |
+| Malformed extents, section and sectionless load address arithmetic | `IndexTransfers.RejectsInvalidRangesBeforeCallingSinks` — passed (Windows x64) |
+| Synchronous abort from transfer, gap and processed-range callbacks | `IndexTransfers.CallbackExceptionsAbortSynchronously` — passed (Windows x64) |
+| Transfer after one million non-transfers | `IndexTransfers.ScansBeyondDisplaySizedWindows` — passed (Windows x64) |

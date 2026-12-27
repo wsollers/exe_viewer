@@ -69,6 +69,9 @@ add_executable(peelf_tests
   unit/call_graph_test.cpp
   unit/symbol_index_test.cpp
   unit/pdb_parser_test.cpp
+  unit/index_pdb_test.cpp
+  unit/index_dwarf_test.cpp
+  unit/index_transfers_test.cpp
   unit/symbol_server_test.cpp
   unit/reference_index_test.cpp
   unit/strings_index_test.cpp
@@ -215,6 +218,13 @@ gtest_discover_tests(peelf_tests)
 add_subdirectory(remote_demo)
 find_package(Python3 QUIET COMPONENTS Interpreter)
 if(Python3_Interpreter_FOUND)
+  if(TARGET peelf_index)
+    add_dependencies(peelf_tests peelf_index)
+    add_test(NAME BuildIndex.Publication
+      COMMAND ${Python3_EXECUTABLE} -B ${CMAKE_CURRENT_SOURCE_DIR}/integration/build_index.py
+              $<TARGET_FILE:peelf_index> $<TARGET_FILE:peelf_callgraph_fixture>
+              "${PEELF_CALLGRAPH_FIXTURE_PDB_PATH}")
+  endif()
   add_executable(peelf_operation_examples contracts/operation_examples.cpp)
   target_compile_features(peelf_operation_examples PRIVATE cxx_std_23)
   peelf_apply_project_warnings(peelf_operation_examples)

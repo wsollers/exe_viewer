@@ -165,8 +165,14 @@ public:
         std::uint64_t virtual_address,
         std::size_t size) const override;
 
-    void attach_raw_bytes(std::span<const std::uint8_t> bytes) {
-        raw_bytes_.assign(bytes.begin(), bytes.end());
+    void attach_raw_bytes(std::span<const std::uint8_t> bytes,
+                          std::shared_ptr<const std::uint8_t[]> owner = {}) {
+        if (!owner) {
+            auto copy = std::make_shared<std::vector<std::uint8_t>>(bytes.begin(), bytes.end());
+            owner = std::shared_ptr<const std::uint8_t[]>(copy, copy->data());
+        }
+        backing_ = std::move(owner);
+        raw_bytes_ = {backing_.get(), bytes.size()};
     }
 
     virtual void rebase_to_live_base(std::uint64_t live_base) = 0;
@@ -188,7 +194,8 @@ protected:
     std::vector<ExportEntry> exports_;
     std::vector<std::string> parse_warnings_;
     std::optional<GnuDebugLink> gnu_debuglink_;
-    std::vector<std::uint8_t> raw_bytes_;
+    std::shared_ptr<const std::uint8_t[]> backing_;
+    std::span<const std::uint8_t> raw_bytes_;
 
     void add_warning(std::string warning) {
         if (!warning.empty()) {

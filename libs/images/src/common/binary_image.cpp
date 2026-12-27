@@ -1,4 +1,5 @@
 #include <peelf/images/common/image_layout.hpp>
+#include <peelf/images/common/shared_image.hpp>
 
 #include <peelf/images/macho/macho_image.hpp>
 
@@ -30,9 +31,9 @@ namespace {
     return true;
 }
 
-[[nodiscard]] Result<std::unique_ptr<detail::ImageBase>> parse_pe_or_elf_base(
-    Format fmt,
-    std::span<const std::uint8_t> bytes) {
+[[nodiscard]] Result<std::unique_ptr<detail::ImageBase>>
+parse_pe_or_elf_base(Format fmt, std::span<const std::uint8_t> bytes,
+                     std::shared_ptr<const std::uint8_t[]> owner = {}) {
     Result<std::unique_ptr<detail::ImageBase>> parsed =
         make_error("Unknown or unsupported binary format");
     switch (fmt) {
@@ -49,7 +50,7 @@ namespace {
     if (!parsed) {
         return std::unexpected(parsed.error());
     }
-    (*parsed)->attach_raw_bytes(bytes);
+    (*parsed)->attach_raw_bytes(bytes, std::move(owner));
     return parsed;
 }
 
@@ -524,6 +525,14 @@ Result<std::unique_ptr<IBinaryImage>> open_binary_image(
 
 Result<std::unique_ptr<IBinaryImage>> parse_image(std::span<const std::uint8_t> bytes) {
     return open_binary_image(bytes, BinaryOpenOptions{});
+}
+
+Result<std::unique_ptr<IBinaryImage>>
+parse_shared_image(std::shared_ptr<const std::uint8_t[]> bytes, std::size_t size) {
+    if (!bytes || size > PTRDIFF_MAX)
+        return make_error("Invalid shared input extent");
+    const std::span<const std::uint8_t> view(bytes.get(), size);
+    return parse_pe_or_elf_base(detect_format(view), view, std::move(bytes));
 }
 
 Result<std::unique_ptr<IBinaryImage>> parse_image(

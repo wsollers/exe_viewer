@@ -22,6 +22,7 @@ Do not read the documents below up front. They are long, and most tasks need one
 | Contracts and task lists of one WU-51A package | `docs/architecture/<package>/`, starting with its `README.md` or `handoff.md` |
 | System Monitor and process sampling | `docs/SYSTEM_MONITOR.md`, `docs/architecture/process-sampling/handoff.md` |
 | Remote agent | `docs/REMOTE_AGENT.md` |
+| Whole-image index, evidence, transfers, queries and acceptance | `docs/index/README.md` |
 | Third-party code and test fixtures | `third_party/README.md`, `tests/fixtures/README.md` |
 
 Before you reopen a design question, check the decisions index for that topic.

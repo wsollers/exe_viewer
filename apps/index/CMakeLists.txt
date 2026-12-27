@@ -1,0 +1,33 @@
+set(PEELF_INDEX_VERSION "${PROJECT_VERSION}" CACHE STRING "Build index package version")
+set(PEELF_INDEX_COMMIT "" CACHE STRING "Required build index Git commit")
+find_package(Git QUIET)
+if(Git_FOUND)
+  execute_process(COMMAND "${GIT_EXECUTABLE}" rev-parse HEAD
+    WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}" OUTPUT_VARIABLE index_commit
+    OUTPUT_STRIP_TRAILING_WHITESPACE ERROR_QUIET)
+endif()
+if(PEELF_INDEX_COMMIT AND NOT PEELF_INDEX_COMMIT STREQUAL index_commit)
+  message(FATAL_ERROR "PEELF_INDEX_COMMIT must equal the full checked-out Git revision")
+endif()
+if(NOT index_commit)
+  set(index_commit "unknown")
+endif()
+if(NOT PEELF_INDEX_VERSION MATCHES "^[0-9]+\\.[0-9]+\\.[0-9]+([-+][A-Za-z0-9.-]+)?$")
+  message(FATAL_ERROR "Invalid PEELF_INDEX_VERSION")
+endif()
+set(schema "${PROJECT_SOURCE_DIR}/docs/index/schema.sql")
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${schema}")
+file(READ "${schema}" index_schema)
+configure_file(schema.hpp.in schema.hpp @ONLY)
+add_executable(peelf_index
+  src/main.cpp
+  src/database.cpp
+  src/export.cpp
+  src/records.cpp
+  src/query.cpp
+  src/observations.cpp)
+target_include_directories(peelf_index PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
+target_link_libraries(peelf_index PRIVATE peelf_analysis peelf_sqlite)
+set_target_properties(peelf_index PROPERTIES OUTPUT_NAME peelf-index)
+peelf_apply_project_warnings(peelf_index)
+install(TARGETS peelf_index RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR} COMPONENT index EXCLUDE_FROM_ALL)

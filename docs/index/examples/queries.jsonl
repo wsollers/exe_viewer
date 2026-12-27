@@ -1,0 +1,5 @@
+{"request":"identity","scope":"build","question":"verify-build"}
+{"request":"lines","scope":"image-1","question":"lookup-source","path":"sample.cpp","line":42,"limit":20}
+{"request":"definition","scope":"image-1","question":"lookup-definition","name":"example"}
+{"request":"presence","scope":"image-1","question":"explain-presence","path":"sample.cpp","line":42}
+{"request":"coverage","scope":"image-1","question":"explain-coverage","family":"lines"}

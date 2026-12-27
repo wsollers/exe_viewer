@@ -40,9 +40,13 @@ class ByteLease {
 
   private:
     friend class DiskSource;
+    friend Result<ByteLease> map_file(const std::filesystem::path&);
     std::shared_ptr<const void> owner_;
     std::span<const std::uint8_t> view_;
 };
+
+// Read-only data mapping for large, immutable offline inputs. Never maps executable pages.
+[[nodiscard]] Result<ByteLease> map_file(const std::filesystem::path&);
 
 enum class HoleReason : std::uint8_t { not_captured, unreadable };
 struct Hole {
