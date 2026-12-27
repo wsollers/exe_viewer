@@ -1,0 +1,130 @@
+name: Native index packages
+
+# Select a vX.Y.Z tag for manual runs. This workflow only stages artifacts;
+# publication is a separate decision after review of portability.json.
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+
+jobs:
+  fixtures:
+    name: Generate ${{ matrix.format }} once
+    runs-on: ${{ matrix.os }}
+    strategy:
+      matrix:
+        include:
+          - {os: windows-2025, format: pe, python: python}
+          - {os: ubuntu-24.04, format: elf, python: python3}
+    steps:
+      - name: Require a version tag
+        if: github.ref_type != 'tag'
+        shell: bash
+        run: echo 'Select a vX.Y.Z release tag, not a branch.' >&2; exit 1
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756 # v1
+        if: runner.os == 'Windows'
+        with:
+          arch: x64
+      - name: Install native fixture tools
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends build-essential binutils lld
+      - name: Test package automation
+        run: ${{ matrix.python }} -B scripts/package-index-test.py
+      - name: Generate allowlisted oracle inputs
+        run: ${{ matrix.python }} -B scripts/package-index.py fixtures --out out/native
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: index-oracle-${{ matrix.format }}
+          path: out/native/${{ matrix.format }}
+          if-no-files-found: error
+          retention-days: 1
+
+  native:
+    name: Build and verify ${{ matrix.os }}
+    needs: fixtures
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {os: windows-2022, python: python}
+          - {os: ubuntu-24.04, python: python3}
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756 # v1
+        if: runner.os == 'Windows'
+        with:
+          arch: x64
+      - name: Install Clang 18 and headless dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            clang-18 libc++-18-dev libc++abi-18-dev libclang-rt-18-dev cmake ninja-build binutils
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: index-oracle-pe
+          path: out/pairs/pe
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: index-oracle-elf
+          path: out/pairs/elf
+      - name: Build, checksum, unpack and verify offline
+        shell: bash
+        run: |
+          ${{ matrix.python }} -B scripts/package-index.py build --fixtures out/pairs --out out/dist \
+            --tag "$GITHUB_REF_NAME" --commit "$GITHUB_SHA"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: index-candidate-${{ matrix.os }}
+          path: out/dist
+          if-no-files-found: error
+          retention-days: 1
+
+  compare:
+    name: Check pair identity, schema and native diagnostics
+    needs: native
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          pattern: index-candidate-*
+          path: out/dist
+          merge-multiple: true
+      - name: Require both packages from the same tag and inputs
+        run: |
+          python3 -B scripts/package-index.py compare --dist out/dist \
+            --tag "$GITHUB_REF_NAME" --commit "$GITHUB_SHA"
+          cd out/dist
+          sha256sum --check SHA256SUMS.txt
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: peelf-index-${{ github.ref_name }}
+          path: |
+            out/dist/peelf-index-*.zip
+            out/dist/peelf-index-*.tar.gz
+            out/dist/peelf-index-*.sha256
+            out/dist/SHA256SUMS.txt
+            out/dist/portability.json
+          if-no-files-found: error
