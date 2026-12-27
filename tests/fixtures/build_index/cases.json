@@ -1,0 +1,34 @@
+{
+  "definitions": {
+    "fixture.c": [
+      "main", "inline_owner", "another_owner", "folded_a", "folded_b",
+      "measured_hit", "measured_zero", "uninstrumented", "dropped",
+      "direct_call", "direct_tail", "indirect_call", "indirect_tail",
+      "local_flow", "split_code", "cold_path"
+    ],
+    "left.c": ["local_case", "from_left", "leaf"],
+    "right.c": ["local_case", "from_right", "alternate"]
+  },
+  "inline_chains": [
+    ["inline_owner", "inline_parent", "inline_leaf"],
+    ["another_owner", "inline_leaf"]
+  ],
+  "absence": {
+    "name": "discarded",
+    "unit": "right.c",
+    "with_linker_evidence": "linker_discarded",
+    "without_linker_evidence": "unknown"
+  },
+  "transfers": [
+    {"source": "direct_call", "kind": "direct_call", "target": "leaf"},
+    {"source": "direct_call", "kind": "return"},
+    {"source": "direct_tail", "kind": "direct_tail", "target": "leaf"},
+    {"source": "indirect_call", "kind": "indirect_call"},
+    {"source": "indirect_tail", "kind": "indirect_tail"},
+    {"source": "from_left", "kind": "direct_call", "target": "local_case", "unit": "left.c"},
+    {"source": "from_right", "kind": "direct_call", "target": "local_case", "unit": "right.c"},
+    {"source": "local_flow", "kind": "conditional_jump"},
+    {"source": "local_flow", "kind": "local_jump"}
+  ],
+  "counter_report": "2011"
+}
