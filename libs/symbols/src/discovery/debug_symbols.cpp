@@ -626,6 +626,10 @@ void add_dia_types(IDiaSymbol& global, std::vector<DataTypeRecord>& out) {
 [[nodiscard]] bool name_pdb_parameters(peelf::FunctionPrototype& prototype,
                                        const peelf::PdbSymbol& symbol) {
     auto& parameters = prototype.parameters;
+    // The variables can still include parameters, those of functions inlined into this one.
+    if (parameters.empty()) {
+        return true;
+    }
     if (symbol.parameters.size() == parameters.size()) {
         for (std::size_t i = 0; i < parameters.size(); ++i) {
             parameters[i].name = symbol.parameters[i].name;

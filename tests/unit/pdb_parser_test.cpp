@@ -765,6 +765,74 @@ TEST(PdbParserTest, EndToEndViewerLoadPdbSymbolsLinesStructureCatalogAndRebase) 
     EXPECT_NE(rejected.diagnostic.find("RSDS"), std::string::npos);
 }
 
+TEST(PdbParserTest, LoadsFunctionWithoutParametersThatInlinesOneWithParameters) {
+    // Optimized code lists the variables of an inlined function under the one that contains it.
+    const std::array<std::uint8_t, 16> guid{0x5Au};
+    const auto pe_bytes = make_pe64_with_rsds_and_text(guid, 1u, "C:\\out\\inlined.pdb");
+    const auto image = peelf::parse_image(pe_bytes);
+    ASSERT_TRUE(image.has_value()) << image.error().message;
+
+    ByteWriter no_arguments{};
+    no_arguments.u32(0u);
+    ByteWriter procedure{};
+    procedure.u32(0x0074u); // int32_t
+    procedure.u8(0u);
+    procedure.u8(0u);
+    procedure.u16(0u);
+    procedure.u32(0x1000u);
+    const std::vector<std::vector<std::uint8_t>> types{
+        make_cv_record(0x1201u, no_arguments.data()),
+        make_cv_record(0x1008u, procedure.data()),
+    };
+
+    ByteWriter symbols{};
+    symbols.u32(4u); // CV_SIGNATURE_C13
+    symbols.bytes(make_proc32_sym(0x1110u, 1u, 0x0020u, 0x48u, 0x1001u, "outer"));
+    ByteWriter inline_site{};
+    inline_site.u32(0u); // pParent
+    inline_site.u32(0u); // pEnd
+    inline_site.u32(0u); // inlinee
+    symbols.bytes(make_cv_record(0x114Du, inline_site.data()));
+    ByteWriter variable{};
+    variable.u32(0x0074u);
+    variable.u16(0x0001u); // fIsParam
+    variable.cstr("inlined_value");
+    symbols.bytes(make_cv_record(0x113Eu, variable.data()));
+    symbols.bytes(make_cv_record(0x114Eu, {})); // S_INLINESITE_END
+    symbols.bytes(make_cv_record(0x0006u, {})); // S_END
+    const auto symbol_bytes = static_cast<std::uint32_t>(symbols.size());
+
+    Msf7Builder msf(4096u);
+    const std::uint32_t module_stream = msf.add_stream(symbols.take());
+    const std::array<ModInfoSpec, 1> modules{ModInfoSpec{
+        .stream_index = static_cast<std::uint16_t>(module_stream),
+        .sym_byte_size = symbol_bytes,
+        .module_name = "inlined.obj",
+        .obj_file_name = "inlined.obj",
+    }};
+    msf.set_stream(1u, make_pdb_info_stream(guid, 1u));
+    msf.set_stream(2u, make_tpi_stream(types));
+    msf.set_stream(3u, make_dbi_stream(1u, 0xFFFFu, modules));
+    const auto pdb_bytes = msf.build();
+
+    peelf_test::ScopedTempDir temp_dir("peelf_pdb_inlined");
+    const auto pdb_path = temp_dir.path() / "inlined.pdb";
+    {
+        std::ofstream out(pdb_path, std::ios::binary);
+        out.write(reinterpret_cast<const char*>(pdb_bytes.data()),
+                  static_cast<std::streamsize>(pdb_bytes.size()));
+    }
+
+    const auto loaded = viewer::load_pdb_debug_symbols(pdb_path, **image);
+    ASSERT_EQ(loaded.status, viewer::DebugSymbolLoadStatus::Loaded) << loaded.diagnostic;
+    ASSERT_EQ(loaded.function_variables.size(), 1u);
+    const auto& outer = loaded.function_variables[0];
+    EXPECT_EQ(outer.name, "outer");
+    ASSERT_TRUE(outer.prototype.has_value());
+    EXPECT_EQ(outer.prototype->return_type, "int32_t");
+    EXPECT_TRUE(outer.prototype->parameters.empty());
+}
+
 TEST(PdbParserTest, AppliesOmapFromSrcTranslationWhenPresent) {
     Msf7Builder msf(4096u);
     ByteWriter sec_hdrs{};
