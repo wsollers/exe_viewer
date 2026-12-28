@@ -38,12 +38,18 @@ namespace {
 
 using namespace monitoring;
 
-struct Member;
+/// One named entry of a table. A template so that `Node` can hold a vector of them while it is
+/// still being defined.
+template <typename Value>
+struct BasicMember {
+    std::string key{};
+    Value value{};
+};
 
 /// A value on its way into or out of Lua.
 struct Node {
     std::variant<std::monostate, bool, lua_Integer, double, std::string, std::vector<Node>,
-                 std::vector<Member>>
+                 std::vector<BasicMember<Node>>>
         value{};
 
     Node() = default;
@@ -53,7 +59,7 @@ struct Node {
     Node(std::string_view text) : value(std::string{text}) {}
     Node(const char* text) : value(std::string{text}) {}
     Node(std::vector<Node> list) : value(std::move(list)) {}
-    Node(std::vector<Member> members);
+    Node(std::vector<BasicMember<Node>> members) : value(std::move(members)) {}
     template <std::integral T>
     Node(T number) {
         if (std::in_range<lua_Integer>(number)) {
@@ -64,13 +70,7 @@ struct Node {
     }
 };
 
-struct Member {
-    std::string key{};
-    Node value{};
-};
-
-Node::Node(std::vector<Member> members) : value(std::move(members)) {}
-
+using Member = BasicMember<Node>;
 using List = std::vector<Node>;
 using Table = std::vector<Member>;
 

@@ -13,6 +13,7 @@ import subprocess
 
 HERE = Path(__file__).resolve().parent
 CHAIN = ("main", "inspect_message", "read_kind")
+FUNCTIONS = (*CHAIN, "record_frame")
 FILES = ("detail.exe", "detail.map", "LICENSE")
 
 
@@ -44,7 +45,7 @@ def symbols(path):
     text = path.read_text(encoding="utf-8")
     base = int(match(r"Preferred load address is (\w+)", text)[1], 16)
     return {name: int(match(rf"^\s*0001:\w+\s+{name}\s+(\w+) f\s+detail.obj", text)[1], 16) - base
-            for name in CHAIN}
+            for name in FUNCTIONS}
 
 
 def inspect(work, starts):
@@ -60,12 +61,18 @@ def inspect(work, starts):
         "read_detail.cpp", "/link", f"/libpath:{sdk / 'lib' / 'amd64'}", "diaguids.lib",
         "ole32.lib", "oleaut32.lib", "advapi32.lib")
     text = run(work, work / "read_detail.exe", sdk / "bin" / "amd64" / "msdia140.dll",
-               "detail.pdb", "{" + guid + "}", age, *(str(starts[name]) for name in CHAIN))
+               "detail.pdb", "{" + guid + "}", age, *(str(starts[name]) for name in FUNCTIONS))
     (work / "dia.txt").write_text(text, encoding="utf-8")
     functions, blocks, variables = [], [], []
     for line in text.splitlines():
         record, owner, *fields = line.split()
-        if record == "data":
+        if record == "frame":
+            checks, local, parameter = map(int, fields)
+            require(functions[-1]["name"] == owner, "frame owner mismatch")
+            functions[-1]["frame"] = dict(security_checks=bool(checks),
+                                          local_base_register_id=local or None,
+                                          parameter_base_register_id=parameter or None)
+        elif record == "data":
             scope, name, kind, shape, *numbers = fields
             location, reg, displacement, start, length, count = [
                 None if n == "-" else int(n) for n in numbers]
@@ -100,6 +107,14 @@ def graph(work, starts):
     return edges
 
 
+def frame_layout(work):
+    listing = (work / "detail.cod").read_text(encoding="utf-8", errors="replace")
+    frame = match(r";\s*COMDAT record_frame\n([\s\S]*?)^record_frame\s+ENDP", listing)[1]
+    return dict(frame_bytes=int(match(r"\bsub\s+rsp,\s*(\d+)", frame)[1]),
+                cookie_offset=int(match(r"^__\$ArrayPad\$\s*=\s*(\d+)", frame)[1]),
+                array_offset=int(match(r"^bytes\$\s*=\s*(\d+)", frame)[1]))
+
+
 def verify(bundle):
     m = json.loads((bundle / "expected.json").read_text(encoding="utf-8"))
     require(m["schema"] == "symbol-detail-fixture-v1" and m["format"] == "pe"
@@ -111,7 +126,7 @@ def verify(bundle):
     image = (bundle / "detail.exe").read_bytes()
     starts = symbols(bundle / "detail.map")
     ranges = m["function_ranges"]
-    require([f["name"] for f in ranges] == list(CHAIN), "wrong functions")
+    require([f["name"] for f in ranges] == list(FUNCTIONS), "wrong functions")
     for f in ranges:
         require(f["start_rva"] == starts[f["name"]] < f["end_rva"], "map and DIA disagree")
     edges = m["graph_edges"]
@@ -133,7 +148,17 @@ def verify(bundle):
     require(block["function"] == "inspect_message" and ranges[1]["start_rva"] <= block["start_rva"]
             < block["end_rva"] <= ranges[1]["end_rva"], "wrong lexical scope")
     rows = m["variables"]
-    require(len(rows) == 6, "unexpected DIA data rows")
+    framed = ranges[-1]
+    require([f["name"] for f in ranges if f["frame"]["security_checks"]] == ["record_frame"],
+            "expected one DIA function with security checks")
+    array, = [r for r in rows if r["function"] == "record_frame" and r["name"] == "bytes"]
+    layout = m["frame_layout"]
+    require(array["location_type"] == 3 and array["register_id"] == framed["frame"]["local_base_register_id"] == 335
+            and array["live_range_count"] == 1 and array["live_start_rva"] == framed["start_rva"]
+            and array["live_end_rva"] == framed["end_rva"]
+            and array["offset"] == layout["array_offset"] < layout["cookie_offset"] < layout["frame_bytes"],
+            "DIA and compiler frame layout disagree")
+    require(len([r for r in rows if r["function"] in CHAIN]) == 6, "unexpected DIA data rows")
     stack = [r for r in rows if r["function"] == "inspect_message"]
     require({(r["scope"], r["name"], r["data_kind"], r["type"], r["offset"]) for r in stack}
             == {("function", "header", 3, "MessageHeader*", 64),
@@ -163,11 +188,11 @@ def generate(root):
     work.mkdir(parents=True)
     for name in ("detail.cpp", "read_detail.cpp"):
         shutil.copyfile(HERE / name, work / name)
-    run(work, "cl", "/nologo", "/c", "/O2", "/W4", "/WX", "/MD", "/std:c++latest", "/Z7", "/Zo",
+    run(work, "cl", "/nologo", "/c", "/O2", "/W4", "/WX", "/MD", "/std:c++latest", "/Z7", "/Zo", "/GS",
         "/FAsc", "/Gy", "/experimental:deterministic", f"/pathmap:{work}=X:\\fixture", "detail.cpp")
     run(work, "link", "/nologo", "/WX", "/Brepro", "/debug:full", "/incremental:no", "/opt:ref,noicf",
         "/map:detail.map", "/pdbaltpath:detail.pdb", "/entry:main", "/subsystem:console",
-        "/nodefaultlib", "/out:detail.exe", "detail.obj")
+        "/include:record_frame", "/cetcompat", "/out:detail.exe", "detail.obj")
     starts = symbols(work / "detail.map")
     debug, functions, blocks, variables = inspect(work, starts)
     edges = graph(work, starts)
@@ -180,7 +205,7 @@ def generate(root):
     shutil.copyfile(HERE.parents[2] / "LICENSE", bundle / "LICENSE")
     manifest = dict(schema="symbol-detail-fixture-v1", format="pe", image="detail.exe", map="detail.map",
                     sha256={name: digest(bundle / name) for name in FILES}, debug=debug,
-                    function_ranges=functions, graph_edges=edges, blocks=blocks,
+                    function_ranges=functions, graph_edges=edges, blocks=blocks, frame_layout=frame_layout(work),
                     variables=variables, missing=missing)
     (bundle / "expected.json").write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n",
                                           encoding="utf-8", newline="\n")

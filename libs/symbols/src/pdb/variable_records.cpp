@@ -267,18 +267,32 @@ class Decoder {
             variable(s);
             break;
         case 0x1012: // S_FRAMEPROC
-            if (frames_.size() == 1) {
-                const auto flags = s.body.read_u32(22);
-                if (!frame_seen_ && flags && !(*flags & 1u) && ((*flags >> 16u) & 3u) == 1u)
-                    out_.rsp_frame = *s.body.read_u32(0);
-                else
-                    out_.rsp_frame.reset();
-                frame_seen_ = true;
+            if (frames_.size() != 1) {
+                loss(s, "misplaced-frame", "S_FRAMEPROC directly inside a procedure");
+                break;
             }
+            out_.rsp_frame.reset();
+            if (const auto flags = s.body.read_u32(22)) {
+                const auto bytes = *s.body.read_u32(0);
+                out_.procedure_frames.push_back({s.offset, bytes, *s.body.read_u32(12), *flags});
+                if (!frame_seen_ && !(*flags & 1u) && ((*flags >> 16u) & 3u) == 1u)
+                    out_.rsp_frame = bytes;
+            } else {
+                loss(s, "malformed-frame", "Complete S_FRAMEPROC layout and flags");
+            }
+            frame_seen_ = true;
+            break;
+        case 0x113a: // S_FRAMECOOKIE
+            if (frames_.size() != 1)
+                loss(s, "misplaced-cookie", "S_FRAMECOOKIE directly inside a procedure");
+            else if (s.body.size() != 8)
+                loss(s, "malformed-cookie", "Complete S_FRAMECOOKIE location and kind");
+            else
+                out_.frame_cookies.push_back({s.offset, *s.body.read_i32(0), *s.body.read_u16(4),
+                                              *s.body.read_u8(6), *s.body.read_u8(7)});
             break;
         case 0x1105: // S_LABEL32
         case 0x1139: // S_CALLSITEINFO
-        case 0x113a: // S_FRAMECOOKIE
         case 0x115a: // S_CALLEES
         case 0x115b: // S_CALLERS
             break;

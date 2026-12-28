@@ -105,7 +105,86 @@ void stubs(Database& db, std::string_view image) {
                stub.target, stub.slot, std::string_view(status), stub.evidence);
     }
 }
+
+void pointer_flow(Database& db) {
+    // A return is a substitution at one call, not a shared slot connecting
+    // all callers of an identity function. Keep the actual return witness.
+    db.exec(R"sql(
+        INSERT INTO pointer_flow
+        SELECT u.evidence_id,CASE WHEN r.kind='address' THEN r.evidence_id ELSE a.evidence_id END,
+               CASE WHEN r.pointer_result=1 THEN 'result' ELSE 'untyped_result' END,r.evidence_id
+        FROM pointer_fact u CROSS JOIN call_site c ON c.image_id=u.image_id AND c.site=u.definition
+        CROSS JOIN pointer_return r ON r.image_id=c.image_id AND r.entry=c.target
+        LEFT JOIN pointer_fact a ON a.image_id=c.image_id AND a.site=c.site AND a.role='argument'
+             AND a.position=r.source_position AND a.entry=u.entry
+        WHERE u.kind='return_value' AND u.entry<=u.definition AND u.definition<u.site
+          AND c.kind IN ('direct','indirect') AND c.import_id IS NULL AND r.pointer_result IS NOT 0
+          AND ((r.kind='parameter' AND a.evidence_id IS NOT NULL)
+               OR (r.kind='address' AND r.value IS NOT NULL));
+
+        -- Never make a parameter of the callee out of an inferred containing
+        -- range. Untyped results support open candidates, never summaries.
+        WITH RECURSIVE inputs(id,position) AS (
+            SELECT evidence_id,source_position FROM parameter_flow
+            WHERE entry_basis='decoder_entry' AND use_kind<>'unknown' AND kind<>'return_value'
+            UNION
+            SELECT p.evidence_id,p.position FROM pointer_source p
+            JOIN transfer t USING(image_id,site)
+            WHERE p.entry_basis='decoder_entry' AND p.kind='parameter'
+              AND t.kind IN ('indirect_call','indirect_tail_candidate')
+            UNION
+            SELECT e.use_id,i.position FROM inputs i CROSS JOIN pointer_flow e
+              ON e.input_id=i.id AND e.kind='result'
+        )
+        INSERT INTO parameter_summary
+        SELECT f.image_id,f.entry,i.position,
+               CASE WHEN f.role='source' AND c.kind='tail' THEN 'tail_candidate'
+                    WHEN f.role='source' THEN 'invoked'
+                    WHEN f.role='return' THEN 'return_register'
+                    WHEN f.role='argument' THEN 'passed_register'
+                    WHEN f.kind='field' THEN 'written_through_parameter'
+                    WHEN f.kind IN ('global','table') THEN 'stored_in_image' END,
+               i.id,i.id
+        FROM inputs i CROSS JOIN pointer_fact f ON f.evidence_id=i.id
+        LEFT JOIN call_site c ON c.image_id=f.image_id AND c.site=f.site
+        WHERE f.entry_basis='decoder_entry' AND f.entry IS NOT NULL
+          AND ((f.role IN ('source','argument') AND c.site IS NOT NULL)
+               OR (f.role='return' AND EXISTS(SELECT 1 FROM pointer_return r
+                   WHERE r.evidence_id=i.id AND r.pointer_result=1))
+               OR (f.role='write' AND f.kind IN ('global','table','field')));
+
+        -- The reverse path from a parameter use to each recorded caller.
+        -- Do not connect returns this way: the result edges above bind them.
+        INSERT INTO pointer_flow
+        SELECT f.evidence_id,a.evidence_id,'argument',f.evidence_id
+        FROM parameter_summary s CROSS JOIN pointer_fact f ON f.evidence_id=s.via_id
+        CROSS JOIN call_site c INDEXED BY calls_by_target ON c.image_id=s.image_id AND c.target=s.entry
+        CROSS JOIN pointer_fact a ON a.image_id=c.image_id AND a.site=c.site
+             AND a.role='argument' AND a.position=s.position
+        WHERE s.effect<>'return_register' AND f.kind<>'return_value'
+          AND c.import_id IS NULL AND a.kind IN ('address','selection','parameter','return_value');
+
+        -- UNION visits each (entry,position,effect,terminal,first hop) once,
+        -- even for recursive or convergent forwarding. A nested return or
+        -- write to an unmapped output is not an effect on the caller's ABI.
+        WITH RECURSIVE effects(image_id,entry,position,effect,witness_id,via_id) AS (
+            SELECT * FROM parameter_summary WHERE effect IN ('stored_in_image','invoked')
+            UNION
+            SELECT e.image_id,a.entry,p.position,e.effect,e.witness_id,a.evidence_id
+            FROM effects e CROSS JOIN call_site c INDEXED BY calls_by_target
+                 ON c.image_id=e.image_id AND c.target=e.entry
+            CROSS JOIN pointer_fact a ON a.image_id=c.image_id AND a.site=c.site
+                 AND a.role='argument' AND a.position=e.position
+            CROSS JOIN parameter_summary p ON p.image_id=a.image_id AND p.entry=a.entry
+                 AND p.effect='passed_register' AND p.via_id=a.evidence_id
+            WHERE c.kind IN ('direct','indirect') AND c.import_id IS NULL
+        )
+        INSERT INTO parameter_summary SELECT * FROM effects WHERE via_id<>witness_id;
+    )sql");
+}
+
 void pointer_targets(Database& db) {
+    pointer_flow(db);
     // Probe recorded data, never walk a potentially huge mask or assume that
     // adjacent pointer fields belong to the same column of a struct array.
     Statement slots(db.get(), R"sql(
@@ -135,7 +214,7 @@ void pointer_targets(Database& db) {
     // The rows below are supporting paths, not a claim that every write was
     // found. In particular, a signature by itself cannot create a value path.
     db.exec(R"sql(
-        WITH sources AS MATERIALIZED (
+        WITH RECURSIVE sources AS MATERIALIZED (
             SELECT p.* FROM pointer_fact p JOIN call_site c USING(image_id,site)
             WHERE p.role='source' AND c.resolution='unresolved'
         ), frames AS MATERIALIZED (
@@ -145,51 +224,46 @@ void pointer_targets(Database& db) {
             CROSS JOIN pointer_fact a ON a.image_id=c.image_id AND a.site=c.site
             WHERE p.kind='field' AND a.role='argument' AND a.kind='frame' AND a.position=p.position
         ), stores AS (
-            SELECT p.image_id,p.site,p.evidence_id,p.kind,w.evidence_id AS write_id,
-                   w.entry,w.value,w.source_position,NULL AS object_id,NULL AS setter_id,
-                   NULL AS setter_site
+            SELECT p.evidence_id,w.evidence_id AS write_id,NULL AS object_id,NULL AS setter_id
             FROM sources p CROSS JOIN pointer_write w ON w.image_id=p.image_id AND w.kind=p.kind
                  AND w.base=p.base AND w.last=p.last AND w.stride IS p.stride
             WHERE p.kind IN ('global','table')
             UNION ALL
-            SELECT f.image_id,f.site,f.evidence_id,'field',w.evidence_id,w.entry,w.value,
-                   w.source_position,f.argument_id,x.evidence_id,x.site
+            SELECT f.evidence_id,w.evidence_id,f.argument_id,x.evidence_id
             FROM frames f CROSS JOIN pointer_fact x ON x.image_id=f.image_id
                  AND x.kind='frame' AND x.role='argument' AND x.base=f.base
                  AND x.displacement=f.object_offset AND x.site<f.pass_site
             CROSS JOIN call_site c ON c.image_id=x.image_id AND c.site=x.site
             CROSS JOIN pointer_write w ON w.image_id=c.image_id AND w.entry=c.target
                  AND w.kind='field' AND w.displacement=f.displacement AND w.position=x.position
-        ), origins(image_id,site,source_id,origin_id,write_id,argument_id,object_id,setter_id,raw_target,kind) AS (
-            SELECT image_id,site,evidence_id,evidence_id,NULL,NULL,NULL,NULL,value,kind
-            FROM sources WHERE kind IN ('selection','address')
-            UNION ALL
-            SELECT p.image_id,p.site,p.evidence_id,a.evidence_id,NULL,a.evidence_id,NULL,NULL,a.value,'parameter'
-            FROM sources p CROSS JOIN call_site c ON c.image_id=p.image_id AND c.target=p.entry
-            CROSS JOIN pointer_fact a ON a.image_id=c.image_id AND a.site=c.site
-            WHERE p.kind='parameter' AND a.role='argument' AND a.position=p.position AND a.kind='address'
-            UNION ALL
-            SELECT f.image_id,f.site,f.evidence_id,w.evidence_id,w.evidence_id,NULL,f.argument_id,NULL,w.value,'field'
+        ), origins(source_id,origin_id,write_id,argument_id,object_id,setter_id) AS (
+            SELECT evidence_id,evidence_id,NULL,NULL,NULL,NULL
+            FROM sources WHERE kind IN ('selection','address','parameter','return_value')
+            UNION
+            SELECT f.evidence_id,w.evidence_id,w.evidence_id,NULL,f.argument_id,NULL
             FROM frames f CROSS JOIN pointer_write w ON w.image_id=f.image_id AND w.base=f.base
               AND w.displacement=f.object_offset+f.displacement AND w.site<f.pass_site
             WHERE w.kind='frame'
-            UNION ALL
-            SELECT image_id,site,evidence_id,write_id,write_id,NULL,object_id,setter_id,value,kind
-            FROM stores WHERE value IS NOT NULL
-            UNION ALL
-            SELECT w.image_id,w.site,w.evidence_id,a.evidence_id,w.write_id,a.evidence_id,
-                   w.object_id,w.setter_id,a.value,w.kind
-            FROM stores w CROSS JOIN call_site c ON c.image_id=w.image_id AND c.target=w.entry
-            CROSS JOIN pointer_fact a ON a.image_id=c.image_id AND a.site=c.site
-            WHERE a.role='argument' AND a.kind='address' AND a.position=w.source_position
-              AND (w.setter_site IS NULL OR c.site=w.setter_site)
+            UNION
+            SELECT evidence_id,write_id,write_id,NULL,object_id,setter_id FROM stores
+            UNION
+            SELECT o.source_id,e.input_id,o.write_id,
+                   CASE WHEN e.kind='argument' THEN e.input_id ELSE o.argument_id END,
+                   o.object_id,o.setter_id
+            FROM origins o CROSS JOIN pointer_flow e ON e.use_id=o.origin_id
+            WHERE o.setter_id IS NULL OR o.origin_id<>o.write_id
+               OR (SELECT site FROM pointer_fact WHERE evidence_id=o.setter_id)=
+                  (SELECT site FROM pointer_fact WHERE evidence_id=e.input_id)
         )
         INSERT INTO pointer_target
-        SELECT DISTINCT o.image_id,o.site,o.source_id,o.origin_id,o.write_id,o.argument_id,
-               o.object_id,o.setter_id,o.raw_target,b.entry,b.body_id,o.kind
-        FROM origins o LEFT JOIN thunk h ON h.image_id=o.image_id AND h.start=o.raw_target
-        CROSS JOIN body_entry b ON b.image_id=o.image_id AND b.entry=
-            CASE WHEN h.start IS NULL THEN o.raw_target ELSE h.target END;
+        SELECT p.image_id,p.site,o.source_id,o.origin_id,o.write_id,o.argument_id,
+               o.object_id,o.setter_id,f.value,b.entry,b.body_id,p.kind
+        FROM origins o CROSS JOIN pointer_fact f ON f.evidence_id=o.origin_id
+        CROSS JOIN pointer_fact p ON p.evidence_id=o.source_id
+        LEFT JOIN thunk h ON h.image_id=f.image_id AND h.start=f.value
+        CROSS JOIN body_entry b ON b.image_id=f.image_id AND b.entry=
+            CASE WHEN h.start IS NULL THEN f.value ELSE h.target END
+        WHERE f.value IS NOT NULL;
 
         INSERT INTO pointer_target
         SELECT DISTINCT p.image_id,p.site,p.evidence_id,a.argument_id,NULL,a.argument_id,NULL,NULL,

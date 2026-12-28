@@ -17,6 +17,10 @@ def rva(n):
     return f"{n:016x}"
 
 
+def unknown(fact):
+    assert fact["status"] == "unknown" and fact["needed"], fact
+
+
 def check(exe, root, output):
     image = root / "pe" / "detail.exe"
     pdb = root / "work-pe" / "detail.pdb"
@@ -66,6 +70,19 @@ def check(exe, root, output):
     assert (location["register_id"], location["offset"]) == (335, 64)
     assert location["ranges"] is None and header["location_status"] == "legacy"
     assert header["optimized_out"] is None and proc["home_signature_evidence"]
+    protection = proc["protection"]
+    assert protection["image"]["cet_compat"] == "set" and protection["image"]["evidence_id"]
+    assert protection["image"]["locator"].startswith("PE:")
+    unknown(protection["site_checks"])
+    unknown(protection["runtime_enforcement"])
+    unknown(protection["cookie"])
+    assert not protection["cookie"]["records"]
+    frame, = protection["frame"]["records"]
+    assert frame["security_checks"] is False
+    assert location["frame_association"] == dict(status="layout_only", frame_record=frame["record"],
+                                                  base_register_id=335, offset_in_fixed_frame=False,
+                                                  same_base_cookie_record=None)
+    unknown(header["protection_coverage"])
     assert proc["origin_evidence"] == "debug_declarations_only"
     for field in ("assignment", "uses", "argument_mapping", "pointee"):
         assert proc["provenance"][field]["status"] == "unknown"
@@ -88,6 +105,8 @@ def check(exe, root, output):
     first, second = both["variables"]
     assert first["record"] != second["record"] and first["scope"] != second["scope"]
     assert [v["locations"][0]["offset"] for v in (first, second)] == [32, 36]
+    for variable in (first, second):
+        unknown(variable["locations"][0]["frame_association"])  # No range at this PC.
     outside, = query(dict(stamps, rva=rva(block["end_rva"])))
     assert [v["record"] for v in outside["variables"]] == [first["record"]]
 
@@ -98,6 +117,7 @@ def check(exe, root, output):
     expected = sorted((rva(v["live_start_rva"]), rva(v["live_end_rva"]))
                       for v in witness["variables"] if v["name"] == "tag")
     assert location["register_id"] == 17
+    unknown(location["frame_association"])
     assert variable["role"] == "local" and variable["optimized_out"] is False
     params, = query(dict(name="read_kind", local="header"))
     assert any(v["role"] == "parameter" and v["type_name"] == "MessageHeader*" and
@@ -110,6 +130,39 @@ def check(exe, root, output):
     missing_local, = query(dict(name="read_kind", local="unused_code"))
     assert missing_local["status"] == "unknown" and not missing_local["variables"]
     assert missing_local["detail_gaps"]
+
+    framed, = query(dict(name="record_frame"))
+    facts = framed["protection"]
+    assert facts["image"] == protection["image"]
+    for part, kind in (("frame", "S_FRAMEPROC"), ("cookie", "S_FRAMECOOKIE")):
+        assert facts[part]["scope"] == "physical_procedure" and facts[part]["source"] == kind
+        assert facts[part]["status"] == "recorded"
+    frame, = facts["frame"]["records"]
+    cookie, = facts["cookie"]["records"]
+    expected_frame = next(f for f in witness["function_ranges"] if f["name"] == "record_frame")
+    assert all(frame[k] == v for k, v in expected_frame["frame"].items())
+    assert frame["frame_bytes"] == witness["frame_layout"]["frame_bytes"]
+    assert cookie["offset"] == witness["frame_layout"]["cookie_offset"]
+    assert cookie["register_id"] == 335 and cookie["kind"] == 1
+    assert frame["record"] != cookie["record"]
+    unknown(facts["site_checks"])
+    unknown(facts["runtime_enforcement"])
+    for variable in framed["variables"]:
+        unknown(variable["protection_coverage"])
+    array, = [v for v in framed["variables"] if v["name"] == "bytes" and v["role"] == "local"]
+    home, = array["locations"]
+    assert home["offset"] == witness["frame_layout"]["array_offset"]
+    assert home["ranges"] == [dict(start=rva(expected_frame["start_rva"]), end=rva(expected_frame["end_rva"]))]
+    assert home["frame_association"] == dict(status="recorded", frame_record=frame["record"],
+                                             base_register_id=335, offset_in_fixed_frame=True,
+                                             same_base_cookie_record=cookie["record"])
+    selected = dict(name="record_frame", local="bytes")
+    at_start, = query(dict(selected, rva=rva(expected_frame["start_rva"])))
+    assert array in at_start["variables"]
+    for v in at_start["variables"]:
+        if v["location_status"] == "legacy":
+            unknown(v["locations"][0]["frame_association"])
+    assert not query(dict(selected, rva=rva(expected_frame["end_rva"])))
     assert {p.name: digest(p) for p in output.iterdir() if p.is_file()} == before
 
 

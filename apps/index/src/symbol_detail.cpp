@@ -55,8 +55,124 @@ void append_range(std::string& json, VariableRange r) {
 
 bool contains(VariableRange range, std::uint64_t pc) { return range.start <= pc && pc < range.end; }
 
+std::string unknown(std::string_view needed) {
+    return R"({"status":"unknown","needed":)" + quote(needed) + "}";
+}
+
+std::optional<std::uint16_t> x64_base(std::uint32_t encoded) {
+    switch (encoded & 3u) {
+    case 1:
+        return 335; // CV_AMD64_RSP
+    case 2:
+        return 334; // CV_AMD64_RBP
+    case 3:
+        return 341; // CV_AMD64_R13
+    default:
+        return {};
+    }
+}
+
+struct FrameLayout {
+    const ProcedureFrame* frame{};
+    const FrameCookie* cookie{};
+};
+
+FrameLayout append_protection(std::string& json, sqlite3* db, const MatchedPdb& inputs,
+                              const VariableRecords* records, std::string_view missing = {}) {
+    json += R"(,"protection":{"image":)";
+    Statement image(db, R"sql(SELECT p.cfg_declared,p.cet_compat,p.evidence_id,e.locator
+        FROM image_protection p JOIN evidence e ON e.id=p.evidence_id AND e.image_id=p.image_id
+        WHERE p.image_id=?1)sql");
+    image.bind(1, inputs.scope);
+    if (image.next())
+        json += std::format(
+            R"({{"cfg_declared":{},"cet_compat":{},"evidence_id":{},"locator":{}}})",
+            quote(image.text(0)), quote(image.text(1)), quote(image.text(2)), quote(image.text(3)));
+    else
+        json += unknown("Indexed PE image declarations");
+    json += R"(,"site_checks":)" + unknown("Check records linked to specific instruction RVAs") +
+            R"(,"runtime_enforcement":)" + unknown("Independent runtime observations");
+
+    if (inputs.image->architecture() != Architecture::X86_64 || !inputs.image->is_64bit())
+        missing = "Matched Windows x64 procedure";
+    if (!records || !missing.empty()) {
+        json += R"(,"frame":)" + unknown(missing) + R"(,"cookie":)" + unknown(missing) + "}";
+        return {};
+    }
+
+    FrameLayout layout;
+    const auto malformed = [&](std::string_view code) {
+        return std::ranges::any_of(records->losses, [&](const auto& l) { return l.code == code; });
+    };
+    if (records->procedure_frames.size() == 1 && !malformed("malformed-frame"))
+        layout.frame = &records->procedure_frames.front();
+    if (records->frame_cookies.size() == 1 && !malformed("malformed-cookie"))
+        layout.cookie = &records->frame_cookies.front();
+    json += R"(,"frame":{"scope":"physical_procedure","source":"S_FRAMEPROC",)";
+    json += layout.frame ? R"("status":"recorded")"
+                         : R"("status":"unknown","needed":"One complete procedure S_FRAMEPROC")";
+    json += R"(,"records":[)";
+    for (const auto& f : records->procedure_frames) {
+        separate(json);
+        json += std::format(
+            R"({{"record":{},"frame_bytes":{},"saved_register_bytes":{},"flags":{},)"
+            R"("local_base_register_id":{},"parameter_base_register_id":{},"has_alloca":{},)"
+            R"("security_checks":{},"gs_no_stack_ordering":{},"strict_gs_check":{},)"
+            R"("safe_buffers":{},"guard_cf":{},"guard_cfw":{}}})",
+            f.offset, f.bytes, f.saved_register_bytes, f.flags, number(x64_base(f.flags >> 14)),
+            number(x64_base(f.flags >> 16)), (f.flags & 1u) != 0, (f.flags & 0x100u) != 0,
+            (f.flags & 0x400u) != 0, (f.flags & 0x1000u) != 0, (f.flags & 0x2000u) != 0,
+            (f.flags & 0x200000u) != 0, (f.flags & 0x400000u) != 0);
+    }
+    json += R"(]},"cookie":{"scope":"physical_procedure","source":"S_FRAMECOOKIE",)";
+    json += layout.cookie ? R"("status":"recorded")"
+                          : R"("status":"unknown","needed":"One complete procedure S_FRAMECOOKIE")";
+    json += R"(,"records":[)";
+    for (const auto& c : records->frame_cookies) {
+        separate(json);
+        json += std::format(R"({{"record":{},"register_id":{},"offset":{},"kind":{},"flags":{}}})",
+                            c.offset, c.register_id, c.displacement, c.kind, c.flags);
+    }
+    json += "]}}";
+    return layout;
+}
+
+std::string frame_association(FrameLayout layout, const VariableRecord& v,
+                              const VariableLocation& loc, bool live, bool conflict, bool at_pc) {
+    if (conflict || v.optimized_out)
+        return unknown("Unambiguous variable storage");
+    if (!loc.displacement)
+        return unknown("A stack location, not register contents");
+    if (!live && (v.flags || at_pc))
+        return unknown("A recorded location range covering the selection, excluding gaps");
+    if (!layout.frame)
+        return unknown("A unique Windows x64 procedure frame");
+    const auto& frame = *layout.frame;
+    const auto local = x64_base(frame.flags >> 14);
+    const auto parameter = x64_base(frame.flags >> 16);
+    auto reg = loc.register_id;
+    if (loc.kind == "frame_relative" || loc.kind == "frame_relative_full_scope")
+        reg = v.kind == "parameter" ? parameter : local;
+    if (!reg || (reg != local && reg != parameter))
+        return unknown("Location using a recorded local or parameter frame base");
+
+    // Only classify the starting offset, not the variable's size, contents or coverage.
+    const bool fixed_rsp = *reg == 335 && !(frame.flags & 1u);
+    const bool inside =
+        *loc.displacement >= 0 && static_cast<std::uint32_t>(*loc.displacement) < frame.bytes;
+    const auto* cookie = layout.cookie;
+    return std::format(R"({{"status":"{}","frame_record":{},"base_register_id":{},)"
+                       R"("offset_in_fixed_frame":{},"same_base_cookie_record":{}}})",
+                       live ? "recorded" : "layout_only", frame.offset, *reg,
+                       !fixed_rsp ? "null"
+                       : inside   ? "true"
+                                  : "false",
+                       cookie && cookie->register_id == reg ? std::to_string(cookie->offset)
+                                                            : "null");
+}
+
 void append_variable(std::string& json, const VariableRecord& v, std::optional<std::uint64_t> pc,
-                     bool conflict) {
+                     bool conflict, FrameLayout layout) {
     separate(json);
     json +=
         std::format(R"({{"record":{},"record_kind":{},"scope":{},"name":{},"role":{},)"
@@ -77,13 +193,14 @@ void append_variable(std::string& json, const VariableRecord& v, std::optional<s
                             R"("offset":{},"attributes":{},"subfield_offset":{},"ranges":)",
                             loc.offset, loc.record_kind, quote(loc.kind), number(loc.register_id),
                             number(loc.displacement), loc.attributes, number(loc.subfield_offset));
+        bool live = false;
         if (loc.range) {
             json += '[';
             auto begin = loc.range->start;
             const auto emit = [&](std::uint64_t end) {
                 if (begin < end) {
                     append_range(json, {begin, end});
-                    recorded |= !pc || contains({begin, end}, *pc);
+                    live |= !pc || contains({begin, end}, *pc);
                 }
             };
             for (const auto hole : loc.gaps) {
@@ -99,7 +216,9 @@ void append_variable(std::string& json, const VariableRecord& v, std::optional<s
         json += R"(,"gaps":[)";
         for (const auto hole : loc.gaps)
             append_range(json, hole);
-        json += "]}";
+        recorded |= live;
+        json += R"(],"frame_association":)" +
+                frame_association(layout, v, loc, live, conflict, pc.has_value()) + "}";
     }
     const auto status = conflict          ? "conflicting"
                         : v.optimized_out ? "optimized_out"
@@ -107,7 +226,8 @@ void append_variable(std::string& json, const VariableRecord& v, std::optional<s
                         : recorded        ? "recorded"
                         : gap             ? "gap"
                                           : "unavailable";
-    json += R"(],"location_status":)" + quote(status) + "}";
+    json += R"(],"location_status":)" + quote(status) + R"(,"protection_coverage":)" +
+            unknown("Compiler evidence linking a check to this variable and storage range") + "}";
 }
 
 constexpr auto provenance =
@@ -117,11 +237,6 @@ constexpr auto provenance =
     R"("argument_mapping":{"status":"unknown","needed":"Call-site argument mapping at each hop; structural calls do not establish value flow"},)"
     R"("pointee":{"status":"unknown","needed":"Separate allocation, alias and object-use evidence; locations describe the variable only"}})";
 
-std::string_view unavailable(std::string& json, std::string_view reason) {
-    json += R"(,"scopes":[],"variables":[],"detail_gaps":[{"code":"unavailable","needed":)" +
-            quote(reason) + "}]";
-    return "unknown";
-}
 } // namespace
 
 Result<VariableRecords> procedure_variables(const MatchedPdb& inputs, std::string_view evidence,
@@ -151,26 +266,33 @@ std::string_view append_symbol_detail(std::string& json, sqlite3* db, const Matc
         json += R"(,"local":)" + quote(local);
     if (!rva.empty())
         json += R"(,"rva":)" + quote(rva);
+    const auto unavailable = [&](std::string_view reason) -> std::string_view {
+        append_protection(json, db, inputs, nullptr, reason);
+        json += R"(,"scopes":[],"variables":[],"detail_gaps":[{"code":"unavailable","needed":)" +
+                quote(reason) + "}]";
+        return "unknown";
+    };
     if (!owner.next() || owner.text(4) != inputs.digest || owner.text(2).empty())
-        return unavailable(json, "Matched module procedure with a recorded extent");
+        return unavailable("Matched module procedure with a recorded extent");
     const auto proc = locator(owner.text(3));
     const auto start = address_value(owner.text(1)), end = address_value(owner.text(2));
     json += R"(,"procedure":)" + quote(owner.text(3));
     if (owner.next())
-        return unavailable(json, "Unambiguous module procedure parent");
+        return unavailable("Unambiguous module procedure parent");
     Statement selected(db, R"sql(SELECT e.locator,e.digest FROM instance i JOIN evidence e
         ON e.id=i.evidence_id WHERE i.id=?1 AND e.image_id=?2 AND e.format='pdb')sql");
     selected.bind(1, instance);
     selected.bind(2, inputs.scope);
     if (!selected.next() || selected.text(1) != inputs.digest)
-        return unavailable(json, "Matched debug record for selected instance");
+        return unavailable("Matched debug record for selected instance");
     const auto target = locator(selected.text(0));
     if (target.stream != proc.stream)
-        return unavailable(json, "Procedure and selected instance in the same module stream");
+        return unavailable("Procedure and selected instance in the same module stream");
     auto records = read_pdb_variables(inputs.debug.bytes(), *inputs.image, proc.stream, proc.record,
                                       {start, end}, local);
     if (!records)
-        return unavailable(json, records.error().message);
+        return unavailable(records.error().message);
+    const auto layout = append_protection(json, db, inputs, &*records);
     // The graph producer validates the entire ordered x64 home-slot sequence
     // against LF_ARGLIST. Never promote a legacy home by spelling or type alone.
     if (records->rsp_frame) {
@@ -238,7 +360,7 @@ std::string_view append_symbol_detail(std::string& json, sqlite3* db, const Matc
     json += R"(],"variables":[)";
     for (const auto& variable : records->variables)
         if (matches(variable))
-            append_variable(json, variable, pc, conflicts.contains(variable.offset));
+            append_variable(json, variable, pc, conflicts.contains(variable.offset), layout);
     json += ']';
     return found ? "matched" : "unknown";
 }
