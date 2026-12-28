@@ -196,6 +196,16 @@ CREATE TABLE pointer_target(image_id TEXT, site TEXT, source_id TEXT REFERENCES 
                             body_id TEXT REFERENCES body, kind TEXT,
                             PRIMARY KEY(image_id,site,source_id,origin_id,body_id,write_id,argument_id,object_id,setter_id),
                             FOREIGN KEY(image_id,site) REFERENCES call_site);
+-- Immediate copies, not enumerated paths. A result is substituted at the
+-- producing call only; witness_id names the return or the parameter use.
+CREATE TABLE pointer_flow(use_id TEXT REFERENCES pointer_fact, input_id TEXT REFERENCES pointer_fact,
+                          kind TEXT, witness_id TEXT REFERENCES pointer_fact,
+                          PRIMARY KEY(use_id,input_id,kind,witness_id)) WITHOUT ROWID;
+-- Positive effects at one physical entry and ABI register position. via_id
+-- identifies the local use; witness_id identifies the terminal instruction.
+CREATE TABLE parameter_summary(image_id TEXT REFERENCES image, entry TEXT, position INTEGER, effect TEXT,
+                               witness_id TEXT REFERENCES pointer_fact, via_id TEXT REFERENCES pointer_fact,
+                               PRIMARY KEY(image_id,entry,position,effect,witness_id,via_id)) WITHOUT ROWID;
 -- Secondary indexes are installed after merging the shards.
 CREATE INDEX inst_parent ON instance(parent_id) WHERE parent_id IS NOT NULL;
 -- Query indexes are built in bulk after associating sites and lines.
@@ -228,6 +238,8 @@ CREATE INDEX pointer_locations ON pointer_fact(image_id,kind,base) WHERE role='w
 CREATE INDEX pointer_homes ON pointer_fact(image_id,base,displacement,site) WHERE kind='frame';
 CREATE INDEX pointer_fields ON pointer_fact(image_id,entry,position,displacement) WHERE role='write' AND kind='field';
 CREATE INDEX pointer_sources ON pointer_fact(image_id,site,kind) WHERE role='source';
+CREATE INDEX pointer_returns ON pointer_fact(image_id,entry) WHERE role='return';
+CREATE INDEX flow_inputs ON pointer_flow(input_id,kind);
 CREATE INDEX module_name ON module(name);
 CREATE INDEX export_names ON root(image_id,name) WHERE kind='export';
 CREATE INDEX export_ordinals ON root(image_id,ordinal) WHERE kind='export';
@@ -436,8 +448,26 @@ CREATE VIEW pointer_source AS
  SELECT f.* FROM pointer_fact f JOIN call_site c USING(image_id,site) WHERE f.role='source';
 CREATE VIEW pointer_write AS SELECT * FROM pointer_fact WHERE role='write';
 CREATE VIEW call_argument AS
- SELECT f.*,c.target AS callee,c.import_id,'register' AS basis,'unknown' AS escape_status FROM pointer_fact f
+ SELECT f.*,c.target AS callee,c.import_id,'register' AS basis,
+        coalesce((SELECT CASE s.effect WHEN 'return_register' THEN 'returned' ELSE s.effect END
+                  FROM parameter_summary s WHERE s.image_id=c.image_id AND s.entry=c.target
+                    AND s.position=f.position AND c.kind IN ('direct','indirect') AND c.import_id IS NULL
+                    AND s.effect IN ('stored_in_image','written_through_parameter','return_register')
+                  ORDER BY CASE s.effect WHEN 'stored_in_image' THEN 1 WHEN 'written_through_parameter' THEN 2
+                                         ELSE 3 END LIMIT 1),'unknown') AS escape_status
+ FROM pointer_fact f
  JOIN call_site c USING(image_id,site) WHERE f.role='argument';
+-- escape_status on call_argument is a single display label. Keep every
+-- witness here, including forwarding alone and calls without a summary.
+-- An image store is evidence of retention at that store, not lifetime proof.
+CREATE VIEW argument_escape AS
+ SELECT a.image_id,a.site,a.position,a.evidence_id AS argument_id,a.callee,a.escape_status,
+        coalesce(s.effect,'unknown') AS effect,s.via_id,s.witness_id,w.entry AS witness_entry,
+        w.site AS witness_site,w.position AS destination_position,w.displacement,w.base,w.last,w.stride
+ FROM call_argument a JOIN call_site c USING(image_id,site)
+ LEFT JOIN parameter_summary s ON s.image_id=a.image_id AND s.entry=a.callee AND s.position=a.position
+      AND c.kind IN ('direct','indirect') AND c.import_id IS NULL
+ LEFT JOIN pointer_fact w ON w.evidence_id=s.witness_id;
 CREATE VIEW parameter_flow AS
  SELECT f.*,CASE WHEN role='return' THEN 'return_register'
                  WHEN role='argument' THEN 'passed_register'
@@ -448,6 +478,14 @@ CREATE VIEW parameter_flow AS
 CREATE VIEW body_entry AS
  SELECT b.image_id,r.start AS entry,b.id AS body_id,r.end,b.evidence_id
  FROM body b JOIN body_range r ON b.id=r.body_id;
+-- At RET, even a void procedure may leave a copy in RAX. A competing
+-- non-pointer result defeats a pointer-return claim; NULL means untyped.
+CREATE VIEW pointer_return AS
+ SELECT f.*,(SELECT min(nullif(t.return_type,'') LIKE '%*')
+             FROM body_entry b CROSS JOIN instance i ON i.body_id=b.body_id AND i.kind='standalone'
+             CROSS JOIN function_type t ON t.instance_id=i.id
+             WHERE b.image_id=f.image_id AND b.entry=f.entry AND f.site<b.end) AS pointer_result
+ FROM pointer_fact f WHERE f.role='return' AND f.entry_basis='decoder_entry';
 CREATE VIEW linked_export AS
  SELECT m.image_id,m.name AS module_name,i.machine,r.name,r.ordinal,r.target AS raw_target,
         h.evidence_id AS thunk_id,b.entry AS target,b.body_id,r.evidence_id AS export_id
@@ -496,6 +534,23 @@ CREATE VIEW callback_argument AS
  LEFT JOIN thunk t ON t.image_id=a.image_id AND t.start=a.value
  JOIN body_entry b ON b.image_id=a.image_id AND b.entry=CASE WHEN t.start IS NULL THEN a.value ELSE t.target END
  WHERE a.kind='address';
+-- A registration by itself is not an invocation. This relation requires a
+-- decoded indirect call, a bound function value and a passing or store site.
+-- Across entries the storage match gives no order or last-writer guarantee.
+CREATE VIEW callback_invocation AS
+ SELECT t.image_id,t.site,t.source_id,t.origin_id,t.body_id,t.raw_target,t.target,t.kind,
+        t.argument_id,t.write_id,t.object_id,t.setter_id,
+        coalesce(a.image_id,w.image_id) AS registration_image_id,
+        coalesce(a.site,w.site) AS registration_site,a.position,w.site AS write_site,
+        p.definition AS definition,'candidate' AS confidence,
+        CASE WHEN w.evidence_id IS NULL THEN 'parameter_call'
+             WHEN w.entry=p.entry THEN 'prior_store' ELSE 'shared_storage' END AS basis
+ FROM pointer_target t JOIN pointer_fact p ON p.evidence_id=t.source_id
+ JOIN transfer i ON i.image_id=t.image_id AND i.site=t.site AND i.kind='indirect_call'
+ LEFT JOIN pointer_fact a ON a.evidence_id=t.argument_id
+ LEFT JOIN pointer_fact w ON w.evidence_id=t.write_id
+ WHERE (p.kind IN ('parameter','return_value') AND a.role='argument' AND t.kind<>'dynamic_lookup')
+    OR (w.role='write' AND (w.entry IS NOT p.entry OR w.site<coalesce(p.definition,p.site)));
 CREATE VIEW function_range AS
  SELECT r.body_id,b.image_id,r.section,r.start,r.end,r.size,r.file_start,r.file_end,
         b.evidence_id,b.origin,b.certainty

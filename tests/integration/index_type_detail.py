@@ -76,6 +76,9 @@ extern "C" int main() {
         assert db.execute("""SELECT a.image_id,a.callee_image_id,a.position,a.basis,f.escape_status
             FROM callback_argument a JOIN call_argument f ON f.evidence_id=a.argument_id""").fetchall() == [
                 ("client", "provider", 0, "parameter_call", "unknown")]
+        assert db.execute("""SELECT registration_image_id,image_id,position,basis
+            FROM callback_invocation WHERE registration_image_id<>image_id""").fetchall() == [
+                ("client", "provider", 0, "parameter_call")]
         assert db.execute("""SELECT m.name,d.name FROM dynamic_binding b
             JOIN dynamic_lookup d ON d.image_id=b.image_id AND d.site=b.lookup_site
             JOIN dynamic_lookup m ON m.image_id=b.image_id AND m.site=b.module_site""").fetchall() == [
@@ -129,6 +132,119 @@ extern "C" int main() {
         assert not db.execute("SELECT 1 FROM callback_argument").fetchone()
         assert not db.execute("""SELECT 1 FROM call_answer a JOIN call_site c USING(image_id,site)
             WHERE c.import_id IS NOT NULL AND (a.status<>'open' OR a.reason IS NULL)""").fetchone()
+
+
+def check_pointer_flow(exe, work):
+    # Keep copies and two mutually recursive forwarding sites visible. The
+    # image is only indexed, never run. Distinct callers share one identity().
+    (work / "pointers.cpp").write_text("""
+using Fn = int (*)();
+Fn saved;
+Fn volatile local_slot;
+struct Box { int pad; Fn callback; };
+extern "C" {
+int first_cb() { return 1; }
+int second_cb() { return 2; }
+Fn identity(Fn f) { return f; }
+int first_result() { return identity(first_cb)(); }
+int second_result() { return identity(second_cb)(); }
+int invoke(int, Fn f) { return f(); }
+int relay(Fn f) { return invoke(0, f); }
+int via_result() { return relay(identity(second_cb)); }
+int through_identity(int, Fn f) { return identity(f)(); }
+int register_identity() { return through_identity(0, first_cb); }
+void install(int, Fn f) { saved = f; }
+void again(int depth, Fn f);
+void route(Fn f, int depth) {
+    install(0, f);
+    install(1, f);
+    if (depth > 0) again(depth - 1, f);
+}
+void again(int depth, Fn f) { route(f, depth); }
+int fire() { return saved(); }
+int local_dispatch() {
+    local_slot = first_cb;
+    int result = local_slot();
+    local_slot = second_cb;
+    return result;
+}
+void put(Box *out, Fn f) { out->callback = f; }
+int read_box(Box *in) { return in->callback(); }
+int boxed() {
+    Box a, b;
+    put(&a, first_cb);
+    put(&b, second_cb);
+    return read_box(&a);
+}
+void unused(int, Fn) {}
+void forward_only(Fn f) { unused(0, f); }
+int main() {
+    route(first_cb, 1);
+    forward_only(second_cb);
+    return fire() + first_result() + second_result() + via_result() + boxed();
+}
+}
+""", encoding="ascii")
+    subprocess.run(["cl", "/nologo", "/Od", "/Z7", "/GS-", "/Zl", "pointers.cpp", "/link",
+                    "/debug:full", "/incremental:no", "/entry:main", "/subsystem:console",
+                    "/nodefaultlib", "/opt:noref,noicf"], cwd=work, check=True, timeout=60)
+    digests = set()
+    for lanes in (1, 2):
+        output = work / f"pointers-{lanes}"
+        assert subprocess.call([exe, "export", "--mode", "functions", "--image", work / "pointers.exe",
+                                "--debug", work / "pointers.pdb", "--output", output, "--threads", str(lanes),
+                                "--shards", str(lanes)], timeout=60) in (0, 3)
+        manifest = json.loads((output / "manifest.json").read_bytes())
+        digests.add(manifest["logical_digest"])
+        with closing(sqlite3.connect((output / "index.sqlite").as_uri() + "?mode=ro", uri=True)) as db:
+            assert not db.execute("PRAGMA foreign_key_check").fetchall()
+            for table in ("pointer_flow", "parameter_summary"):
+                assert manifest["counts"][table] == db.execute(f"SELECT count(*) FROM {table}").fetchone()[0] > 0
+            names = dict(db.execute("""SELECT n.spelling,i.start FROM instance i JOIN name n USING(definition_id)
+                                      WHERE i.kind='standalone' AND n.kind='original'"""))
+            targets = db.execute("""SELECT p.entry,t.target,x.status,x.proof_kind
+                FROM pointer_source p JOIN pointer_target t ON t.source_id=p.evidence_id
+                JOIN call_answer x ON x.image_id=t.image_id AND x.site=t.site
+                WHERE p.entry<>?""", (names["local_dispatch"],)).fetchall()
+            expected = {"first_result": "first_cb", "second_result": "second_cb", "invoke": "second_cb",
+                        "through_identity": "first_cb", "fire": "first_cb", "read_box": "first_cb"}
+            assert sorted(targets) == sorted((names[src], names[dst], "open", None)
+                                             for src, dst in expected.items()), (targets, names)
+            effects = db.execute("""SELECT a.callee,e.effect,e.escape_status FROM call_argument a
+                JOIN argument_escape e ON e.argument_id=a.evidence_id
+                WHERE a.entry=? AND a.kind='address' ORDER BY 1,2""", (names["main"],)).fetchall()
+            assert set(effects) == {(names["route"], "passed_register", "stored_in_image"),
+                                    (names["route"], "stored_in_image", "stored_in_image"),
+                                    (names["forward_only"], "passed_register", "unknown")}, effects
+            other = db.execute("""SELECT DISTINCT callee,effect,escape_status,destination_position
+                FROM argument_escape WHERE callee IN (?,?,?) AND position=1""",
+                               (names["put"], names["invoke"], names["unused"])).fetchall()
+            assert set(other) == {(names["put"], "written_through_parameter", "written_through_parameter", 0),
+                                  (names["invoke"], "invoked", "unknown", 1),
+                                  (names["unused"], "unknown", "unknown", None)}, other
+            assert db.execute("""SELECT count(*) FROM argument_escape WHERE callee=? AND
+                effect='return_register' AND escape_status='returned'""", (names["identity"],)).fetchone() == (4,)
+            # Both void procedures can leave an input in RAX at RET under /Od.
+            assert not db.execute("""SELECT 1 FROM parameter_summary
+                WHERE entry IN (?,?) AND effect='return_register'""", (names["put"], names["install"])).fetchone()
+            assert db.execute("""SELECT count(DISTINCT via_id),count(DISTINCT witness_id)
+                FROM parameter_summary WHERE entry=? AND effect='stored_in_image'""",
+                              (names["route"],)).fetchone() == (3, 1)
+            links = db.execute("""SELECT p.entry,a.entry,v.basis,v.write_id IS NOT NULL
+                FROM callback_invocation v JOIN pointer_fact p ON p.evidence_id=v.source_id
+                JOIN pointer_fact a ON a.evidence_id=v.argument_id""").fetchall()
+            assert sorted(links) == sorted([(names["fire"], names["main"], "shared_storage", 1),
+                                            (names["read_box"], names["boxed"], "shared_storage", 1),
+                                            (names["through_identity"], names["register_identity"],
+                                             "parameter_call", 0),
+                                            (names["invoke"], names["via_result"], "parameter_call", 0)]), links
+            # Only the earlier store is a preceding local registration. The
+            # general open set of writers is not a last-writer proof.
+            assert db.execute("""SELECT v.target,v.basis,v.confidence,v.write_site<v.definition
+                FROM callback_invocation v JOIN pointer_fact p ON p.evidence_id=v.source_id
+                WHERE p.entry=?""", (names["local_dispatch"],)).fetchall() == [
+                    (names["first_cb"], "prior_store", "candidate", 1)]
+    assert len(digests) == 1
 
 
 def check_folded_lines(exe, work):
@@ -292,6 +408,7 @@ extern "C" int main() { return folded_inline(first(3)) + second(4); }
 
 def check_pages(exe, work):
     check_linked_calls(exe, work)
+    check_pointer_flow(exe, work)
     check_folded_lines(exe, work)
     # Two unrelated, internal types have the same display spelling, not the same identity.
     for unit, count in (("left", 2), ("right", 4)):
