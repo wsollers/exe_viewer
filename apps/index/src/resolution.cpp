@@ -112,7 +112,7 @@ void pointer_flow(Database& db) {
     db.exec(R"sql(
         INSERT INTO pointer_flow
         SELECT u.evidence_id,CASE WHEN r.kind='address' THEN r.evidence_id ELSE a.evidence_id END,
-               'result',r.evidence_id
+               CASE WHEN r.pointer_result=1 THEN 'result' ELSE 'untyped_result' END,r.evidence_id
         FROM pointer_fact u CROSS JOIN call_site c ON c.image_id=u.image_id AND c.site=u.definition
         CROSS JOIN pointer_return r ON r.image_id=c.image_id AND r.entry=c.target
         LEFT JOIN pointer_fact a ON a.image_id=c.image_id AND a.site=c.site AND a.role='argument'
@@ -123,10 +123,10 @@ void pointer_flow(Database& db) {
                OR (r.kind='address' AND r.value IS NOT NULL));
 
         -- Never make a parameter of the callee out of an inferred containing
-        -- range. Only explicit copies of the incoming ABI value are inputs.
+        -- range. Untyped results support open candidates, never summaries.
         WITH RECURSIVE inputs(id,position) AS (
             SELECT evidence_id,source_position FROM parameter_flow
-            WHERE entry_basis='decoder_entry' AND use_kind<>'unknown'
+            WHERE entry_basis='decoder_entry' AND use_kind<>'unknown' AND kind<>'return_value'
             UNION
             SELECT p.evidence_id,p.position FROM pointer_source p
             JOIN transfer t USING(image_id,site)

@@ -134,6 +134,48 @@ extern "C" int main() {
             WHERE c.import_id IS NOT NULL AND (a.status<>'open' OR a.reason IS NULL)""").fetchone()
 
 
+def check_return_gaps(exe, work, names):
+    # Re-merge copies of the synthetic shard with the same row inventory.
+    # Model both a lone untyped identity and folded owners with incomplete
+    # signatures. The second identity in the chain stays fully typed.
+    original = work / "pointers-1" / "shard-0.sqlite"
+    receipt = json.loads(original.with_suffix(".sqlite.json").read_bytes())
+    for case in ("untyped", "missing-owner-type", "empty-owner-type", "conflicting-owner-type"):
+        output = work / case
+        output.mkdir()
+        shard = output / original.name
+        shard.write_bytes(original.read_bytes())
+        with closing(sqlite3.connect(shard)) as db:
+            owner, = db.execute("""SELECT id FROM instance WHERE kind='standalone' AND start=?""",
+                                (names["identity" if case == "untyped" else "unused"],)).fetchone()
+            if case != "untyped":
+                db.execute("""UPDATE instance SET (body_id,start,end)=(SELECT body_id,start,end
+                    FROM instance WHERE kind='standalone' AND start=?) WHERE id=?""", (names["identity"], owner))
+            if case == "missing-owner-type":
+                db.execute("UPDATE debug_signature SET instance_id=NULL WHERE instance_id=?", (owner,))
+            else:
+                result = {"untyped": None, "empty-owner-type": "", "conflicting-owner-type": "void*"}[case]
+                db.execute("UPDATE debug_signature SET return_type=? WHERE instance_id=?", (result, owner))
+            db.commit()
+        shard.with_suffix(".sqlite.json").write_text(json.dumps(dict(receipt, sha256=digest(shard))))
+        assert subprocess.call([exe, "merge", "--mode", "functions", "--image", work / "pointers.exe",
+                                "--debug", work / "pointers.pdb", "--output", output, "--shards", "1"],
+                               timeout=60) in (0, 3)
+        with closing(sqlite3.connect((output / "index.sqlite").as_uri() + "?mode=ro", uri=True)) as db:
+            assert db.execute("SELECT pointer_result FROM pointer_return WHERE entry=?",
+                              (names["identity"],)).fetchall() == [(None,)], case
+            assert db.execute("""SELECT DISTINCT e.kind FROM pointer_flow e
+                JOIN pointer_return r ON r.evidence_id=e.witness_id WHERE r.entry=?""",
+                              (names["identity"],)).fetchall() == [("untyped_result",)], case
+            statuses = db.execute("""SELECT DISTINCT callee,escape_status FROM call_argument
+                WHERE callee IN (?,?)""", (names["identity"], names["store_result"])).fetchall()
+            assert set(statuses) == {(names["identity"], "unknown"), (names["store_result"], "unknown")}, case
+            assert db.execute("""SELECT t.target,x.status FROM pointer_target t
+                JOIN pointer_fact p ON p.evidence_id=t.source_id JOIN call_answer x ON x.image_id=t.image_id
+                AND x.site=t.site WHERE p.entry=?""", (names["first_result"],)).fetchall() == [
+                    (names["first_cb"], "open")], case
+
+
 def check_pointer_flow(exe, work):
     # Keep copies and two mutually recursive forwarding sites visible. The
     # image is only indexed, never run. Distinct callers share one identity().
@@ -146,6 +188,11 @@ extern "C" {
 int first_cb() { return 1; }
 int second_cb() { return 2; }
 Fn identity(Fn f) { return f; }
+Fn typed_identity(Fn f) { return f; }
+Fn held;
+void remember(Fn f) { held = f; }
+void store_result(int, Fn f) { remember(typed_identity(identity(f))); }
+void register_store() { store_result(0, first_cb); }
 int first_result() { return identity(first_cb)(); }
 int second_result() { return identity(second_cb)(); }
 int invoke(int, Fn f) { return f(); }
@@ -223,7 +270,9 @@ int main() {
                                   (names["invoke"], "invoked", "unknown", 1),
                                   (names["unused"], "unknown", "unknown", None)}, other
             assert db.execute("""SELECT count(*) FROM argument_escape WHERE callee=? AND
-                effect='return_register' AND escape_status='returned'""", (names["identity"],)).fetchone() == (4,)
+                effect='return_register' AND escape_status='returned'""", (names["identity"],)).fetchone() == (5,)
+            assert db.execute("SELECT escape_status FROM call_argument WHERE callee=? AND position=1",
+                              (names["store_result"],)).fetchall() == [("stored_in_image",)]
             # Both void procedures can leave an input in RAX at RET under /Od.
             assert not db.execute("""SELECT 1 FROM parameter_summary
                 WHERE entry IN (?,?) AND effect='return_register'""", (names["put"], names["install"])).fetchone()
@@ -245,6 +294,7 @@ int main() {
                 WHERE p.entry=?""", (names["local_dispatch"],)).fetchall() == [
                     (names["first_cb"], "prior_store", "candidate", 1)]
     assert len(digests) == 1
+    check_return_gaps(exe, work, names)
 
 
 def check_folded_lines(exe, work):

@@ -478,12 +478,15 @@ CREATE VIEW parameter_flow AS
 CREATE VIEW body_entry AS
  SELECT b.image_id,r.start AS entry,b.id AS body_id,r.end,b.evidence_id
  FROM body b JOIN body_range r ON b.id=r.body_id;
--- At RET, even a void procedure may leave a copy in RAX. A competing
--- non-pointer result defeats a pointer-return claim; NULL means untyped.
+-- At RET, even a void procedure may leave a copy in RAX. All standalone
+-- owners must agree on one recorded pointer type. A non-pointer defeats
+-- the candidate; missing or competing pointer types leave it unproved.
 CREATE VIEW pointer_return AS
- SELECT f.*,(SELECT min(nullif(t.return_type,'') LIKE '%*')
-             FROM body_entry b CROSS JOIN instance i ON i.body_id=b.body_id AND i.kind='standalone'
-             CROSS JOIN function_type t ON t.instance_id=i.id
+ SELECT f.*,(SELECT CASE WHEN max(nullif(t.return_type,'') NOT LIKE '%*') THEN 0
+                         WHEN count(nullif(t.return_type,''))=count(*)
+                          AND min(t.return_type)=max(t.return_type) THEN 1 END
+             FROM body_entry b LEFT JOIN instance i ON i.body_id=b.body_id AND i.kind='standalone'
+             LEFT JOIN function_type t ON t.instance_id=i.id AND t.image_id=b.image_id
              WHERE b.image_id=f.image_id AND b.entry=f.entry AND f.site<b.end) AS pointer_result
  FROM pointer_fact f WHERE f.role='return' AND f.entry_basis='decoder_entry';
 CREATE VIEW linked_export AS
