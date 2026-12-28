@@ -3,6 +3,7 @@
 #include "type_detail.hpp"
 
 #include <peelf/analysis/graphs/receiver_flow.hpp>
+#include <peelf/foundation/endian_reader.hpp>
 
 #include <algorithm>
 #include <format>
@@ -129,9 +130,17 @@ Result<Body> constructor(sqlite3* db, const MatchedPdb& pair, const Body& parent
     return proc;
 }
 
+struct ReceiverStore {
+    std::string body, table;
+    Address constructor{}, store{};
+    std::optional<Address> selector;
+    bool taken{};
+};
+
 Result<std::string> resolve(sqlite3* db, const MatchedPdb& pair, const PdbTypeReader& reader,
                             const TypeDefinition& declared, const Body& caller,
-                            const VariableRecords& vars, const ReceiverPath& path) {
+                            const VariableRecords& vars, const ReceiverPath& path,
+                            std::vector<ReceiverStore>* stores_out) {
     auto ctor = constructor(db, pair, caller, path.constructor_site, path.constructor_target);
     if (!ctor)
         return std::unexpected(ctor.error());
@@ -214,6 +223,11 @@ Result<std::string> resolve(sqlite3* db, const MatchedPdb& pair, const PdbTypeRe
     const auto destination = slot_json(slot, concrete);
     if (slot.next())
         return make_error("Unique recorded implementation for this table slot");
+    if (stores_out) {
+        stores_out->push_back({ctor->id, evidence, path.constructor_site, selected->store_site,
+                               path.selector_site, path.taken});
+        return std::string{};
+    }
     return std::format(
         R"({{"concrete_type":{},"type_id":"tpi:{}","object":{},"record":{},"entry_rsp_offset":{},"constructor_site":{},"constructor":{},"constructor_body":{},"vfptr_store":{},"table_rva":{},"table_evidence":{},"rtti_evidence":{},"object_offset":{},"vfptr_load":{},"slot_load":{},"spill":{},"this_load":{},"destination":{}}})",
         quote(concrete.name), concrete.type_id, quote(object->name), object->offset,
@@ -314,8 +328,10 @@ std::string type_tables(sqlite3* db, const MatchedPdb& pair, const PdbTypeReader
            "}";
 }
 
-std::string type_dispatch(sqlite3* db, const MatchedPdb& pair, const PdbTypeReader& reader,
-                          std::string_view site, const TypeDefinition* selected) {
+namespace {
+std::string dispatch(sqlite3* db, const MatchedPdb& pair, const PdbTypeReader& reader,
+                     std::string_view site, const TypeDefinition* selected,
+                     std::vector<ReceiverStore>* stores) {
     std::string result = R"({"site":)" + quote(site) + R"(,"runtime_proof":false)";
     const auto unknown = [&](std::string_view reason) {
         return result + R"(,"status":"unknown","needed":)" + quote(reason) + "}";
@@ -384,7 +400,7 @@ std::string type_dispatch(sqlite3* db, const MatchedPdb& pair, const PdbTypeRead
                         : path.taken        ? "true"
                                             : "false",
                         path.slot_offset);
-        const auto resolved = resolve(db, pair, reader, declared, *caller, *records, path);
+        const auto resolved = resolve(db, pair, reader, declared, *caller, *records, path, stores);
         if (resolved)
             item += R"(,"evidence":)" + *resolved;
         else {
@@ -394,11 +410,112 @@ std::string type_dispatch(sqlite3* db, const MatchedPdb& pair, const PdbTypeRead
         add(result, item + "}");
     }
     result += ']';
-    if (!complete)
+    if (!complete) {
+        if (stores)
+            stores->clear();
         return unknown("Complete receiver, store and target evidence for each path");
+    }
     if (paths->size() != 1 || paths->front().selector_site)
         return result +
                R"(,"status":"alternatives","needed":"Observed branch outcome or the selecting argument"})";
     return result + R"(,"status":"fixed_in_context"})";
+}
+
+void virtual_bases(Database& db, const MatchedPdb& pair) {
+    // A PMD alone does not give a complete-object offset. Match the vbtable's
+    // decorated owner and, for inherited vbptrs, its precise base path.
+    Statement rows(db.get(), R"sql(
+        WITH owners AS (
+          SELECT d.image_id,d.descriptor,d.descriptor AS parent,0 AS displacement,
+                 '??_8'||substr(d.raw_name,5)||'7B@' AS symbol
+          FROM class_descriptor d WHERE d.image_id=?1 AND substr(d.raw_name,1,4) IN ('.?AU','.?AV')
+          UNION ALL
+          SELECT d.image_id,d.descriptor,b.base_rva,b.object_offset,
+                 '??_8'||substr(d.raw_name,5)||'7B'||substr(p.raw_name,5)||'@'
+          FROM class_base b JOIN class_descriptor d ON d.image_id=b.image_id AND d.descriptor=b.class_rva
+          JOIN class_descriptor p ON p.image_id=b.image_id AND p.descriptor=b.base_rva
+          WHERE b.image_id=?1 AND NOT b.virtual AND b.object_offset>=0
+            AND substr(d.raw_name,1,4) IN ('.?AU','.?AV') AND substr(p.raw_name,1,4) IN ('.?AU','.?AV')
+        )
+        SELECT o.descriptor,b.base_rva,v.address,o.displacement,b.abi_offset,b.pdisp,b.vdisp,
+               v.evidence_id,b.evidence_id
+        FROM owners o JOIN class_base b ON b.image_id=o.image_id AND b.class_rva=o.parent
+        JOIN vbtable v ON v.image_id=o.image_id AND v.name=o.symbol
+        WHERE b.virtual AND b.pdisp>=0 AND b.vdisp>=4 AND b.vdisp%4=0
+          AND NOT EXISTS (SELECT 1 FROM vbtable v2 WHERE v2.image_id=v.image_id
+                          AND v2.name=v.name AND v2.address<>v.address)
+    )sql");
+    rows.bind(1, pair.scope);
+    const EndianReader file(pair.binary.bytes(), Endianness::Little);
+    while (rows.next()) {
+        const auto number = [&](int i) { return sqlite3_column_int64(rows.get(), i); };
+        const auto table = address_value(rows.text(2));
+        const auto index = static_cast<Address>(number(6));
+        const auto va = checked_add_u64(pair.image->image_base(), table);
+        if (!va || !checked_add_u64(*va, index + 3))
+            continue;
+        const auto start = pair.image->va_to_file_offset(*va);
+        if (!start || pair.image->va_to_file_offset(*va + index + 3) != *start + index + 3)
+            continue;
+        const auto top = file.read_i32(*start);
+        const auto delta = file.read_i32(*start + index);
+        if (!top || !delta || *top != -number(5))
+            continue;
+        const auto offset = number(3) + number(4) + number(5) + *delta;
+        if (offset >= 0)
+            db.run("INSERT INTO virtual_base VALUES(?,?,?,?,?,?,?,?)", pair.scope, rows.text(0),
+                   rows.text(1), static_cast<Address>(offset), hex(table + index),
+                   std::optional<std::int64_t>(*delta), rows.text(7), rows.text(8));
+    }
+}
+} // namespace
+
+std::string type_dispatch(sqlite3* db, const MatchedPdb& pair, const PdbTypeReader& reader,
+                          std::string_view site, const TypeDefinition* selected) {
+    return dispatch(db, pair, reader, site, selected, nullptr);
+}
+
+void record_receivers(Database& db, const Plan& plan) {
+    for (const auto& input : plan.images) {
+        Statement eligible(db.get(), R"sql(
+            SELECT 1 FROM image i JOIN companion c ON c.image_id=i.id
+            WHERE i.id=?1 AND i.format='PE' AND i.machine='x86-64' AND i.status='matched'
+              AND c.status='matched' AND c.kind='pdb' AND c.method='rsds_guid_age'
+              AND (EXISTS(SELECT 1 FROM vbtable WHERE image_id=?1)
+                OR EXISTS(SELECT 1 FROM call_operand WHERE image_id=?1 AND spill IS NOT NULL))
+        )sql");
+        eligible.bind(1, input.id);
+        if (!eligible.next())
+            continue;
+        Options options;
+        options.image = input.path;
+        options.debug = input.debug;
+        const auto pair = match_pdb(db.get(), input.id, options);
+        virtual_bases(db, pair);
+        Statement sites(db.get(), R"sql(
+            SELECT DISTINCT s.site FROM site_type s JOIN call_operand o USING(image_id,site)
+            WHERE s.image_id=?1 AND s.member AND s.class_unique_name IS NOT NULL
+              AND o.spill IS NOT NULL AND o.slot_offset IS NOT NULL
+        )sql");
+        sites.bind(1, input.id);
+        if (!sites.next())
+            continue;
+        const auto reader = PdbTypeReader::open(pair.debug.bytes());
+        if (!reader) {
+            db.run(
+                "INSERT INTO gap SELECT id||':receiver',id,id,'call','receiver_types_unavailable',"
+                "?,NULL,NULL,evidence_id FROM image WHERE id=?",
+                reader.error().message, input.id);
+            continue;
+        }
+        do {
+            std::vector<ReceiverStore> stores;
+            dispatch(db.get(), pair, *reader, sites.text(0), nullptr, &stores);
+            for (const auto& row : stores)
+                db.run("INSERT INTO receiver_store VALUES(?,?,?,?,?,?,?,?)", input.id,
+                       sites.text(0), address(row.selector), row.taken, hex(row.constructor),
+                       row.body, hex(row.store), row.table);
+        } while (sites.next());
+    }
 }
 } // namespace peelf::index

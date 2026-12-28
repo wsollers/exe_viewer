@@ -44,7 +44,9 @@ struct ClassBaseFact {
     bool is_virtual{};
 };
 
-// vtable_rva is the address point, not the start of a _ZTV group.
+// vtable_rva is the address point, not the start of a _ZTV group. For an
+// MSVC public without a validated locator, header anchors the address point
+// itself and the owner and displacements are unknown.
 struct VtableFact {
     RttiAbiKind abi{};
     std::optional<std::uint64_t> class_rva{};
@@ -52,9 +54,11 @@ struct VtableFact {
     ClassFactRange header{};
     std::optional<std::uint64_t> locator_rva{};
     std::optional<std::uint64_t> symbol_rva{};
-    std::int64_t offset_to_top{};
+    // Itanium offset-to-top or negated raw MSVC locator offset. Only
+    // object_offset denotes a known complete-object displacement.
+    std::optional<std::int64_t> offset_to_top{};
     std::optional<std::int64_t> object_offset{};
-    std::uint32_t cd_offset{};
+    std::optional<std::uint32_t> cd_offset{};
 };
 
 // target_rva denotes only a recorded in-image code pointer, possibly a thunk.
@@ -94,8 +98,6 @@ struct ClassFactCounts {
 
 // Synchronous, borrowed records. The first callback failure stops the visit;
 // on_counts closes a successful stream, not a claim of exhaustive recovery.
-// Supplying even an empty span limits discovery to PE address points from
-// matched symbols and sized ELF vtable groups, never anonymous section scans.
 class ClassFactSink {
   public:
     virtual ~ClassFactSink() = default;
@@ -107,9 +109,15 @@ class ClassFactSink {
     virtual Result<void> on_counts(const ClassFactCounts&) = 0;
 };
 
+// All points are image-local MSVC vftable public RVAs from matched symbols.
+// Supplying even an empty vtable_points span limits discovery to those PE
+// points or sized ELF groups; no anonymous section scan. pe_publics augments
+// full PE discovery or supplies additional boundaries during a selected visit.
+// Unknown PE extents emit a scoped loss even when every retained slot resolves.
 [[nodiscard]] Result<void>
 visit_class_facts(const IBinaryImage& image, std::span<const std::uint8_t> file_bytes,
                   ClassFactSink& sink,
-                  std::optional<std::span<const std::uint64_t>> vtable_points = std::nullopt);
+                  std::optional<std::span<const std::uint64_t>> vtable_points = std::nullopt,
+                  std::span<const std::uint64_t> pe_publics = {});
 
 } // namespace peelf::index

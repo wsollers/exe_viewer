@@ -44,6 +44,7 @@ struct Type {
 struct Table {
     VtableFact fact{};
     Address symbol_end{};
+    bool conflicting_extent{};
 };
 
 struct Word {
@@ -98,7 +99,7 @@ class Reader {
           limit_(detail::scaled_parse_limit(bytes.size(), 65536, 4, max_address)), budget_(limit_) {
     }
 
-    Result<void> run();
+    Result<void> run(std::span<const Address> pe_publics);
 
   private:
     const IBinaryImage& image_;
@@ -116,6 +117,8 @@ class Reader {
     std::vector<Address> pending_;
     std::map<Address, Table> tables_;
     std::set<Address> boundaries_;
+    std::set<Address> pe_labels_;
+    std::vector<std::uint32_t> pe_relocations_;
     std::map<Address, const ElfRelocation*> relocations_;
     std::map<std::string_view, std::optional<Address>> definitions_;
     std::map<Address, const Symbol*> descriptors_;
@@ -142,7 +145,11 @@ class Reader {
     [[nodiscard]] Word word(Address va, const EndianReader& rd, std::size_t offset) const;
     [[nodiscard]] std::optional<Address> msvc_ref(std::uint32_t value) const;
     bool msvc_type(Address va, std::optional<Address> hierarchy);
-    void msvc_tables();
+    void msvc_symbols(std::span<const Address> pe_publics);
+    void msvc_tables(std::span<const Address> pe_publics);
+    void msvc_relocations();
+    [[nodiscard]] bool relocated(Address va) const;
+    [[nodiscard]] Address msvc_end(Address va, const Table& table, Bytes bytes);
     void msvc_bases(Address va, Type& type);
     void elf_symbols();
     bool elf_type(Address va, bool referenced);
@@ -349,18 +356,10 @@ std::vector<Region> Reader::table_regions() {
         return regions_;
     std::vector<Region> result;
     if (image_.format() == Format::PE) {
-        std::set<Address> points;
-        for (auto rva : *points_) {
-            const auto va = checked_add_u64(base_, rva);
-            if (va && rva >= width_ && *va % width_ == 0 && data(*va - width_).size() >= 2 * width_)
-                points.insert(*va);
-            else
-                loss(Family::Vtable, Loss::Malformed, {}, "invalid address point",
-                     "file-backed MSVC vftable and locator slot");
-        }
-        for (auto va : points) {
+        for (const auto& [va, table] : tables_) {
+            if (va - base_ < width_ || data(va - width_).size() < 2 * width_)
+                continue;
             const auto header = va - width_;
-            boundaries_.insert(header);
             result.push_back({header, data(header).first(width_), false});
         }
     } else {
@@ -374,7 +373,62 @@ std::vector<Region> Reader::table_regions() {
     return result;
 }
 
-void Reader::msvc_tables() {
+void Reader::msvc_symbols(std::span<const Address> pe_publics) {
+    auto designate = [&](Address rva, Address size, bool selected) {
+        const auto va = checked_add_u64(base_, rva);
+        const auto bytes = va ? data(*va) : Bytes{};
+        if (!bytes.empty())
+            pe_labels_.insert(*va);
+        if (!va || *va % width_ || bytes.size() < width_) {
+            std::optional<ClassFactRange> scope;
+            if (const auto end = checked_add_u64(rva, width_))
+                scope = ClassFactRange{rva, *end};
+            loss(Family::Vtable, Loss::Malformed, scope, "invalid address point",
+                 "aligned, file-backed MSVC vftable public");
+            return;
+        }
+        if (points_ && !selected && !tables_.contains(*va))
+            return;
+        auto [it, added] = tables_.try_emplace(*va);
+        auto& table = it->second;
+        if (added)
+            table.fact = {RttiAbiKind::Msvc, {}, rva, range(*va, width_), {}, rva};
+        if (!size)
+            return;
+        const auto end = *va + std::min<Address>(size, bytes.size());
+        if (size % width_ || size > bytes.size() || (table.symbol_end && table.symbol_end != end))
+            table.conflicting_extent = true;
+        table.symbol_end = table.symbol_end ? std::min(table.symbol_end, end) : end;
+    };
+    if (points_)
+        for (auto rva : *points_)
+            designate(rva, 0, true);
+    for (auto rva : pe_publics)
+        designate(rva, 0, false);
+    auto symbol = [&](Address va, std::string_view name, Address size) {
+        if (data(va).empty())
+            return;
+        if (name.starts_with("??_7")) {
+            designate(va - base_, size, false);
+        } else {
+            pe_labels_.insert(va);
+            if (!points_ && (name.starts_with("??_R0?AV") || name.starts_with("??_R0?AU")) &&
+                !msvc_type(va, {}))
+                loss(Family::Class, Loss::Malformed, range(va, 1), "invalid type descriptor symbol",
+                     "mapped MSVC class descriptor");
+        }
+    };
+    for (const auto& sym : image_.symbols())
+        symbol(sym.virtual_address, sym.name, sym.size);
+    for (const auto& exp : image_.exports())
+        if (exp.forwarder.empty())
+            symbol(exp.virtual_address, exp.name, 0);
+}
+
+void Reader::msvc_tables(std::span<const Address> pe_publics) {
+    if (points_ && points_->empty())
+        return;
+    msvc_symbols(pe_publics);
     const auto signature = layout_.is_64bit() ? 1u : 0u;
     const auto col_size = layout_.is_64bit() ? 24u : 20u;
     const auto regions = table_regions();
@@ -410,12 +464,13 @@ void Reader::msvc_tables() {
             const auto point = header + width_;
             const auto offset = static_cast<std::int64_t>(*loc.read_u32(4));
             const auto cd = *loc.read_u32(8);
+            auto& table = tables_[point];
             VtableFact fact{RttiAbiKind::Msvc,
                             *td - base_,
                             point - base_,
                             range(header, width_),
                             col - base_,
-                            {},
+                            table.fact.symbol_rva,
                             -offset,
                             {},
                             cd};
@@ -426,30 +481,83 @@ void Reader::msvc_tables() {
                      "construction displacement required", "complete object layout");
             boundaries_.insert(header);
             boundaries_.insert(col);
-            tables_.emplace(point, Table{fact});
+            table.fact = fact;
         }
     }
-    if (points_) {
-        for (const auto& region : regions)
-            if (!tables_.contains(region.start + width_))
-                loss(Family::Vtable, Loss::Missing, range(region.start, width_),
-                     "vftable without validated locator", "MSVC RTTI or type records");
-        return;
+    for (const auto& [va, table] : tables_) {
+        if (!table.fact.locator_rva)
+            loss(Family::Vtable, Loss::Missing, table.fact.header,
+                 "vftable public without validated locator", "MSVC RTTI or type records");
     }
-    for (const auto& symbol : image_.symbols()) {
-        const auto va = symbol.virtual_address;
-        if (data(va).empty())
-            continue;
-        if (symbol.name.starts_with("??_7") && !tables_.contains(va)) {
-            boundaries_.insert(va);
-            loss(Family::Vtable, Loss::Missing, range(va, 1), "vftable without validated locator",
-                 "MSVC RTTI or type records");
-        } else if ((symbol.name.starts_with("??_R0?AV") || symbol.name.starts_with("??_R0?AU")) &&
-                   !msvc_type(va, {})) {
-            loss(Family::Class, Loss::Malformed, range(va, 1), "invalid type descriptor symbol",
-                 "mapped MSVC class descriptor");
+    if (!tables_.empty())
+        msvc_relocations();
+}
+
+void Reader::msvc_relocations() {
+    const auto native = layout_.is_64bit() ? 10u : 3u; // DIR64 or HIGHLOW
+    for (const auto& block : image_.pe_base_relocations()) {
+        for (std::size_t i = 0; i < block.entries.size(); ++i) {
+            const auto& entry = block.entries[i];
+            if (entry.type == 4) {
+                ++i; // HIGHADJ consumes a second word, not another site.
+            } else if (entry.type == native) {
+                pe_relocations_.push_back(entry.rva);
+            }
         }
     }
+    std::ranges::sort(pe_relocations_);
+}
+
+bool Reader::relocated(Address va) const {
+    return std::ranges::binary_search(pe_relocations_, va - base_);
+}
+
+Address Reader::msvc_end(Address va, const Table& table, Bytes bytes) {
+    const auto mapped_end = va + bytes.size();
+    auto limit = mapped_end;
+    if (const auto next = boundaries_.lower_bound(va); next != boundaries_.end())
+        limit = std::min(limit, *next);
+    // A label at this point may just be another spelling of the same public.
+    if (const auto next = pe_labels_.upper_bound(va); next != pe_labels_.end())
+        limit = std::min(limit, *next);
+    if (table.symbol_end && !table.conflicting_extent && table.symbol_end <= limit)
+        return table.symbol_end;
+
+    // A public names slot zero, not a locator one word before it. Only a
+    // validated locator (in boundaries_) can take that word from its neighbor.
+    if (table.symbol_end)
+        limit = std::min(limit, table.symbol_end);
+    const bool adjacent = limit < mapped_end && (limit - va) % width_ == 0;
+    limit -= (limit - va) % width_;
+    const EndianReader rd(bytes, layout_);
+    auto end = va;
+    std::string_view reason = "MSVC vftable address point without corroborated slot extent";
+    if (limit != va) {
+        end += width_;
+        const bool fixups = relocated(va) || (end < limit && relocated(end));
+        if ((fixups || adjacent) && code(*rd.read_pointer(0))) {
+            // Executable-looking words alone do not establish membership.
+            // Keep a native relocation prefix, or a callable run directly
+            // abutting a known record in an image without those fixups.
+            auto cursor = end;
+            while (cursor < limit && (!fixups || relocated(cursor)) &&
+                   code(*rd.read_pointer(static_cast<std::size_t>(cursor - va))))
+                cursor += width_;
+            if (fixups) {
+                end = cursor;
+                reason = "MSVC vftable extent supported only by a native relocation prefix";
+            } else if (adjacent && cursor == limit) {
+                end = cursor;
+                reason = "MSVC vftable callable prefix reaches an adjacent record";
+            }
+        }
+    }
+    if (table.symbol_end)
+        reason = "MSVC vftable symbol size conflicts with another extent or mapping";
+    loss(Family::Vtable, table.symbol_end ? Loss::Ambiguous : Loss::Missing,
+         end == va ? table.fact.header : range(va, end - va), reason,
+         "exact MSVC vftable symbol size or compiler slot count");
+    return end;
 }
 
 void Reader::msvc_bases(Address va, Type& type) {
@@ -848,25 +956,31 @@ void Reader::emit_table(Address va, const Table& table) {
     deliver(sink_.on_vtable(fact));
     ++counts_.vtables;
     const auto bytes = data(va);
+    const bool msvc = fact.abi == RttiAbiKind::Msvc;
     auto end = va + bytes.size();
-    if (const auto next = boundaries_.lower_bound(va); next != boundaries_.end())
-        end = std::min(end, *next);
-    // A secondary address point may have vbase/vcall offsets before its
-    // header. The group size alone cannot prove these are primary slots.
-    const bool bounded = table.symbol_end && table.symbol_end <= end;
-    if (bounded)
-        end = table.symbol_end;
-    else
-        loss(Family::Vtable, Loss::Missing, fact.header, "unknown method array extent",
-             "exact vtable slot extent or type records");
-    end -= (end - va) % width_;
+    bool bounded = false;
+    if (msvc) {
+        end = msvc_end(va, table, bytes);
+    } else {
+        if (const auto next = boundaries_.lower_bound(va); next != boundaries_.end())
+            end = std::min(end, *next);
+        // A secondary address point may have vbase/vcall offsets before its
+        // header. The group size alone cannot prove these are primary slots.
+        bounded = table.symbol_end && table.symbol_end <= end;
+        if (bounded)
+            end = table.symbol_end;
+        else
+            loss(Family::Vtable, Loss::Missing, fact.header, "unknown method array extent",
+                 "exact vtable slot extent or type records");
+        end -= (end - va) % width_;
+    }
     const EndianReader rd(bytes.first(static_cast<std::size_t>(end - va)), layout_);
     if (rd.size() < width_) {
         loss(Family::Slot, Loss::Malformed, fact.header, "truncated address point",
              "file-backed method array");
         return;
     }
-    if (table.symbol_end && !bounded) {
+    if (!msvc && table.symbol_end && !bounded) {
         // Keep unresolved interior slots, but not an unproven suffix of
         // vbase/vcall offsets immediately before the next address point.
         while (end - va > width_) {
@@ -880,11 +994,13 @@ void Reader::emit_table(Address va, const Table& table) {
     for (std::size_t off = 0; off < end - va; off += width_) {
         const auto ptr = word(va + off, rd, off);
         const auto target = ptr.value ? code(*ptr.value) : std::nullopt;
-        if (!table.symbol_end && off && !target && (!ptr.absolute || ptr.value))
+        if (!msvc && !table.symbol_end && off && !target && (!ptr.absolute || ptr.value))
             break;
         VtableSlotFact slot{fact.vtable_rva, off / width_, range(va + off, width_), ptr.raw,
                             target};
-        if (ptr.relocation) {
+        if (msvc && relocated(va + off)) {
+            slot.relocation_type = layout_.is_64bit() ? 10u : 3u;
+        } else if (ptr.relocation) {
             const auto& rel = *ptr.relocation;
             slot.relocation_type = rel.type;
             slot.relocation_symbol = rel.symbol_name;
@@ -904,7 +1020,7 @@ void Reader::emit_table(Address va, const Table& table) {
     }
 }
 
-Result<void> Reader::run() {
+Result<void> Reader::run(std::span<const Address> pe_publics) {
     const auto arch = layout_.architecture;
     const bool pe = image_.format() == Format::PE;
     const bool supported =
@@ -926,7 +1042,7 @@ Result<void> Reader::run() {
                  "complete image metadata");
         map_regions();
         if (pe)
-            msvc_tables();
+            msvc_tables(pe_publics);
         else
             elf_tables();
         emit_types();
@@ -948,9 +1064,10 @@ Result<void> Reader::run() {
 
 Result<void> visit_class_facts(const IBinaryImage& image, std::span<const std::uint8_t> file_bytes,
                                ClassFactSink& sink,
-                               std::optional<std::span<const std::uint64_t>> vtable_points) {
+                               std::optional<std::span<const std::uint64_t>> vtable_points,
+                               std::span<const std::uint64_t> pe_publics) {
     try {
-        return Reader(image, file_bytes, sink, vtable_points).run();
+        return Reader(image, file_bytes, sink, vtable_points).run(pe_publics);
     } catch (Error& error) {
         return std::unexpected(std::move(error));
     } catch (const std::exception& ex) {

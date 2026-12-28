@@ -18,6 +18,7 @@ struct Function {
     std::string kind{"standalone"}, parent, source, source_digest;
     std::uint32_t line{}, column{};
     std::string compiler_id;
+    std::string inline_copy{};
 };
 
 struct Line {
@@ -46,6 +47,7 @@ class Sink {
     virtual bool wants_line_spans() const noexcept { return true; }
     virtual bool wants_vtable_points() const noexcept { return false; }
     virtual void vtable_point(std::uint64_t) {}
+    virtual void vbtable(std::uint64_t, std::string, std::string) {}
     virtual void function(const Function&) = 0;
     virtual void line(const Line&) = 0;
     virtual void counts(const Counts&) = 0;

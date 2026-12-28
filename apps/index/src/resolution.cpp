@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause
 #include "export.hpp"
+#include "type_detail.hpp"
 
 #include <map>
 #include <vector>
@@ -24,13 +25,25 @@ void stubs(Database& db, std::string_view image) {
     Statement records(db.get(), R"sql(
         SELECT start,kind,evidence_id,target,NULL FROM debug_thunk WHERE image_id=?1
         UNION ALL
+        SELECT d.start,d.kind,d.evidence_id,t.target,NULL
+        FROM debug_thunk d CROSS JOIN transfer t
+          ON t.image_id=d.image_id AND t.site>d.start AND t.site<d.end
+        WHERE d.image_id=?1 AND t.next_pc=d.end AND t.mnemonic='jmp' AND t.target IS NOT NULL
+          AND NOT EXISTS (SELECT 1 FROM transfer x WHERE x.image_id=d.image_id
+                          AND x.site>=d.start AND x.site<t.site)
+          AND EXISTS (SELECT 1 FROM decoded_range r WHERE r.image_id=d.image_id AND
+                      r.start=(SELECT max(start) FROM decoded_range WHERE image_id=d.image_id
+                               AND start<=d.start) AND r.end>=d.end)
+        UNION ALL
         SELECT t.site,CASE WHEN t.slot IS NULL THEN 'jump_candidate' ELSE 'import_jump' END,
                t.evidence_id,t.target,t.slot FROM transfer t
         WHERE t.image_id=?1 AND t.mnemonic='jmp' AND (
           (t.kind='dispatch' AND t.slot IS NOT NULL AND
            EXISTS(SELECT 1 FROM import_slot i WHERE i.image_id=t.image_id AND i.slot=t.slot))
-          OR (t.kind='unknown_jump' AND t.resolution='unowned' AND t.target IS NOT NULL AND
-              EXISTS(SELECT 1 FROM transfer r WHERE r.image_id=t.image_id AND r.target=t.site))
+          OR (t.kind='unknown_jump' AND t.resolution='unowned' AND t.target IS NOT NULL AND (
+              EXISTS(SELECT 1 FROM transfer r WHERE r.image_id=t.image_id AND r.target=t.site)
+              OR EXISTS(SELECT 1 FROM address_use a WHERE a.image_id=t.image_id AND a.target=t.site)
+              OR EXISTS(SELECT 1 FROM slot_record s WHERE s.image_id=t.image_id AND s.target=t.site)))
           OR EXISTS(SELECT 1 FROM debug_thunk d WHERE d.image_id=t.image_id AND d.start=t.site))
           AND (NOT EXISTS(SELECT 1 FROM transfer_body b WHERE b.image_id=t.image_id AND
                           b.site=t.site AND b.role='caller')
@@ -92,32 +105,360 @@ void stubs(Database& db, std::string_view image) {
                stub.target, stub.slot, std::string_view(status), stub.evidence);
     }
 }
+void pointer_targets(Database& db) {
+    // Probe recorded data, never walk a potentially huge mask or assume that
+    // adjacent pointer fields belong to the same column of a struct array.
+    Statement slots(db.get(), R"sql(
+        SELECT p.image_id,p.site,p.evidence_id,p.base,p.stride,u.site,u.evidence_id,
+               u.target,b.entry,b.body_id,CASE WHEN p.kind='table' THEN 'table' ELSE u.kind END
+        FROM pointer_fact p CROSS JOIN call_site c USING(image_id,site)
+        CROSS JOIN address_use u ON u.image_id=p.image_id AND u.site BETWEEN p.base AND p.last
+        LEFT JOIN thunk h ON h.image_id=u.image_id AND h.start=u.target
+        CROSS JOIN body_entry b ON b.image_id=u.image_id AND b.entry=
+            CASE WHEN h.start IS NULL THEN u.target ELSE h.target END
+        WHERE p.role='source' AND p.kind IN ('global','table') AND c.resolution='unresolved'
+          AND u.kind IN ('relocation','data_slot')
+    )sql");
+    while (slots.next()) {
+        const auto stride = sqlite3_column_type(slots.get(), 4) == SQLITE_NULL
+                                ? 8
+                                : sqlite3_column_int64(slots.get(), 4);
+        if (stride <= 0)
+            throw std::runtime_error("invalid pointer table stride");
+        if ((address_value(slots.text(5)) - address_value(slots.text(3))) %
+            static_cast<std::uint64_t>(stride))
+            continue;
+        db.run("INSERT INTO pointer_target VALUES(?,?,?,?,NULL,NULL,NULL,NULL,?,?,?,?)",
+               slots.text(0), slots.text(1), slots.text(2), slots.text(6), slots.text(7),
+               slots.text(8), slots.text(9), slots.text(10));
+    }
+    // The rows below are supporting paths, not a claim that every write was
+    // found. In particular, a signature by itself cannot create a value path.
+    db.exec(R"sql(
+        WITH sources AS MATERIALIZED (
+            SELECT p.* FROM pointer_fact p JOIN call_site c USING(image_id,site)
+            WHERE p.role='source' AND c.resolution='unresolved'
+        ), frames AS MATERIALIZED (
+            SELECT p.image_id,p.site,p.evidence_id,p.displacement,a.base,a.site AS pass_site,
+                   a.displacement AS object_offset,a.evidence_id AS argument_id
+            FROM sources p CROSS JOIN call_site c ON c.image_id=p.image_id AND c.target=p.entry
+            CROSS JOIN pointer_fact a ON a.image_id=c.image_id AND a.site=c.site
+            WHERE p.kind='field' AND a.role='argument' AND a.kind='frame' AND a.position=p.position
+        ), stores AS (
+            SELECT p.image_id,p.site,p.evidence_id,p.kind,w.evidence_id AS write_id,
+                   w.entry,w.value,w.source_position,NULL AS object_id,NULL AS setter_id,
+                   NULL AS setter_site
+            FROM sources p CROSS JOIN pointer_write w ON w.image_id=p.image_id AND w.kind=p.kind
+                 AND w.base=p.base AND w.last=p.last AND w.stride IS p.stride
+            WHERE p.kind IN ('global','table')
+            UNION ALL
+            SELECT f.image_id,f.site,f.evidence_id,'field',w.evidence_id,w.entry,w.value,
+                   w.source_position,f.argument_id,x.evidence_id,x.site
+            FROM frames f CROSS JOIN pointer_fact x ON x.image_id=f.image_id
+                 AND x.kind='frame' AND x.role='argument' AND x.base=f.base
+                 AND x.displacement=f.object_offset AND x.site<f.pass_site
+            CROSS JOIN call_site c ON c.image_id=x.image_id AND c.site=x.site
+            CROSS JOIN pointer_write w ON w.image_id=c.image_id AND w.entry=c.target
+                 AND w.kind='field' AND w.displacement=f.displacement AND w.position=x.position
+        ), origins(image_id,site,source_id,origin_id,write_id,argument_id,object_id,setter_id,raw_target,kind) AS (
+            SELECT image_id,site,evidence_id,evidence_id,NULL,NULL,NULL,NULL,value,kind
+            FROM sources WHERE kind IN ('selection','address')
+            UNION ALL
+            SELECT p.image_id,p.site,p.evidence_id,a.evidence_id,NULL,a.evidence_id,NULL,NULL,a.value,'parameter'
+            FROM sources p CROSS JOIN call_site c ON c.image_id=p.image_id AND c.target=p.entry
+            CROSS JOIN pointer_fact a ON a.image_id=c.image_id AND a.site=c.site
+            WHERE p.kind='parameter' AND a.role='argument' AND a.position=p.position AND a.kind='address'
+            UNION ALL
+            SELECT f.image_id,f.site,f.evidence_id,w.evidence_id,w.evidence_id,NULL,f.argument_id,NULL,w.value,'field'
+            FROM frames f CROSS JOIN pointer_write w ON w.image_id=f.image_id AND w.base=f.base
+              AND w.displacement=f.object_offset+f.displacement AND w.site<f.pass_site
+            WHERE w.kind='frame'
+            UNION ALL
+            SELECT image_id,site,evidence_id,write_id,write_id,NULL,object_id,setter_id,value,kind
+            FROM stores WHERE value IS NOT NULL
+            UNION ALL
+            SELECT w.image_id,w.site,w.evidence_id,a.evidence_id,w.write_id,a.evidence_id,
+                   w.object_id,w.setter_id,a.value,w.kind
+            FROM stores w CROSS JOIN call_site c ON c.image_id=w.image_id AND c.target=w.entry
+            CROSS JOIN pointer_fact a ON a.image_id=c.image_id AND a.site=c.site
+            WHERE a.role='argument' AND a.kind='address' AND a.position=w.source_position
+              AND (w.setter_site IS NULL OR c.site=w.setter_site)
+        )
+        INSERT INTO pointer_target
+        SELECT DISTINCT o.image_id,o.site,o.source_id,o.origin_id,o.write_id,o.argument_id,
+               o.object_id,o.setter_id,o.raw_target,b.entry,b.body_id,o.kind
+        FROM origins o LEFT JOIN thunk h ON h.image_id=o.image_id AND h.start=o.raw_target
+        CROSS JOIN body_entry b ON b.image_id=o.image_id AND b.entry=
+            CASE WHEN h.start IS NULL THEN o.raw_target ELSE h.target END;
+
+        INSERT INTO pointer_target
+        SELECT DISTINCT p.image_id,p.site,p.evidence_id,a.argument_id,NULL,a.argument_id,NULL,NULL,
+               a.raw_target,a.target,a.body_id,'callback'
+        FROM callback_argument a JOIN pointer_fact p ON p.evidence_id=a.source_id
+        WHERE a.basis='parameter_call';
+
+        INSERT INTO pointer_target
+        SELECT d.image_id,d.site,d.source_id,d.export_id,NULL,d.name_id,NULL,NULL,
+               d.raw_target,d.target,d.body_id,'dynamic_lookup'
+        FROM dynamic_binding d;
+
+        INSERT INTO candidate_record
+        SELECT DISTINCT image_id,site,target,body_id,kind,origin_id,NULL FROM pointer_target;
+    )sql");
+}
+
+void assess_receivers(Database& db) {
+    if (!Statement(db.get(), "SELECT 1 FROM virtual_target LIMIT 1").next() ||
+        Statement(db.get(), "SELECT 1 FROM receiver_inventory WHERE reason IS NOT NULL LIMIT 1")
+            .next())
+        return;
+    // Keep the denominator independent of resolution: a missing slot, thunk
+    // destination or body must not silently remove a table from the check.
+    db.exec(R"sql(
+        WITH sizes AS MATERIALIZED (
+          SELECT set_id,count(*) AS paths FROM virtual_option GROUP BY set_id
+        ), types AS MATERIALIZED (
+          SELECT v.image_id,v.site,d.instance_id AS context_id,d.evidence_id AS type_id,
+                 f.evidence_id AS parameter_id,v.set_id,z.paths
+          FROM virtual_source v JOIN sizes z USING(set_id)
+          JOIN debug_signature d ON d.evidence_id=v.type_evidence_id
+          JOIN function_type f ON f.instance_id=d.instance_id
+          JOIN call_operand o ON o.image_id=v.image_id AND o.site=v.site
+          JOIN transfer_body b ON b.image_id=v.image_id AND b.site=v.site AND b.role='caller'
+          JOIN instance i ON i.id=d.instance_id AND i.body_id=b.body_id
+          JOIN call_site c ON c.image_id=v.image_id AND c.site=v.site
+          WHERE i.kind='standalone' AND i.start=o.receiver_entry AND NOT f.member
+            AND f.first_pointee_unique_name IS NOT NULL AND f.first_pointee_type_id IS NOT NULL
+            AND ((d.kind='site' AND d.member AND d.class_unique_name=f.first_pointee_unique_name)
+                 OR (d.evidence_id=f.evidence_id AND v.operand_site<>v.site))
+            AND c.target IS NULL AND c.import_id IS NULL
+            AND NOT EXISTS(SELECT 1 FROM call_inline x WHERE x.image_id=v.image_id AND x.site=v.site)
+            AND NOT EXISTS(SELECT 1 FROM candidate_record x WHERE x.image_id=v.image_id
+                           AND x.site=v.site AND x.kind<>'virtual_slot')
+            AND NOT EXISTS(SELECT 1 FROM receiver_store x WHERE x.image_id=v.image_id AND x.site=v.site)
+            AND NOT EXISTS(SELECT 1 FROM function_type x WHERE x.instance_id=i.id AND x.evidence_id<>f.evidence_id)
+            AND NOT EXISTS(SELECT 1 FROM site_type x WHERE x.image_id=v.image_id AND x.site=v.site
+                           AND (x.instance_id IS NULL OR (x.instance_id=i.id AND x.evidence_id<>d.evidence_id)))
+          GROUP BY v.image_id,v.site,d.instance_id
+          HAVING count(*)=1
+        ), layouts AS MATERIALIZED (
+          SELECT DISTINCT raw_name,image_id,complete_rva,displacement,table_evidence_id FROM receiver_layout
+        ), complete AS MATERIALIZED (
+          SELECT g.set_id FROM virtual_set g JOIN sizes z USING(set_id)
+          JOIN layouts l ON l.raw_name=g.identity
+            AND (l.image_id=g.image_id OR instr(g.identity,'?A0x')=0)
+          LEFT JOIN virtual_option v ON v.set_id=g.set_id AND v.table_evidence_id=l.table_evidence_id
+            AND v.receiver_offset=l.displacement
+          LEFT JOIN slot_record s ON s.evidence_id=v.slot_evidence_id
+          LEFT JOIN relocation r ON r.image_id=s.image_id AND r.site=s.slot
+          WHERE g.set_id IN (SELECT set_id FROM types)
+          GROUP BY g.set_id
+          HAVING count(*)=z.paths AND count(*)=count(DISTINCT l.table_evidence_id)
+             AND count(*)=count(v.body_id) AND count(*)=count(r.evidence_id)
+             AND min(r.kind IS 10 AND r.target IS s.target AND s.target IS NOT NULL)
+        )
+        INSERT INTO receiver_proof
+        SELECT t.image_id,t.site,t.context_id,t.type_id,t.parameter_id,t.paths
+        FROM types t JOIN complete USING(set_id);
+
+        -- Logical proof does not cross a fold. The physical union is closed
+        -- only if every owner has a proof and every path belongs to one.
+        WITH sizes AS MATERIALIZED (
+          SELECT set_id,count(*) AS paths FROM virtual_option GROUP BY set_id
+        ), proven AS (
+          SELECT image_id,site,count(*) AS owners,sum(table_count) AS paths
+          FROM receiver_proof GROUP BY image_id,site
+        )
+        UPDATE call_site AS c SET target_proof='receiver_tables' FROM proven p
+        WHERE c.image_id=p.image_id AND c.site=p.site
+          AND p.paths=(SELECT sum(z.paths) FROM virtual_source v JOIN sizes z USING(set_id)
+                       WHERE v.image_id=p.image_id AND v.site=p.site)
+          AND p.owners=(SELECT count(*) FROM transfer_body b LEFT JOIN instance i
+                        ON i.body_id=b.body_id AND i.kind<>'inline'
+                        WHERE b.image_id=p.image_id AND b.site=p.site AND b.role='caller');
+    )sql");
+}
+
+void assess_calls(Database& db) {
+    assess_receivers(db);
+    // A unique entry is a physical destination even if several logical names
+    // share it. Do not infer a unique entry from the first matching range.
+    db.exec(R"sql(
+        UPDATE call_site AS c SET target_proof=CASE
+            WHEN resolution='direct_address' THEN 'direct_operand'
+            WHEN EXISTS(SELECT 1 FROM call_operand o WHERE o.image_id=c.image_id AND o.site=c.site
+                          AND o.address IS NOT NULL) THEN 'address_operand'
+            ELSE 'thunk_chain' END
+        WHERE resolution IN ('direct_address','address_operand','via_thunk') AND target IS NOT NULL
+          AND (SELECT count(*) FROM body_entry b WHERE b.image_id=c.image_id AND b.entry=c.target)=1
+          AND NOT EXISTS(SELECT 1 FROM call_candidate p WHERE p.image_id=c.image_id AND p.site=c.site);
+
+        -- Check the module inventory as well as the surviving candidates. A
+        -- missing or mismatched second provider is still a naming collision.
+        WITH bindings AS (
+          SELECT i.image_id,i.site,i.target_image_id,i.export_id,'import_binding' AS proof,
+                 s.library AS module_name,CASE WHEN s.delay_load THEN 'delay_imports' ELSE 'imports' END AS family
+          FROM import_binding i JOIN import_slot s ON s.evidence_id=i.import_id
+          UNION ALL
+          SELECT d.image_id,d.site,d.target_image_id,d.export_id,'constant_lookup',m.name,'imports'
+          FROM dynamic_binding d JOIN dynamic_lookup m ON m.image_id=d.image_id AND m.site=d.module_site
+          JOIN dynamic_lookup l ON l.image_id=d.image_id AND l.site=d.lookup_site
+          WHERE m.reason IS NULL AND l.reason IS NULL AND d.module_site<d.lookup_site AND d.lookup_site<d.site
+        ), proven AS (
+          SELECT b.image_id,b.site,b.proof FROM bindings b
+          JOIN image i ON i.id=b.image_id AND i.status='matched' AND i.sha256=i.expected_sha256
+          JOIN image p ON p.id=b.target_image_id AND p.status='matched' AND p.sha256=p.expected_sha256
+          JOIN image_family s ON s.image_id=b.image_id AND s.family=b.family AND s.status='complete'
+          JOIN image_family e ON e.image_id=b.target_image_id AND e.family='exports' AND e.status='complete'
+          WHERE (SELECT count(*) FROM module m WHERE m.name=b.module_name)=1
+            AND (SELECT count(*) FROM call_candidate t WHERE t.image_id=b.image_id AND t.site=b.site)=1
+            AND NOT EXISTS(SELECT 1 FROM gap g WHERE g.family='remaining_records'
+                            AND g.image_id IN (b.image_id,b.target_image_id))
+          GROUP BY b.image_id,b.site HAVING count(*)=1
+        )
+        UPDATE call_site AS c SET target_proof=p.proof FROM proven p
+        WHERE c.image_id=p.image_id AND c.site=p.site AND c.target IS NULL;
+
+        -- A conditional address merge retains each defining instruction. An
+        -- unbound alternative, skipped instruction or loop defeats this proof.
+        WITH choices AS (
+          SELECT p.image_id,p.site,p.entry FROM pointer_source p
+          JOIN transfer_body o ON o.image_id=p.image_id AND o.site=p.site AND o.role='caller'
+          JOIN body_range r ON r.body_id=o.body_id AND r.start=p.entry
+          WHERE p.kind='selection' AND p.entry_basis='decoder_entry'
+            AND EXISTS(SELECT 1 FROM image WHERE id=p.image_id AND format='PE')
+            AND EXISTS(SELECT 1 FROM decoded_range d WHERE d.image_id=p.image_id
+                       AND d.start=(SELECT max(start) FROM decoded_range WHERE image_id=p.image_id
+                                    AND start<=p.entry) AND d.end>p.site)
+            AND NOT EXISTS(SELECT 1 FROM transfer t WHERE t.image_id=p.image_id
+                           AND t.site>=p.entry AND t.site<r.end AND (t.kind='dispatch' OR
+                           (t.target>=p.entry AND t.target<=t.site AND t.kind NOT IN ('direct_call','indirect_call'))))
+            AND NOT EXISTS(SELECT 1 FROM gap g WHERE g.image_id=p.image_id AND g.family='remaining_records')
+          GROUP BY p.image_id,p.site
+          HAVING count(*)>=2 AND count(*)=count(DISTINCT p.evidence_id)
+            AND min(p.definition>=p.entry AND p.definition<p.site)
+            AND min(EXISTS(SELECT 1 FROM address_use a WHERE a.image_id=p.image_id
+                       AND a.site=p.definition AND a.target=p.value AND a.kind='lea'))
+            AND min((SELECT count(*) FROM pointer_target t WHERE t.source_id=p.evidence_id
+                     AND t.kind='selection' AND t.raw_target=p.value)=1)
+            AND count(*)=(SELECT count(*) FROM call_candidate t WHERE t.image_id=p.image_id AND t.site=p.site)
+        )
+        UPDATE call_site AS c SET target_proof='address_selection' FROM choices p
+        WHERE c.image_id=p.image_id AND c.site=p.site AND c.target IS NULL AND c.import_id IS NULL;
+
+        -- Count cells, not origins. A DIR64 relocation and a data scan can both
+        -- describe one word. A missing cell cannot be replaced by an alias.
+        WITH cells AS (
+          SELECT p.image_id,p.site,p.evidence_id,a.site AS cell,x.cell_count,
+                 count(DISTINCT t.body_id)=1 AND count(DISTINCT t.raw_target)=1
+                 AND count(DISTINCT r.evidence_id)=1 AND min(r.kind IS 10 AND r.target IS t.raw_target)
+                 AND max(a.kind='data_slot') AND max(a.kind='relocation') AS verified
+          FROM pointer_extent x CROSS JOIN pointer_fact p ON p.evidence_id=x.source_id
+          CROSS JOIN pointer_target t ON t.source_id=x.source_id
+          CROSS JOIN address_use a ON a.evidence_id=t.origin_id
+          LEFT JOIN relocation r ON r.image_id=a.image_id AND r.site=a.site
+          WHERE x.file_start IS NOT NULL AND x.reason IS NULL AND p.entry_basis='decoder_entry'
+            AND EXISTS(SELECT 1 FROM image WHERE id=p.image_id AND format='PE')
+            AND p.bound_site IS NOT NULL AND (p.step_site IS NULL)=(p.backedge IS NULL)
+            AND a.kind IN ('data_slot','relocation')
+          GROUP BY p.image_id,p.site,p.evidence_id,a.site
+        ), complete AS (
+          SELECT image_id,site,evidence_id FROM cells
+          GROUP BY image_id,site,evidence_id HAVING min(verified) AND count(*)=cell_count
+        )
+        UPDATE call_site AS c SET target_proof='readonly_table' FROM complete x
+        WHERE c.image_id=x.image_id AND c.site=x.site AND c.target IS NULL AND c.import_id IS NULL
+          AND NOT EXISTS(SELECT 1 FROM gap g WHERE g.image_id=x.image_id AND g.family='remaining_records')
+          AND NOT EXISTS(SELECT 1 FROM call_candidate t WHERE t.image_id=x.image_id AND t.site=x.site
+                         AND t.kind<>'table')
+          AND NOT EXISTS(SELECT 1 FROM pointer_target t WHERE t.image_id=x.image_id AND t.site=x.site
+                         AND (t.source_id<>x.evidence_id OR t.write_id IS NOT NULL));
+
+        UPDATE call_site AS c SET target_reason=CASE
+          WHEN resolution='ambiguous_import' THEN 'ambiguous_import'
+          WHEN import_id IS NOT NULL THEN CASE WHEN EXISTS(
+             SELECT 1 FROM call_candidate t WHERE t.image_id=c.image_id AND t.site=c.site)
+             THEN 'import_binding_not_unique_or_unverified' ELSE 'import_provider_not_identified' END
+          WHEN target IS NOT NULL THEN CASE WHEN EXISTS(
+             SELECT 1 FROM body_entry b WHERE b.image_id=c.image_id AND b.entry=c.target)
+             THEN 'ambiguous_target_body' ELSE 'target_body_not_identified' END
+          WHEN EXISTS(SELECT 1 FROM virtual_target v WHERE v.image_id=c.image_id AND v.site=c.site)
+             THEN 'receiver_set_incomplete'
+          WHEN first_thunk IS NOT NULL THEN 'thunk_target_not_identified'
+          WHEN EXISTS(SELECT 1 FROM call_operand o WHERE o.image_id=c.image_id AND o.site=c.site
+                      AND o.slot_offset IS NOT NULL) THEN CASE
+             WHEN EXISTS(SELECT 1 FROM image WHERE id=c.image_id AND format='ELF')
+               THEN 'receiver_type_link_unavailable' ELSE 'receiver_table_not_identified' END
+          ELSE coalesce((SELECT CASE p.kind
+                  WHEN 'parameter' THEN 'parameter_inputs_incomplete'
+                  WHEN 'field' THEN 'field_writes_incomplete'
+                  WHEN 'global' THEN 'global_writes_incomplete'
+                  WHEN 'table' THEN 'table_writes_incomplete'
+                  WHEN 'selection' THEN 'selection_paths_incomplete'
+                  WHEN 'address' THEN 'address_path_incomplete'
+                  WHEN 'return_value' THEN 'return_value_not_proven' END
+              FROM pointer_source p WHERE p.image_id=c.image_id AND p.site=c.site
+              ORDER BY p.kind,p.evidence_id LIMIT 1),
+              CASE WHEN slot IS NOT NULL THEN 'memory_writes_incomplete'
+                   ELSE 'operand_value_not_identified' END) END
+        WHERE target_proof IS NULL;
+
+        -- Shared sites have no other candidate or recorded destination. Count
+        -- their owners once per set, not once per table, body and site.
+        WITH uses AS MATERIALIZED (
+          SELECT set_id,count(*) AS n,sum(owner_id IS NULL) AS missing
+          FROM shared_reference_site GROUP BY set_id
+        ), totals AS (
+          SELECT body_id,count(*) AS n,sum(owner_id IS NULL) AS missing
+          FROM individual_reference GROUP BY body_id
+          UNION ALL
+          SELECT b.body_id,u.n,u.missing FROM virtual_body b JOIN uses u USING(set_id)
+        )
+        INSERT INTO caller_totals
+        SELECT body_id,sum(n),sum(missing) FROM totals GROUP BY body_id;
+    )sql");
+}
 } // namespace
 
-void resolve_calls(Database& db) {
+void resolve_calls(Database& db, const Plan& plan) {
     Statement images(db.get(), "SELECT id FROM image WHERE status='matched' ORDER BY id");
     while (images.next())
         stubs(db, images.text(0));
     db.exec(R"sql(
-        WITH bindings AS (
+        UPDATE transfer AS t SET kind='indirect_tail_candidate'
+        WHERE t.kind='dispatch' AND t.mnemonic='jmp' AND EXISTS(
+           SELECT 1 FROM debug_signature s WHERE s.image_id=t.image_id AND s.site=t.site
+             AND s.kind='site' AND s.instance_id IS NOT NULL);
+
+        WITH operands AS (
+           SELECT t.image_id,t.site,t.kind,t.evidence_id,coalesce(t.target,o.address) AS target,
+                  CASE WHEN o.guard_slot IS NOT NULL THEN o.storage
+                       ELSE coalesce(o.storage,t.slot,t.loaded_slot) END AS slot
+           FROM transfer t LEFT JOIN call_operand o USING(image_id,site)
+           WHERE t.kind IN ('direct_call','indirect_call','tail_candidate','indirect_tail_candidate')
+             AND NOT (t.kind IN ('tail_candidate','indirect_tail_candidate') AND NOT EXISTS (
+                 SELECT 1 FROM transfer_body p WHERE p.image_id=t.image_id AND p.site=t.site
+                   AND p.role='caller'))
+        ), bindings AS (
            SELECT image_id,slot,count(*) AS n,min(evidence_id) AS id,min(delay_load) AS delay
            FROM import_slot WHERE slot IS NOT NULL GROUP BY image_id,slot
         )
-        INSERT INTO call_site
+        INSERT INTO call_site(image_id,site,kind,target,slot,first_thunk,import_id,resolution,evidence_id)
         SELECT t.image_id,t.site,
           CASE WHEN b.n=1 THEN CASE WHEN b.delay THEN 'delay_import' ELSE 'import' END
                WHEN t.kind IN ('tail_candidate','indirect_tail_candidate') THEN 'tail'
                WHEN t.kind='direct_call' THEN 'direct' ELSE 'indirect' END,
           CASE WHEN h.start IS NULL THEN t.target ELSE h.target END,
-          coalesce(h.slot,t.slot,t.loaded_slot),h.start,CASE WHEN b.n=1 THEN b.id END,
+          coalesce(h.slot,t.slot),h.start,CASE WHEN b.n=1 THEN b.id END,
           CASE WHEN b.n>1 THEN 'ambiguous_import' WHEN b.n=1 THEN 'import_slot'
                WHEN h.start IS NOT NULL AND h.target IS NULL THEN 'unresolved_thunk'
                WHEN h.start IS NOT NULL THEN 'via_thunk'
+               WHEN t.target IS NOT NULL AND t.kind IN ('indirect_call','indirect_tail_candidate')
+                  THEN 'address_operand'
                WHEN t.target IS NOT NULL THEN 'direct_address' ELSE 'unresolved' END,
           t.evidence_id
-        FROM transfer t LEFT JOIN thunk h ON h.image_id=t.image_id AND h.start=t.target
-        LEFT JOIN bindings b ON b.image_id=t.image_id AND b.slot=coalesce(h.slot,t.slot,t.loaded_slot)
-        WHERE t.kind IN ('direct_call','indirect_call','tail_candidate','indirect_tail_candidate');
+        FROM operands t LEFT JOIN thunk h ON h.image_id=t.image_id AND h.start=t.target
+        LEFT JOIN bindings b ON b.image_id=t.image_id AND b.slot=coalesce(h.slot,t.slot);
 
         INSERT INTO call_signature
         SELECT c.image_id,c.site,s.evidence_id
@@ -135,37 +476,121 @@ void resolve_calls(Database& db) {
                s.site,NULL,s.evidence_id
         FROM debug_signature s WHERE s.kind='site' AND NOT EXISTS(
             SELECT 1 FROM call_signature c WHERE c.evidence_id=s.evidence_id);
+    )sql");
+    record_lookups(db, plan);
+    record_receivers(db, plan);
+    pointer_targets(db);
 
-        INSERT INTO call_candidate
+    db.exec(R"sql(
+        INSERT INTO candidate_record
+        SELECT DISTINCT image_id,site,target,body_id,'import',export_id,NULL FROM import_binding;
+
+        INSERT INTO candidate_record
         SELECT c.image_id,c.site,b.entry,b.body_id,a.kind,a.evidence_id,NULL
         FROM call_site c JOIN address_use a ON a.image_id=c.image_id AND a.site=c.slot
         LEFT JOIN thunk h ON h.image_id=a.image_id AND h.start=a.target
         JOIN body_entry b ON b.image_id=a.image_id AND b.entry=
             CASE WHEN h.start IS NULL THEN a.target ELSE h.target END
-        WHERE c.resolution='unresolved' AND a.kind IN ('relocation','data_slot');
+        WHERE c.resolution='unresolved' AND a.kind IN ('relocation','data_slot')
+          AND NOT EXISTS(SELECT 1 FROM candidate_record p WHERE p.image_id=c.image_id AND p.site=c.site
+                         AND p.body_id=b.body_id AND p.evidence_id=a.evidence_id);
 
-        WITH RECURSIVE receivers(image_id,site,class_rva,offset,type_id) AS (
-          SELECT s.image_id,s.site,d.descriptor,t.displacement,s.evidence_id
-          FROM site_type s CROSS JOIN transfer t USING(image_id,site)
-          CROSS JOIN class_descriptor d INDEXED BY class_names ON d.image_id=s.image_id AND
-              d.raw_name IN (s.class_name,'.?AU'||s.class_name||'@@','.?AV'||s.class_name||'@@')
-          WHERE s.member=1 AND s.class_name<>'' AND t.displacement>=0
-            AND t.index_register='' AND t.base_register<>'' AND t.slot IS NULL
-            AND t.kind IN ('indirect_call','indirect_tail_candidate')
+        -- A compiler thunk can contain the two loads instead of its caller.
+        -- Require both the recorded start and the terminal jump at the recorded end.
+        CREATE TEMP TABLE receiver_inputs AS
+        WITH RECURSIVE chain(image_id,site,start) AS (
+          SELECT image_id,site,first_thunk FROM call_site WHERE first_thunk IS NOT NULL
+            AND resolution='unresolved_thunk'
           UNION
-          SELECT r.image_id,r.site,b.class_rva,r.offset,r.type_id
-          FROM receivers r JOIN class_base b ON b.image_id=r.image_id AND b.base_rva=r.class_rva
+          SELECT c.image_id,c.site,t.next_target FROM chain c JOIN thunk t USING(image_id,start)
+          WHERE t.next_target IS NOT NULL AND t.resolution='unresolved'
+        ), loads(image_id,site,operand_site,slot_offset) AS (
+          SELECT o.image_id,o.site,o.site,o.slot_offset FROM call_operand o
+          JOIN call_site c USING(image_id,site)
+          WHERE o.slot_offset IS NOT NULL AND c.resolution='unresolved'
+          UNION
+          SELECT c.image_id,c.site,o.site,o.slot_offset FROM chain c JOIN debug_thunk h USING(image_id,start)
+          JOIN call_operand o ON o.image_id=h.image_id AND o.site>=h.start AND o.site<h.end
+          JOIN transfer t ON t.image_id=o.image_id AND t.site=o.site
+          WHERE o.vfptr_load>=h.start AND o.slot_load>=h.start AND o.slot_offset IS NOT NULL
+            AND t.mnemonic='jmp' AND t.next_pc=h.end
+        ), types(image_id,site,operand_site,offset,type_id,identity) AS (
+          SELECT s.image_id,s.site,l.operand_site,l.slot_offset,s.evidence_id,s.class_unique_name
+          FROM loads l CROSS JOIN site_type s USING(image_id,site)
+          WHERE s.member=1 AND s.class_unique_name IS NOT NULL
+          UNION ALL
+          SELECT l.image_id,l.site,l.operand_site,l.slot_offset,f.evidence_id,f.first_pointee_unique_name
+          FROM loads l CROSS JOIN call_operand o USING(image_id,site)
+          CROSS JOIN transfer_body p USING(image_id,site)
+          CROSS JOIN instance i ON i.body_id=p.body_id AND i.start=o.receiver_entry
+          CROSS JOIN function_type f ON f.instance_id=i.id
+          WHERE l.operand_site<>l.site AND p.role='caller' AND i.kind='standalone'
+            AND f.first_pointee_unique_name IS NOT NULL AND f.return_type IN
+              ('void','int32_t','uint32_t','int64_t','uint64_t','bool')
+            AND NOT EXISTS(SELECT 1 FROM call_signature c WHERE c.image_id=l.image_id AND c.site=l.site)
         )
-        INSERT INTO call_candidate
-        SELECT r.image_id,r.site,s.final_target,s.body_id,'virtual_slot',s.evidence_id,min(r.type_id)
-        FROM receivers r JOIN vtable_slot s ON s.image_id=r.image_id AND s.class_rva=r.class_rva
-           AND s.byte_offset=r.offset
-        WHERE s.body_id IS NOT NULL
-        GROUP BY r.image_id,r.site,s.body_id,s.evidence_id;
-        UPDATE call_site AS c SET resolution='candidates'
-        WHERE resolution='unresolved' AND EXISTS (
-            SELECT 1 FROM call_candidate a WHERE a.image_id=c.image_id AND a.site=c.site);
+        SELECT DISTINCT * FROM types;
 
+        INSERT INTO virtual_set(image_id,identity,byte_offset)
+        SELECT DISTINCT image_id,identity,offset FROM receiver_inputs ORDER BY image_id,identity,offset;
+
+        -- Only an unrestricted, single witness with no competing evidence can
+        -- use a shared physical candidate list. Keep all logical witnesses.
+        INSERT INTO virtual_source
+        SELECT s.image_id,s.site,s.type_id,s.operand_site,g.set_id,
+               count(*) OVER (PARTITION BY s.image_id,s.site)=1 AND c.target IS NULL
+               AND NOT EXISTS(SELECT 1 FROM receiver_store x WHERE x.image_id=s.image_id AND x.site=s.site)
+               AND NOT EXISTS(SELECT 1 FROM candidate_record x WHERE x.image_id=s.image_id AND x.site=s.site)
+        FROM receiver_inputs s CROSS JOIN virtual_set g ON g.image_id=s.image_id
+          AND g.identity=s.identity AND g.byte_offset=s.offset
+        CROSS JOIN call_site c ON c.image_id=s.image_id AND c.site=s.site;
+        DROP TABLE temp.receiver_inputs;
+
+        WITH RECURSIVE receivers(set_id,target_image_id,class_rva,offset,subobject,path,complete_only) AS (
+          SELECT s.set_id,d.image_id,d.descriptor,s.byte_offset,0,','||d.descriptor||',',0
+          FROM virtual_set s
+          CROSS JOIN image i ON i.id=s.image_id
+          CROSS JOIN class_descriptor d ON d.raw_name=s.identity
+          CROSS JOIN image m ON m.id=d.image_id AND m.format=i.format AND m.machine=i.machine
+          WHERE d.image_id=s.image_id OR (i.format='PE' AND instr(s.identity,'?A0x')=0
+                AND i.status='matched' AND m.status='matched')
+          UNION ALL
+          SELECT r.set_id,r.target_image_id,b.class_rva,r.offset,r.subobject+b.object_offset,
+                 r.path||b.class_rva||',',0
+          FROM receivers r CROSS JOIN class_base b ON b.image_id=r.target_image_id AND b.base_rva=r.class_rva
+          WHERE NOT r.complete_only AND NOT b.virtual AND b.object_offset>=0
+            AND instr(r.path,','||b.class_rva||',')=0
+          UNION ALL
+          SELECT r.set_id,r.target_image_id,b.class_rva,r.offset,r.subobject+b.object_offset,
+                 r.path||b.class_rva||',',1
+          FROM receivers r CROSS JOIN virtual_base b ON b.image_id=r.target_image_id AND b.base_rva=r.class_rva
+          WHERE instr(r.path,','||b.class_rva||',')=0 AND r.path=','||r.class_rva||','
+        ), paths AS (
+          SELECT DISTINCT r.set_id,v.image_id,v.class_rva,r.subobject,v.address_point,b.entry,b.body_id,
+                 v.evidence_id AS table_id,s.evidence_id AS slot_id
+          FROM receivers r CROSS JOIN vtable v ON v.image_id=r.target_image_id AND v.class_rva=r.class_rva
+            AND v.object_offset=r.subobject
+          CROSS JOIN slot_record s ON s.image_id=v.image_id AND s.address_point=v.address_point
+            AND s.byte_offset=r.offset
+          LEFT JOIN thunk t ON t.image_id=s.image_id AND t.start=s.target
+          CROSS JOIN body_entry b ON b.image_id=s.image_id AND b.entry=
+            CASE WHEN t.start IS NULL THEN s.target ELSE t.target END
+        )
+        INSERT INTO virtual_option
+        SELECT *,row_number() OVER (PARTITION BY set_id,slot_id,body_id ORDER BY table_id)=1
+        FROM paths;
+
+        INSERT INTO candidate_record
+        SELECT image_id,site,target,body_id,'virtual_slot',slot_evidence_id,min(type_evidence_id)
+        FROM virtual_path WHERE shared=0 GROUP BY image_id,site,target,body_id,slot_evidence_id;
+        UPDATE call_site AS c SET resolution='candidates'
+        WHERE resolution IN ('unresolved','unresolved_thunk') AND EXISTS (
+            SELECT 1 FROM call_candidate a WHERE a.image_id=c.image_id AND a.site=c.site);
+    )sql");
+    associate_calls(db);
+    assess_calls(db);
+
+    db.exec(R"sql(
         INSERT INTO gap
         SELECT i.id||':unavailable:'||f.name,i.id,i.id,f.name,'producer_unavailable',
                'Successful image metadata or class inventory',NULL,NULL,i.evidence_id
@@ -220,7 +645,7 @@ void resolve_calls(Database& db) {
           AND NOT EXISTS(SELECT 1 FROM gap g WHERE g.id=e.id)
           AND EXISTS(SELECT 1 FROM call_site c JOIN transfer t USING(image_id,site)
                      WHERE c.image_id=e.image_id AND t.kind IN ('indirect_call','indirect_tail_candidate')
-                     AND c.import_id IS NULL);
+                     AND c.target_reason IS NOT NULL);
         WITH totals AS (
           SELECT image_id,'call' AS family,count(*) AS n FROM call_site GROUP BY image_id
           UNION ALL SELECT c.image_id,'indirect_call',count(*) FROM call_site c JOIN transfer t

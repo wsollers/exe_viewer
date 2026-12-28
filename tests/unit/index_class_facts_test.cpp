@@ -31,6 +31,9 @@ class Fixture final : public detail::ImageBase {
 
     void rebase_to_live_base(std::uint64_t) override { FAIL() << "offline only"; }
     const std::vector<ElfRelocation>& elf_relocations() const noexcept override { return relocs; }
+    const std::vector<PeBaseRelocationBlock>& pe_base_relocations() const noexcept override {
+        return pe_relocs;
+    }
     void big_endian() {
         arch_ = Architecture::PowerPC;
         endian_ = Endianness::Big;
@@ -53,6 +56,11 @@ class Fixture final : public detail::ImageBase {
             detail::wr64_endian(bytes, off, value, endian_ == Endianness::Big);
         else
             u32(off, static_cast<std::uint32_t>(value));
+    }
+    void fixup(std::size_t off) {
+        const auto type = static_cast<std::uint16_t>(is_64_ ? 10 : 3);
+        pe_relocs.front().entries.push_back({0x1000, type, static_cast<std::uint16_t>(off),
+                                             static_cast<std::uint32_t>(0x1000 + off)});
     }
     void text(std::size_t off, std::string_view name) {
         std::ranges::copy(name, bytes.begin() + static_cast<std::ptrdiff_t>(off));
@@ -100,6 +108,7 @@ class Fixture final : public detail::ImageBase {
     std::vector<std::uint8_t> bytes;
     std::size_t width;
     std::vector<ElfRelocation> relocs;
+    std::vector<PeBaseRelocationBlock> pe_relocs{{0x1000, 0, {}}};
 };
 
 struct Capture final : ClassFactSink {
@@ -149,6 +158,12 @@ struct Capture final : ClassFactSink {
         return std::ranges::any_of(
             losses, [&](const auto& loss) { return loss.family == family && loss.kind == kind; });
     }
+    bool table_gap(std::uint64_t begin, std::uint64_t end, ClassLossKind kind) const {
+        return std::ranges::any_of(losses, [&](const auto& loss) {
+            return loss.family == ClassFactFamily::Vtable && loss.kind == kind && loss.scope &&
+                   loss.scope->begin_rva == begin && loss.scope->end_rva == end;
+        });
+    }
 };
 
 TEST(IndexClassFacts, MsvcUsesDirectPreorderEdgesAndKeepsSecondaryAndFoldedSlots) {
@@ -170,12 +185,14 @@ TEST(IndexClassFacts, MsvcUsesDirectPreorderEdgesAndKeepsSecondaryAndFoldedSlots
         f.u32(0x2e8, 0xfffffffc);
         f.u32(0x2ec, 8);
         f.u32(0x2f0, 12);
-        f.u32(0x2f4, 0x10);
+        f.u32(0x2f4, wide ? 0x10u : 0u);
         f.locator(0x320, 0x100, 0x220);
         f.locator(0x340, 0x100, 0x220, 24);
         f.ptr(0x380, f.va(0x320));
         f.ptr(0x380 + w, f.code());
         f.ptr(0x380 + 2 * w, f.code());
+        f.fixup(0x380 + w);
+        f.fixup(0x380 + 2 * w);
         f.ptr(0x400, f.va(0x340));
         f.ptr(0x400 + w, f.code() + 8);
         Capture result;
@@ -198,6 +215,7 @@ TEST(IndexClassFacts, MsvcUsesDirectPreorderEdgesAndKeepsSecondaryAndFoldedSlots
         ASSERT_EQ(result.tables.size(), 2u);
         EXPECT_EQ(result.tables[1].class_rva, 0x1100u);
         EXPECT_EQ(result.tables[1].locator_rva, 0x1340u);
+        EXPECT_EQ(result.tables[1].offset_to_top, -24);
         EXPECT_EQ(result.tables[1].object_offset, 24);
         ASSERT_EQ(result.slots.size(), 3u);
         EXPECT_EQ(result.slots[0].target_rva, result.slots[1].target_rva);
@@ -209,11 +227,127 @@ TEST(IndexClassFacts, MsvcUsesDirectPreorderEdgesAndKeepsSecondaryAndFoldedSlots
         const std::uint64_t points[]{0x1400 + w, 0x1400 + w, UINT64_MAX};
         ASSERT_TRUE(visit_class_facts(f, f.bytes, selected, std::span(points)));
         ASSERT_EQ(selected.tables.size(), 1u);
+        EXPECT_EQ(selected.tables[0].object_offset, 24);
+        EXPECT_EQ(selected.tables[0].symbol_rva, 0x1400 + w);
+        ASSERT_EQ(selected.bases.size(), 2u);
+        EXPECT_TRUE(selected.bases[1].is_virtual);
+        EXPECT_FALSE(selected.bases[1].object_offset);
+        EXPECT_EQ(selected.bases[1].vdisp, 12);
         ASSERT_EQ(selected.slots.size(), 1u);
         EXPECT_EQ(selected.slots[0].target_rva, 0x108u);
         EXPECT_TRUE(selected.lost(ClassFactFamily::Vtable, ClassLossKind::Malformed));
         ASSERT_TRUE(visit_class_facts(f, f.bytes, none, std::span<const std::uint64_t>{}));
         EXPECT_TRUE(none.tables.empty());
+    }
+}
+
+TEST(IndexClassFacts, MsvcAdjacentPublicsDoNotStealThePreviousLastSlotOrRequireRtti) {
+    for (bool wide : {false, true}) {
+        Fixture f(Format::PE, wide);
+        const auto w = f.width;
+        for (std::size_t i = 0; i < 4; ++i)
+            f.ptr(i * w, f.code() + 8 * i);
+        f.symbol(0, "alias");
+        f.symbol(3 * w, "other_data");
+        const std::uint64_t points[]{0x1000 + 2 * w, 0x1000, 0x1000};
+        Capture full, selected, one;
+        ASSERT_TRUE(visit_class_facts(f, f.bytes, full, std::nullopt, points));
+        ASSERT_TRUE(visit_class_facts(f, f.bytes, selected, std::span(points)));
+        for (const auto* result : {&full, &selected}) {
+            ASSERT_EQ(result->tables.size(), 2u);
+            EXPECT_EQ(result->tables[0].symbol_rva, 0x1000u);
+            EXPECT_EQ(result->tables[0].header.begin_rva, 0x1000u);
+            EXPECT_FALSE(result->tables[0].class_rva);
+            EXPECT_FALSE(result->tables[0].locator_rva);
+            EXPECT_FALSE(result->tables[0].offset_to_top);
+            EXPECT_FALSE(result->tables[0].object_offset);
+            EXPECT_FALSE(result->tables[0].cd_offset);
+            ASSERT_EQ(result->slots.size(), 3u);
+            EXPECT_EQ(result->slots[1].slot_index, 1u);
+            EXPECT_EQ(result->slots[1].target_rva, 0x108u);
+            EXPECT_EQ(result->slots[2].slot_index, 0u);
+            EXPECT_EQ(result->slots[2].vtable_rva, points[0]);
+            EXPECT_TRUE(result->table_gap(0x1000, points[0], ClassLossKind::Missing));
+        }
+        ASSERT_TRUE(visit_class_facts(f, f.bytes, one, std::span(points).last(1), points));
+        EXPECT_EQ(one.tables.size(), 1u);
+        EXPECT_EQ(one.slots.size(), 2u);
+    }
+}
+
+TEST(IndexClassFacts, MsvcNativeFixupsSupportOnlyAContinuousPrefixNotAnExactEnd) {
+    for (bool wide : {false, true}) {
+        Fixture f(Format::PE, wide);
+        f.leaf(0);
+        const auto w = f.width;
+        const auto start = 104 + w;
+        const std::uint64_t points[]{0x1000 + start};
+        for (std::size_t i = 1; i < 4; ++i)
+            f.ptr(start + i * w, f.code() + 8 * i);
+        f.fixup(start + 3 * w);
+        f.fixup(start + w);
+        f.fixup(start);
+        f.symbol(start + 4 * w, "next_data");
+        Capture full, selected;
+        ASSERT_TRUE(visit_class_facts(f, f.bytes, full));
+        ASSERT_TRUE(visit_class_facts(f, f.bytes, selected, std::span(points)));
+        for (const auto* result : {&full, &selected}) {
+            ASSERT_EQ(result->tables.size(), 1u);
+            EXPECT_EQ(result->tables[0].class_rva, 0x1000u);
+            ASSERT_EQ(result->slots.size(), 2u);
+            EXPECT_EQ(result->slots[1].relocation_type, wide ? 10u : 3u);
+            EXPECT_TRUE(result->table_gap(points[0], points[0] + 2 * w, ClassLossKind::Missing));
+        }
+    }
+}
+
+TEST(IndexClassFacts, MsvcSymbolExtentKeepsUnresolvedInteriorButNotAdjacentCodeWords) {
+    Fixture f(Format::PE);
+    f.leaf(0);
+    f.symbol(112, "??_7Leaf@@6B@", 24);
+    f.ptr(128, f.code() + 8);
+    f.ptr(136, f.code() + 16);
+    f.u32(84, 32);
+    f.u32(88, 4);
+    Capture full, selected;
+    const std::uint64_t points[]{0x1070};
+    ASSERT_TRUE(visit_class_facts(f, f.bytes, full));
+    ASSERT_TRUE(visit_class_facts(f, f.bytes, selected, std::span(points)));
+    for (const auto* result : {&full, &selected}) {
+        ASSERT_EQ(result->tables.size(), 1u);
+        EXPECT_EQ(result->tables[0].symbol_rva, 0x1070u);
+        EXPECT_EQ(result->tables[0].locator_rva, 0x1050u);
+        EXPECT_EQ(result->tables[0].offset_to_top, -32);
+        EXPECT_EQ(result->tables[0].cd_offset, 4u);
+        EXPECT_FALSE(result->tables[0].object_offset);
+        ASSERT_EQ(result->slots.size(), 3u);
+        EXPECT_FALSE(result->slots[1].target_rva);
+        EXPECT_EQ(result->slots[2].target_rva, 0x108u);
+        EXPECT_TRUE(result->lost(ClassFactFamily::Slot, ClassLossKind::Missing));
+        EXPECT_FALSE(result->table_gap(0x1070, 0x1088, ClassLossKind::Missing));
+    }
+}
+
+TEST(IndexClassFacts, MsvcOverlappingSymbolCannotSwallowLocatorAndBareCodeRunIsNotAnExtent) {
+    Fixture f(Format::PE);
+    f.leaf(0);
+    f.symbol(112, "??_7Leaf@@6B@", 40);
+    f.ptr(120, f.code() + 8);
+    f.ptr(128, f.va(80));
+    f.ptr(136, f.code() + 16);
+    f.ptr(144, f.code() + 24);
+    const std::uint64_t points[]{0x1070, 0x1088};
+    Capture full, selected;
+    ASSERT_TRUE(visit_class_facts(f, f.bytes, full));
+    ASSERT_TRUE(visit_class_facts(f, f.bytes, selected, std::span(points)));
+    for (const auto* result : {&full, &selected}) {
+        ASSERT_EQ(result->tables.size(), 2u);
+        ASSERT_EQ(result->slots.size(), 3u);
+        EXPECT_EQ(result->slots[1].record.end_rva, 0x1080u);
+        EXPECT_EQ(result->slots[2].vtable_rva, 0x1088u);
+        EXPECT_EQ(result->slots[2].slot_index, 0u);
+        EXPECT_TRUE(result->table_gap(0x1070, 0x1080, ClassLossKind::Ambiguous));
+        EXPECT_TRUE(result->table_gap(0x1088, 0x1090, ClassLossKind::Missing));
     }
 }
 
@@ -229,6 +363,7 @@ TEST(IndexClassFacts, NoDisplayCapsOnClassTableOrSlotCount) {
     }
     for (std::size_t i = 1; i < 1025; ++i)
         f.ptr(extra + 64 * 16 + 8 + i * 8, f.code());
+    f.symbol(extra + 64 * 16 + 8 + 1025 * 8, "next_data");
     Capture result;
     ASSERT_TRUE(visit_class_facts(f, f.bytes, result));
     ASSERT_TRUE(result.counts);
@@ -415,7 +550,12 @@ TEST(IndexClassFacts, StandaloneDescriptorAndUnidentifiedVftableDoNotImplyOwners
     ASSERT_TRUE(visit_class_facts(f, f.bytes, result));
     ASSERT_EQ(result.classes.size(), 1u);
     EXPECT_EQ(result.classes[0].descriptor.begin_rva, 0x1100u);
-    EXPECT_TRUE(result.tables.empty());
+    ASSERT_EQ(result.tables.size(), 1u);
+    EXPECT_EQ(result.tables[0].symbol_rva, 0x1400u);
+    EXPECT_FALSE(result.tables[0].class_rva);
+    EXPECT_FALSE(result.tables[0].object_offset);
+    ASSERT_EQ(result.slots.size(), 1u);
+    EXPECT_EQ(result.slots[0].target_rva, 0x100u);
     EXPECT_TRUE(result.lost(ClassFactFamily::Vtable, ClassLossKind::Missing));
 }
 

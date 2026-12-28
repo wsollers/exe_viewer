@@ -12,7 +12,7 @@
 
 namespace peelf::index {
 namespace fs = std::filesystem;
-inline constexpr unsigned schema_version = 2;
+inline constexpr unsigned schema_version = 3;
 
 struct Options {
     fs::path output, image, debug, manifest, map, dataset, report, other;

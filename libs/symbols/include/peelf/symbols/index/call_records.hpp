@@ -20,6 +20,12 @@ struct CallSignature {
     std::vector<std::string> parameter_names{};
     std::string object_name{};
     std::string parameter_name_basis{};
+    // Verbatim CodeView unique name of the member's class, never inferred from class_name.
+    std::string class_unique_name{};
+    std::string class_type_id{};
+    std::string first_pointee_unique_name{};
+    std::string first_pointee_name{};
+    std::string first_pointee_type_id{};
 };
 
 struct FunctionType {

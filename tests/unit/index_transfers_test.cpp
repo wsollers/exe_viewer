@@ -32,7 +32,11 @@ class Image final : public peelf::IBinaryImage {
                         .file_size = size,
                         .executable = true});
     }
-    peelf::Format format() const noexcept override { return peelf::Format::ELF; }
+    peelf::Format format() const noexcept override { return format_; }
+    const peelf::ElfHeader* elf_header() const noexcept override { return elf ? &*elf : nullptr; }
+    const peelf::PeLoadConfigDirectory* pe_load_config_directory() const noexcept override {
+        return config ? &*config : nullptr;
+    }
     peelf::ImageKind kind() const noexcept override { return peelf::ImageKind::Executable; }
     Architecture architecture() const noexcept override { return arch_; }
     Endianness endianness() const noexcept override { return endian_; }
@@ -58,6 +62,9 @@ class Image final : public peelf::IBinaryImage {
     std::vector<peelf::Section> code;
     std::vector<peelf::Segment> loads;
     std::vector<peelf::ElfSymbol> markers;
+    peelf::Format format_{peelf::Format::ELF};
+    std::optional<peelf::ElfHeader> elf;
+    std::optional<peelf::PeLoadConfigDirectory> config;
 
   private:
     Architecture arch_;
@@ -77,6 +84,7 @@ struct Gap {
 struct Capture {
     std::vector<Transfer> rows;
     std::vector<CodeAddressUse> uses;
+    std::vector<peelf::index::PointerFact> pointers;
     std::vector<Gap> gaps;
     std::vector<std::pair<Address, Address>> processed;
 
@@ -88,7 +96,8 @@ struct Capture {
                 gaps.push_back({start, end, std::string(reason)});
             },
             [&](Address start, Address end) { processed.emplace_back(start, end); },
-            [&](const CodeAddressUse& use) { uses.push_back(use); });
+            [&](const CodeAddressUse& use) { uses.push_back(use); },
+            [&](const peelf::index::PointerFact& fact) { pointers.push_back(fact); });
     }
 
     auto functions(const Image& image, const Bytes& bytes, std::span<const Extent> ranges) {
@@ -151,6 +160,334 @@ TEST(IndexTransfers, X64RelativeCallsSlotsAndTailEvidence) {
     EXPECT_EQ(c.rows[9].kind, "return");
     for (const auto i : {1u, 2u, 3u, 7u, 8u, 9u})
         EXPECT_FALSE(c.rows[i].target);
+}
+
+TEST(IndexTransfers, SysVTracksIntegerPositionsAfterFrameSetupAndInvalidatesVolatileState) {
+    const Bytes bytes{0x90,                   // separate process entry
+                      0x55,                   // push rbp
+                      0x48, 0x89, 0xe5,       // mov rbp,rsp
+                      0x48, 0x89, 0x4f, 0x08, // mov [rdi+8],rcx
+                      0x48, 0x89, 0x75, 0xf8, // mov [rbp-8],rsi
+                      0x49, 0x89, 0xd1,       // mov r9,rdx
+                      0x4c, 0x89, 0xc7,       // mov rdi,r8
+                      0xff, 0x55, 0xf8,       // call [rbp-8]
+                      0xff, 0xd7, 0xff, 0xd6, // call rdi; call rsi
+                      0xff, 0x55, 0xf8};      // old red-zone home is lost
+    Image image(Architecture::X86_64, bytes.size());
+    const std::array bodies{Extent{0x1001, 0x1000 + bytes.size()}};
+    for (auto scanner : {scan_transfers, scan_function_transfers}) {
+        image.elf = peelf::ElfHeader{.os_abi = 3, .type = 3};
+        Capture c;
+        ASSERT_TRUE(c.scan(image, bytes, bodies, scanner));
+        ASSERT_EQ(c.rows.size(), 4u);
+        ASSERT_EQ(c.pointers.size(), 4u);
+        EXPECT_EQ(c.pointers[0].role, "write");
+        EXPECT_EQ(c.pointers[0].position, 0u);
+        EXPECT_EQ(c.pointers[0].source_position, 3u);
+        EXPECT_EQ(c.pointers[1].position, 0u);
+        EXPECT_EQ(c.pointers[1].source_position, 4u);
+        EXPECT_EQ(c.pointers[2].position, 5u);
+        EXPECT_EQ(c.pointers[2].source_position, 2u);
+        EXPECT_EQ(c.pointers[3].role, "source");
+        EXPECT_EQ(c.pointers[3].position, 1u);
+        EXPECT_EQ(c.pointers[3].entry, 0x1001u);
+        EXPECT_EQ(c.pointers[3].site, c.rows.front().site);
+        image.elf->os_abi = 0xff;
+        Capture other;
+        ASSERT_TRUE(other.scan(image, bytes, bodies, scanner));
+        ASSERT_EQ(other.rows.size(), 4u);
+        EXPECT_TRUE(other.pointers.empty());
+        EXPECT_FALSE(other.rows.front().operand);
+    }
+}
+
+TEST(IndexTransfers, SysVSlotRequiresSameRdiAndDoesNotAssumeProcessArguments) {
+    const Bytes bytes{0xff, 0xd6,        // process entry: no incoming RSI fact
+                      0x48, 0x8b, 0x07,  // mov rax,[rdi]
+                      0xff, 0x50, 0x08,  // call [rax+8]
+                      0x48, 0x8b, 0x01,  // mov rax,[rcx]
+                      0xff, 0x50, 0x08}; // RCX is not the SysV receiver
+    Image image(Architecture::X86_64, bytes.size());
+    image.elf = peelf::ElfHeader{.type = 2};
+    const std::array bodies{Extent{0x1000, 0x1002}, Extent{0x1002, 0x1008},
+                            Extent{0x1008, 0x1000 + bytes.size()}};
+    Capture c;
+    ASSERT_TRUE(c.functions(image, bytes, bodies));
+    ASSERT_EQ(c.rows.size(), 3u);
+    EXPECT_TRUE(c.pointers.empty());
+    ASSERT_TRUE(c.rows[1].operand);
+    EXPECT_EQ(c.rows[1].operand->receiver_entry, 0x1002u);
+    EXPECT_EQ(c.rows[1].operand->slot_offset, 8u);
+    ASSERT_TRUE(c.rows[2].operand);
+    EXPECT_FALSE(c.rows[2].operand->slot_offset);
+}
+
+TEST(IndexTransfers, PeSpilledSlotRetainsItsReceiverAndBothLoads) {
+    const Bytes bytes{0x48, 0x89, 0x4c, 0x24, 0x08, // mov [rsp+8],rcx
+                      0x48, 0x83, 0xec, 0x38,       // sub rsp,38h
+                      0x48, 0x8b, 0x44, 0x24, 0x40, // mov rax,[rsp+40h]
+                      0x48, 0x8b, 0x00,             // mov rax,[rax]
+                      0x48, 0x8b, 0x40, 0x08,       // mov rax,[rax+8]
+                      0x48, 0x89, 0x44, 0x24, 0x20, // mov [rsp+20h],rax
+                      0x48, 0x8b, 0x4c, 0x24, 0x40, // mov rcx,[rsp+40h]
+                      0xff, 0x54, 0x24, 0x20};      // call [rsp+20h]
+    Image image(Architecture::X86_64, bytes.size());
+    image.format_ = peelf::Format::PE;
+    for (auto scanner : {scan_transfers, scan_function_transfers}) {
+        Capture c;
+        const std::array bodies{Extent{0x1000, 0x1000 + bytes.size()}};
+        ASSERT_TRUE(c.scan(image, bytes, bodies, scanner));
+        ASSERT_EQ(c.rows.size(), 1u);
+        const auto& row = c.rows.front();
+        EXPECT_EQ(row.displacement, 32);
+        ASSERT_TRUE(row.operand);
+        EXPECT_EQ(row.operand->slot_offset, 8u);
+        EXPECT_EQ(row.operand->vfptr_load, 0x100eu);
+        EXPECT_EQ(row.operand->slot_load, 0x1011u);
+        EXPECT_EQ(row.operand->spill, 0x1015u);
+    }
+}
+
+TEST(IndexTransfers, RepeatedReceiverHomeNeedsNoAssumedValueAndLosesIdentityOnWrites) {
+    const Bytes load{0x48, 0x8b, 0x44, 0x24, 0x38, // mov rax,[rsp+38h]
+                     0x48, 0x8b, 0x00};            // mov rax,[rax]
+    const Bytes call{0x48, 0x8b, 0x4c, 0x24, 0x38, // mov rcx,[rsp+38h]
+                     0xff, 0x50, 0x18};            // call [rax+18h]
+    const auto scan = [&](const Bytes& middle) {
+        Bytes bytes = load;
+        bytes.insert(bytes.end(), middle.begin(), middle.end());
+        bytes.insert(bytes.end(), call.begin(), call.end());
+        Image image(Architecture::X86_64, bytes.size());
+        image.format_ = peelf::Format::PE;
+        Capture c;
+        EXPECT_TRUE(c.scan(image, bytes));
+        return c;
+    };
+    const auto valid = scan({0x89, 0x54, 0x24, 0x34}); // non-overlapping DWORD
+    ASSERT_EQ(valid.rows.size(), 1u);
+    ASSERT_TRUE(valid.rows[0].operand);
+    EXPECT_EQ(valid.rows[0].operand->slot_offset, 24u);
+    EXPECT_EQ(valid.rows[0].operand->vfptr_load, 0x1005u);
+    EXPECT_FALSE(valid.rows[0].operand->receiver_entry);
+    EXPECT_TRUE(valid.pointers.empty());
+    for (const Bytes& middle :
+         std::vector<Bytes>{{0x89, 0x54, 0x24, 0x3c}, // high half of the receiver
+                            {0x48, 0x89, 0x17},       // possible alias
+                            {0x74, 0x01, 0x90},       // join
+                            {0x48, 0x83, 0xec, 8}}) { // different word after RSP change
+        const auto c = scan(middle);
+        ASSERT_EQ(c.rows.back().kind, "indirect_call");
+        ASSERT_TRUE(c.rows.back().operand);
+        EXPECT_FALSE(c.rows.back().operand->slot_offset);
+    }
+}
+
+TEST(IndexTransfers, PeGuardDispatchUsesLoadedTargetNotHelperOrStackOffset) {
+    const Bytes bytes{0x48, 0x8b, 0x01,                // mov rax,[rcx]
+                      0x48, 0x8b, 0x40, 0x10,          // mov rax,[rax+10h]
+                      0x4c, 0x8b, 0x1d, 0x12, 0, 0, 0, // mov r11,[rip+12h]
+                      0x41, 0xff, 0xd3};               // call r11
+    Image image(Architecture::X86_64, bytes.size(), 0x140000000);
+    image.format_ = peelf::Format::PE;
+    image.config.emplace();
+    image.config->size = 0x80;
+    image.config->guard_cf_dispatch_function_pointer = image.image_base() + 0x1020;
+    Capture c;
+    ASSERT_TRUE(c.scan(image, bytes));
+    ASSERT_EQ(c.rows.size(), 1u);
+    const auto& row = c.rows[0];
+    ASSERT_TRUE(row.operand);
+    EXPECT_EQ(row.operand->guard_slot, 0x1020u);
+    EXPECT_EQ(row.operand->slot_offset, 16u);
+    EXPECT_FALSE(row.operand->storage);
+    EXPECT_FALSE(row.operand->address);
+    image.config->size = 0x78;
+    Capture plain;
+    ASSERT_TRUE(plain.scan(image, bytes));
+    ASSERT_TRUE(plain.rows.front().operand);
+    EXPECT_FALSE(plain.rows.front().operand->guard_slot);
+    EXPECT_FALSE(plain.rows.front().operand->slot_offset);
+    EXPECT_EQ(plain.rows.front().operand->storage, 0x1020u);
+}
+
+TEST(IndexTransfers, PeDisplacementAloneAndClobberedValuesAreNotVirtualSlots) {
+    for (const Bytes& bytes :
+         std::vector<Bytes>{{0xff, 0x54, 0x24, 0x20},                      // call [rsp+20h]
+                            {0xff, 0x51, 0x08},                            // call [rcx+8]
+                            {0x48, 0x8b, 0x02, 0xff, 0x50, 0x08},          // other object's table
+                            {0x48, 0x8b, 0x01, 0x31, 0xc9, 0xff, 0x50, 8}, // receiver overwritten
+                            {0x48, 0x8b, 0x01, 0xb0, 0, 0xff, 0x50, 8},    // low byte overwritten
+                            {0x74, 3, 0x48, 0x8b, 0x01, 0xff, 0x50, 8},    // one path skips load
+                            {0x48, 0x8b, 0x01, 0xe8, 0, 0, 0, 0, 0xff, 0x50, 8}}) {
+        Image image(Architecture::X86_64, bytes.size());
+        image.format_ = peelf::Format::PE;
+        Capture c;
+        ASSERT_TRUE(c.scan(image, bytes));
+        ASSERT_FALSE(c.rows.empty());
+        ASSERT_TRUE(c.rows.back().operand);
+        EXPECT_FALSE(c.rows.back().operand->slot_offset);
+    }
+}
+
+TEST(IndexTransfers, PePointerChoicesPreserveDefinitionsNotClobberedRegisters) {
+    const Bytes bytes{0x48, 0x8d, 0x05, 0x39, 0, 0, 0, // lea rax,[1040h]
+                      0x48, 0x8d, 0x15, 0x42, 0, 0, 0, // lea rdx,[1050h]
+                      0x48, 0x0f, 0x45, 0xc2,          // cmovne rax,rdx
+                      0xff, 0xd0,                      // call rax
+                      0xff, 0xd0};                     // volatile registers no longer known
+    Image image(Architecture::X86_64, bytes.size());
+    image.format_ = peelf::Format::PE;
+    Capture c;
+    ASSERT_TRUE(c.scan(image, bytes));
+    ASSERT_EQ(c.pointers.size(), 4u);
+    EXPECT_EQ(c.pointers[0].role, "argument");
+    EXPECT_EQ(c.pointers[0].position, 1u);
+    EXPECT_EQ(c.pointers[0].value, 0x1050u);
+    EXPECT_EQ(c.pointers[1].kind, "selection");
+    EXPECT_EQ(c.pointers[1].definition, 0x1000u);
+    EXPECT_EQ(c.pointers[1].value, 0x1040u);
+    EXPECT_EQ(c.pointers[2].definition, 0x1007u);
+    EXPECT_EQ(c.pointers[2].value, 0x1050u);
+    EXPECT_EQ(c.pointers[3].kind, "return_value");
+    EXPECT_EQ(c.pointers[3].definition, c.rows.front().site);
+    EXPECT_FALSE(c.pointers[3].value);
+    EXPECT_FALSE(c.rows.front().operand->address);
+}
+
+TEST(IndexTransfers, PePointerSourcesAndWritesKeepArgumentAndIndexEvidence) {
+    const Bytes bytes{0x48, 0x89, 0x51, 0x08,          // mov [rcx+8],rdx
+                      0x48, 0x89, 0x15, 0x35, 0, 0, 0, // mov [1040h],rdx
+                      0x83, 0xe1, 0x03,                // and ecx,3
+                      0x48, 0x8d, 0x05, 0x3b, 0, 0, 0, // lea rax,[1050h]
+                      0x48, 0x89, 0x14, 0xc8,          // mov [rax+rcx*8],rdx
+                      0xff, 0x14, 0xc8};               // call [rax+rcx*8]
+    Image image(Architecture::X86_64, bytes.size());
+    image.format_ = peelf::Format::PE;
+    Capture c;
+    ASSERT_TRUE(c.scan(image, bytes));
+    ASSERT_EQ(c.pointers.size(), 4u);
+    EXPECT_EQ(c.pointers[0].kind, "field");
+    EXPECT_EQ(c.pointers[0].position, 0u);
+    EXPECT_EQ(c.pointers[0].offset, 8);
+    EXPECT_EQ(c.pointers[1].kind, "global");
+    EXPECT_EQ(c.pointers[1].base, 0x1040u);
+    for (unsigned i : {0u, 1u, 2u}) {
+        EXPECT_EQ(c.pointers[i].role, "write");
+        EXPECT_EQ(c.pointers[i].source_position, 1u);
+    }
+    EXPECT_EQ(c.pointers[3].role, "source");
+    for (unsigned i : {2u, 3u}) {
+        EXPECT_EQ(c.pointers[i].base, 0x1050u);
+        EXPECT_EQ(c.pointers[i].last, 0x1068u);
+        EXPECT_EQ(c.pointers[i].stride, 8u);
+        EXPECT_EQ(c.pointers[i].bound_site, 0x100bu);
+    }
+    auto bad = bytes;
+    bad[13] = 5; // sparse bits are not a contiguous interval
+    Capture sparse;
+    ASSERT_TRUE(sparse.scan(image, bad));
+    EXPECT_EQ(sparse.pointers.size(), 2u);
+
+    auto extended = bytes;
+    extended.insert(extended.begin() + 14, {0x8b, 0xc9}); // mov ecx,ecx
+    extended[19] -= 2;                                    // same RIP-relative table
+    Image longer(Architecture::X86_64, extended.size());
+    longer.format_ = peelf::Format::PE;
+    Capture copied;
+    ASSERT_TRUE(copied.scan(longer, extended));
+    ASSERT_EQ(copied.pointers.size(), 4u);
+    EXPECT_EQ(copied.pointers.back().base, 0x1050u);
+    EXPECT_EQ(copied.pointers.back().last, 0x1068u);
+    EXPECT_EQ(copied.pointers.back().bound_site, 0x100bu);
+    extended[15] = 0xca; // mov ecx,edx loses the proven mask
+    Capture overwritten;
+    ASSERT_TRUE(overwritten.scan(longer, extended));
+    EXPECT_EQ(overwritten.pointers.size(), 2u);
+}
+
+TEST(IndexTransfers, PeArrayCursorNeedsMatchingStrideBoundAndLoop) {
+    const Bytes bytes{0x48, 0x8d, 0x05, 0x39, 0, 0, 0, // lea rax,[1040h]
+                      0x4c, 0x8d, 0x15, 0x52, 0, 0, 0, // lea r10,[1060h]
+                      0x39, 0x08,                      // cmp [rax],ecx
+                      0x74, 0x0a,                      // je found
+                      0x48, 0x83, 0xc0, 0x10,          // add rax,16
+                      0x4c, 0x39, 0xd0,                // cmp rax,r10
+                      0x75, 0xf3,                      // jne loop
+                      0xc3,                            // ret
+                      0xff, 0x50, 0x08};               // found: call [rax+8]
+    Image image(Architecture::X86_64, bytes.size());
+    image.format_ = peelf::Format::PE;
+    Capture c;
+    ASSERT_TRUE(c.scan(image, bytes));
+    ASSERT_EQ(c.pointers.size(), 1u);
+    const auto& source = c.pointers.front();
+    EXPECT_EQ(source.kind, "table");
+    EXPECT_EQ(source.base, 0x1048u);
+    EXPECT_EQ(source.last, 0x1058u);
+    EXPECT_EQ(source.stride, 16u);
+    EXPECT_EQ(source.backedge, 0x1019u);
+    for (auto index : {10u, 21u, 25u, 30u}) {
+        auto bad = bytes;
+        ++bad[index];
+        Capture invalid;
+        ASSERT_TRUE(invalid.scan(image, bad));
+        EXPECT_TRUE(invalid.pointers.empty()) << index;
+    }
+}
+
+TEST(IndexTransfers, PeSpilledCursorRequiresTheBackedgeToItsOwnIncrement) {
+    const Bytes bytes{0x48, 0x8d, 0x05, 0x39, 0,    0, 0, // lea rax,[1040h]
+                      0x48, 0x89, 0x44, 0x24, 0x20,       // mov [rsp+32],rax
+                      0x48, 0x83, 0xc0, 0x20,             // add rax,32
+                      0x48, 0x89, 0x44, 0x24, 0x28,       // mov [rsp+40],rax
+                      0xeb, 0x0e,                         // jmp check
+                      0x48, 0x8b, 0x44, 0x24, 0x20,       // step: mov rax,[rsp+32]
+                      0x48, 0x83, 0xc0, 0x10,             // add rax,16
+                      0x48, 0x89, 0x44, 0x24, 0x20,       // mov [rsp+32],rax
+                      0x48, 0x8b, 0x44, 0x24, 0x28,       // check: mov rax,[rsp+40]
+                      0x48, 0x39, 0x44, 0x24, 0x20,       // cmp [rsp+32],rax
+                      0x74, 0x0c,                         // je end
+                      0x48, 0x8b, 0x44, 0x24, 0x20,       // mov rax,[rsp+32]
+                      0x75, 0x03,                         // jne advance
+                      0xff, 0x50, 0x08,                   // call [rax+8]
+                      0xeb, 0xda,                         // advance: jmp step
+                      0xc3};                              // end: ret
+    Image image(Architecture::X86_64, bytes.size());
+    image.format_ = peelf::Format::PE;
+    Capture c;
+    ASSERT_TRUE(c.scan(image, bytes));
+    ASSERT_EQ(c.pointers.size(), 2u);
+    EXPECT_EQ(c.pointers[0].kind, "frame");
+    EXPECT_EQ(c.pointers[1].kind, "table");
+    EXPECT_EQ(c.pointers[1].base, 0x1048u);
+    EXPECT_EQ(c.pointers[1].last, 0x1058u);
+    EXPECT_EQ(c.pointers[1].stride, 16u);
+    EXPECT_EQ(c.pointers[1].backedge, 0x103bu);
+    auto bad = bytes;
+    ++bad[60];
+    Capture other;
+    ASSERT_TRUE(other.scan(image, bad));
+    EXPECT_EQ(other.pointers.size(), 1u);
+}
+
+TEST(IndexTransfers, PeZeroExtentDoesNotTurnFilePaddingIntoUnscannedCode) {
+    const Bytes bytes{0xff, 0xd0, 0x90};
+    Image image(Architecture::X86_64, 2);
+    image.format_ = peelf::Format::PE;
+    image.code.front().virtual_size = 0;
+    image.code.push_back({.name = ".code",
+                          .virtual_address = 0x2000,
+                          .virtual_size = 1,
+                          .file_offset = 2,
+                          .file_size = 1,
+                          .executable = true});
+    Capture c;
+    const auto result = c.scan(image, bytes);
+    ASSERT_TRUE(result);
+    EXPECT_TRUE(c.rows.empty());
+    EXPECT_TRUE(c.gaps.empty());
+    EXPECT_EQ(result->processed, 1u);
+    EXPECT_EQ(result->unread, 0u);
 }
 
 TEST(IndexTransfers, X86HighAddressesLoopsAndFarTransfers) {

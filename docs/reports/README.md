@@ -9,5 +9,6 @@ Dated audits, comparisons and final reports. Each one describes the revision it 
 | [2026-12-24 Decompiler approach](2026-12-24-decompiler-approach.md) | Measurements of Ghidra, Rizin and the bundled engine, the risks and the plan |
 | [2026-12-24 Bundled Ghidra engine](2026-12-24-bundled-ghidra-engine.md) | What was delivered, timings, comparison with Ghidra Headless and known gaps |
 | [2026-12-24 WU-60 review](2026-12-24-wu60-review.md) | Symbol downloads, dump stacks, malformed debug data and regression tests |
+| [2026-12-28 Function-index diagnostics](2026-12-28-index-diagnostics.md) | Static calls and arguments on three local builds, measured receiver candidates by original cohort, shared layout costs and remaining gaps |
 
 Name a new report `YYYY-MM-DD-topic.md`, state the revision it describes, and add a row here. This repository is public, so leave out secrets, machine names and private links.

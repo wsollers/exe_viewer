@@ -354,6 +354,26 @@ TEST(IndexImageFacts, PeRootsAndUsesDistinguishExportsDataAndUnwindRanges) {
     EXPECT_EQ(c.counts.at(ImageFamily::Relocations).raw_records, 2u);
 }
 
+TEST(IndexImageFacts, LocatorCandidatesRequireTheSelfRvaButNotSuccessfulClassDecoding) {
+    Pe p;
+    p.dir(5, 0x2600, 12);
+    p.put(0xa00, 0x2000);
+    p.put(0xa04, 12);
+    p.put(0xa08, 0xa708, 2);
+    p.put(0xa0a, 0xa710, 2);
+    p.put(0xb08, Pe::base + 0x2200, 8);
+    p.put(0xb10, Pe::base + 0x2240, 8);
+    p.put(0x600, 1);
+    p.put(0x614, 0x2200);
+    p.put(0x640, 1);
+    p.put(0x654, 0x2200);
+    Capture c;
+    ASSERT_TRUE(c.visit(p));
+    ASSERT_EQ(c.relocs.size(), 2u);
+    EXPECT_TRUE(c.relocs[0].locator_candidate);
+    EXPECT_FALSE(c.relocs[1].locator_candidate);
+}
+
 TEST(IndexImageFacts, SharedThunkTableKeepsNormalDelayAndOrdinalIdentity) {
     Pe p;
     p.dir(1, 0x2200, 40);

@@ -132,6 +132,24 @@ void files(Msf7Builder& msf, ByteWriter& c13) {
     subsection(c13, 0xf4u, checksum);
 }
 
+TEST(IndexPdb, SeparatesPrivateSymbolAvailabilityFromMatchingIdentity) {
+    for (const bool stripped : {false, true}) {
+        Msf7Builder msf;
+        auto dbi = make_dbi_stream(1u, 0xffffu, {});
+        dbi[56] = stripped ? 2u : 1u;
+        msf.set_stream(3u, std::move(dbi));
+        auto info = make_pdb_info_stream(guid, 1u, 5u);
+        if (!stripped)
+            info.insert(info.end(), {'M', 'I', 'N', 'I'});
+        msf.set_stream(1u, std::move(info));
+        Output out;
+        const auto result = visit(msf, out);
+        ASSERT_TRUE(result) << result.error().message;
+        EXPECT_TRUE(
+            out.loss(stripped ? "stripped-pdb" : "minimal-pdb", stripped ? "pdb:3" : "pdb:1"));
+    }
+}
+
 TEST(IndexPdb, PreservesAliasesAndPerModuleC13EvidenceAcrossFragmentedStreams) {
     Msf7Builder msf(512u);
     ByteWriter globals;
@@ -291,6 +309,10 @@ TEST(IndexPdb, AttributesNestedInlineExtentsWithValidParentsAndIpiNames) {
         body.u32(parent);
         body.u32(0u);
         body.u32(id);
+        body.u8(6u); // Advance from declaration to the inline statement.
+        body.u8(4u);
+        body.u8(9u);
+        body.u8(7u);
         body.u8(3u); // ChangeCodeOffset
         body.u8(start);
         body.u8(4u); // ChangeCodeLength
@@ -334,6 +356,14 @@ TEST(IndexPdb, AttributesNestedInlineExtentsWithValidParentsAndIpiNames) {
     EXPECT_EQ(out.functions[5].compiler_id, out.functions[2].compiler_id);
     EXPECT_NE(out.functions[5].locator, out.functions[2].locator);
     EXPECT_NE(out.functions[5].parent, out.functions[2].parent);
+    ASSERT_EQ(out.lines.size(), 4u);
+    EXPECT_EQ(out.lines[0].function, out.functions[1].locator);
+    EXPECT_EQ(out.lines[0].line, 34u);
+    EXPECT_EQ(out.lines[1].function, out.functions[2].locator);
+    EXPECT_EQ(out.lines[1].line, 35u);
+    EXPECT_EQ(out.lines[1].column, 7u);
+    EXPECT_EQ(out.lines[1].start, 0x1028u);
+    EXPECT_EQ(out.lines[1].end, 0x102cu);
     const auto sites = out.find("pdb.inline", "pdb:6");
     EXPECT_EQ(sites.read, 3u);
     EXPECT_EQ(sites.emitted, 2u);
@@ -483,6 +513,9 @@ TEST(IndexPdb, DisjointInlineInstancesPreserveParentContainmentAndPhysicalRecord
     CallOutput out;
     ASSERT_TRUE(visit(msf, out));
     ASSERT_EQ(out.functions.size(), 8u);
+    EXPECT_EQ(out.functions[1].inline_copy, out.functions[3].inline_copy);
+    EXPECT_EQ(out.functions[4].inline_copy, out.functions[6].inline_copy);
+    EXPECT_NE(out.functions[4].inline_copy, out.functions[7].inline_copy);
     const auto pe = make_pe64_with_rsds_and_text(guid, 1u, "test.pdb");
     const auto image = peelf::parse_image(pe);
     ASSERT_TRUE(image);
@@ -617,11 +650,13 @@ TEST(IndexPdb, SeparatesRecordedThisFromExplicitArgumentsAndNeverInfersItAtASite
     symbols.append(words(0x1139u, {0x24u, 1u, 0x1001u}));
     auto msf = symbols.finish();
     ByteWriter widget;
-    widget.u32(0x0080'0000u);
+    widget.u32(0x0280'0000u); // Forward declaration with a unique name.
     widget.u32(0u);
     widget.u64(0u);
     widget.u16(0u);
-    widget.cstr("Widget");
+    widget.cstr("ns::Widget<int>");
+    widget.cstr(".?AU?$Widget@H@ns@@");
+    widget.align4_cv_pad();
     const std::array types{words(0x1201u, {1u, 0x74u}),
                            words(0x1009u, {3u, 0x1003u, 0x1002u, 0x0001'000bu, 0x1000u, 0u}),
                            words(0x1002u, {0x1003u, 0x1000cu}),
@@ -631,13 +666,87 @@ TEST(IndexPdb, SeparatesRecordedThisFromExplicitArgumentsAndNeverInfersItAtASite
     ASSERT_TRUE(visit(msf, out));
     ASSERT_EQ(out.types.size(), 1u);
     const auto& sig = out.types.front().signature;
+    EXPECT_EQ(sig.type_id, "tpi:4097");
+    EXPECT_EQ(sig.class_name, "ns::Widget<int>");
+    EXPECT_EQ(sig.class_unique_name, ".?AU?$Widget@H@ns@@");
+    EXPECT_EQ(sig.class_type_id, "tpi:4099");
     EXPECT_EQ(sig.object_name, "this");
     EXPECT_EQ(sig.parameter_count, 1u);
     EXPECT_EQ(sig.parameters, std::vector<std::string>{"int32_t"});
     EXPECT_EQ(sig.parameter_names, std::vector<std::string>{"amount"});
     ASSERT_EQ(out.sites.size(), 1u);
+    EXPECT_EQ(out.sites.front().signature.class_unique_name, sig.class_unique_name);
     EXPECT_TRUE(out.sites.front().signature.object_name.empty());
     EXPECT_TRUE(out.sites.front().signature.parameter_names.empty());
+}
+
+TEST(IndexPdb, UsesOnlyTheRecordedClassIdentityForIdenticalAnonymousScopeNames) {
+    static constexpr std::string_view display = "`anonymous namespace'::Handler";
+    constexpr auto first = ".?AVHandler@?A0x12345678@@";
+    constexpr auto second = ".?AVHandler@?A0x87654321@@";
+    const auto owner = [](std::uint16_t properties, std::string_view unique,
+                          bool terminated = true) {
+        ByteWriter body;
+        body.u16(0u);
+        body.u16(properties);
+        body.u32(0u);
+        body.u64(0u);
+        body.u16((properties & 0x80u) ? 0u : 1u);
+        body.cstr(display);
+        body.fixed_ascii(unique, unique.size());
+        if (terminated)
+            body.u8(0u);
+        body.align4_cv_pad();
+        return make_cv_record(0x1504u, body.data());
+    };
+    const auto method = [](std::uint32_t id) {
+        return words(0x1009u, {3u, id, 0u, 0u, 0x1000u, 0u});
+    };
+    const std::array types{
+        words(0x1201u, {0u}),
+        method(0x1002u),
+        owner(0x0200u, first),
+        method(0x1004u),
+        owner(0x0200u, second),
+        method(0x1006u),
+        owner(0x0080u, first), // Unflagged tail, ambiguous display name.
+        method(0x1008u),
+        owner(0x0280u, second, false),
+        method(0x100au),
+        owner(0x0280u, ""),
+        words(0x1008u, {0x1002u, 0u, 0x1000u}), // Free function returning a Handler.
+        words(0x1002u, {0x1004u, 0x1000cu}),
+        words(0x1201u, {1u, 0x100cu}),
+        words(0x1008u, {0x74u, 0x10000u, 0x100du}), // Handler* in the first parameter.
+        words(0x1002u, {0x100cu, 0x1000cu}),
+        words(0x1201u, {1u, 0x100fu}),
+        words(0x1008u, {0x74u, 0x10000u, 0x1010u})}; // Handler** is not Handler*.
+    InlineSymbols symbols;
+    for (const auto id : {0x1003u, 0x1005u, 0x1007u, 0x1009u, 0x100bu, 0x100eu, 0x1011u})
+        symbols.append(words(0x1139u, {0x24u, 1u, id}));
+    auto msf = symbols.finish();
+    msf.set_stream(2u, make_tpi_stream(types));
+    CallOutput out;
+    ASSERT_TRUE(visit(msf, out));
+    ASSERT_EQ(out.types.size(), 1u);
+    ASSERT_EQ(out.sites.size(), 7u);
+    EXPECT_EQ(out.types.front().signature.class_name, display);
+    EXPECT_EQ(out.types.front().signature.class_unique_name, first);
+    EXPECT_EQ(out.sites[0].signature.class_name, display);
+    EXPECT_EQ(out.sites[0].signature.class_unique_name, second);
+    for (const auto i : {1u, 2u, 3u}) {
+        EXPECT_EQ(out.sites[i].signature.class_name, display);
+        EXPECT_TRUE(out.sites[i].signature.class_unique_name.empty());
+    }
+    EXPECT_EQ(out.sites[4].signature.return_type, display);
+    EXPECT_TRUE(out.sites[4].signature.class_unique_name.empty());
+    EXPECT_TRUE(out.sites[4].signature.first_pointee_unique_name.empty());
+    const auto& receiver = out.sites[5].signature;
+    EXPECT_TRUE(receiver.class_unique_name.empty());
+    EXPECT_EQ(receiver.first_pointee_name, display);
+    EXPECT_EQ(receiver.first_pointee_unique_name, second);
+    EXPECT_EQ(receiver.first_pointee_type_id, "tpi:4100");
+    EXPECT_TRUE(out.sites[6].signature.first_pointee_unique_name.empty());
 }
 
 TEST(IndexPdb, InlineProgramsRejectUnprovedEndsSeparatedBasesOverflowAndMalformedTails) {
@@ -789,6 +898,7 @@ TEST(IndexPdb, CallSitesPreserveRawTypesAndDoNotTurnCompilerListsIntoTargets) {
     EXPECT_TRUE(member.member);
     EXPECT_FALSE(member.pointer);
     EXPECT_EQ(member.class_name, "Widget");
+    EXPECT_TRUE(member.class_unique_name.empty());
     EXPECT_EQ(member.convention, "__thiscall");
     EXPECT_EQ(member.return_type, "void");
     EXPECT_EQ(member.parameter_count, 1u); // The separate `this` field is not a parameter.

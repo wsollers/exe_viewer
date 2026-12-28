@@ -8,6 +8,7 @@ from ntpath import basename, splitext
 from pathlib import Path
 import shutil
 import sqlite3
+import struct
 import subprocess
 import sys
 import tempfile
@@ -18,6 +19,93 @@ from index_query import check_queries
 
 def database(output):
     return closing(sqlite3.connect((output / "index.sqlite").resolve().as_uri() + "?mode=ro", uri=True))
+
+
+def check_unwind_ranges(produce, functions, image, companion, root):
+    with database(functions) as db:
+        if not db.execute("SELECT 1 FROM image WHERE format='PE' AND machine='x86-64'").fetchone():
+            return
+        procedures = {(int(start, 16), int(end, 16)) for start, end in db.execute("""
+            SELECT start,end FROM function_range WHERE origin='pdb' AND file_start IS NOT NULL""")}
+        offsets = [int(locator.split(":")[1], 16) for locator, in db.execute("""
+            SELECT locator FROM evidence WHERE format='image' AND locator LIKE 'runtime:%'
+            ORDER BY locator""")]
+
+    # Split one procedure's unwind coverage and let a different record cross
+    # its procedure's end. Neither the code nor the companion changes.
+    data = bytearray(image.read_bytes())
+    entries = [(offset, *struct.unpack_from("<II", data, offset)) for offset in offsets]
+    matches = [(offset, a, b) for offset, a, b in entries if (a, b) in procedures and b > a + 2]
+    assert len(matches) >= 3
+    first, start, end = matches[0]
+    split = (start + end) // 2
+    third, left, right = next((off, a, b) for off, a, b in matches[2:]
+                              if not any(x <= a + 1 and b + 1 <= y for x, y in procedures))
+    changes = [(first, (start, split)), (matches[1][0], (split, end)), (third, (left + 1, right + 1))]
+    for offset, fragment in changes:
+        struct.pack_into("<II", data, offset, *fragment)
+    path = root / "unwind-fragments.exe"
+    path.write_bytes(data)
+
+    def origins(db, extent):
+        return db.execute("SELECT origin FROM function_range WHERE start=? AND end=?",
+                          tuple(f"{rva:016x}" for rva in extent)).fetchall()
+
+    inputs = ["--image", path]
+    for mode in ("audit", "functions"):
+        output, _ = produce("fragments-" + mode, "--mode", mode, inputs=[*inputs, "--debug", companion])
+        with database(output) as db:
+            assert origins(db, (start, end)) == [("pdb",)]
+            for offset, fragment in changes[:2]:
+                assert not origins(db, fragment)
+                locator = f"runtime:{offset:016x}:pdb-covered:{fragment[0]:016x}:{fragment[1]:016x}"
+                assert db.execute("SELECT 1 FROM evidence WHERE format='image' AND locator=?",
+                                  (locator,)).fetchone()
+            assert origins(db, (left, right)) == [("pdb",)]
+            assert origins(db, changes[2][1]) == [("unwind",)]
+    fallback, _ = produce("fragments-no-debug", "--mode", "functions", inputs=inputs)
+    with database(fallback) as db:
+        for _, fragment in changes:
+            assert origins(db, fragment) == [("unwind",)]
+
+
+def check_elf_operands(produce, graph, data, root):
+    with database(graph) as db:
+        ranges = [(int(a, 16), int(offset, 16)) for a, end, offset in db.execute(
+            "SELECT start,end,file_start FROM function_range WHERE file_start IS NOT NULL ORDER BY start")
+                  if int(end, 16) - int(a, 16) >= 17]
+    # The bundled ET_EXEC's last two sized functions are not the process entry.
+    (target, _), (start, off) = ranges[-2:]
+    witness = (b"\x4c\x8d\x0d" + struct.pack("<i", target - start - 7) +   # lea r9,[rip+...]
+               b"\x48\x8d\x05" + struct.pack("<i", target - start - 14) +  # lea rax,[rip+...]
+               b"\xff\xd0\xc3")                                            # call rax; ret
+    changed = bytearray(data)
+    changed[off:off + len(witness)] = witness
+    # Place metadata over the function VA. Only SHF_ALLOC makes it a conflicting mapping.
+    shoff, = struct.unpack_from("<Q", data, 40)
+    size, count = struct.unpack_from("<HH", data, 58)
+    symtab = next(i for i in range(shoff, shoff + count * size, size)
+                  if struct.unpack_from("<I", data, i + 4)[0] == 2)
+    site = f"{start + 14:016x}"
+    for allocated in (False, True):
+        struct.pack_into("<QQ", changed, symtab + 8, 2 if allocated else 0, 0x400000 + start)
+        path = root / f"mapped-{allocated}.elf"
+        path.write_bytes(changed)
+        output, _ = produce(path.stem, "--mode", "functions", inputs=["--image", path])
+        with database(output) as db:
+            assert db.execute("SELECT file_start FROM function_range WHERE start=?",
+                              (f"{start:016x}",)).fetchall() == [(None if allocated else f"{off:016x}",)]
+            assert db.execute("SELECT file_offset FROM transfer WHERE site=?", (site,)).fetchone() == (
+                None if allocated else f"{off + 14:016x}",)
+            if allocated:
+                assert db.execute("SELECT 1 FROM gap WHERE code='unavailable_file_interval'").fetchone()
+                continue
+            assert db.execute("SELECT position,value,escape_status FROM call_argument WHERE site=?",
+                              (site,)).fetchall() == [(5, f"{target:016x}", "unknown")]
+            assert db.execute("""SELECT d.kind,d.target,a.status,a.reason FROM call_answer a
+                                 JOIN call_destination d USING(image_id,site) WHERE a.site=?""",
+                              (site,)).fetchall() == [
+                                  ("address", f"{target:016x}", "open", "address_path_incomplete")]
 
 
 def check_oracle(output, oracle):
@@ -54,6 +142,40 @@ def check_oracle(output, oracle):
         folded = oracle["scenarios"]["folding"]["names"]
         assert len({r[6] for r in symbols if r[0] in folded}) == 1
         assert len({r[9] for r in symbols if r[0] in folded}) == len(folded)
+        # Each folded definition in this fixture fits on its own source line.
+        # When a compiler retains only one contribution, don't guess its owner.
+        source = Path(__file__).resolve().parents[1] / "fixtures" / "build_index" / "fixture.c"
+        lines = source.read_text(encoding="utf-8").splitlines()
+        expected = {name: next(n for n, text in enumerate(lines, 1) if f" {name}(" in text)
+                    for name in folded}
+        body = next(r[6] for r in symbols if r[0] in folded)
+        links = db.execute("""
+            SELECT n.spelling,d.line,l.line,a.attribution FROM instance i
+            JOIN definition d ON d.id=i.definition_id JOIN name n ON n.definition_id=d.id
+            LEFT JOIN line_instance a ON a.instance_id=i.id LEFT JOIN line_span l ON l.id=a.line_id
+            WHERE i.body_id=? AND i.kind='standalone' AND n.kind='original'""", (body,)).fetchall()
+        assert {name for name, decl, line, _ in links if decl or line} >= set(folded), links
+        for name, _, line, attribution in links:
+            if name in expected and attribution == "exact":
+                assert line == expected[name], links
+        if db.execute("SELECT 1 FROM companion WHERE kind='pdb'").fetchone():
+            copies = db.execute("""
+                SELECT i.inline_copy_id,p.kind,c.call_line,c.attribution,g.code FROM inlined_at i
+                JOIN name n ON n.definition_id=i.definition_id
+                JOIN instance p ON p.id=i.parent_id
+                LEFT JOIN inline_invocation c ON c.instance_id=i.instance_id
+                LEFT JOIN gap g ON g.id=i.instance_id||':invocation'
+                WHERE n.spelling='inline_leaf'""").fetchall()
+            assert len({row[0] for row in copies if row[0]}) == 2, copies
+            expected_calls = {n for n, text in enumerate(lines, 1) if "return inline_leaf(" in text}
+            assert {row[1] for row in copies} == {"standalone", "inline"}, copies
+            assert {row[2] for row in copies} >= expected_calls, copies
+            for _, kind, line, attribution, gap in copies:
+                if attribution == "exact":
+                    assert line in expected_calls and not gap, copies
+                else:
+                    # The host declaration and its return can start at the very same PC.
+                    assert kind == "standalone" and gap == "ambiguous_inline_invocation", copies
         for site in oracle["scenarios"]["inlining"]["sites"]:
             parent = None
             for name in site["chain"]:
@@ -80,7 +202,7 @@ def run(exe, image, companion, root):
         output = root / name
         outcome = call(command, "--output", output, *inputs, *options)
         manifest = json.loads((output / "manifest.json").read_bytes())
-        assert manifest["finished"] and manifest["schema_version"] == 2
+        assert manifest["finished"] and manifest["schema_version"] == 3
         assert manifest["complete"] == (outcome.returncode == 0)
         assert manifest["sha256"] == hashlib.sha256((output / "index.sqlite").read_bytes()).hexdigest()
         with database(output) as db:
@@ -118,7 +240,7 @@ def run(exe, image, companion, root):
         assert rows[-1]["count"] == len(rows) - 1
         return rows
 
-    assert json.loads(call("--version", codes=(0,)).stdout)["schema_version"] == 2
+    assert json.loads(call("--version", codes=(0,)).stdout)["schema_version"] == 3
     first, one = produce("one")
     assert request(first)[-1]["status"] == "matched"
     assert one["counts"]["transfer"] and one["counts"]["body"] and one["counts"]["definition"]
@@ -136,6 +258,8 @@ def run(exe, image, companion, root):
 
     functions, graph = produce("functions", "--mode", "functions")
     assert graph["mode"] == "functions" and graph["plan"] != one["plan"]
+    if companion:
+        check_unwind_ranges(produce, functions, image, companion, root)
     for wrong in (dict(schema_version=1), dict(mode="audit"), dict(function_graph_version=2)):
         (functions / "manifest.json").write_text(json.dumps(graph | wrong), encoding="utf-8")
         call("query", "--output", functions, codes=(1,))
@@ -201,6 +325,8 @@ def run(exe, image, companion, root):
         rows = request(proof, question="explain-presence", name="discarded")
         assert rows[0]["decisions"][0]["decision"] == "linker_discarded"
         assert rows[0]["presence"] == "unknown"  # One removal is not exhaustive.
+        partial = request(proof, question="function-state", name="discarded")
+        assert partial[0]["state"] == "no_body_found" and partial[0]["reason"]
 
         # Exercise an explicit normalized certificate separately from the raw log.
         # The indexer cannot infer its extent by searching for an absent symbol.
@@ -221,6 +347,21 @@ def run(exe, image, companion, root):
         exact = request(certified, **selector)
         assert exact[0]["presence"] == exact[-1]["status"] == "absent_in_scope"
         assert exact[0]["decisions"][0]["extent"] == "all_instances_in_image"
+        state = request(certified, question="function-state", name="discarded")
+        assert state[0]["state"] == "not_in_binary" and state[0]["reason"] is None
+        assert state[0]["evidence_id"] == exact[0]["decisions"][0]["evidence_id"]
+        with database(certified) as db:
+            for change in ("DELETE FROM coverage WHERE family='inventory'",
+                           "UPDATE coverage SET complete=0 WHERE family='decisions'",
+                           "UPDATE evidence SET digest='wrong' WHERE format='manifest'",
+                           "DELETE FROM evidence WHERE format='link_record'"):
+                with closing(sqlite3.connect(":memory:")) as copy:
+                    db.backup(copy)
+                    assert copy.execute(change).rowcount, change
+                    assert not copy.execute("SELECT 1 FROM removal_proof").fetchone(), change
+                    assert copy.execute("""SELECT state,reason FROM function_state
+                        WHERE definition_id IN (SELECT definition_id FROM build_decision)""").fetchall() == [
+                            ("no_body_found", "missing_body_or_removal_proof")], change
         assert request(certified, scope="build", **selector)[-1]["status"] == "unknown"
         assert request(certified, question="explain-presence", name="discarded")[-1]["status"] == "unknown"
         assert request(certified, **dict(selector, digest="sha256:" + "0" * 64))[-1]["status"] == "unknown"
@@ -262,9 +403,21 @@ def run(exe, image, companion, root):
     assert request(first) == request(second)
     assert all((root / path).is_file() for path in paths.values())
     with database(first) as a, database(second) as b:
+        # Factored relations still have their original logical keys, but
+        # SQLite does not report primary-key metadata for views.
+        view_keys = {
+            "call_candidate": "image_id,site,body_id,evidence_id",
+            "virtual_target": "image_id,site,type_evidence_id,operand_site,table_evidence_id,slot_evidence_id,body_id",
+        }
+        assert view_keys.keys() <= one["counts"].keys()
         for table in one["counts"]:
             keys = [row[1] for row in a.execute(
                 "SELECT pk,name FROM pragma_table_info(?) WHERE pk>0 ORDER BY pk", (table,))]
+            if table in view_keys:
+                assert not keys
+                keys = view_keys[table].split(",")
+                assert not a.execute(f'SELECT 1 FROM "{table}" GROUP BY {view_keys[table]} '
+                                     'HAVING count(*)>1 LIMIT 1').fetchone(), table
             assert keys, table
             sql = f'SELECT * FROM "{table}" ORDER BY {",".join(keys)}'
             for left, right in zip_longest(a.execute(sql), b.execute(sql)):
@@ -384,6 +537,7 @@ def run(exe, image, companion, root):
         assert not db.execute("SELECT 1 FROM unscanned WHERE reason='uncovered_executable_segment'").fetchone()
     # The bundled ELF has a GNU_PROPERTY_X86_FEATURE_1_AND followed by another property.
     data = base.with_suffix(".elf").read_bytes()
+    check_elf_operands(produce, graph_elf, data, root)
     feature = bytes.fromhex("020000c0 04000000 03000000 00000000")
     assert data.count(feature) == 1
     offset = data.index(feature)

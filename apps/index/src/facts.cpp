@@ -167,9 +167,9 @@ Result<void> FactWriter::guard_target(const ImageGuardTarget& row) {
 }
 
 Result<void> FactWriter::relocation(const ImageRelocation& row) {
-    write(0, locator(row.source), "INSERT INTO relocation VALUES(?,?,?,?,?,?,?,?,?)",
+    write(0, locator(row.source), "INSERT INTO relocation VALUES(?,?,?,?,?,?,?,?,?,?)",
           hex(row.site_rva), row.type, address(row.symbol_index), std::string(row.symbol_name),
-          row.addend, address(row.target_rva), row.packed_relative);
+          row.addend, address(row.target_rva), row.packed_relative, row.locator_candidate);
     return {};
 }
 
@@ -326,7 +326,7 @@ void FactWriter::signature(const CallSignature& sig, const std::string& location
     }
     names += ']';
     write(unit_shard(unit), location,
-          "INSERT INTO debug_signature VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+          "INSERT INTO debug_signature VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
           instance(function), std::string(site ? "site" : "function"),
           site ? address(site->site) : Text{}, site ? address(site->return_site) : Text{},
           site ? Text(site->origin) : Text{}, site ? site->tail : std::optional<bool>{},
@@ -335,7 +335,12 @@ void FactWriter::signature(const CallSignature& sig, const std::string& location
           sig.member, sig.pointer, sig.variadic,
           sig.parameter_names.empty() ? Text{} : Text(std::move(names)),
           sig.object_name.empty() ? Text{} : Text(sig.object_name),
-          sig.parameter_name_basis.empty() ? Text{} : Text(sig.parameter_name_basis));
+          sig.parameter_name_basis.empty() ? Text{} : Text(sig.parameter_name_basis),
+          sig.class_unique_name.empty() ? Text{} : Text(sig.class_unique_name),
+          sig.class_type_id.empty() ? Text{} : Text(sig.class_type_id),
+          sig.first_pointee_unique_name.empty() ? Text{} : Text(sig.first_pointee_unique_name),
+          sig.first_pointee_name.empty() ? Text{} : Text(sig.first_pointee_name),
+          sig.first_pointee_type_id.empty() ? Text{} : Text(sig.first_pointee_type_id));
 }
 
 void FactWriter::function_type(const FunctionType& row) {
@@ -357,7 +362,12 @@ void FactWriter::compiler_relation(const CompilerRelation& row) {
 }
 
 void FactWriter::thunk(const DebugThunk& row) {
-    write(unit_shard(row.unit), row.locator, "INSERT INTO debug_thunk VALUES(?,?,?,?,?,?,?)",
-          hex(row.start), hex(row.size), row.kind, row.name, address(row.target));
+    if (writers_.functions() && row.size && row.size <= UINT64_MAX - row.start &&
+        row.kind != "incremental" && row.kind != "branch-island")
+        thunk_ranges_.push_back({row.start, row.start + row.size});
+    write(unit_shard(row.unit), row.locator, "INSERT INTO debug_thunk VALUES(?,?,?,?,?,?,?,?)",
+          hex(row.start), hex(row.size), row.kind, row.name, address(row.target),
+          row.size && row.size <= UINT64_MAX - row.start ? Text(hex(row.start + row.size))
+                                                         : Text{});
 }
 } // namespace peelf::index

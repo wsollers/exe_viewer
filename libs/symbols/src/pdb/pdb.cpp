@@ -535,6 +535,7 @@ private:
 struct ParsedPdbInfo {
     PdbIdentity identity{};
     std::optional<std::uint32_t> names_stream_index{};
+    bool minimal_debug_info{};
 };
 
 [[nodiscard]] Result<ParsedPdbInfo> parse_pdb_info_stream(auto s1, auto read_key,
@@ -642,6 +643,11 @@ struct ParsedPdbInfo {
             }
         }
     }
+
+    // Feature signatures follow the serialized named stream map.
+    for (; s1.size() - cursor >= 4u; cursor += 4u)
+        if (load_u32_le(s1, cursor) == 0x494e494du) // MINI (/DEBUG:FASTLINK)
+            out.minimal_debug_info = true;
 
     return out;
 }
@@ -977,22 +983,15 @@ public:
             switch (rec.kind) {
             case kLfClass:
             case kLfStructure:
-            case kLfInterface: {
-                auto agg = parse_struct_like_header(rec.kind, payload);
-                if (!agg) return std::unexpected(agg.error());
+            case kLfInterface:
+            case kLfUnion: {
+                auto agg = parse_aggregate_header(rec.kind, payload);
+                if (!agg)
+                    return std::unexpected(agg.error());
                 if (!agg->is_forward_ref && !agg->name.empty()) {
                     table.full_agg_by_name_[agg->name] = ti;
                 }
                 table.agg_headers_[ti] = std::move(*agg);
-                break;
-            }
-            case kLfUnion: {
-                auto uni = parse_union_header(payload);
-                if (!uni) return std::unexpected(uni.error());
-                if (!uni->is_forward_ref && !uni->name.empty()) {
-                    table.full_agg_by_name_[uni->name] = ti;
-                }
-                table.agg_headers_[ti] = std::move(*uni);
                 break;
             }
             case kLfEnum: {
@@ -1239,17 +1238,22 @@ private:
     }
 
   public:
-    static Result<AggregateHeader> parse_struct_like_header(
-        std::uint16_t kind,
-        std::span<const std::uint8_t> payload) {
-        if (payload.size() < 18u) {
-            return make_error("Truncated LF_STRUCTURE/LF_CLASS/LF_INTERFACE record");
+    static Result<AggregateHeader> parse_aggregate_header(std::uint16_t kind,
+                                                          std::span<const std::uint8_t> payload,
+                                                          std::string* unique_name = nullptr) {
+        std::size_t cursor = kind == kLfUnion ? 8u : 16u;
+        if (payload.size() < cursor + 2u) {
+            return make_error(kind == kLfUnion
+                                  ? "Truncated LF_UNION record"
+                                  : "Truncated LF_STRUCTURE/LF_CLASS/LF_INTERFACE record");
         }
         AggregateHeader hdr{};
         if (kind == kLfClass) {
             hdr.agg_kind = PdbAggregateKind::Class;
         } else if (kind == kLfInterface) {
             hdr.agg_kind = PdbAggregateKind::Interface;
+        } else if (kind == kLfUnion) {
+            hdr.agg_kind = PdbAggregateKind::Union;
         } else {
             hdr.agg_kind = PdbAggregateKind::Struct;
         }
@@ -1257,7 +1261,6 @@ private:
         hdr.field_list_ti = load_u32_le(payload, 4u);
         hdr.is_forward_ref = (hdr.properties & kCvPropForwardRef) != 0u;
 
-        std::size_t cursor = 16u;
         const auto sz = read_cv_numeric(payload, cursor);
         if (!sz) {
             return std::unexpected(sz.error());
@@ -1268,30 +1271,13 @@ private:
             return std::unexpected(name.error());
         }
         hdr.name = std::move(*name);
-        return hdr;
-    }
-
-    static Result<AggregateHeader> parse_union_header(std::span<const std::uint8_t> payload) {
-        if (payload.size() < 10u) {
-            return make_error("Truncated LF_UNION record");
+        // A forward declaration can carry its own identity. Never match it to a
+        // definition by display name: anonymous scopes can have identical text.
+        if (unique_name && (hdr.properties & kCvPropUniqueName)) {
+            auto recorded = read_cstr(payload, cursor);
+            if (recorded && !recorded->empty())
+                *unique_name = std::move(*recorded);
         }
-        AggregateHeader hdr{};
-        hdr.agg_kind = PdbAggregateKind::Union;
-        hdr.properties = load_u16_le(payload, 2u);
-        hdr.field_list_ti = load_u32_le(payload, 4u);
-        hdr.is_forward_ref = (hdr.properties & kCvPropForwardRef) != 0u;
-
-        std::size_t cursor = 8u;
-        const auto sz = read_cv_numeric(payload, cursor);
-        if (!sz) {
-            return std::unexpected(sz.error());
-        }
-        hdr.byte_size = sz->uval;
-        auto name = read_cstr(payload, cursor);
-        if (!name) {
-            return std::unexpected(name.error());
-        }
-        hdr.name = std::move(*name);
         return hdr;
     }
 
@@ -3169,8 +3155,12 @@ class PdbCallDecoder {
             loss(Status::Unsupported);
         }
         sig.return_type = name(load_u32_le(data, 0u), depth + 1u);
-        if (sig.member)
-            sig.class_name = name(load_u32_le(data, 4u), depth + 1u);
+        if (sig.member) {
+            const auto owner = load_u32_le(data, 4u);
+            if (owner)
+                sig.class_type_id = std::format("tpi:{}", owner);
+            sig.class_name = name(owner, depth + 1u, nullptr, &sig.class_unique_name);
+        }
 
         // LF_MFUNCTION's implicit object has its own field, outside LF_ARGLIST.
         const auto declared = load_u16_le(data, sig.member ? 14u : 6u);
@@ -3204,7 +3194,8 @@ class PdbCallDecoder {
                 loss(Status::Malformed);
                 return;
             }
-            auto text = name(type, depth + 1u);
+            auto text =
+                name(type, depth + 1u, nullptr, nullptr, !i && !sig.member ? &sig : nullptr);
             if (status_ == Status::Limited || !work_.charge(text.size()))
                 return;
             sig.parameters.push_back(std::move(text));
@@ -3213,7 +3204,10 @@ class PdbCallDecoder {
             parameter_names(sig, locals, args.data, sig.member ? load_u32_le(data, 8u) : 0u);
     }
 
-    [[nodiscard]] std::string name(std::uint32_t id, std::size_t depth, bool* pointer = nullptr) {
+    [[nodiscard]] std::string name(std::uint32_t id, std::size_t depth, bool* pointer = nullptr,
+                                   std::string* class_unique_name = nullptr,
+                                   index::CallSignature* first_arg = nullptr,
+                                   index::CallSignature* pointee = nullptr) {
         if (status_ == Status::Limited || depth >= kMaxTypeResolveDepth || !work_.charge(16u)) {
             loss(Status::Limited);
             return {};
@@ -3244,7 +3238,8 @@ class PdbCallDecoder {
                     qualifiers += "const ";
                 if (flags & 2u)
                     qualifiers += "volatile ";
-                return qualifiers + name(load_u32_le(data, 0u), depth + 1u, pointer);
+                return qualifiers + name(load_u32_le(data, 0u), depth + 1u, pointer,
+                                         class_unique_name, first_arg, pointee);
             }
             break;
         case kLfPointer:
@@ -3256,7 +3251,9 @@ class PdbCallDecoder {
                     *pointer = mode == 0u;
                 }
                 const auto* suffix = mode == 1u ? "&" : mode == 4u ? "&&" : "*";
-                return name(load_u32_le(data, 0u), depth + 1u) + suffix;
+                return name(load_u32_le(data, 0u), depth + 1u, nullptr, nullptr, nullptr,
+                            mode == 0u ? first_arg : nullptr) +
+                       suffix;
             }
             break;
         case kLfArray: {
@@ -3269,10 +3266,15 @@ class PdbCallDecoder {
         case kLfStructure:
         case kLfInterface:
         case kLfUnion: {
-            auto hdr = kind == kLfUnion ? TpiTable::parse_union_header(data)
-                                        : TpiTable::parse_struct_like_header(kind, data);
-            if (hdr && !hdr->name.empty())
+            auto hdr = TpiTable::parse_aggregate_header(
+                kind, data, pointee ? &pointee->first_pointee_unique_name : class_unique_name);
+            if (hdr && !hdr->name.empty()) {
+                if (pointee) {
+                    pointee->first_pointee_type_id = std::format("tpi:{}", id);
+                    pointee->first_pointee_name = hdr->name;
+                }
                 return std::move(hdr->name);
+            }
             break;
         }
         case kLfEnum: {
@@ -3351,8 +3353,15 @@ struct PdbOwner {
 
 enum class InlineProgram { Complete, Malformed, Unsupported, Separated, Incomplete };
 
+struct InlineLine {
+    std::optional<std::uint32_t> file;
+    std::int64_t delta{}, end_column{};
+    std::uint32_t column{}, end_delta{}, start{}, limit{};
+};
+
 [[nodiscard]] InlineProgram inline_extents(std::span<const std::uint8_t> annotations,
-                                           PdbOwner& owner) {
+                                           PdbOwner& owner,
+                                           std::vector<InlineLine>* lines = nullptr) {
     std::size_t cursor = 0u;
     const auto operand = [&]() -> std::optional<std::uint32_t> {
         if (cursor == annotations.size())
@@ -3373,6 +3382,19 @@ enum class InlineProgram { Complete, Malformed, Unsupported, Separated, Incomple
     std::uint32_t offset = 0u;
     bool open = false;
     std::uint32_t range_kind = 1u;
+    InlineLine state, pending;
+    const auto signed_delta = [](std::uint32_t encoded) {
+        const auto magnitude = static_cast<std::int64_t>(encoded >> 1);
+        return encoded & 1u ? -magnitude : magnitude;
+    };
+    const auto cover = [&](std::uint32_t limit) {
+        owner.cover(offset, limit);
+        if (lines) {
+            pending.start = offset;
+            pending.limit = limit;
+            lines->push_back(pending);
+        }
+    };
     constexpr auto maximum = std::numeric_limits<std::uint32_t>::max();
     while (cursor < annotations.size()) {
         if (!annotations[cursor]) {
@@ -3408,29 +3430,50 @@ enum class InlineProgram { Complete, Malformed, Unsupported, Separated, Incomple
             // An open line defaults to the next line's start. A combined length
             // describes the new row without advancing the delta base past it.
             if (open && *delta)
-                owner.cover(offset, offset + *delta);
+                cover(offset + *delta);
             offset += *delta;
+            if (*op == 11u)
+                state.delta += signed_delta(*arg >> 4);
+            pending = state;
             open = *op != 12u;
             if (!open) {
                 if (!*arg || *arg > maximum - offset)
                     return InlineProgram::Malformed;
-                owner.cover(offset, offset + *arg);
+                cover(offset + *arg);
             }
             break;
         }
         case 4u: // ChangeCodeLength ends the current row and advances the delta base.
             if (!*arg || *arg > maximum - offset || (!open && owner.first.limit))
                 return InlineProgram::Malformed;
-            owner.cover(offset, offset + *arg);
+            if (!open)
+                pending = state;
+            cover(offset + *arg);
             offset += *arg;
             open = false;
+            break;
+        case 5u:
+            state.file = *arg;
+            break;
+        case 6u:
+            state.delta += signed_delta(*arg);
+            break;
+        case 7u:
+            state.end_delta = *arg;
             break;
         case 8u: // Do not infer a statement length from an expression row, or vice versa.
             if (*arg > 1u || (open && range_kind != *arg))
                 return InlineProgram::Unsupported;
             range_kind = *arg;
             break;
-        default: // File, line and column state does not change the PC.
+        case 9u:
+            state.column = *arg;
+            break;
+        case 10u:
+            state.end_column += signed_delta(*arg);
+            break;
+        case 13u:
+            state.end_column = *arg;
             break;
         }
     }
@@ -3856,6 +3899,40 @@ class PdbC13 {
         if (!marker(line) && source(load_u32_le(bytes_, *it + 4u), fn.source, fn.source_digest) ==
                                  PdbSource::Found) {
             fn.line = line;
+        }
+    }
+
+    void inline_lines(const PdbOwner& owner, const index::Function& fn,
+                      std::span<const InlineLine> rows) const {
+        if (!fn.line)
+            return;
+        for (std::size_t n = 0; n < rows.size(); ++n) {
+            const auto& row = rows[n];
+            const auto range = owner.containing(row.start, row.limit);
+            const auto number = fn.line + row.delta;
+            index::Line line;
+            line.start = owner.base + row.start;
+            line.end = owner.base + row.limit;
+            if (!range || number <= 0 || !std::in_range<std::uint32_t>(number + row.end_delta) ||
+                !std::in_range<std::uint32_t>(row.end_column) ||
+                (row.file &&
+                 source(*row.file, line.source, line.source_digest) != PdbSource::Found)) {
+                scope_.gap("pdb.inline", owner.record, "invalid-inline-position",
+                           "Valid file, line and column in an inline extent", line.start, line.end);
+                continue;
+            }
+            if (!row.file) {
+                line.source = fn.source;
+                line.source_digest = fn.source_digest;
+            }
+            line.function = owner.locator(scope_, *range);
+            line.unit = scope_.unit;
+            line.locator = std::format("{}:line:{}", fn.inline_copy, n);
+            line.line = static_cast<std::uint32_t>(number);
+            line.end_line = line.line + row.end_delta;
+            line.column = row.column;
+            line.end_column = static_cast<std::uint32_t>(row.end_column);
+            scope_.sink.line(line);
         }
     }
 
@@ -4298,7 +4375,9 @@ class PdbSymbolVisitor {
             return;
         }
         PdbOwner child{off, end, owners_.back().base, {}, {}, id};
-        const auto program = inline_extents(data.subspan(header), child);
+        std::vector<InlineLine> positions;
+        const auto program = inline_extents(data.subspan(header), child,
+                                            scope_.sink.wants_line_spans() ? &positions : nullptr);
         if (program == InlineProgram::Malformed) {
             malformed(sites_, off, "invalid-inline-annotations");
             return;
@@ -4338,6 +4417,7 @@ class PdbSymbolVisitor {
         }
         index::Function fn;
         fn.kind = "inline";
+        fn.inline_copy = scope_.at(off);
         auto inlinee = types_.ipi.function(id);
         fn.name = std::move(inlinee.name);
         if (fn.name.empty()) {
@@ -4368,6 +4448,8 @@ class PdbSymbolVisitor {
             if (calls_)
                 calls_->function(fn, off, inlinee.type, locals);
         }
+        if (c13_ && !positions.empty())
+            c13_->inline_lines(child, fn, positions);
         ++sites_.emitted;
         active_extents_ += child.more.capacity();
         owners_.push_back(std::move(child));
@@ -4424,7 +4506,8 @@ class PdbSymbolVisitor {
             return;
         }
         const bool data_public = pub && !(load_u32_le(data, 0u) & (kPubSymFlagFunction | 1u));
-        if (data_public && scope_.sink.wants_vtable_points() && !name->starts_with("??_7")) {
+        if (data_public && scope_.sink.wants_vtable_points() && !name->starts_with("??_7") &&
+            !name->starts_with("??_8")) {
             ++counts.coalesced;
             return;
         }
@@ -4446,7 +4529,10 @@ class PdbSymbolVisitor {
             return;
         }
         if (data_public) {
-            scope_.sink.vtable_point(*rva);
+            if (name->starts_with("??_8"))
+                scope_.sink.vbtable(*rva, std::move(*name), scope_.at(off));
+            else
+                scope_.sink.vtable_point(*rva);
             ++counts.coalesced;
             return;
         }
@@ -4988,6 +5074,13 @@ Result<void> index::visit_pdb(std::span<const std::uint8_t> bytes, const IBinary
         dbi_scope.gap("pdb.module", 0u, "invalid-dbi", layout.error().message);
         return std::unexpected(layout.error());
     }
+    if (load_u16_le(dbi, 56u) & 2u)
+        dbi_scope.gap("pdb.module", 56u, "stripped-pdb", "PDB with private symbols");
+    else if (info && info->minimal_debug_info)
+        PdbScope(sink, 1u).gap("pdb.module", 28u, "minimal-pdb", "Full, non-FASTLINK PDB");
+    else if (!info)
+        PdbScope(sink, 1u).gap("pdb.module", 28u, "unknown-pdb-features",
+                               "Complete PDB Info feature signatures");
     const auto valid = [](std::uint16_t s) { return s && s != kInvalidStreamIndex16; };
     const bool omap = valid(layout->stream(3u)) || valid(layout->stream(4u));
     if (omap)

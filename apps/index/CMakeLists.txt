@@ -24,6 +24,8 @@ add_executable(peelf_index
   src/database.cpp
   src/export.cpp
   src/records.cpp
+  src/object_lines.cpp
+  src/link_map.cpp
   src/facts.cpp
   src/resolution.cpp
   src/query.cpp

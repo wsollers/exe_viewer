@@ -46,6 +46,16 @@ operand independently of the transfer kind:
   register only for the adjacent pair with no known entries or gaps between them.
   It is not the operand's `slot`. Static x86/x64 LEA and pointer-width MOV immediates
   are recorded as address-use candidates, not transfers.
+* In PE x64 and supported SysV x86-64 ELF exports, `call_operand` tracks register copies, stack
+  homes, and the two receiver-relative loads when the receiver still agrees with
+  the call's `rcx` (Windows) or `rdi` (SysV). Two reads of an unchanged stack
+  word can agree without identifying the pointer stored there. Partial writes,
+  possible aliases, calls and joins invalidate that unknown word's identity.
+  `slot_offset` is from the slot load, never the stack offset.
+  A recognized PE Guard dispatch operand selects the target value in `rax`; the
+  helper slot is evidence, not a destination. Lost provenance at joins, writes,
+  unsupported operations or decoder gaps does not justify falling back to an
+  arbitrary displacement. This is not a general interprocedural value analysis.
 
 The [post-merge resolver](README.md#call-evidence-and-read-only-queries) preserves
 these raw facts. The Windows x64 [compiler oracle](../../tests/fixtures/call_facts/README.md)
@@ -53,6 +63,16 @@ verified a deep direct call, direct tail, import, delay import, stub, loaded poi
 virtual slot and unresolved register. Five signatures had independent site-type
 evidence. The two virtual targets remain candidates; neither was observed executing.
 There is no equivalent verified ELF or alternate-ISA call-type claim.
+
+Additional MSVC x64 compiler checks distinguish operand recovery from target-set
+completeness. The following are export-time results, not runtime observations.
+
+| Form | Verified evidence | Remaining gap |
+|---|---|---|
+| Register or spilled virtual call, including Guard dispatch | Receiver-relative load, slot offset, distinct primary/secondary base tables, virtual base adjustment, member thunk and cross-image override | A complete nonempty partition depends on the [receiver assumptions](README.md#destination-and-argument-evidence). A missing class leaves the physical union open, even if its other logical contexts close. |
+| Function-pointer branch or indexed table | Local address alternatives and bounded read-only cells with relocations. Repeated witnesses for the same cell count once. | Partial and mutable tables, unbounded loads and incomplete joins remain open. |
+| Parameter, object field, global and registry | Synthetic builds corroborate selected writes, argument positions, definitions and candidate bodies. | Passing is not retention, and observed writes are not proof that every writer was found. |
+| Imported, delayed, dynamically looked-up and callback targets | Pinned import/export joins, constant lookup, function argument and cross-image parameter-call paths | An unresolved provider or callback input is not a unique target. A registration is not a callback invocation. |
 
 | `kind` | Evidence | Not established |
 |---|---|---|
@@ -77,7 +97,7 @@ and names are separate evidence.
 ## ISA review matrix
 
 Tests below are the exact GoogleTest names in
-[`index_transfers_test.cpp`](../../tests/unit/index_transfers_test.cpp). All 33 ran on
+[`index_transfers_test.cpp`](../../tests/unit/index_transfers_test.cpp). All 44 ran on
 a Windows x64 host with the built-in Capstone backends. These are synthetic instruction
 streams, not certification of every encoding, OS ABI, compiler or execution host. LE/BE
 refer to instruction bytes unless noted. Native Linux remains unverified.
@@ -97,6 +117,10 @@ candidates require separate evidence beyond these instruction classifications.
 | x86/x64 operand facts | Register, memory displacement and statically computable pointer-slot RVA. | Same facts on indirect jumps; `target` remains null. | x86 absolute slot, x64 positive/negative RIP-relative slots, indexed, segmented, below-base and overflow cases. | `IndexTransfers.X86HighAddressesLoopsAndFarTransfers`, `IndexTransfers.X64RelativeCallsSlotsAndTailEvidence`, `IndexTransfers.X64OperandFactsNeverDereferenceSlotsOrRegisters`, `IndexTransfers.RipSlotArithmeticRejectsWrapAndBelowBaseButKeepsZeroRva` — passed (Windows x64) |
 | x86/x64 materialized addresses | LEA and pointer-width MOV immediate operands are candidate uses, not calls. | No new jump edges. | Exact target entry needed. Narrow, dynamic or unrepresentable addresses excluded. | `IndexTransfers.AddressUsesAreMaterializedOperandsNotCallees`, `IndexTransfers.X86AddressUsesRespectWidthAndImageBase`, `IndexTransfers.AddressUsesExcludeNarrowDynamicAndUnrepresentableSources` — passed (Windows x64) |
 | x64 adjacent register loads | RIP-relative MOV and matching register call retain the source slot. | No control-flow following. | A gap, conflicting entry, section boundary or mismatched register prevents pairing. No general register tracking. | `IndexTransfers.RegisterCallKeepsAdjacentLoadSourceSeparateFromItsOperand`, `IndexTransfers.RegisterLoadEvidenceRequiresOneUnambiguousAdjacentPair`, `IndexTransfers.RegisterLoadEvidenceStopsAtImageEntryAndSectionBoundaries` — passed (Windows x64) |
+| x64 receiver reloads | Same unchanged frame word, vfptr and nonnegative aligned slot load. | The transfer's own stack displacement does not select a virtual slot. | No runtime class proof. Partial overwrite, alias, join and changed RSP controls. | `IndexTransfers.RepeatedReceiverHomeNeedsNoAssumedValueAndLosesIdentityOnWrites` — passed (Windows x64) |
+| PE x64 virtual operands | Receiver copy, spilled slot and Guard dispatch target register. | A Guard helper is not the implementation. | Displacement-only and clobbered operands do not establish slots. | `IndexTransfers.PeSpilledSlotRetainsItsReceiverAndBothLoads`, `IndexTransfers.PeGuardDispatchUsesLoadedTargetNotHelperOrStackOffset`, `IndexTransfers.PeDisplacementAloneAndClobberedValuesAreNotVirtualSlots` — passed (Windows x64) |
+| PE x64 pointer operands | Address choices, parameter and field inputs, writes and bounded table cursors. | Loop evidence requires a matching bound, increment and backedge. | Not proof of all writers or of argument retention. | `IndexTransfers.PePointerChoicesPreserveDefinitionsNotClobberedRegisters`, `IndexTransfers.PePointerSourcesAndWritesKeepArgumentAndIndexEvidence`, `IndexTransfers.PeArrayCursorNeedsMatchingStrideBoundAndLoop`, `IndexTransfers.PeSpilledCursorRequiresTheBackedgeToItsOwnIncrement` — passed (Windows x64) |
+| ELF64 x86-64 SysV | Integer-register copies, frame homes, field writes, indirect source and RDI-relative slot evidence. | ABI register evidence also applies to supported tail candidates. | No assumed process parameters, use of Windows home space, closed register sets or DWARF virtual binding. | `IndexTransfers.SysVTracksIntegerPositionsAfterFrameSetupAndInvalidatesVolatileState`, `IndexTransfers.SysVSlotRequiresSameRdiAndDoesNotAssumeProcessArguments`, `BuildIndex.Publication` — passed (Windows x64 host) |
 | ARM A32, LE/BE (BE8 uses LE instructions) | BL, BLX immediate/register; BLXNS register when decoded. | B/Bcc, BX family, conventional BX LR, MOV PC,LR, POP/LDM with PC, other identified PC writes. | `$a`, `$t`, `$d` ELF mapping symbols select mode/data. Without marks, entry bit or PE ARMNT selects Thumb, otherwise A32. Stripped mixed-mode code and literal pools remain uncertain. BE/BE8 not exercised. | `IndexTransfers.ArmMappingSymbolsSwitchModeAndExcludeLiterals` — passed (Windows x64) |
 | ARM Thumb / Thumb-2 | BL, BLX. | B/Bcc, CBZ/CBNZ, BX, TBB/TBH dispatch and return idioms. | Same mapping assumptions as A32. No following runtime mode changes or jump-table entries. | `IndexTransfers.ArmMappingSymbolsSwitchModeAndExcludeLiterals` — passed (Windows x64) |
 | AArch64, LE instructions | BL, BLR and authenticated BLR variants. | B/B.cond, BC, CBZ/CBNZ, TBZ/TBNZ, BR, RET, ERET and authenticated variants. | Uses the last operand for target, not the tested bit. `$x`/`$d` honored. Authenticated forms not exercised; pointers not resolved. | `IndexTransfers.Arm64UsesTargetRatherThanTestedBit` — passed (Windows x64) |
@@ -157,7 +181,7 @@ the counters, gaps or transfers.
 | Ambiguous source/target ownership, straddling instruction and interior targets | `IndexTransfers.NestedRangesAndStraddlingInstructionsDoNotProveTails` — passed (Windows x64) |
 | Invalid bytes, recovery, truncation and virtual tails | `IndexTransfers.DecodeRecoveryAndMissingBytesAreAccountedOnce` — passed (Windows x64) |
 | Exact recovered spans, adjacent sections, holes and ELF executable-load complement | `IndexTransfers.ProcessedRangesCoalesceAdjacentCodeButNotRecoveryGaps`, `IndexTransfers.ExecutableLoadsReportOnlyTheDisjointSectionComplement` — passed (Windows x64) |
-| Overlaps, raw padding, non-executable sections and malformed file offset | `IndexTransfers.SweepsOverlapsWithoutDuplicateSitesOrRawPadding` — passed (Windows x64) |
+| Overlaps, raw padding, zero-length PE sections, non-executable sections and malformed file offset | `IndexTransfers.SweepsOverlapsWithoutDuplicateSitesOrRawPadding`, `IndexTransfers.PeZeroExtentDoesNotTurnFilePaddingIntoUnscannedCode` — passed (Windows x64) |
 | Malformed extents, section and sectionless load address arithmetic | `IndexTransfers.RejectsInvalidRangesBeforeCallingSinks` — passed (Windows x64) |
 | Synchronous abort from transfer, gap and processed-range callbacks | `IndexTransfers.CallbackExceptionsAbortSynchronously` — passed (Windows x64) |
 | Transfer after one million non-transfers | `IndexTransfers.ScansBeyondDisplaySizedWindows` — passed (Windows x64) |

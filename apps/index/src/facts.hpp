@@ -5,6 +5,7 @@
 
 #include <peelf/analysis/graphs/class_facts.hpp>
 #include <peelf/analysis/graphs/image_facts.hpp>
+#include <peelf/analysis/graphs/transfers.hpp>
 #include <peelf/symbols/index/records.hpp>
 
 namespace peelf::index {
@@ -38,6 +39,7 @@ class FactWriter final : public ImageFactSink, public ClassFactSink, public Call
     void code_use(std::uint64_t site, std::uint64_t target, std::string_view kind);
     void protection(const IBinaryImage&, std::span<const std::uint8_t>);
     bool needs_classes() const { return member_calls_; }
+    std::span<const Extent> thunk_ranges() const { return thunk_ranges_; }
 
   private:
     Writers& writers_;
@@ -46,6 +48,7 @@ class FactWriter final : public ImageFactSink, public ClassFactSink, public Call
     std::function<std::string(std::string, unsigned)> evidence_;
     std::function<void()> consume_;
     bool member_calls_{};
+    std::vector<Extent> thunk_ranges_;
 
     template <class... Values>
     void write(unsigned shard, std::string locator, std::string_view sql, Values... values) {

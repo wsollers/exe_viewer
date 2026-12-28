@@ -457,6 +457,8 @@ class Decoder {
         if (sig.convention.empty())
             return {};
         auto bytes = sizeof(sig) + sig.return_type.size() + sig.class_name.size() +
+                     sig.class_unique_name.size() + sig.class_type_id.size() +
+                     sig.first_pointee_unique_name.size() +
                      sig.parameters.size() * sizeof(std::string);
         for (const auto& p : sig.parameters)
             bytes += p.size();

@@ -146,6 +146,74 @@ def check_functions(exe, output, parallel, oracle):
             assert not db.execute(f"SELECT 1 FROM {table}").fetchone()
 
 
+def check_receiver_proof(exe, image, debug, site, scratch):
+    record = dict(id="image-1", path=str(image), debug=str(debug),
+                  sha256=hashlib.sha256(image.read_bytes()).hexdigest(),
+                  debug_sha256=hashlib.sha256(debug.read_bytes()).hexdigest())
+    inventory = scratch / "inventory.json"
+
+    def publish(label, images):
+        inventory.write_text(json.dumps(dict(id="build", revision="one", variant="pe", images=images)))
+        output = scratch / label
+        assert subprocess.call([exe, "export", "--manifest", inventory, "--output", output],
+                               timeout=120) in (0, 3)
+        results, _ = query(exe, output, {"virtual": ("call-targets", dict(site=site))})
+        row, = results["virtual"]
+        return output, row
+
+    output, row = publish("receiver", [record])
+    assert row["status"] == "closed" and row["proof_kind"] == "receiver_tables", row
+    assert {"build_complete", "types_respected", "msvc_x64_relocatable_rtti"} <= set(row["assumptions"])
+    context, = row["contexts"]
+    assert context["status"] == "closed" and context["assumptions"] == row["assumptions"]
+    assert len({d["body_id"] for d in row["context_destinations"]}) == 2
+    with closing(sqlite3.connect((output / "index.sqlite").as_uri() + "?mode=ro", uri=True)) as db:
+        assert db.execute("""SELECT p.table_count,d.class_unique_name=f.first_pointee_unique_name
+            FROM receiver_proof p JOIN debug_signature d ON d.evidence_id=p.type_evidence_id
+            JOIN function_type f ON f.evidence_id=p.parameter_id WHERE p.site=?""", (site,)).fetchall() == [(2, 1)]
+        with closing(sqlite3.connect(":memory:")) as damaged:
+            db.backup(damaged)
+            damaged.execute("DELETE FROM relocation WHERE locator_candidate=1")
+            assert damaged.execute("SELECT reason FROM receiver_inventory").fetchall() == [
+                ("unmatched_receiver_header",)]
+
+    _, partial = publish("missing-image", [record, dict(id="absent", path="missing.dll")])
+    assert partial["status"] == "open" and partial["reason"] and not partial["proof_kind"]
+    assert all(c["status"] == "open" and c["reason"] for c in partial["contexts"])
+    assert len({d["body_id"] for d in partial["context_destinations"]}) == 2
+
+    # Identical type names and RVAs in different images are not interchangeable
+    # site evidence. Each caller must retain the alternatives from both images.
+    paired, _ = publish("paired", [record, dict(record, id="image-2")])
+    with closing(sqlite3.connect((paired / "index.sqlite").as_uri() + "?mode=ro", uri=True)) as db:
+        paths = db.execute("""
+            SELECT v.image_id,v.target_image_id,count(DISTINCT v.body_id)
+            FROM virtual_target v JOIN debug_signature d ON d.evidence_id=v.type_evidence_id
+            JOIN body b ON b.id=v.body_id
+            WHERE v.site=? AND d.image_id=v.image_id AND b.image_id=v.target_image_id
+            GROUP BY v.image_id,v.target_image_id""", (site,)).fetchall()
+        assert set(paths) == {(a, b, 2) for a in ("image-1", "image-2")
+                              for b in ("image-1", "image-2")}, paths
+        assert db.execute("""
+            SELECT count(DISTINCT set_id) FROM virtual_source WHERE site=? AND shared=1
+        """, (site,)).fetchone() == (2,)
+        check_candidate_counts(db, paired)
+
+
+def check_candidate_counts(db, output):
+    counts = json.loads((output / "manifest.json").read_bytes())["counts"]
+    for name in ("virtual_target", "call_candidate"):
+        assert db.execute(f"SELECT count(*) FROM {name}").fetchone() == (counts[name],)
+    expected = db.execute("""
+        WITH sites AS (
+            SELECT DISTINCT body_id,image_id,site FROM call_destination
+        )
+        SELECT body_id,count(*),sum((SELECT count(*) FROM transfer_body t
+            WHERE t.image_id=s.image_id AND t.site=s.site AND t.role='caller')<>1)
+        FROM sites s GROUP BY body_id ORDER BY body_id""").fetchall()
+    assert db.execute("SELECT * FROM caller_totals ORDER BY body_id").fetchall() == expected
+
+
 def check(exe, root, fmt, scratch):
     bundle = root / fmt
     oracle = json.loads((bundle / "expected.json").read_bytes())
@@ -158,7 +226,14 @@ def check(exe, root, fmt, scratch):
     requests.update(incoming=("callers-of", dict(name="direct_target")),
                     outgoing=("callees-of", dict(name="far_call")),
                     uses=("address-uses-of", dict(name="table_only")),
-                    empty=("callers-of", dict(name="table_only")))
+                    empty=("callers-of", dict(name="table_only")),
+                    answer=("call-targets", dict(site=rva(calls["direct"]["rva"]))),
+                    unresolved_answer=("call-targets", dict(site=rva(calls["unresolved"]["rva"]))),
+                    entry=("roots", dict(kind="entry")),
+                    state=("function-state", dict(name="direct_target")),
+                    census=("no-other-callers", dict(name="table_only")))
+    if fmt == "pe":
+        requests["writes"] = ("pointer-writes", dict(site=rva(calls["pointer"]["rva"])))
 
     def export(label, threads, shards, *options):
         output = scratch / label
@@ -173,8 +248,23 @@ def check(exe, root, fmt, scratch):
 
     output, manifest = export("serial", 1, 1)
     with closing(sqlite3.connect((output / "index.sqlite").as_uri() + "?mode=ro", uri=True)) as db:
+        check_candidate_counts(db, output)
         assert db.execute("SELECT status FROM companion").fetchone() == ("matched",)
         assert not db.execute("PRAGMA foreign_key_check").fetchall()
+        assert not db.execute("""
+            SELECT 1 FROM call_site c LEFT JOIN call_answer a USING(image_id,site)
+            LEFT JOIN call_destination t USING(image_id,site) GROUP BY c.image_id,c.site
+            HAVING a.status IS NULL OR (a.status='open')<>(a.reason IS NOT NULL)
+            OR (a.status='exact' AND count(DISTINCT t.body_id)<>1)
+            OR (a.status='closed' AND (a.assumptions='[]' OR count(t.body_id)=0))""").fetchone()
+        with closing(sqlite3.connect(":memory:")) as future:
+            db.backup(future)
+            site = rva(calls["direct"]["rva"])
+            future.execute("UPDATE call_site SET target_proof='future_proof' WHERE site=?", (site,))
+            for view in ("call_answer", "context_answer"):
+                answers = future.execute(f"""SELECT DISTINCT status,reason,proof_kind,assumptions
+                    FROM {view} WHERE site=?""", (site,)).fetchall()
+                assert answers == [("open", "unsupported_target_proof", None, "[]")], answers
         for item in oracle["address_taken"]:
             assert db.execute("SELECT 1 FROM address_taken WHERE target=? AND site=?",
                               (rva(item["rva"]), rva(item["data_rva"]))).fetchone(), item
@@ -206,6 +296,20 @@ def check(exe, root, fmt, scratch):
         requests["source"] = ("candidates-for-site", dict(path=line[0], line=line[1]))
 
     rows, summaries = query(exe, output, requests)
+    answer, = rows["answer"]
+    assert answer["status"] == "exact" and answer["reason"] is None
+    assert answer["proof_kind"] == "direct_operand" and answer["assumptions"] == []
+    assert answer["contexts"] and all(c["status"] == "exact" for c in answer["contexts"])
+    assert {d["body_id"] for d in answer["context_destinations"]} == {answer["target_body_id"]}
+    assert rows["entry"] and all(r["kind"] == "entry" for r in rows["entry"])
+    assert any(r["state"] == "body" and r["body_id"] == answer["target_body_id"]
+               for r in rows["state"])
+    unresolved, = rows["unresolved_answer"]
+    assert unresolved["status"] == "open" and unresolved["reason"] and not unresolved["targets"]
+    census, = rows["census"]
+    assert not census["reference_count"] and not census["unknown_owner_count"]
+    assert not census["no_other_callers"] and census["reason"] and census["status"] == "unknown"
+    assert not any(g["family"] == "vtable" for g in summaries["state"]["gaps"])
     for kind, call in calls.items():
         assert len(rows[kind]) == 1, kind
         row = rows[kind][0]
@@ -226,6 +330,14 @@ def check(exe, root, fmt, scratch):
         elif kind == "pointer":
             assert row["resolution"] == "candidates" and row["target"] is None
             assert {t["spelling"] for t in row["targets"]} == {"pointer_target"}
+            if fmt == "pe":
+                assert len(row["pointer_sources"]) == 1
+                source = row["pointer_sources"][0]
+                assert source["kind"] == "global" and source["base"] == row["slot"]
+                assert rows["writes"] and all(
+                    w["data_slot"] == row["slot"] and w["evidence_id"] == source["evidence_id"]
+                    and w["body_id"] == row["targets"][0]["body_id"]
+                    and w["reason"] == "other_writes_not_excluded" for w in rows["writes"])
         elif kind == "virtual":
             assert row["displacement"] == call["slot_offset"] and row["target"] is None
             if call["rva"] in types:
@@ -269,6 +381,7 @@ def check(exe, root, fmt, scratch):
     assert graph["coverage"] == multi["coverage"] and graph["counts"]["transfer"] < manifest["counts"]["transfer"]
     check_functions(exe, functions, workers, oracle)
     if fmt == "pe":
+        check_receiver_proof(exe, image, debug, rva(calls["virtual"]["rva"]), scratch)
         # Test the image alone; never attach symbols to an edited copy.
         data = bytearray(image.read_bytes())
         optional = struct.unpack_from("<I", data, 60)[0] + 24

@@ -7,15 +7,26 @@
 #include <future>
 #include <map>
 
+namespace peelf {
+class IBinaryImage;
+}
+
 namespace peelf::index {
 std::string hex(std::uint64_t);
 std::optional<std::string> address(std::optional<std::uint64_t>);
+
+struct PinnedInput {
+    fs::path path;
+    std::string expected, digest;
+};
 
 struct Input {
     std::string id, expected, expected_debug, identity, digest, debug_digest;
     fs::path path, debug;
     JsonValue::Object records;
     std::map<std::string, std::string> artifacts;
+    std::vector<PinnedInput> objects;
+    std::optional<PinnedInput> link_map;
 };
 
 struct Plan {
@@ -52,6 +63,9 @@ class Writers {
 
 void extract(const Options&, const Plan&, Writers&);
 void associate(Database&, bool functions);
-void resolve_calls(Database&);
+void associate_object_lines(Database&, const Plan&);
+void record_link_map(Database&, const Input&, const IBinaryImage*);
+void record_lookups(Database&, const Plan&);
+void resolve_calls(Database&, const Plan&);
 void associate_calls(Database&);
 } // namespace peelf::index

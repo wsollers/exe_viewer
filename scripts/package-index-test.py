@@ -15,7 +15,7 @@ import zipfile
 pkg = importlib.import_module("package-index")
 SHA = "a" * 40
 TAG = "v1.2.3"
-RELEASE = dict(tag=TAG, version="1.2.3", commit=SHA, schema_version=2, stage=False)
+RELEASE = dict(tag=TAG, version="1.2.3", commit=SHA, schema_version=3, stage=False)
 
 
 def document_blob(command, *args):
@@ -37,7 +37,7 @@ class Packages(unittest.TestCase):
         self.root = Path(temp.name)
         self.fixtures = self.root / "pairs"
         self.dist = self.root / "dist"
-        self.version = dict(version="1.2.3", commit=SHA, schema_version=2, sqlite_version="3.50.4",
+        self.version = dict(version="1.2.3", commit=SHA, schema_version=3, sqlite_version="3.50.4",
                             capstone_version="5.0.6", backend="builtin")
         self.target = "0000000000000020"
         self.leak = False
@@ -92,7 +92,7 @@ class Packages(unittest.TestCase):
         output.mkdir()
         complete = not wrong and not self.unsupported
         (output / "manifest.json").write_bytes(pkg.encode({
-            "schema_version": 2, "logical_digest": "abc", "finished": True, "complete": complete,
+            "schema_version": 3, "logical_digest": "abc", "finished": True, "complete": complete,
         }))
         db = sqlite3.connect(output / "index.sqlite")
         try:
@@ -216,7 +216,7 @@ class Packages(unittest.TestCase):
         self.version["schema_version"] = True
         with self.assertRaisesRegex(ValueError, "--version"):
             self.build()
-        self.version["schema_version"] = 2
+        self.version["schema_version"] = 3
         self.leak = True
         with self.assertRaisesRegex(ValueError, "source attribution"):
             self.build()

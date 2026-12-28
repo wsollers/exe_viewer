@@ -80,6 +80,7 @@ struct ImageRelocation {
     std::optional<std::int64_t> addend{};
     std::optional<std::uint64_t> target_rva{}; // only when supported and locally determined
     bool packed_relative{};                    // ELF RELR has no explicit relocation type
+    bool locator_candidate{}; // DIR64 target with a revision-1 MSVC locator signature and self RVA
 };
 
 // A recorded address, not a call or a function classification. Join target_rva

@@ -6,6 +6,10 @@
 #include <peelf/symbols/index/type_detail.hpp>
 
 namespace peelf::index {
+class Database;
+struct Plan;
+void record_receivers(Database&, const Plan&);
+
 struct TypePage {
     bool matched{}, complete{};
     std::optional<std::int64_t> next;

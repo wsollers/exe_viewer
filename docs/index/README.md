@@ -1,6 +1,6 @@
 # PEELF whole-image index
 
-**Living design, schema 2.** The question is about one source construct, one identified build
+**Living design, schema 3 draft.** The question is about one source construct, one identified build
 and one declared scope. A name, the first address near a line, or a sample of the call graph
 cannot answer it. The index preserves competing records and distinguishes what the producer
 processed from what the build actually recorded. It does not execute the image, discover
@@ -14,22 +14,24 @@ the stated inputs. **Unverified** means code exists but that acceptance case has
 
 | Capability | Windows | Linux | Boundary |
 |---|---|---|---|
-| [Schema](schema.sql), SQL view creation | Verified with native SQLite | Unverified | Schema 2 writes; legacy schema 1 audit reads only |
+| [Schema](schema.sql), SQL view creation | Verified with native SQLite | Unverified | Schema 3 writes; schemas 1 (audit) and 2 retain their own record sets |
 | PE with explicit MSF 7 PDB | Verified on optimized x64 pair and same-name substitution | Unverified | Built-in CodeView; GUID and age, not the filename |
 | ELF with explicit DWARF | Verified on split x64 example | Unverified | Separate build ID or applicable debuglink CRC; no symbol search |
-| Embedded ELF DWARF | Unverified | Unverified | Use the original image without `--debug` |
+| Embedded ELF DWARF | Matched and decoded on two local x86-64 builds with DWARF 4/5 | Unverified | Use the original image without `--debug`. Missing origins, signatures and source digests remain gaps |
 | Manifest inventory, SHA-256, remaps, disposition evidence | Omission, wrong digest, scoped removal and conflict checked | Unverified | Normalized evidence supplied by the build; no automatic parsing of arbitrary compiler logs |
+| [COFF and map evidence](#scoped-removal) | Checked MSVC x64 fold attribution, three pre-link removals in each of two optimized builds, missing evidence, substituted object and conflicting map | Unverified | Pinned linked inputs, not `/GL` IR, arbitrary map formats or source-only identities |
 | Whole-image calls, jumps and optimized tails | Verified on 11 x64 instruction witnesses | Unverified | Capstone 5.0.6; [architecture matrix](transfers.md) |
-| [Function graph](#symbol-first-function-graph) | Checked x64 PE boundaries, arguments, cycles, aliases, two-way traversal, CFG and CET; split x64 ELF ranges and GNU properties | Unverified | Recorded extents and selected target evidence only; no general value recovery |
+| [Function graph](#symbol-first-function-graph) | Checked x64 PE boundaries, arguments, cycles, aliases, two-way traversal, CFG and CET; x64 ELF file intervals, SysV register witnesses and GNU properties | Unverified | Recorded extents and selected target evidence only; no general value recovery |
 | [On-demand types and dispatch](#type-detail-and-virtual-dispatch-opt-in) | Checked MSVC x64 layouts and two spilled virtual calls against DIA, map, listing and image | Unverified | Exact PE/PDB only; not a runtime receiver observation |
 | [Unresolved sites](#unresolved-sites-opt-in) | Verified ordered site keys, pagination and both models on MSVC x64 witnesses | Unverified | No candidate-only sites, no graph mutation |
 | SQLite publication, sharding, JSONL query | Verified on small inputs; large first-checkpoint 1/1 and 8/4 records and queries agreed | Unverified | Independent K/N jobs verified on small fixtures only |
 | Independent observations and two-build comparison | Verified fixture counters (including scoped loss, zero and shared body) and companion substitution | Unverified | [Body counters and digest comparisons](observations.md); no source-level execution inference from a body probe |
-| Automatic DWO/DWP discovery, DIA fallback, indirect-target proofs | Unsupported | Unsupported | Missing evidence stays unknown |
+| Conditional indirect-target proofs | MSVC x64 address selection, read-only table, pinned lookup and nonempty receiver partitions checked | Unverified | No arbitrary memory, signature-only or empty receiver proof |
+| Automatic DWO/DWP discovery, DIA fallback | Unsupported | Unsupported | Missing evidence stays unknown |
 | Native packages and large-input certification | Local staging only; large exports published with explicit gaps | Unverified | Release, cross-host parity and scale completeness remain separate gates |
 
-The default mode is `audit`. Schema 2 adds mode metadata, file offsets, parameter names
-and image declarations. Check the manifest version and SQLite `user_version` together;
+The default mode is `audit`. Schema 3 adds operand, receiver, object contribution and
+inline context evidence. Check the manifest version and SQLite `user_version` together;
 use explicit column lists rather than assuming the old `SELECT *` shapes. Existing
 schema 1 publications without a mode are read as audit indexes, not upgraded in place.
 The first checkpoint's databases lack the later call-fact tables. Re-export to add
@@ -42,6 +44,34 @@ The [Release CI jobs](../../.github/workflows/ci.yml) separately generate native
 call-fact witnesses and check the matching companion on that runner. The package
 includes their source and checker, not the private compiler outputs. Native witnesses
 are not a cross-host comparison.
+
+### Compiler evidence and remaining gates
+
+The Windows x64 work starts with evidence, **not** certified per-site target sets.
+The optimized compiler witness has distinct primary and secondary receiver tables,
+a virtual-base table reached through a vbptr, and multiple logical callers at a
+single instruction. An alternative found via a recorded slot is still conditional.
+An unmatched class, unproven table end, absent linkage, or incomplete scan cannot
+prove an empty set, a removal or the absence of other callers.
+
+Current work records Windows x64 pointer writes and tables, cross-image bindings,
+callbacks, lookups, destination status, function states and a caller census.
+Open gates include general write and receiver completeness, positive absence
+evidence, unified lean output, resource and digest checks, and ELF/DWARF parity.
+The [large-image diagnostics](../reports/2026-12-28-index-diagnostics.md)
+separate the frozen comparison, projections and finished publications.
+The [published PE correction](../reports/2026-12-28-index-diagnostics.md#published-pe-correction)
+checks the shared layout representation against the original site cohorts.
+It found compatible bodies, not runtime receivers or closed sets. Neither the
+compiler matrix nor these measurements constitute an acceptance pass.
+
+Parameter names/types in `debug_signature` are **formal** parameters. They do
+not establish what was passed at a particular call. A passed value in turn is
+not proof of retention: distinguish return, write through an output, and storage
+beyond the function lifetime, or report missing evidence. Static image features,
+frame metadata, site instrumentation and variable-specific evidence have separate
+scopes. Neither a build flag nor a frame cookie proves protection of a particular
+variable. Runtime enforcement is not observable in these files.
 
 | Call-fact family | Windows x64 evidence | Boundary |
 |---|---|---|
@@ -168,7 +198,10 @@ headers (addresses may vary by toolchain):
 That is **6,161 bytes**. Endpoints are exclusive in both coordinate systems.
 Keep each disjoint range separate. An extentless symbol has a null instance end;
 no next symbol is used as a boundary. Missing or ambiguous backing gives null
-offsets. For a fully backed range, `file_start + (rva - start)` addresses its
+offsets. In ELF function mode only `SHF_ALLOC` sections participate in this
+mapping. A nonallocated debug section at address zero is not a second mapping
+of a PIE; overlapping allocated sections still prevent attribution. For a
+fully backed range, `file_start + (rva - start)` addresses its
 bytes, and the inverse subtracts `file_start` and adds `start`. Edge `site` and
 `file_offset` locate the instruction, not its target.
 
@@ -474,12 +507,178 @@ to `address_taken`. A `vtable` address is the address point; `vtable_slot` retai
 raw target and the target after known jumps. `guard_table.present` is nullable; a
 missing or unreadable table is not a recorded count of zero.
 
+`call_operand` retains the actual receiver and table loads separately from a
+stack spill, a static pointer slot or a Guard dispatch slot. `virtual_target`
+links each alternative to its `debug_signature`, operand site (possibly inside
+a compiler thunk), table, receiver offset, slot and final body. If a direct call
+enters a virtual thunk, follow `first_thunk` and `thunk.next_target`, not a
+synthetic final address. Where the incoming first parameter is preserved, its
+pointer type is recorded separately from the class of a member function.
+`receiver_store` records supported local constructor alternatives. `virtual_base`
+records a specific complete-object displacement and the signed `vbtable` entry
+used to establish it. Do not reuse that offset for a different complete object.
+
+Schema 3 stores equivalent layout searches once. `virtual_set` keys a search by
+**calling image, decorated identity and slot byte offset**. `virtual_option`
+retains provider image, concrete class, subobject displacement, table, slot,
+target and body. `virtual_source` binds the site, operand and signature evidence
+to a set. A set may be empty; it is not a proof. Its `set_id` is local to this
+publication. Never use the raw options as a site's answers: constructor stores
+can restrict them, and different signatures can reach the same slot.
+
+`virtual_target` and `call_candidate` are now views. SQLite does not expose
+primary keys on views. Their logical keys remain, respectively,
+`(image_id,site,type_evidence_id,operand_site,table_evidence_id,slot_evidence_id,body_id)`
+and `(image_id,site,body_id,evidence_id)`. Single unrestricted witnesses with
+no competing destination share a physical candidate list. Other sites retain
+individual `candidate_record` rows after filtering and deduplication. `shared`
+in `virtual_source` describes storage, not multiple logical callers. The
+manifest reports both the stored tables and the two logical relation counts;
+do not add them together. Compare logical digests only within the same schema
+and producer. A change in physical layout requires fresh shards. Filter by
+`image_id,site` or `body_id` before expanding large alternative lists.
+
+Join `call_context` to `context_source` and `context_virtual_target` on image,
+site and context. The latter links alternatives only to the instance named by
+the receiver signature, never to all owners of a folded site. An ambiguous
+overlap is not the caller's own source line. `inlined_at.inline_copy_id` groups
+the disjoint extents of one copy. Its definition position is **not** the
+invocation: `inline_invocation` uses immediate-parent lines covering the extent
+start. Missing and competing positions get instance-scoped gaps. Missing source
+columns stay NULL (`no_columns_in_symbols`); never use row order as a column.
+
+### Destination and argument evidence
+
+`call_answer` has one row per physical `(image_id,site)`. `exact` identifies
+one body by operand, resolved jump chain or uniquely bound pinned import.
+`closed` is conditional on the JSON string array in `assumptions`. The supported
+cases are a fully bound local address selection, a bounded read-only pointer
+table, a constant lookup against a unique pinned provider and conditional
+MSVC receiver tables as described below. `open` always
+has a `reason`; its candidates are **not**
+an exhaustive list. `call_destination` retains each evidence path. Count distinct
+`body_id` values, not rows; join `instance` and `entry_alias` for the names.
+No current case certifies a closed empty set. `proof_kind` identifies the
+derivation, not whether the call executes. An unrecognized proof yields `open`
+with `unsupported_target_proof`, never a default `exact`. A tail candidate
+remains a candidate.
+
+For a logical caller use `context_answer` and `context_destination`, keyed by
+`(image_id,site,context_id)`. An unpartitioned pointer set at a shared site
+stays open for each context. A source association gap (`source_reason`) does
+not by itself change the physical target set. Join `context_source` separately
+for every line, column availability and object contribution.
+
+`receiver_tables` is conditional on the listed build containing every provider,
+type and ABI rules being respected, normal entry with no unrecorded control
+flow, and unmodified MSVC x64 vftables with relocatable revision-1 RTTI.
+`receiver_inventory` checks pinned image/PDB pairs and reconciles independently
+counted DIR64 references to self-identifying locators with decoded table headers.
+It also checks the declared class subtree sizes. `receiver_layout` walks from
+each complete class to its base subobjects, using the specific complete object's
+vbtable for virtual bases. `receiver_proof` links the incoming first pointer
+parameter and call or member-thunk type to the number of matching tables.
+Every matching subobject must have a table, a corroborated relocation at the
+requested slot and one final body. This does not certify the *end* of the
+table, construction of a class, or execution. A missing table never certifies
+an empty set. At a folded instruction, a proven context can be closed while
+the physical union stays open because another context lacks evidence.
+
+For MSVC virtual calls, keep three questions separate:
+
+1. **Which tables are present?** `??_7` PDB data publics identify address
+   points. `vtable.locator` and `class_descriptor` link them to image RTTI.
+   `class_base` is an RTTI hierarchy, not an exhaustive copy of PDB type records.
+   A prefix of relocated slot words does not prove the size of the table.
+2. **Which implementations fit this call?** A matching receiver value, vfptr
+   and slot loads establish `call_operand.slot_offset`. `site_type` supplies
+   the declared class identity, not the concrete object. `virtual_target`
+   requires a compatible subobject, table, slot and final body. Count distinct
+   bodies, not paths. Never substitute a stack displacement for a slot offset.
+3. **Which object reached it?** `receiver_store` can narrow the tables in
+   supported construction paths. Neither one compatible body nor a closed
+   static set identifies the live object or proves that the call ran.
+
+**Argument numbering differs between interfaces.** In schema 3, `pointer_fact`
+and its `call_argument`, `pointer_source`, `pointer_write`, `parameter_flow`
+and `callback_argument` projections use **zero-based integer register positions**:
+
+| Input and assumed ABI | 0 | 1 | 2 | 3 | 4 | 5 |
+|---|---|---|---|---|---|---|
+| PE Windows x64 | RCX | RDX | R8 | R9 | - | - |
+| ELF64 x86-64 SysV (`ET_EXEC`/`ET_DYN`, System V or GNU/Linux OS ABI) | RDI | RSI | RDX | RCX | R8 | R9 |
+
+`source_position` is the incoming register
+position, not the destination position. For a field, `position` identifies the
+base parameter. `pointer-writes.argument_position` uses the same zero-based
+convention. The separate on-demand `value-flow` query uses **one-based**
+positions. Do not join these numbers directly or assume they index explicit
+source parameters: hidden object or result pointers can occupy ABI positions,
+and SysV floating-point arguments use a separate register sequence. These
+are reaching register values, not a reconstructed argument list. Unchanged
+incoming registers, stack arguments, vectors and ABI overrides are not inferred.
+An absent argument row does not mean no argument was supplied.
+
+The SysV model does not seed formal inputs at the process entry. Calls discard
+volatile registers and tracked stack words, including the red zone. Recovered
+register addresses, address choices and pointer cells remain **open** candidates
+on ELF. `receiver_type_link_unavailable` means a receiver-shaped load pair
+was found but no supported DWARF-to-table identity was established. It is an
+analysis gap, not evidence that the object must be selected at runtime.
+
+`entry_basis=containing_range` recovers the single physical procedure around a
+fact after register provenance was lost. It does not reconstruct incoming
+values. `unknown_owner` and `ambiguous_owner` keep `entry` null. `base` for a
+frame is the stack tracking origin, not the procedure address. `parameter_flow`
+distinguishes passing, returning a register value, writing through a parameter
+and storing in image memory. None establishes retention or lifetime escape;
+`call_argument.escape_status` remains unknown.
+
+`pointer_target.source_id` identifies the load. `origin_id` names the supporting
+evidence, including a data cell, a write or a passed argument. `write_id`,
+`argument_id`, `object_id` and `setter_id` join the relevant `pointer_fact`
+records. `pointer_extent` identifies the file-backed read-only interval and
+expected cell count for an indexed source. Each cell needs one final body, an
+agreeing data word and a unique DIR64 relocation. Repeated evidence for a single
+cell does not fill holes. Mutable tables and incomplete bounds stay open.
+`import_binding` and `dynamic_binding` link to `linked_export` by
+`export_id`; the latter retains the module and symbol lookup sites.
+`callback_argument` connects the passing site to the callee, ABI position,
+callback body and, for a linked parameter call, its `source_id`. A registration
+is not itself a call to the callback.
+
+`function_state` is scoped to a recorded definition and its physical bodies.
+`inlined_only` describes a definition in the checked procedure inventory, not
+all equal spellings. If an inline copy survives but the standalone inventory
+or identity comparison is inconclusive, the copy remains available and the
+state is `no_body_found` with `unverified_standalone_absence`.
+`not_in_binary` needs the affirmative `removal_proof`
+below. Missing identities, `no_body_found`, and missing inventory never prove
+removal. Imports and debug thunks without definitions are keyed by evidence.
+`function_root` preserves raw and resolved entries; its `basis` distinguishes
+image records, thread registrations, named entry procedures, compiler filter
+funclets and initializer pointers. The latter two are static evidence, not
+proof of registration or execution. Follow their outgoing calls to the user
+filter or constructor.
+
+`caller_reference` counts a physical call site only once per destination body,
+including possible indirect calls in other images. A null `owner_id` means there
+is no unique caller body. `caller_census` includes bodies with zero references.
+`no_other_callers=0` means **not proved**, not that another caller exists.
+Inspect `reason`, `caller_gap` across the build and the open `call_answer` rows.
+Address uses, registrations and compiler relations are not counted as calls.
+
 Example batched JSONL (illustrative names and addresses):
 
 ```jsonl
 {"request":"in","scope":"image-1","question":"callers-of","name":"direct_target"}
 {"request":"out","scope":"image-1","question":"callees-of","rva":"0000000000001000"}
 {"request":"site","scope":"image-1","question":"candidates-for-site","site":"0000000000001097"}
+{"request":"targets","scope":"image-1","question":"call-targets","site":"0000000000001097"}
+{"request":"writes","scope":"image-1","question":"pointer-writes","site":"0000000000001097"}
+{"request":"starts","scope":"build","question":"roots","kind":"thread_start"}
+{"request":"state","scope":"image-1","question":"function-state","name":"direct_target"}
+{"request":"census","scope":"image-1","question":"no-other-callers","name":"direct_target"}
 {"request":"source","scope":"image-1","question":"candidates-for-site","path":"calls.cpp","line":52}
 {"request":"uses","scope":"image-1","question":"address-uses-of","name":"table_only"}
 {"request":"slots","scope":"image-1","question":"slots-of-class","class_name":"First"}
@@ -512,10 +711,33 @@ the indexer receives neither the oracle nor a compiler listing.
 
 Build inputs and the output map use UTF-8 JSON. Relative paths resolve against the
 containing JSON file. `images[]` entries take `id`, `path`, optional `debug`, `sha256`,
-`debug_sha256`, `identity`, `units` and `decisions`. A unit supplies the reader's
+`debug_sha256`, `identity`, `objects`, `link_map`, `units` and `decisions`. A unit supplies the reader's
 `id` (for example `pdb:8`), `path`, digest including algorithm prefix, `compilation`
 (`compiled` or `excluded`), and optional `object` and `library`. `remap` at build level
 maps original prefixes to replacements; the longest match wins and both paths survive.
+
+For an audit export, an optional `objects` array lists `{ "path": "unit.obj",
+"sha256": "<lowercase SHA-256>" }` records. No directory is searched. An
+AMD64 COFF object can disambiguate folded CodeView line contributions when
+the procedure and line header have matching section and section-relative
+relocations to one symbol. The PDB must corroborate the unit, name, public
+linkage at that entry, procedure extent, source checksum, line and relative PC.
+`object_input` records the hash check; `object_line` links a matched line and
+instance to the symbol index and record offsets. A verified file alone does
+not certify every contribution. Unsupported objects (including compiler IR)
+and mismatches are not evidence of removal. A declared object that disagrees
+with its DBI module yields `object_unit_conflict` and cannot resolve a fold
+or supply a removal anchor.
+
+An optional `link_map` takes one `{ "path": "image.map", "sha256": "<lowercase SHA-256>" }`
+per image. The MSVC x64 reader checks the pinned PE and PDB, image name,
+timestamp, base, executable section offsets, entry and the set of public
+function names and RVAs in both directions. `link_map.status='matched'`
+means those checks passed. `map_function` stores positive records including
+static functions. Inconsistent maps retain a gap and no function records.
+MSVC maps have no end count for statics: the absence of a name is **not**
+a removal certificate. No adjacent map or object is discovered implicitly.
+
 Decisions supply `unit`, `definition`, `decision`, `reason`, `artifact`, its `sha256`
 and a stable `locator` within it, optionally `source`, `digest` and `compiler_id`.
 The artifact is hashed, not interpreted. The caller is responsible for the normalized
@@ -526,6 +748,28 @@ digest-bearing source record. It never joins on spelling alone.
 
 ### Scoped removal
 
+There are two independent proof paths. For an ordinary external global function
+in an AMD64 COFF input, `object_procedure` records the symbol, procedure and
+line offsets (hex16 byte offsets in the object), code length, spelling, source
+path, SHA-256 and line. The anchor is a different procedure surviving in the
+same unit and source, corroborated by its PDB line, body extent and public
+linkage. The manifest must identify the objects **actually linked**; a file
+hash does not attest that a linker used that object. Member ABI variants,
+missing source identities and ambiguous associations do not establish absence.
+
+`checked_pdb_procedures` reconciles the DBI module and global streams, IPI,
+procedures, publics, fragments, inline copies and extents with the indexed
+records. GUID/age alone is insufficient. DBI-stripped and FASTLINK companions
+are `stripped` and `minimal`, respectively. `object_removal` also checks the
+image, companion and object pins, source-line census and absence of competing
+names, lines, instances or map records. If a pre-link record fails these
+checks, `function_state` returns `no_body_found` / `unverified_object_removal`.
+If the construct has no input identity there is no definition to classify.
+The read-only CLI verifies the published database digest; direct SQL consumers
+must verify it against the trusted publication before opening the file.
+View consistency checks do not authenticate a replacement manifest.
+
+The second path is an explicit, exhaustive build disposition.
 Only supply `extent:"all_instances_in_image"` when an authoritative build record
 explicitly covers **all** copies of the construct in that image, including inlines
 and folded bodies. This is an additional attestation, not something inferred from

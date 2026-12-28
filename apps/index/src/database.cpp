@@ -188,16 +188,15 @@ Published::Published(const fs::path& output) : db(output / "index.sqlite") {
     const auto* declared = find_field(obj, "schema_version");
     const auto revision = declared ? declared->as_u64().value_or(0) : 0;
     if (!finished || std::get_if<bool>(&finished->data) == nullptr ||
-        !std::get<bool>(finished->data) || (revision != 1 && revision != schema_version) ||
+        !std::get<bool>(finished->data) || revision < 1 || revision > schema_version ||
         db.scalar("PRAGMA user_version") != std::to_string(revision) ||
         field(obj, "sha256", true) != file_digest(output / "index.sqlite"))
         throw std::runtime_error("unpublished or inconsistent build index");
     const auto mode = field(obj, "mode");
     const auto* graph = find_field(obj, "function_graph_version");
     functions = db.scalar("SELECT options FROM build").starts_with("mode=functions;");
-    if (functions
-            ? revision != schema_version || mode != "functions" || !graph || graph->as_u64() != 1
-            : mode != (revision == 1 ? "" : "audit") || graph)
+    if (functions ? revision < 2 || mode != "functions" || !graph || graph->as_u64() != 1
+                  : mode != (revision == 1 ? "" : "audit") || graph)
         throw std::runtime_error("inconsistent or unsupported index mode");
     digest = field(obj, "logical_digest", true);
 }

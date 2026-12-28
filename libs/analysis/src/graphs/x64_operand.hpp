@@ -1,0 +1,714 @@
+// SPDX-License-Identifier: BSD-2-Clause
+#pragma once
+
+#include "x86_register.hpp"
+
+#include <peelf/analysis/graphs/transfers.hpp>
+#include <peelf/foundation/endian_reader.hpp>
+
+#include <capstone/capstone.h>
+
+#include <array>
+#include <map>
+#include <memory>
+#include <utility>
+#include <vector>
+
+namespace peelf::index {
+
+// One forward pass alongside the instruction decoder. Tokens denote copies of
+// the same pointer, not a register number, lifetime or type. A forward join
+// keeps address alternatives only when every recorded path has an address.
+class X64OperandFlow {
+    using Rva = std::uint64_t;
+    using Offset = std::int64_t;
+    using Addresses = std::map<Rva, Rva>;
+    enum class Source {
+        opaque,
+        address,
+        storage,
+        load,
+        frame,
+        argument,
+        mask,
+        table,
+        alternatives,
+        advanced,
+        iterator,
+        result
+    };
+    struct Sequence {
+        Rva stride{}, step{}, bound{}, backedge{}, increment{}, exit{};
+    };
+    struct Value {
+        Source source{};
+        Rva token{}, from{}, receiver{}, definition{}, vfptr{};
+        Rva address{};
+        Offset offset{};
+        std::optional<Rva> spill;
+        std::shared_ptr<const Addresses> choices;
+        std::shared_ptr<const Sequence> sequence;
+        bool materialized() const {
+            return source == Source::address || source == Source::alternatives;
+        }
+    };
+    struct Incoming {
+        Offset rsp{};
+        Rva frame{}, branch{};
+        std::map<unsigned, Value> registers;
+        std::map<Offset, Value> homes;
+        bool compatible{true}, escaped{};
+    };
+    std::array<Value, 16> regs_{};
+    std::map<Offset, Value> homes_;
+    std::map<Rva, Incoming> joins_;
+    struct StackStep {
+        Rva start{}, header{}, step{}, stride{};
+        Offset offset{};
+        x86_reg reg{};
+        bool stored{};
+    } increment_;
+    struct Comparison {
+        Rva site{}, next{}, end{};
+        Value cursor;
+        Offset home{};
+    } comparison_;
+    struct Deferred {
+        PointerFact fact;
+        Rva increment, exit;
+    };
+    std::vector<Deferred> pending_;
+    Rva token_{}, base_, incoming_{}, entry_{}, frame_{};
+    std::optional<Rva> guard_;
+    const std::function<void(const PointerFact&)>& report_;
+    bool escaped_{}, falls_through_{true}, known_entry_{};
+    static constexpr std::array windows_registers{1u, 2u, 8u, 9u};
+    static constexpr std::array sysv_registers{7u, 6u, 2u, 1u, 8u, 9u};
+    bool sysv_;
+    std::span<const unsigned> argument_registers_;
+
+    Value fresh(Source source = Source::opaque) {
+        Value v;
+        v.source = source;
+        v.token = ++token_;
+        return v;
+    }
+
+    void forget() {
+        homes_.clear();
+        regs_.fill({});
+        regs_[4] = fresh(Source::frame);
+        incoming_ = 0;
+        frame_ = 0;
+        escaped_ = false;
+    }
+
+    Value reg(x86_reg r) {
+        const int i = viewer::cfg_norm_x86_gpr(r);
+        if (i < 0)
+            return {};
+        auto& v = regs_[static_cast<unsigned>(i)];
+        if (!v.token)
+            v = fresh();
+        return v;
+    }
+
+    Value combine(const Value& a, const Value& b) {
+        if (!a.materialized() || !b.materialized())
+            return {};
+        if (a.token == b.token)
+            return a;
+        auto choices = std::make_shared<Addresses>();
+        for (const auto* value : {&a, &b}) {
+            if (value->choices)
+                choices->insert(value->choices->begin(), value->choices->end());
+            else
+                choices->emplace(value->definition, value->address);
+        }
+        auto result = fresh(Source::alternatives);
+        result.choices = std::move(choices);
+        return result;
+    }
+
+    void branch(Rva target, Rva site) {
+        auto [it, first] = joins_.try_emplace(target);
+        auto& path = it->second;
+        path.escaped |= escaped_;
+        if (first) {
+            path.rsp = regs_[4].offset;
+            path.frame = frame_;
+            path.branch = site;
+            for (unsigned i = 0; i < regs_.size(); ++i)
+                if (regs_[i].materialized())
+                    path.registers.emplace(i, regs_[i]);
+            for (const auto& [offset, v] : homes_)
+                if (v.materialized() || v.source == Source::advanced)
+                    path.homes.emplace(offset, v);
+        } else {
+            path.compatible &= path.rsp == regs_[4].offset && path.frame == frame_;
+            for (auto& [index, v] : path.registers)
+                v = combine(v, regs_[index]);
+            for (auto& [offset, v] : path.homes) {
+                const auto home = homes_.find(offset);
+                v = home == homes_.end() ? Value{} : combine(v, home->second);
+            }
+        }
+    }
+
+    static bool stack_word(const cs_x86_op& op) {
+        return op.type == X86_OP_MEM && op.size == 8 && op.mem.base == X86_REG_RSP &&
+               !op.mem.index && !op.mem.segment;
+    }
+
+    // An unoptimized range loop jumps over a load/add/store of its stack
+    // cursor. Do not interpret the skipped block as a second incoming frame.
+    void stack_step(const cs_insn& insn, Rva site) {
+        const auto& x = insn.detail->x86;
+        const auto& dst = x.operands[0];
+        const auto& src = x.operands[1];
+        auto& i = increment_;
+        if (insn.id == X86_INS_JMP && x.op_count == 1 && dst.type == X86_OP_IMM &&
+            std::cmp_greater(dst.imm, insn.address + insn.size)) {
+            i = {site + insn.size, static_cast<Rva>(dst.imm) - base_};
+        } else if (i.start && site < i.header) {
+            if (x.op_count == 2 && insn.id == X86_INS_MOV && site == i.start &&
+                dst.type == X86_OP_REG && dst.size == 8 && dst.reg != X86_REG_RSP &&
+                stack_word(src)) {
+                i.reg = dst.reg;
+                i.offset = src.mem.disp;
+            } else if (x.op_count == 2 && i.reg && !i.step && insn.id == X86_INS_ADD &&
+                       dst.type == X86_OP_REG && dst.reg == i.reg && src.type == X86_OP_IMM &&
+                       src.imm > 0) {
+                i.stride = static_cast<Rva>(src.imm);
+                i.step = site;
+            } else if (x.op_count == 2 && i.step && insn.id == X86_INS_MOV && stack_word(dst) &&
+                       dst.mem.disp == i.offset && src.type == X86_OP_REG && src.reg == i.reg &&
+                       site + insn.size == i.header) {
+                i.stored = true;
+            } else {
+                i = {};
+            }
+        }
+    }
+
+    static bool range(Rva base, Rva end, Rva stride) {
+        return base < end && stride && stride % 8 == 0 && (end - base) % stride == 0;
+    }
+
+    void loop(const cs_insn& insn, Rva site) {
+        const auto& x = insn.detail->x86;
+        const auto& dst = x.operands[0];
+        const auto& src = x.operands[1];
+        if (insn.id == X86_INS_CMP && x.op_count == 2 && dst.size == 8 && src.type == X86_OP_REG) {
+            const auto end = reg(src.reg);
+            if (dst.type == X86_OP_REG && end.source == Source::address) {
+                const auto cursor = reg(dst.reg);
+                if (cursor.source == Source::advanced)
+                    comparison_ = {site, site + insn.size, end.address, cursor};
+            } else if (increment_.stored && stack_word(dst) && dst.mem.disp == increment_.offset &&
+                       end.source == Source::advanced) {
+                const auto home = regs_[4].offset + dst.mem.disp;
+                const auto it = homes_.find(home);
+                if (it != homes_.end() && it->second.source == Source::address &&
+                    it->second.address == end.from)
+                    comparison_ = {site, site + insn.size, end.address, it->second, home};
+            }
+        }
+        if (x.op_count != 1 || dst.type != X86_OP_IMM || std::cmp_less(dst.imm, base_))
+            return;
+        const auto target = static_cast<Rva>(dst.imm) - base_;
+        const auto& cmp = comparison_;
+        if (insn.id == X86_INS_JNE && site == cmp.next && cmp.cursor.source == Source::advanced &&
+            target < cmp.cursor.definition) {
+            const auto& v = cmp.cursor;
+            const auto stride = static_cast<Rva>(v.offset);
+            if (!range(v.from, cmp.end, stride))
+                return;
+            // Only exits from inside this loop that still hold the original
+            // induction value can select a field in the array.
+            for (auto& [exit, path] : joins_) {
+                if (path.branch < target || path.branch >= v.definition || exit <= site)
+                    continue;
+                for (auto& [index, cursor] : path.registers) {
+                    if (cursor.token != v.receiver)
+                        continue;
+                    cursor.source = Source::iterator;
+                    cursor.from = cmp.end;
+                    cursor.sequence =
+                        std::make_shared<Sequence>(Sequence{stride, v.definition, cmp.site, site});
+                }
+            }
+        } else if (insn.id == X86_INS_JE && site == cmp.next && increment_.stored &&
+                   target > site && cmp.cursor.source == Source::address &&
+                   range(cmp.cursor.address, cmp.end, increment_.stride)) {
+            const auto it = homes_.find(cmp.home);
+            if (it == homes_.end() || it->second.token != cmp.cursor.token)
+                return;
+            auto& cursor = it->second;
+            cursor.source = Source::iterator;
+            cursor.from = cmp.end;
+            cursor.sequence = std::make_shared<Sequence>(Sequence{
+                increment_.stride, increment_.step, cmp.site, 0, increment_.start, target});
+            increment_ = {};
+        } else if (insn.id == X86_INS_JMP && target < site) {
+            for (auto& p : pending_) {
+                if (target == p.increment && site < p.exit) {
+                    p.fact.backedge = site;
+                    report_(p.fact);
+                }
+            }
+            std::erase_if(pending_, [&](const Deferred& p) {
+                return target == p.increment || site >= p.exit;
+            });
+        }
+    }
+
+    bool indexed(const x86_op_mem& mem, Value& v) {
+        if (mem.segment || !mem.index || mem.scale != 8)
+            return false;
+        const auto base = reg(mem.base);
+        const auto index = reg(mem.index);
+        if (base.source != Source::address || index.source != Source::mask)
+            return false;
+        const auto begin = checked_apply_signed_displacement(base.address, mem.disp);
+        if (!begin || *begin % 8 || !checked_add_u64(*begin, index.address * 8))
+            return false;
+        v = fresh(Source::table);
+        v.address = *begin;
+        v.from = *begin + index.address * 8;
+        v.sequence = std::make_shared<Sequence>(Sequence{8, 0, index.definition});
+        return true;
+    }
+
+    PointerFact fact(Rva site, std::string_view role) const {
+        PointerFact result{};
+        result.site = site;
+        result.role = role;
+        if (known_entry_)
+            result.entry = entry_;
+        return result;
+    }
+
+    void report_store(const cs_x86_op& dst, const Value& value, Rva site,
+                      std::optional<Rva> global) {
+        if (!report_ || dst.size != 8 || dst.mem.segment ||
+            (value.source != Source::address && value.source != Source::argument))
+            return;
+        auto out = fact(site, "write");
+        const auto p = reg(dst.mem.base);
+        if (global) {
+            out.kind = "global";
+            out.base = out.last = global;
+        } else if (dst.mem.index) {
+            Value table;
+            if (!indexed(dst.mem, table))
+                return;
+            out.kind = "table";
+            out.base = table.address;
+            out.last = table.from;
+            out.stride = table.sequence->stride;
+            out.bound_site = table.sequence->bound;
+        } else if (p.source == Source::argument) {
+            out.kind = "field";
+            out.position = p.address;
+            out.offset = dst.mem.disp;
+        } else if (p.source == Source::frame && frame_ && value.source == Source::address) {
+            out.kind = "frame";
+            out.base = frame_;
+            out.offset = p.offset + dst.mem.disp;
+        } else {
+            return;
+        }
+        out.definition = value.definition;
+        if (value.source == Source::address)
+            out.value = value.address;
+        else
+            out.source_position = value.address;
+        report_(out);
+    }
+
+    void report_call(Rva site, const Value& value) {
+        if (!report_)
+            return;
+        for (unsigned i = 0; i < argument_registers_.size(); ++i) {
+            const auto& v = regs_[argument_registers_[i]];
+            auto arg = fact(site, "argument");
+            arg.position = i;
+            if (v.source == Source::address) {
+                arg.kind = "address";
+                arg.value = v.address;
+            } else if (v.source == Source::result) {
+                arg.kind = "return_value";
+            } else if (v.source == Source::argument && v.address != i) {
+                arg.kind = "parameter";
+                arg.source_position = v.address;
+            } else if (v.source == Source::frame && v.definition && frame_) {
+                arg.kind = "frame";
+                arg.base = frame_;
+                arg.offset = v.offset;
+            } else {
+                continue;
+            }
+            arg.definition = v.definition;
+            report_(arg);
+        }
+        auto out = fact(site, "source");
+        out.definition = value.definition;
+        if (value.source == Source::alternatives) {
+            out.kind = "selection";
+            for (const auto& [definition, address] : *value.choices) {
+                out.definition = definition;
+                out.value = address;
+                report_(out);
+            }
+            return;
+        }
+        if (sysv_ && value.source == Source::address) {
+            out.kind = "address";
+            out.value = value.address;
+        } else if (value.source == Source::result) {
+            out.kind = "return_value";
+        } else if (value.source == Source::argument) {
+            out.kind = "parameter";
+            out.position = value.address;
+        } else if (value.source == Source::storage || value.source == Source::table) {
+            out.kind = value.source == Source::storage ? "global" : "table";
+            out.base = value.address;
+            out.last = value.source == Source::storage ? value.address : value.from;
+            if (value.sequence) {
+                const auto& seq = *value.sequence;
+                out.stride = seq.stride;
+                out.bound_site = seq.bound;
+                if (seq.step)
+                    out.step_site = seq.step;
+                if (seq.increment) {
+                    if (site < seq.exit)
+                        pending_.push_back({out, seq.increment, seq.exit});
+                    return;
+                }
+                if (seq.backedge)
+                    out.backedge = seq.backedge;
+            }
+        } else if (value.source == Source::load && !value.receiver && value.address) {
+            out.kind = "field";
+            out.position = value.address - 1;
+            out.offset = value.offset;
+        } else {
+            return;
+        }
+        report_(out);
+    }
+
+    Value load(const cs_x86_op& op, Rva site, std::optional<Rva> global, bool lea = false) {
+        if (op.type == X86_OP_REG && op.size == 8)
+            return reg(op.reg);
+        if (op.type != X86_OP_MEM || op.size != 8 || op.mem.segment)
+            return {};
+        if (op.mem.index) {
+            Value table;
+            if (!lea && indexed(op.mem, table))
+                table.definition = site;
+            return table;
+        }
+        if (global) {
+            auto v = fresh(lea ? Source::address : Source::storage);
+            v.definition = site;
+            v.address = *global;
+            return v;
+        }
+        const auto p = reg(op.mem.base);
+        if (!p.token)
+            return {};
+        const auto disp = op.mem.disp;
+        if (p.source == Source::frame) {
+            const auto offset = p.offset + disp;
+            if (lea) {
+                escaped_ = true;
+                auto v = fresh(Source::frame);
+                v.offset = offset;
+                v.definition = site;
+                return v;
+            }
+            if (const auto it = homes_.find(offset); it != homes_.end())
+                return it->second;
+            if (op.mem.base == X86_REG_RSP || op.mem.base == X86_REG_RBP) {
+                // Reloading one unchanged word establishes copy identity, not
+                // its value. An overlapping store, alias or join kills it.
+                return homes_.emplace(offset, fresh()).first->second;
+            }
+        }
+        if (lea)
+            return disp == 0 ? p : Value{};
+        if (p.source == Source::iterator && disp >= 0 && disp % 8 == 0 &&
+            static_cast<Rva>(disp) < p.sequence->stride) {
+            auto v = fresh(Source::table);
+            v.address = p.address + static_cast<Rva>(disp);
+            v.from = p.from - p.sequence->stride + static_cast<Rva>(disp);
+            v.definition = site;
+            v.sequence = p.sequence;
+            return v;
+        }
+        auto v = fresh(Source::load);
+        v.from = p.token;
+        v.definition = site;
+        v.offset = disp;
+        if (p.source == Source::argument)
+            v.address = p.address + 1;
+        if (p.source == Source::load && p.offset == 0) {
+            v.receiver = p.from;
+            v.vfptr = p.definition;
+        }
+        return v;
+    }
+
+    void store(const cs_x86_op& to, Value value, Rva site) {
+        const auto p = reg(to.mem.base);
+        if (p.source != Source::frame || to.mem.index || to.mem.segment) {
+            if (to.mem.base != X86_REG_RIP)
+                homes_.clear();
+            return;
+        }
+        const auto offset = p.offset + to.mem.disp;
+        homes_.erase(homes_.lower_bound(offset - 7), homes_.lower_bound(offset + to.size));
+        if (to.size == 8 && value.token) {
+            value.spill = site;
+            homes_.emplace(offset, value);
+        }
+    }
+
+  public:
+    static bool supported(const IBinaryImage& image) {
+        if (image.architecture() != Architecture::X86_64 || !image.is_64bit())
+            return false;
+        if (image.format() == Format::PE)
+            return true;
+        const auto* elf = image.elf_header();
+        return image.format() == Format::ELF && elf && (elf->type == 2 || elf->type == 3) &&
+               (elf->os_abi == 0 || elf->os_abi == 3);
+    }
+
+    X64OperandFlow(const IBinaryImage& image, const std::function<void(const PointerFact&)>& report)
+        : base_(image.image_base()), report_(report), sysv_(image.format() == Format::ELF),
+          argument_registers_(sysv_ ? std::span<const unsigned>(sysv_registers)
+                                    : std::span<const unsigned>(windows_registers)) {
+        const auto* cfg = sysv_ ? nullptr : image.pe_load_config_directory();
+        if (cfg && cfg->size >= 0x80 && cfg->guard_cf_dispatch_function_pointer &&
+            cfg->guard_cf_dispatch_function_pointer >= base_)
+            guard_ = cfg->guard_cf_dispatch_function_pointer - base_;
+        forget();
+    }
+
+    void begin(Rva site, bool entry, bool interrupted) {
+        if (entry || interrupted) {
+            joins_.clear();
+            pending_.clear();
+            increment_ = {};
+            comparison_ = {};
+            forget();
+            known_entry_ = entry;
+            if (entry) {
+                for (unsigned i = 0; i < argument_registers_.size(); ++i) {
+                    auto& v = regs_[argument_registers_[i]];
+                    v = fresh(Source::argument);
+                    v.address = i;
+                    v.definition = site;
+                }
+                incoming_ = regs_[argument_registers_.front()].token;
+                entry_ = site;
+            }
+        } else if (!joins_.empty() && joins_.begin()->first <= site) {
+            const bool skipped = increment_.stored && site == increment_.header;
+            if (falls_through_ && !skipped)
+                branch(site, site);
+            auto it = joins_.find(site);
+            forget();
+            if (it != joins_.end() && it->second.compatible && it == joins_.begin()) {
+                regs_[4].offset = it->second.rsp;
+                frame_ = it->second.frame;
+                if (!skipped)
+                    for (const auto& [index, value] : it->second.registers)
+                        regs_[index] = value;
+                homes_ = std::move(it->second.homes);
+                escaped_ = it->second.escaped;
+            } else {
+                known_entry_ = false;
+            }
+            joins_.erase(joins_.begin(), joins_.upper_bound(site));
+        }
+        if (!frame_)
+            frame_ = site;
+        falls_through_ = true;
+    }
+
+    IndirectOperand operand(const cs_insn& insn, const Transfer& row) {
+        IndirectOperand out;
+        const auto& receiver = regs_[argument_registers_.front()];
+        if (incoming_ && incoming_ == receiver.token)
+            out.receiver_entry = entry_;
+        auto v = load(insn.detail->x86.operands[0], row.site, row.slot);
+        if (guard_ && v.source == Source::storage && v.address == *guard_) {
+            out.guard_slot = guard_;
+            v = reg(X86_REG_RAX);
+        }
+        report_call(row.site, v);
+        // SysV register addresses are open pointer candidates, not direct bindings.
+        if (!sysv_ && v.source == Source::address)
+            out.address = v.address;
+        if (v.source == Source::storage)
+            out.storage = v.address;
+        if (v.source == Source::load && v.receiver && v.receiver == receiver.token &&
+            v.offset >= 0 && v.offset % 8 == 0) {
+            out.vfptr_load = v.vfptr;
+            out.slot_load = v.definition;
+            out.slot_offset = static_cast<Rva>(v.offset);
+        }
+        if (v.source != Source::opaque && v.source != Source::frame)
+            out.definition = v.definition;
+        out.spill = v.spill;
+        return out;
+    }
+
+    void step(const cs_insn& insn, std::optional<Rva> memory) {
+        const auto& detail = *insn.detail;
+        const auto& x = detail.x86;
+        const auto site = insn.address - base_;
+        const auto& dst = x.operands[0];
+        if (report_ && x.addr_size == 8) {
+            stack_step(insn, site);
+            loop(insn, site);
+        }
+        if (insn.id == X86_INS_CALL) {
+            for (auto i : {0u, 1u, 2u, 8u, 9u, 10u, 11u})
+                regs_[i] = {};
+            if (sysv_) {
+                regs_[6] = {};
+                regs_[7] = {};
+            }
+            const auto rsp = regs_[4].offset;
+            // No Windows home space on SysV. The red zone and outgoing stack
+            // arguments may both be overwritten; we do not know their extent.
+            if (sysv_ || escaped_)
+                homes_.clear();
+            else {
+                homes_.erase(homes_.begin(), homes_.lower_bound(rsp + 32));
+                std::erase_if(
+                    homes_, [](const auto& home) { return home.second.source == Source::opaque; });
+            }
+            regs_[0] = fresh(Source::result);
+            regs_[0].definition = site;
+            return;
+        }
+        if (sysv_ && insn.id == X86_INS_PUSH && x.op_count == 1 && dst.type == X86_OP_REG &&
+            dst.size == 8 && x.addr_size == 8) {
+            regs_[4].offset -= 8;
+            homes_.clear();
+            return;
+        }
+        if (sysv_ && (insn.id == X86_INS_SYSCALL || insn.id == X86_INS_SYSENTER)) {
+            forget();
+            return;
+        }
+        if (report_ && insn.id == X86_INS_RET && regs_[0].source == Source::argument) {
+            auto returned = fact(site, "return");
+            returned.kind = "parameter";
+            returned.source_position = regs_[0].address;
+            returned.definition = regs_[0].definition;
+            report_(returned);
+        }
+        for (unsigned i = 0; i < detail.groups_count; ++i) {
+            if (detail.groups[i] == CS_GRP_JUMP && x.op_count && dst.type == X86_OP_IMM &&
+                std::cmp_greater(dst.imm, insn.address))
+                branch(static_cast<Rva>(dst.imm) - base_, site);
+        }
+        if (insn.id == X86_INS_JMP || insn.id == X86_INS_RET || insn.id == X86_INS_INT3 ||
+            insn.id == X86_INS_UD2 || x.addr_size != 8) {
+            forget();
+            falls_through_ = false;
+            return;
+        }
+        if (insn.id == X86_INS_CDQE && regs_[0].source == Source::mask)
+            return;
+        if (x.op_count == 2) {
+            const auto& src = x.operands[1];
+            const auto index = dst.type == X86_OP_REG ? viewer::cfg_norm_x86_gpr(dst.reg) : -1;
+            if (index >= 0 && index != 4 && dst.size == 8 && insn.id == X86_INS_ADD &&
+                src.type == X86_OP_IMM && src.imm > 0) {
+                auto& v = regs_[static_cast<unsigned>(index)];
+                if (v.source == Source::address) {
+                    const auto end = checked_apply_signed_displacement(v.address, src.imm);
+                    if (end) {
+                        auto next = fresh(Source::advanced);
+                        next.address = *end;
+                        next.from = v.address;
+                        next.receiver = v.token;
+                        next.offset = src.imm;
+                        next.definition = site;
+                        v = next;
+                        return;
+                    }
+                }
+            }
+            if (index >= 0 && index != 4 && dst.size >= 4 && insn.id == X86_INS_AND &&
+                src.type == X86_OP_IMM && src.imm >= 0 && std::in_range<std::int32_t>(src.imm) &&
+                !(src.imm & (src.imm + 1))) {
+                auto& v = regs_[static_cast<unsigned>(index)];
+                v = fresh(Source::mask);
+                v.address = static_cast<Rva>(src.imm);
+                v.definition = site;
+                return;
+            }
+            if (index >= 0 && index != 4 && dst.size == 4 && insn.id == X86_INS_MOV &&
+                src.type == X86_OP_REG && src.size == 4) {
+                // MSVC zero-extends unsigned subscripts with mov eax,eax.
+                // A tracked mask fits in 31 bits; an arbitrary pointer does not.
+                const auto value = reg(src.reg);
+                regs_[static_cast<unsigned>(index)] =
+                    value.source == Source::mask ? value : Value{};
+                return;
+            }
+            if (index >= 0 && index != 4 && dst.size == 8 &&
+                std::string_view(insn.mnemonic).starts_with("cmov")) {
+                auto& v = regs_[static_cast<unsigned>(index)];
+                v = combine(v, load(src, site, memory));
+                return;
+            }
+            if ((insn.id == X86_INS_ADD || insn.id == X86_INS_SUB) && dst.type == X86_OP_REG &&
+                dst.reg == X86_REG_RSP && src.type == X86_OP_IMM &&
+                std::in_range<std::int32_t>(src.imm)) {
+                regs_[4].offset += insn.id == X86_INS_ADD ? src.imm : -src.imm;
+                return;
+            }
+            if (insn.id == X86_INS_MOV || insn.id == X86_INS_LEA) {
+                auto value = load(src, site, memory, insn.id == X86_INS_LEA);
+                if (dst.type == X86_OP_MEM) {
+                    report_store(dst, value, site, memory);
+                    store(dst, value, site);
+                    return;
+                }
+                if (index >= 0 && index != 4) {
+                    regs_[static_cast<unsigned>(index)] = dst.size == 8 ? value : Value{};
+                    return;
+                }
+            }
+        }
+        const auto kill = [&](unsigned r) {
+            const int i = viewer::cfg_norm_x86_gpr(r);
+            if (i == 4)
+                forget();
+            else if (i >= 0)
+                regs_[static_cast<unsigned>(i)] = {};
+        };
+        for (unsigned i = 0; i < detail.regs_write_count; ++i)
+            kill(detail.regs_write[i]);
+        for (unsigned i = 0; i < x.op_count; ++i) {
+            const auto& op = x.operands[i];
+            if (!(op.access & CS_AC_WRITE))
+                continue;
+            if (op.type == X86_OP_REG)
+                kill(op.reg);
+            else if (op.type == X86_OP_MEM)
+                store(op, {}, site);
+        }
+    }
+};
+} // namespace peelf::index

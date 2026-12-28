@@ -6,6 +6,7 @@ import hashlib
 import json
 from pathlib import Path
 import sqlite3
+import struct
 import subprocess
 import sys
 import tempfile
@@ -19,7 +20,279 @@ def rva(x):
     return f"{x:016x}"
 
 
+def check_linked_calls(exe, work):
+    (work / "provider.cpp").write_text("""
+extern "C" __declspec(dllexport) int invoke(int (*f)(int), int i) { return f(i) + 1; }
+extern "C" __declspec(dllexport) int late(int i) { return i + 2; }
+extern "C" __declspec(noinline) int early(int i) { return i - 1; }
+using Fn = int (*)(int);
+Fn const fixed[] = {late, early};
+Fn mutable_table[] = {late, early};
+Fn const incomplete[] = {late, nullptr};
+extern "C" __declspec(dllexport) int fixed_call(unsigned i) { return fixed[i & 1](i); }
+extern "C" __declspec(dllexport) int mutable_call(unsigned i) { return mutable_table[i & 1](i); }
+extern "C" __declspec(dllexport) int partial_call(unsigned i) { return incomplete[i & 1](i); }
+""", encoding="ascii")
+    (work / "client.cpp").write_text("""
+using Fn = int (*)(int);
+extern "C" __declspec(dllimport) int invoke(Fn, int);
+extern "C" __declspec(dllimport) void* GetModuleHandleA(const char*);
+extern "C" __declspec(dllimport) Fn GetProcAddress(void*, const char*);
+extern "C" __declspec(noinline) int picked(int i) { return i + 3; }
+extern "C" int main() {
+    int a = invoke(picked, 1);
+    Fn b = GetProcAddress(GetModuleHandleA("PROVIDER.dll"), "late");
+    return b(a) + 4;
+}
+""", encoding="ascii")
+    build = ["cl", "/nologo", "/Od", "/Z7", "/GS-", "/Zl"]
+    link = ["/link", "/debug:full", "/incremental:no", "/nodefaultlib", "/opt:noicf"]
+    subprocess.run([*build, "/Feprovider.dll", "provider.cpp", *link, "/dll", "/noentry"],
+                   cwd=work, check=True, timeout=60)
+    subprocess.run([*build, "client.cpp", "provider.lib", "kernel32.lib", *link,
+                    "/entry:main", "/subsystem:console"], cwd=work, check=True, timeout=60)
+    images = [dict(id=p.stem, path=p.name, debug=p.with_suffix(".pdb").name, sha256=digest(p),
+                   debug_sha256=digest(p.with_suffix(".pdb")))
+              for p in (work / "client.exe", work / "provider.dll")]
+    manifest = work / "linked.json"
+
+    def export(label):
+        manifest.write_text(json.dumps(dict(id="test", variant="linked", revision="one", images=images)))
+        output = work / label
+        assert subprocess.call([exe, "export", "--manifest", manifest, "--output", output],
+                               timeout=60) in (0, 3)
+        return output
+
+    output = export("linked")
+    with closing(sqlite3.connect((output / "index.sqlite").as_uri() + "?mode=ro", uri=True)) as db:
+        assert not db.execute("PRAGMA foreign_key_check").fetchall()
+        assert db.execute("""SELECT c.image_id,b.image_id,c.kind,n.spelling
+            FROM call_candidate c JOIN body b ON b.id=c.body_id JOIN instance i ON i.body_id=b.id
+            JOIN name n ON n.definition_id=i.definition_id
+            WHERE n.kind='original' AND c.image_id<>b.image_id ORDER BY c.kind""").fetchall() == [
+                ("provider", "client", "callback", "picked"),
+                ("client", "provider", "dynamic_lookup", "late"),
+                ("client", "provider", "import", "invoke")]
+        assert db.execute("""SELECT a.image_id,a.callee_image_id,a.position,a.basis,f.escape_status
+            FROM callback_argument a JOIN call_argument f ON f.evidence_id=a.argument_id""").fetchall() == [
+                ("client", "provider", 0, "parameter_call", "unknown")]
+        assert db.execute("""SELECT m.name,d.name FROM dynamic_binding b
+            JOIN dynamic_lookup d ON d.image_id=b.image_id AND d.site=b.lookup_site
+            JOIN dynamic_lookup m ON m.image_id=b.image_id AND m.site=b.module_site""").fetchall() == [
+                ("PROVIDER.dll", "late")]
+        assert db.execute("""SELECT t.kind,a.status,a.reason,a.proof_kind
+            FROM call_answer a JOIN call_destination t USING(image_id,site)
+            WHERE a.image_id<>t.target_image_id ORDER BY t.kind""").fetchall() == [
+                ("callback", "open", "parameter_inputs_incomplete", None),
+                ("dynamic_lookup", "closed", None, "constant_lookup"),
+                ("import", "exact", None, "import_binding")]
+        assert db.execute("""SELECT c.reference_count,c.unknown_owner_count,c.no_other_callers
+            FROM caller_census c JOIN instance i USING(body_id) JOIN name n USING(definition_id)
+            WHERE n.kind='original' AND n.spelling='picked'""").fetchall() == [(1, 0, 0)]
+        tables = db.execute("""SELECT n.spelling,a.status,a.proof_kind,x.cell_count,x.reason,
+                                     count(DISTINCT t.body_id)
+            FROM pointer_extent x JOIN pointer_source p ON p.evidence_id=x.source_id
+            JOIN call_answer a ON a.image_id=p.image_id AND a.site=p.site
+            JOIN body_entry b ON b.image_id=p.image_id AND b.entry=p.entry
+            JOIN instance i ON i.body_id=b.body_id JOIN name n USING(definition_id)
+            LEFT JOIN pointer_target t ON t.source_id=x.source_id
+            WHERE n.kind='original' AND p.image_id='provider' GROUP BY n.spelling ORDER BY 1""").fetchall()
+        assert tables == [("fixed_call", "closed", "readonly_table", 2, None, 2),
+                          ("mutable_call", "open", None, 2, "readonly_extent_not_verified", 2),
+                          ("partial_call", "open", None, 2, None, 1)], tables
+        # Model a second logical owner of the lookup instruction without changing
+        # the executable, fixture, publication, or physical answer.
+        with closing(sqlite3.connect(":memory:")) as folded:
+            db.backup(folded)
+            folded.execute("""INSERT INTO instance
+                SELECT i.id||':other',i.definition_id,i.body_id,i.start,i.end,i.kind,i.parent_id,
+                       i.attribution,i.evidence_id,i.inline_copy_id
+                FROM instance i JOIN name n USING(definition_id)
+                WHERE n.spelling='main' AND n.kind='original' AND i.kind='standalone'""")
+            assert folded.execute("""SELECT c.status,c.reason,c.proof_kind,count(t.body_id)
+                FROM context_answer c JOIN call_answer a USING(image_id,site)
+                LEFT JOIN context_destination t USING(image_id,site,context_id)
+                WHERE a.proof_kind='constant_lookup' GROUP BY c.context_id""").fetchall() == [
+                    ("open", "ambiguous_context_destination", None, 0)] * 2
+    request = dict(request="incoming", question="callers-of", scope="client", name="picked")
+    result = subprocess.check_output([exe, "query", "--output", output],
+                                     input=json.dumps(request).encode() + b"\n", timeout=30)
+    row, summary = map(json.loads, result.splitlines())
+    assert summary["count"] == 1 and row["image_id"] == "provider"
+    assert {t["target_image_id"] for t in row["targets"]} == {"client"}
+
+    images[1]["sha256"] = "0" * 64
+    rejected = export("wrong-provider")
+    with closing(sqlite3.connect((rejected / "index.sqlite").as_uri() + "?mode=ro", uri=True)) as db:
+        assert not db.execute("SELECT 1 FROM import_binding").fetchone()
+        assert not db.execute("SELECT 1 FROM dynamic_binding").fetchone()
+        assert not db.execute("SELECT 1 FROM callback_argument").fetchone()
+        assert not db.execute("""SELECT 1 FROM call_answer a JOIN call_site c USING(image_id,site)
+            WHERE c.import_id IS NOT NULL AND (a.status<>'open' OR a.reason IS NULL)""").fetchone()
+
+
+def check_folded_lines(exe, work):
+    source = """extern "C" __declspec(noinline) int first(int x) { return x + 8; }
+extern "C" __declspec(noinline) int second(int x) { return x + 8; }
+__forceinline int folded_inline(int x) { return x * 3 + 5; }
+__declspec(noinline) int unused_definition(int x) { return x * 7; }
+extern "C" int main() { return folded_inline(first(3)) + second(4); }
+"""
+    (work / "fold.cpp").write_text(source, encoding="ascii")
+    subprocess.run(["cl", "/nologo", "/O2", "/Gy", "/Z7", "/GS-", "/Zl", "fold.cpp", "/link",
+                    "/debug:full", "/incremental:no", "/entry:main", "/subsystem:console",
+                    "/nodefaultlib", "/opt:ref,icf", "/map:fold.map"], cwd=work, check=True, timeout=60)
+    obj = work / "fold.obj"
+    original = obj.read_bytes()
+    link_map = work / "fold.map"
+    manifest = work / "objects.json"
+
+    def lines(label, sha, map_status="matched", unit=None):
+        entry = dict(id="fold", path="fold.exe", debug="fold.pdb", sha256=digest(work / "fold.exe"),
+                     debug_sha256=digest(work / "fold.pdb"),
+                     link_map=dict(path=link_map.name, sha256=digest(link_map)),
+                     objects=[dict(path=obj.name, sha256=sha)])
+        if unit:
+            entry.update(units=[unit])
+            entry["objects"][0]["path"] = unit["object"]
+        manifest.write_text(json.dumps(dict(id="test", variant="icf", revision="one", images=[entry])))
+        output = work / label
+        assert subprocess.call([exe, "export", "--manifest", manifest, "--output", output]) in (0, 3)
+        with closing(sqlite3.connect((output / "index.sqlite").as_uri() + "?mode=ro", uri=True)) as db:
+            assert not db.execute("PRAGMA foreign_key_check").fetchall()
+            status, = db.execute("SELECT status FROM link_map").fetchone()
+            assert status == map_status, (status, map_status)
+            if status != "matched":
+                assert not db.execute("SELECT 1 FROM map_function").fetchone()
+                assert db.execute("SELECT code FROM gap WHERE family='link_map'").fetchall() == [(status,)]
+                assert not db.execute("SELECT 1 FROM removal_proof").fetchone()
+                return
+            assert db.execute("""SELECT count(DISTINCT spelling),count(DISTINCT entry)
+                FROM map_function WHERE spelling IN ('first','second') AND NOT is_static""").fetchone() == (2, 1)
+            assert db.execute("""SELECT count(DISTINCT body_id) FROM instance i JOIN name n
+                USING(definition_id) WHERE n.spelling IN ('first','second') AND i.kind='standalone'
+                """).fetchone() == (1,)
+            assert db.execute("""SELECT count(DISTINCT f.definition_id),count(DISTINCT f.body_id)
+                FROM function_state f JOIN name n USING(definition_id)
+                WHERE n.spelling IN ('first','second') AND f.state='folded'""").fetchone() == (2, 1)
+            absent = """SELECT n.spelling,d.line,f.state,f.body_id,e.method,p.symbol_index<>p.anchor_symbol
+                FROM function_state f JOIN name n USING(definition_id)
+                JOIN definition d ON d.id=f.definition_id JOIN evidence e ON e.id=f.evidence_id
+                JOIN object_procedure p ON p.definition_id=d.id WHERE n.kind='original'"""
+            if label == "correlated":
+                assert db.execute(absent).fetchall() == [
+                    ("unused_definition", 4, "not_in_binary", None, "coff_procedure", 1)]
+                inline = """SELECT f.state,f.reason FROM function_state f JOIN name n USING(definition_id)
+                            WHERE n.kind='original' AND n.spelling='folded_inline'"""
+                assert db.execute(inline).fetchall() == [("inlined_only", None)]
+                census_losses = ("DELETE FROM coverage WHERE family='pdb.ipi'",
+                                 "UPDATE coverage SET complete=0 WHERE family='pdb.ipi'",
+                                 "UPDATE coverage SET read=0,emitted=0 WHERE family='pdb.inline' AND read>0",
+                                 "UPDATE coverage SET read=0,emitted=0 WHERE family='pdb.symbol' AND emitted>0",
+                                 "UPDATE definition SET compiler_id='ipi:0' WHERE compiler_id LIKE 'ipi:%'",
+                                 "UPDATE instance SET inline_copy_id='other' WHERE kind='inline'",
+                                 "DELETE FROM instance WHERE kind='public' AND definition_id IN "
+                                 "(SELECT definition_id FROM name WHERE spelling='first')")
+                for loss in ("UPDATE companion SET status='stripped'",
+                             "UPDATE companion SET expected_sha256=NULL",
+                             "UPDATE companion SET identity='rsds:other:7'",
+                             "UPDATE source SET digest='sha256:'||lower(hex(zeroblob(32)))",
+                             "UPDATE source SET path='other.cpp'",
+                             "UPDATE unit SET object='other.obj'",
+                             "UPDATE object_input SET name='other.obj'",
+                             "UPDATE definition SET line=line+1 WHERE id IN (SELECT definition_id FROM object_procedure)",
+                             "UPDATE name SET spelling='other' WHERE spelling='unused_definition' AND kind='original'",
+                             "UPDATE line_span SET line=line+1 WHERE id IN (SELECT anchor_line FROM object_procedure)",
+                             "UPDATE instance SET end=start WHERE id IN (SELECT anchor_instance FROM object_procedure)",
+                             "DELETE FROM coverage WHERE family='pdb.line'",
+                             "DELETE FROM line_span WHERE id IN (SELECT line_id FROM object_line LIMIT 1)",
+                             "UPDATE object_procedure SET procedure_offset='0000000000000001'",
+                             "UPDATE object_procedure SET line_offset=anchor_offset",
+                             "UPDATE object_procedure SET anchor_offset=procedure_offset",
+                             "UPDATE object_procedure SET anchor_linkage='other'",
+                             *census_losses,
+                             """UPDATE coverage SET scope='bogus' WHERE scope IN
+                                (SELECT unit_id FROM definition d JOIN object_procedure p
+                                 ON p.definition_id=d.id)""",
+                             "DELETE FROM coverage WHERE family='pdb.proc' AND read>0",
+                             "UPDATE coverage SET complete=0 WHERE family='pdb.inline'",
+                             "UPDATE line_instance SET attribution='ambiguous'",
+                             """INSERT INTO name SELECT i.definition_id,'original','unused_definition'
+                                FROM object_procedure p JOIN instance i ON i.id=p.anchor_instance""",
+                             """INSERT INTO map_function SELECT image_id,0,entry,'unused_definition',
+                                object,1,section,section_offset FROM map_function LIMIT 1"""):
+                    with closing(sqlite3.connect(":memory:")) as partial:
+                        db.backup(partial)
+                        assert partial.execute(loss).rowcount > 0, loss
+                        assert not partial.execute("SELECT 1 FROM object_removal").fetchone(), loss
+                        assert not partial.execute("SELECT 1 FROM removal_proof").fetchone(), loss
+                        assert partial.execute("""SELECT f.state,f.reason FROM function_state f
+                            JOIN object_procedure p USING(definition_id)""").fetchall() == [
+                                ("no_body_found", "unverified_object_removal")], loss
+                        if loss in census_losses:
+                            assert partial.execute(inline).fetchall() == [
+                                ("no_body_found", "unverified_standalone_absence")], loss
+            else:
+                assert not db.execute("SELECT 1 FROM object_procedure").fetchone()
+                if unit:
+                    assert db.execute("SELECT 1 FROM gap WHERE code='object_unit_conflict'").fetchone()
+            rows = db.execute("""SELECT n.spelling,d.line,l.line,o.linkage,e.digest FROM instance i
+                JOIN definition d ON d.id=i.definition_id JOIN name n ON n.definition_id=d.id
+                JOIN line_instance a ON a.instance_id=i.id JOIN line_span l ON l.id=a.line_id
+                LEFT JOIN object_line o ON o.line_id=l.id AND o.instance_id=i.id
+                LEFT JOIN evidence e ON e.id=o.object_id
+                WHERE n.kind='original' AND n.spelling IN ('first','second') AND a.attribution='exact'
+                ORDER BY n.spelling""").fetchall()
+            return rows, db.execute("SELECT code FROM gap WHERE code='object_mismatch'").fetchall()
+
+    sha = digest(obj)
+    assert lines("correlated", sha) == ([("first", 1, 1, "first", sha),
+                                         ("second", 2, 2, "second", sha)], [])
+    database = work / "correlated" / "index.sqlite"
+    with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True)) as db:
+        context, path, checksum, compiler = db.execute("""SELECT u.context,s.path,s.digest,d.compiler_id
+            FROM object_procedure p JOIN definition d ON d.id=p.definition_id
+            JOIN source s ON s.id=d.source_id JOIN unit u ON u.id=s.unit_id""").fetchone()
+    request = dict(request="presence", question="explain-presence", scope="fold", context=context,
+                   compiler_id=compiler, digest=checksum)
+    result = subprocess.check_output([exe, "query", "--output", database.parent],
+                                     input=json.dumps(request).encode() + b"\n", timeout=30)
+    row, summary = map(json.loads, result.splitlines())
+    assert row["presence"] == summary["status"] == "absent_in_scope"
+    (work / "other.obj").write_bytes(original)
+    override = dict(id=context, path=path, digest=checksum, compilation="compiled", object="other.obj")
+    assert lines("conflict", sha, unit=override)[0] == []
+    request = dict(request="missing", question="function-state", scope="fold",
+                   name="unused_definition", gap_detail="grouped")
+    result = subprocess.check_output([exe, "query", "--output", work / "conflict"],
+                                     input=json.dumps(request).encode() + b"\n", timeout=30)
+    summary = json.loads(result)
+    assert summary["status"] == "unknown" and summary["count"] == 0
+    assert any(g["code"] == "object_unit_conflict" for g in summary["gaps"])
+    assert lines("wrong-hash", "0" * 64) == ([], [("object_mismatch",)])
+    original_map = link_map.read_bytes()
+    link_map.write_bytes(original_map.replace(b" first ", b" other ", 1))
+    lines("wrong-public", sha, "map_publics_mismatch")
+    link_map.write_bytes(original_map.split(b"entry point at")[0])
+    lines("truncated-map", sha, "map_entry_missing")
+    link_map.write_bytes(original_map)
+
+    # A SECREL relocation without its matching SECTION is not proof of association.
+    changed = bytearray(original)
+    for i in range(struct.unpack_from("<H", changed, 2)[0]):
+        header = 20 + 40 * i
+        if changed[header:header + 8] == b".debug$S":
+            pos, = struct.unpack_from("<I", changed, header + 24)
+            for j in range(struct.unpack_from("<H", changed, header + 32)[0]):
+                if struct.unpack_from("<H", changed, pos + 10 * j + 8)[0] == 10:
+                    struct.pack_into("<H", changed, pos + 10 * j + 8, 0)
+    obj.write_bytes(changed)
+    assert lines("no-section", digest(obj))[0] == []
+
+
 def check_pages(exe, work):
+    check_linked_calls(exe, work)
+    check_folded_lines(exe, work)
     # Two unrelated, internal types have the same display spelling, not the same identity.
     for unit, count in (("left", 2), ("right", 4)):
         src = ("namespace { struct Duplicate { int data[" + str(count) + "]; }; }\n"
@@ -96,12 +369,30 @@ def check(exe, root, work):
     with closing(sqlite3.connect((graph / "index.sqlite").resolve().as_uri() + "?mode=ro", uri=True)) as db:
         cohort = db.execute("SELECT site,resolution FROM call_site WHERE resolution IN "
                             "('unresolved','unresolved_thunk') ORDER BY site").fetchall()
+        sets = set()
         for dispatch in expected["dispatch"]:
             assert dispatch["form"] == "indirect"
             site = rva(dispatch["rva"])
             assert db.execute("SELECT transfer_kind,target FROM call WHERE site=?", (site,)).fetchall() == [
                 ("indirect_call", None)]
-            assert db.execute("SELECT count(*) FROM call_candidate WHERE site=?", (site,)).fetchone() == (0,)
+            stored = db.execute("""
+                SELECT n.spelling,v.byte_offset,v.receiver_offset,o.slot_offset,o.spill,
+                       x.store_site,x.constructor_site,s.class_unique_name
+                FROM context_virtual_target v JOIN receiver_store x USING(image_id,site,table_evidence_id)
+                JOIN call_operand o USING(image_id,site)
+                JOIN debug_signature s ON s.evidence_id=v.type_evidence_id AND s.instance_id=v.context_id
+                JOIN instance i ON i.body_id=v.body_id JOIN name n USING(definition_id)
+                WHERE v.site=? AND n.kind='original' ORDER BY n.spelling""", (site,)).fetchall()
+            assert [row[0] for row in stored] == sorted(dispatch["targets"]), stored
+            assert all(byte == loaded == dispatch["slot_offset"] and subobject == 0
+                       and spill and store and ctor and unique_name
+                       for _, byte, subobject, loaded, spill, store, ctor, unique_name in stored)
+            assert db.execute("SELECT count(*) FROM call_candidate WHERE site=?", (site,)).fetchone() == (
+                len(dispatch["targets"]),)
+            source, = db.execute("SELECT set_id,shared FROM virtual_source WHERE site=?", (site,))
+            assert not source[1]  # The constructor restricts the shared layout at this site.
+            sets.add(source[0])
+        assert len(sets) == 1
     symbols = expected["symbols"]
     locals_ = batch([dict(question="symbol-detail", name=s["function"], local=s["name"]) for s in symbols])
     requests = []
@@ -196,7 +487,7 @@ def check(exe, root, work):
             page["continuation"] = summary["continuation"]
     for row, oracle in zip(answers, expected["dispatch"], strict=True):
         dispatch = row["dispatch"]
-        assert by_site[rva(oracle["rva"])] == dispatch
+        assert rva(oracle["rva"]) not in by_site
         assert not dispatch["runtime_proof"] and dispatch["site"] == rva(oracle["rva"])
         assert dispatch["declared_method"] == "transform"
         fixed = len(oracle["targets"]) == 1

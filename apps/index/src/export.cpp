@@ -18,6 +18,7 @@ constexpr auto function_indexes = schema.find("-- Function indexes");
 static_assert(split < queries && queries < function_indexes && function_indexes != schema.npos);
 constexpr std::array tables{"build",
                             "image",
+                            "module",
                             "companion",
                             "unit",
                             "source",
@@ -27,10 +28,19 @@ constexpr std::array tables{"build",
                             "instance",
                             "line_span",
                             "line_instance",
+                            "object_input",
+                            "object_line",
+                            "object_procedure",
+                            "link_map",
+                            "map_function",
                             "body",
                             "body_range",
                             "build_decision",
                             "transfer",
+                            "call_operand",
+                            "pointer_fact",
+                            "pointer_extent",
+                            "pointer_target",
                             "transfer_body",
                             "evidence",
                             "gap",
@@ -47,16 +57,25 @@ constexpr std::array tables{"build",
                             "class_descriptor",
                             "class_base",
                             "vtable",
+                            "vbtable",
+                            "virtual_base",
+                            "receiver_store",
+                            "receiver_proof",
                             "slot_record",
                             "debug_signature",
                             "compiler_relation",
                             "debug_thunk",
                             "thunk",
                             "call_site",
+                            "dynamic_lookup",
                             "call_line",
                             "call_inline",
                             "call_signature",
-                            "call_candidate"};
+                            "candidate_record",
+                            "caller_totals",
+                            "virtual_set",
+                            "virtual_source",
+                            "virtual_option"};
 
 fs::path relative_to(const fs::path& file, const std::string& path) {
     if (path.empty())
@@ -147,6 +166,30 @@ Plan make_plan(const Options& opts) {
         image.debug_digest = input_hash(image.debug);
         hash.update(std::format("|{}:{}:{}:{}", image.id, image.digest, !image.debug.empty(),
                                 image.debug_digest));
+        const auto pinned = [&](const JsonValue& item, std::string_view kind) {
+            const auto& row = object(item);
+            auto path = relative_to(opts.manifest, field(row, "path", true));
+            auto expected = field(row, "sha256", true);
+            if (expected.size() != 64 ||
+                expected.find_first_not_of("0123456789abcdef") != std::string::npos)
+                throw std::runtime_error(std::format("invalid {} SHA-256", kind));
+            auto digest = input_hash(path);
+            hash.update(std::format("|{}:{}", kind, digest));
+            return PinnedInput{std::move(path), std::move(expected), std::move(digest)};
+        };
+        if (const auto* map = find_field(image.records, "link_map"))
+            image.link_map = pinned(*map, "link_map");
+        if (const auto* objects = find_field(image.records, "objects")) {
+            if (!objects->as_array())
+                throw std::runtime_error("objects must be an array of pinned files");
+            std::set<fs::path> paths;
+            for (const auto& item : *objects->as_array()) {
+                auto input = pinned(item, "object");
+                if (!paths.insert(fs::weakly_canonical(input.path)).second)
+                    throw std::runtime_error("duplicate object");
+                image.objects.push_back(std::move(input));
+            }
+        }
         if (const auto* decisions = find_field(image.records, "decisions");
             !opts.functions && decisions && decisions->as_array()) {
             for (const auto& d : *decisions->as_array()) {
@@ -202,12 +245,27 @@ Plan make_plan(const Options& opts) {
     return plan;
 }
 
-std::string counts(Database& db) {
+std::string counts(Database& db, bool published = false) {
     std::string result = "{";
     for (const auto* table : tables) {
         if (result.size() != 1)
             result += ',';
         result += quote(table) + ":" + db.scalar(std::string("SELECT count(*) FROM ") + table);
+    }
+    if (published) {
+        // Preserve the public relation counts without enumerating the fanout.
+        result += "," + db.scalar(R"sql(
+            WITH sites AS (
+              SELECT set_id,count(*) AS n FROM virtual_source WHERE shared=1 GROUP BY set_id
+            ), options AS (
+              SELECT set_id,count(*) AS paths,sum(representative) AS candidates
+              FROM virtual_option GROUP BY set_id
+            )
+            SELECT trim(json_object(
+              'call_candidate',(SELECT count(*) FROM candidate_record)+coalesce(sum(n*candidates),0),
+              'virtual_target',(SELECT count(*) FROM virtual_path WHERE shared=0)+coalesce(sum(n*paths),0)
+            ),'{}') FROM sites JOIN options USING(set_id)
+        )sql");
     }
     return result + "}";
 }
@@ -268,6 +326,7 @@ void verify_ownership(Database& shard, const Plan& plan, unsigned id, unsigned c
                                   "class_descriptor",
                                   "class_base",
                                   "vtable",
+                                  "vbtable",
                                   "slot_record"})
             if (Statement(shard.get(), std::format("SELECT 1 FROM {} LIMIT 1", table)).next())
                 throw std::runtime_error("misplaced image metadata");
@@ -413,16 +472,39 @@ int export_index(const Options& opts) {
         shards = merge(opts, plan, db);
         db.exec("BEGIN");
         db.exec(schema.substr(split, queries - split));
+        db.exec(R"sql(
+            UPDATE companion AS c SET status=CASE g.code WHEN 'stripped-pdb' THEN 'stripped'
+                                                          ELSE 'minimal' END
+            FROM gap g WHERE c.image_id=g.image_id AND c.kind='pdb' AND c.status='matched'
+              AND g.family='pdb.module' AND g.code IN ('stripped-pdb','minimal-pdb');
+        )sql");
         associate(db, opts.functions);
         db.exec(schema.substr(queries, function_indexes - queries));
         if (opts.functions)
             db.exec(schema.substr(function_indexes));
-        resolve_calls(db);
-        associate_calls(db);
+        associate_object_lines(db, plan);
+        resolve_calls(db, plan);
+        if (!opts.functions)
+            db.exec(R"sql(
+                INSERT INTO gap
+                SELECT i.instance_id||':invocation',i.image_id,i.instance_id,'inline',
+                       CASE WHEN count(a.line_id)=0 THEN 'missing_inline_invocation'
+                            ELSE 'ambiguous_inline_invocation' END,
+                       'Unique call line in the immediate parent',i.start,i.end,i.evidence_id
+                FROM inlined_at i LEFT JOIN inline_invocation a ON a.instance_id=i.instance_id
+                GROUP BY i.instance_id HAVING count(a.line_id)<>1;
+                INSERT INTO gap
+                SELECT a.line_id||':owner',u.image_id,a.line_id,'lines',
+                       'ambiguous_line_owner','Unique compiler contribution for this line',
+                       l.start,l.end,l.evidence_id
+                FROM line_instance a JOIN line_span l ON l.id=a.line_id
+                JOIN source s ON s.id=l.source_id JOIN unit u ON u.id=s.unit_id
+                WHERE a.attribution='ambiguous' GROUP BY a.line_id;
+            )sql");
         db.finish();
         if (Statement(db.get(), "PRAGMA foreign_key_check").next())
             throw std::runtime_error("unresolved references after merge");
-        totals = counts(db);
+        totals = counts(db, true);
         losses = db.scalar("SELECT count(*) FROM gap");
         coverage = family_summary(db);
         complete =

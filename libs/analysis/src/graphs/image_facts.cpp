@@ -659,8 +659,16 @@ void Visitor::peRelocations() {
                 else {
                     const U64 va =
                         type == 3 ? u32(slot.offset) : detail::rd64(bytes, slot.offset, false);
-                    if (va >= base && region(va - base))
+                    if (va >= base && region(va - base)) {
                         rec.target_rva = va - base;
+                        // Count candidates independently of the RTTI reader, including
+                        // headers for which it could not recover a class or a slot.
+                        if (type == 10 && width == 8 && !functionSlots) {
+                            const auto target = window(*rec.target_rva);
+                            rec.locator_candidate = target.size >= 24 && u32(target.offset) == 1 &&
+                                                    u32(target.offset + 20) == *rec.target_rva;
+                        }
+                    }
                 }
             } else if (type == 4) {
                 // HIGHADJ consumes a second raw word, never another relocation site.

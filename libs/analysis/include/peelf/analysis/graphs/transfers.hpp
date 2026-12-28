@@ -18,6 +18,13 @@ struct Extent {
     std::uint64_t start{}, end{};
 };
 
+// The raw transfer operand remains intact. These are reaching instruction
+// facts, not proof that a table is virtual or that a call executed.
+struct IndirectOperand {
+    std::optional<std::uint64_t> guard_slot, address, storage, vfptr_load, slot_load, slot_offset,
+        spill, definition, receiver_entry;
+};
+
 struct Transfer {
     std::uint64_t site{};
     std::optional<std::uint64_t> target;
@@ -28,12 +35,24 @@ struct Transfer {
     std::optional<std::uint64_t> slot{};        // Transfer's own memory operand RVA.
     std::optional<std::uint64_t> loaded_slot{}; // Adjacent MOV's source RVA for a register call.
     std::uint64_t instruction_size{};
+    std::optional<IndirectOperand> operand{};
 };
 
 // A possible address materialized by code, not a transfer or a known function.
 struct CodeAddressUse {
     std::uint64_t site{}, target{};
     std::string kind; // "lea" or "mov_immediate".
+};
+
+// An ABI register value is not necessarily a formal parameter. A bounded
+// indexed location includes both endpoints, in byte strides. For a frame
+// location, base identifies the start of the shared stack-coordinate system.
+struct PointerFact {
+    std::uint64_t site{};
+    std::string_view role, kind;
+    std::optional<std::uint64_t> entry, definition, position, base, last, value, source_position;
+    std::optional<std::int64_t> offset;
+    std::optional<std::uint64_t> stride, bound_site, step_site, backedge;
 };
 
 struct ScanStats {
@@ -52,7 +71,8 @@ struct ScanStats {
     std::span<const Extent> sorted, const std::function<void(const Transfer&)>& emit,
     const std::function<void(std::uint64_t start, std::uint64_t end, std::string_view reason)>& gap,
     const std::function<void(std::uint64_t start, std::uint64_t end)>& processed_range = {},
-    const std::function<void(const CodeAddressUse&)>& use = {});
+    const std::function<void(const CodeAddressUse&)>& use = {},
+    const std::function<void(const PointerFact&)>& pointer = {});
 
 // Scan only the union of recorded body RVAs, accounting for unmapped portions as
 // gaps. Exact aliases count once; other overlaps retain ambiguous ownership.
@@ -63,7 +83,8 @@ struct ScanStats {
     std::span<const Extent> sorted, const std::function<void(const Transfer&)>& emit,
     const std::function<void(std::uint64_t start, std::uint64_t end, std::string_view reason)>& gap,
     const std::function<void(std::uint64_t start, std::uint64_t end)>& processed_range = {},
-    const std::function<void(const CodeAddressUse&)>& use = {});
+    const std::function<void(const CodeAddressUse&)>& use = {},
+    const std::function<void(const PointerFact&)>& pointer = {});
 
 // For a referenced, unowned destination selected by the caller. Inspect just
 // the instruction at rva, without resynchronizing or claiming coverage. Only

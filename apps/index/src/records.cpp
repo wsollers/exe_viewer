@@ -57,7 +57,7 @@ struct Body {
 
 // An overlap, virtual-only suffix or split across sections does not identify
 // a single file interval. The prefix maximum also catches nested sections.
-class CodeMap {
+class SectionMap {
     struct Mapping {
         Number start, end, file, backed, previous_end;
         std::string section;
@@ -65,16 +65,25 @@ class CodeMap {
     std::vector<Mapping> sections_;
 
   public:
-    CodeMap(const IBinaryImage& image, Number length) {
+    enum class Use { code, immutable_data };
+
+    SectionMap(const IBinaryImage& image, Number length, Use use = Use::code) {
         for (const auto& s : image.sections()) {
-            const auto size = s.virtual_size ? s.virtual_size : s.file_size;
+            // The ELF parser maps SHF_ALLOC to readable. Debug sections at
+            // address zero do not overlap the loaded bytes of a PIE.
+            if (image.format() == Format::ELF && !s.readable)
+                continue;
+            const auto size =
+                s.virtual_size || image.format() == Format::PE ? s.virtual_size : s.file_size;
             if (!size || s.virtual_address < image.image_base() ||
                 !checked_add_u64(s.virtual_address, size))
                 continue;
             const auto start = s.virtual_address - image.image_base();
             const auto available = s.file_offset < length ? length - s.file_offset : 0;
+            const bool eligible =
+                use == Use::code ? s.executable : s.readable && !s.writable && !s.executable;
             sections_.push_back({start, start + size, s.file_offset,
-                                 s.executable ? std::min(s.file_size, available) : 0, 0, s.name});
+                                 eligible ? std::min(s.file_size, available) : 0, 0, s.name});
         }
         std::ranges::sort(sections_, {}, &Mapping::start);
         Number previous{};
@@ -99,6 +108,48 @@ class CodeMap {
         return s.file + (begin - s.start);
     }
 };
+
+// A lookup name must terminate in the same unambiguous, file-backed read-only
+// section. Non-ASCII loader names need an encoding or code-page witness.
+Text literal(const IBinaryImage& image, std::span<const std::uint8_t> bytes, Number rva,
+             bool wide) {
+    const auto va = checked_add_u64(image.image_base(), rva);
+    if (!va)
+        return {};
+    const Section* owner = nullptr;
+    Number length{};
+    for (const auto& s : image.sections()) {
+        if (*va < s.virtual_address || *va - s.virtual_address >= s.virtual_size)
+            continue;
+        if (owner || !s.readable || s.writable || s.executable || s.file_offset > bytes.size())
+            return {};
+        const auto backed = std::min({s.virtual_size, s.file_size, bytes.size() - s.file_offset});
+        const auto delta = *va - s.virtual_address;
+        if (delta >= backed)
+            return {};
+        owner = &s;
+        length = backed - delta;
+    }
+    if (!owner)
+        return {};
+    for (const auto& s : image.sections())
+        if (s.virtual_address > *va)
+            length = std::min(length, s.virtual_address - *va);
+    const auto offset = owner->file_offset + (*va - owner->virtual_address);
+    std::string name;
+    const Number width = wide ? 2 : 1;
+    for (Number n = 0; n + width <= length; n += width) {
+        const auto c = bytes[offset + n];
+        if (wide && bytes[offset + n + 1])
+            return {};
+        if (!c)
+            return name.empty() ? Text{} : Text(std::move(name));
+        if (c < 32 || c > 126)
+            return {};
+        name.push_back(static_cast<char>(c));
+    }
+    return {};
+}
 
 struct Companion {
     std::string kind, digest, identity, method, status;
@@ -178,8 +229,15 @@ class Collector final : public Sink {
     void run();
     CallRecordSink* calls() noexcept override { return &facts_; }
     bool wants_line_spans() const noexcept override { return !out_.functions(); }
-    bool wants_vtable_points() const noexcept override { return out_.functions(); }
+    bool wants_vtable_points() const noexcept override { return true; }
     void vtable_point(Number rva) override { vtable_points_.push_back(rva); }
+    void vbtable(Number rva, std::string name, std::string locator) override {
+        consume();
+        const auto ev = evidence(std::move(locator));
+        out_.add(0, [=, image = id_](Database& db) {
+            db.run("INSERT INTO vbtable VALUES(?,?,?,?)", image, hex(rva), name, ev);
+        });
+    }
     void function(const Function&) override;
     void line(const Line&) override;
     void counts(const Counts&) override;
@@ -197,9 +255,10 @@ class Collector final : public Sink {
     std::vector<Number> vtable_points_;
     std::unordered_set<std::string> units_, populated_;
     std::map<std::string, std::string> inventory_;
+    std::map<std::string, std::string> declared_objects_;
     std::string last_source_, last_key_;
     FactWriter facts_;
-    std::optional<CodeMap> code_;
+    std::optional<SectionMap> code_;
 
     void consume() {
         if (limit_) {
@@ -214,7 +273,8 @@ class Collector final : public Sink {
     std::string evidence(std::string locator, unsigned shard = 0);
     void inventory();
     void scan(const IBinaryImage&, std::span<const std::uint8_t>);
-    void record_bodies(const IBinaryImage&);
+    void unwind(const IBinaryImage&, Number length);
+    void record_bodies(const IBinaryImage&, Number length);
     void missing(std::string family, std::string code, std::string needed) {
         gap({family, {}, family, code, needed, {}, {}});
         Counts empty;
@@ -289,11 +349,26 @@ Text Collector::source(const std::string& unit_id, const std::string& path,
 void Collector::function(const Function& f) {
     consume();
     const auto uid = unit(f.unit, f.object, f.library);
+    if (provider_ == "pdb" && !declared_objects_.empty()) {
+        if (auto declared = declared_objects_.extract(uid)) {
+            const auto& name = declared.mapped();
+            const auto leaf = std::string_view(f.object).substr(f.object.find_last_of("\\/") + 1);
+            if (name != f.object && name != leaf)
+                gap({"lines",
+                     f.unit,
+                     f.locator,
+                     "object_unit_conflict",
+                     "Manifest object agreeing with the PDB module",
+                     {},
+                     {}});
+        }
+    }
     const auto shard = owner(uid, out_.count());
     const auto ev = evidence(f.locator, shard);
     const auto sid = source(uid, f.source, f.source_digest, ev);
     const auto key = id_ + ":d:" + f.locator;
     const auto parent = f.parent.empty() ? Text{} : Text(id_ + ":d:" + f.parent);
+    const auto copy = f.inline_copy.empty() ? Text{} : Text(id_ + ":d:" + f.inline_copy);
     // A DIE or IPI identity can have several disjoint physical instances. A public
     // name or a shared address, by contrast, is not a logical identity.
     const auto definition = f.kind == "fragment" && parent ? *parent
@@ -310,8 +385,9 @@ void Collector::function(const Function& f) {
     }
     out_.add(shard, [=](Database& db) {
         if (f.kind != "fragment") {
-            db.run("INSERT INTO definition VALUES(?,?,?,?,?,?,?) ON CONFLICT(id) DO NOTHING",
-                   definition, uid, sid, f.line, f.column, f.compiler_id, ev);
+            db.run(
+                "INSERT INTO definition VALUES(?,?,?,?,nullif(?,0),?,?) ON CONFLICT(id) DO NOTHING",
+                definition, uid, sid, f.line, f.column, f.compiler_id, ev);
             if (!f.name.empty())
                 db.run("INSERT INTO name VALUES(?,?,?) ON CONFLICT DO NOTHING", definition,
                        "original", f.name);
@@ -320,9 +396,9 @@ void Collector::function(const Function& f) {
                        "linkage", f.linkage);
         }
         if (f.size || f.kind != "declaration")
-            db.run("INSERT INTO instance VALUES(?,?,?,?,?,?,?,?,?)", key, definition, body,
+            db.run("INSERT INTO instance VALUES(?,?,?,?,?,?,?,?,?,?)", key, definition, body,
                    hex(f.start), f.size ? Text(hex(f.start + f.size)) : Text{}, f.kind, parent,
-                   f.size ? "exact" : "unavailable", ev);
+                   f.size ? "exact" : "unavailable", ev, copy);
     });
 }
 
@@ -340,9 +416,9 @@ void Collector::line(const Line& line) {
     const auto key = id_ + ":l:" + line.locator;
     const auto parent = id_ + ":d:" + line.function;
     out_.add(shard, [=](Database& db) {
-        db.run("INSERT INTO line_span VALUES(?,?,?,?,?,?,?,?,?,?)", key, sid, hex(line.start),
-               address(line.end), line.line, line.column, line.end_line ? line.end_line : line.line,
-               line.end_column, line.discriminator, ev);
+        db.run("INSERT INTO line_span VALUES(?,?,?,?,?,nullif(?,0),?,nullif(?,0),?,?)", key, sid,
+               hex(line.start), address(line.end), line.line, line.column,
+               line.end_line ? line.end_line : line.line, line.end_column, line.discriminator, ev);
         if (!line.function.empty())
             db.run("INSERT INTO line_instance VALUES(?,?,?)", key, parent, "exact");
     });
@@ -384,8 +460,13 @@ void Collector::inventory() {
         Number n{};
         for (const auto& entry : *entries->as_array()) {
             const auto& row = object(entry);
-            const auto uid =
-                unit(field(row, "id", true), field(row, "object"), field(row, "library"));
+            const auto object_name = field(row, "object");
+            const auto uid = unit(field(row, "id", true), object_name, field(row, "library"));
+            if (!input_.objects.empty() && !object_name.empty()) {
+                const auto [it, added] = declared_objects_.emplace(uid, object_name);
+                if (!added && it->second != object_name)
+                    throw std::runtime_error("conflicting unit object inventory");
+            }
             const auto ev = evidence("units:" + std::to_string(n++));
             const auto digest = field(row, "digest");
             auto status = field(row, "compilation", true);
@@ -462,7 +543,48 @@ void Collector::inventory() {
     counts({"decisions", {}, "manifest decisions", expected, expected, n, 0, expected - n});
 }
 
-void Collector::record_bodies(const IBinaryImage& image) {
+void Collector::unwind(const IBinaryImage& image, Number length) {
+    const auto& functions = image.pe_runtime_functions();
+    if (functions.empty())
+        return;
+    std::vector<Extent> coverage;
+    if (image.format() == Format::PE && image.architecture() == Architecture::X86_64 &&
+        !bodies_.empty()) {
+        const SectionMap sections(image, length);
+        coverage.reserve(bodies_.size());
+        for (const auto& body : bodies_)
+            if (body.origin == "pdb" && sections.offset(body.extent.start, body.extent.end))
+                coverage.push_back(body.extent);
+        // A prefix maximum proves containment by one recorded procedure or separated
+        // extent, even with nested ranges. Never bridge adjacent or overlapping owners.
+        std::ranges::sort(coverage, {}, &Extent::start);
+        Number end{};
+        for (auto& range : coverage) {
+            end = std::max(end, range.end);
+            range.end = end;
+        }
+    }
+    for (const auto& fn : functions) {
+        const Extent range{fn.begin_address_rva, fn.end_address_rva};
+        if (range.start >= range.end)
+            continue;
+        consume();
+        const auto next = std::ranges::upper_bound(coverage, range.start, {}, &Extent::start);
+        auto locator = "runtime:" + hex(fn.file_offset);
+        if (next != coverage.begin() && std::prev(next)->end >= range.end) {
+            // Retain the original unwind interval without assigning it to an arbitrary
+            // procedure when several PDB extents contain the same bytes.
+            evidence(locator + ":pdb-covered:" + hex(range.start) + ":" + hex(range.end));
+        } else {
+            bodies_.push_back({range, evidence(std::move(locator)), "unwind"});
+        }
+    }
+}
+
+void Collector::record_bodies(const IBinaryImage& image, Number length) {
+    std::optional<SectionMap> audit;
+    if (!code_ && image.format() == Format::PE)
+        audit.emplace(image, length);
     std::stable_sort(bodies_.begin(), bodies_.end(), [](const Body& a, const Body& b) {
         return std::tie(a.extent.start, a.extent.end) < std::tie(b.extent.start, b.extent.end);
     });
@@ -488,7 +610,9 @@ void Collector::record_bodies(const IBinaryImage& image) {
                      "One unambiguous file-backed executable section",
                      b.extent.start,
                      b.extent.end});
-        } else
+        } else if (audit)
+            file = audit->offset(b.extent.start, b.extent.end, &section);
+        else
             for (const auto& s : image.sections()) {
                 if (s.virtual_address < image.image_base())
                     continue;
@@ -519,14 +643,20 @@ void Collector::record_bodies(const IBinaryImage& image) {
 void Collector::scan(const IBinaryImage& image, std::span<const std::uint8_t> bytes) {
     std::vector<Extent> extents;
     std::vector<Extent> covered;
-    extents.reserve(bodies_.size());
-    for (const auto& body : bodies_) {
+    const auto thunks = facts_.thunk_ranges();
+    extents.reserve(bodies_.size() + thunks.size());
+    for (const auto& body : bodies_)
         extents.push_back(body.extent);
-        if (code_) {
-            if (covered.empty() || body.extent.start > covered.back().end)
-                covered.push_back(body.extent);
+    if (!thunks.empty()) {
+        extents.insert(extents.end(), thunks.begin(), thunks.end());
+        std::ranges::sort(extents, {}, &Extent::start);
+    }
+    if (code_) {
+        for (const auto& extent : extents) {
+            if (covered.empty() || extent.start > covered.back().end)
+                covered.push_back(extent);
             else
-                covered.back().end = std::max(covered.back().end, body.extent.end);
+                covered.back().end = std::max(covered.back().end, extent.end);
         }
     }
     std::vector<Number> slots;
@@ -540,6 +670,8 @@ void Collector::scan(const IBinaryImage& image, std::span<const std::uint8_t> by
         if (code_) {
             if (const auto slot = t.slot ? t.slot : t.loaded_slot)
                 slots.push_back(*slot);
+            if (t.operand && t.operand->storage)
+                slots.push_back(*t.operand->storage);
             if (t.target && !inspected.contains(*t.target)) {
                 const auto it = std::ranges::upper_bound(covered, *t.target, {}, &Extent::start);
                 if (it == covered.begin() || std::prev(it)->end <= *t.target)
@@ -552,9 +684,18 @@ void Collector::scan(const IBinaryImage& image, std::span<const std::uint8_t> by
                    hex(t.site), address(t.target), t.kind, t.resolution, t.mnemonic, witness,
                    t.displacement, t.base_register, t.index_register, address(t.slot),
                    address(t.loaded_slot), hex(next), address(file));
+            if (t.operand) {
+                const auto& op = *t.operand;
+                db.run("INSERT INTO call_operand VALUES(?,?,?,?,?,?,?,?,?,?,?,?)", image_id,
+                       hex(t.site), address(op.guard_slot), address(op.address),
+                       address(op.storage), address(op.vfptr_load), address(op.slot_load),
+                       op.slot_offset, address(op.spill), address(op.definition),
+                       address(op.receiver_entry), witness);
+            }
         });
     };
     Number sites{};
+    const SectionMap readonly_data(image, bytes.size(), SectionMap::Use::immutable_data);
     const auto scan_regions = code_ ? scan_function_transfers : scan_transfers;
     auto result = scan_regions(
         image, bytes, extents,
@@ -577,7 +718,37 @@ void Collector::scan(const IBinaryImage& image, std::span<const std::uint8_t> by
                        ev);
             });
         },
-        [&](const CodeAddressUse& use) { facts_.code_use(use.site, use.target, use.kind); });
+        [&](const CodeAddressUse& use) { facts_.code_use(use.site, use.target, use.kind); },
+        [&](const PointerFact& fact) {
+            consume();
+            const auto shard = static_cast<unsigned>((fact.site >> 16) % out_.count());
+            const auto proof =
+                evidence(std::format("pointer:{}:{}", fact.role, hex(fact.site)), shard);
+            if (fact.role == "source" && fact.kind == "table") {
+                if (!fact.base || !fact.last || !fact.stride || *fact.stride == 0 ||
+                    *fact.last < *fact.base || (*fact.last - *fact.base) % *fact.stride != 0)
+                    throw std::runtime_error("inconsistent table source bounds");
+                const auto end = checked_add_u64(*fact.last, 8);
+                const auto cells = 1 + (*fact.last - *fact.base) / *fact.stride;
+                std::string section;
+                const auto file =
+                    end ? readonly_data.offset(*fact.base, *end, &section) : std::nullopt;
+                out_.add(shard, [=](Database& db) {
+                    db.run("INSERT INTO pointer_extent VALUES(?,?,?,?,?)", proof, section,
+                           address(file), cells,
+                           file ? Text{} : Text("readonly_extent_not_verified"));
+                });
+            }
+            out_.add(shard, [=, image_id = id_](Database& db) {
+                db.run("INSERT INTO pointer_fact VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                       image_id, hex(fact.site), fact.role, fact.kind, address(fact.entry),
+                       address(fact.definition), fact.position, address(fact.base),
+                       address(fact.last), address(fact.value), fact.source_position, fact.offset,
+                       fact.stride, address(fact.bound_site), address(fact.step_site),
+                       address(fact.backedge), fact.entry ? "decoder_entry" : "unknown_owner",
+                       proof);
+            });
+        });
     if (!result) {
         missing("transfers", "unsupported_decoder", result.error().message);
         if (!code_)
@@ -623,7 +794,7 @@ void Collector::scan(const IBinaryImage& image, std::span<const std::uint8_t> by
         if (const auto visited = visit_image_facts(image, bytes, facts_, std::span(slots));
             !visited)
             missing("image_facts", "image_facts_unavailable", visited.error().message);
-        if (facts_.needs_classes()) {
+        if (facts_.needs_classes() || !vtable_points_.empty()) {
             if (const auto visited =
                     visit_class_facts(image, bytes, facts_, std::span(vtable_points_));
                 !visited)
@@ -744,14 +915,7 @@ void Collector::run() {
                  std::string(warning),
                  {},
                  {}});
-        for (const auto& fn : image->pe_runtime_functions()) {
-            if (fn.end_address_rva > fn.begin_address_rva) {
-                consume();
-                bodies_.push_back({{fn.begin_address_rva, fn.end_address_rva},
-                                   evidence("runtime:" + hex(fn.file_offset)),
-                                   "unwind"});
-            }
-        }
+        unwind(*image, data.bytes().size());
         Number index{};
         for (const auto& s : image->symbols()) {
             ++index;
@@ -765,18 +929,20 @@ void Collector::run() {
             symbol.size = s.size;
             function(symbol);
         }
-        record_bodies(*image);
+        record_bodies(*image, data.bytes().size());
         recorded = true;
         if (!out_.functions()) {
             if (const auto result = visit_image_facts(*image, data.bytes(), facts_); !result)
                 missing("image_facts", "image_facts_unavailable", result.error().message);
-            if (const auto result = visit_class_facts(*image, data.bytes(), facts_); !result)
+            if (const auto result =
+                    visit_class_facts(*image, data.bytes(), facts_, std::nullopt, vtable_points_);
+                !result)
                 missing("rtti", "class_facts_unavailable", result.error().message);
         }
         scan(*image, data.bytes());
     } catch (const BudgetStop&) {
         if (!recorded)
-            record_bodies(*image);
+            record_bodies(*image, data.bytes().size());
         missing("remaining_records", "budget_stop",
                 std::format(
                     "max_records={}; observed={}; raise limit to process remaining image families",
@@ -812,6 +978,61 @@ MatchedPdb match_pdb(sqlite3* db, std::string_view scope, const Options& opts) {
             std::move(debug.data), data};
 }
 
+void record_lookups(Database& db, const Plan& plan) {
+    for (const auto& in : plan.images) {
+        if (!in.records.empty())
+            db.run("INSERT INTO module VALUES(?,?,?,?)", in.id, utf8(in.path.filename()),
+                   field(in.records, "path"), field(in.records, "debug"));
+        Statement sites(db.get(), R"sql(
+            SELECT c.site,s.name,c.import_id,a.evidence_id,a.value,h.evidence_id,h.definition
+            FROM import_slot s CROSS JOIN call_site c ON c.import_id=s.evidence_id
+            JOIN image i ON i.id=c.image_id AND i.format='PE' AND i.machine='x86-64'
+            LEFT JOIN pointer_fact a ON a.image_id=c.image_id AND a.site=c.site AND a.role='argument'
+                AND a.position=(s.name='GetProcAddress') AND a.kind='address'
+            LEFT JOIN pointer_fact h ON h.image_id=c.image_id AND h.site=c.site AND h.role='argument'
+                AND s.name='GetProcAddress' AND h.position=0 AND h.kind='return_value'
+                AND EXISTS(SELECT 1 FROM call_site r WHERE r.image_id=h.image_id AND r.site=h.definition)
+            WHERE s.image_id=? AND lower(s.library) IN ('kernel32.dll','kernelbase.dll',
+                'api-ms-win-core-libraryloader-l1-1-0.dll','api-ms-win-core-libraryloader-l1-2-0.dll')
+              AND s.name IN ('GetProcAddress','GetModuleHandleA','GetModuleHandleW',
+                              'LoadLibraryA','LoadLibraryW','LoadLibraryExA','LoadLibraryExW')
+        )sql");
+        sites.bind(1, in.id);
+        const bool has_lookup = sites.next();
+        const bool map_bound = in.link_map && !in.digest.empty() && in.digest == in.expected;
+        if (in.link_map && !map_bound)
+            record_link_map(db, in, nullptr);
+        if (!has_lookup && !map_bound)
+            continue;
+        const auto data = mapped(in.path, in.digest);
+        const auto image = parse_mapping(data);
+        if (map_bound)
+            record_link_map(db, in, image ? image->get() : nullptr);
+        if (!has_lookup)
+            continue;
+        if (!image)
+            throw std::runtime_error(image.error().message);
+        do {
+            const auto api = sites.text(1);
+            const auto optional = [&](int column) {
+                return sites.text(column).empty() ? Text{} : Text(sites.text(column));
+            };
+            const auto arg = optional(4);
+            const auto name =
+                arg ? literal(**image, data.bytes(), address_value(*arg), api.ends_with('W'))
+                    : Text{};
+            const auto module_site = optional(6);
+            const Text reason = !arg    ? Text("name_argument_not_identified")
+                                : !name ? Text("constant_name_not_verified")
+                                : api == "GetProcAddress" && !module_site
+                                    ? Text("module_handle_not_identified")
+                                    : Text{};
+            db.run("INSERT INTO dynamic_lookup VALUES(?,?,?,?,?,?,?,?,?)", in.id, sites.text(0),
+                   api, name, optional(3), optional(5), module_site, reason, sites.text(2));
+        } while (sites.next());
+    }
+}
+
 void extract(const Options& opts, const Plan& plan, Writers& out) {
     out.add(0, [&plan, max = opts.max_records, functions = opts.functions](Database& db) {
         db.run("INSERT INTO build VALUES(?,?,?,?,?,?,?,?)", plan.id, plan.variant, plan.revision,
@@ -827,17 +1048,22 @@ void extract(const Options& opts, const Plan& plan, Writers& out) {
 
 namespace {
 struct Range {
-    std::string id, unit, end;
+    std::string id, context, end;
+
+    explicit Range(const Statement& row)
+        : id(row.text(3)), context(row.text(4)), end(row.text(2)) {}
 };
 
 // Sweep sorted addresses instead of doing an unbounded range join for each site.
 void sweep(Database& db, std::string_view intervals, std::string_view points, auto emit) {
     Statement ranges(db.get(), intervals);
     Statement rows(db.get(), points);
+    if (!rows.next())
+        return;
     bool more = ranges.next();
     std::vector<Range> active;
     std::string image;
-    while (rows.next()) {
+    do {
         const auto current = rows.text(0);
         const auto point = rows.text(1);
         if (image != current) {
@@ -848,12 +1074,11 @@ void sweep(Database& db, std::string_view intervals, std::string_view points, au
         while (more && (ranges.text(0) < current ||
                         (ranges.text(0) == current && ranges.text(1) <= point))) {
             if (ranges.text(0) == current && ranges.text(2) > point)
-                active.push_back({std::string(ranges.text(3)), std::string(ranges.text(4)),
-                                  std::string(ranges.text(2))});
+                active.emplace_back(ranges);
             more = ranges.next();
         }
         emit(rows, active);
-    }
+    } while (rows.next());
 }
 } // namespace
 
@@ -876,7 +1101,7 @@ void associate_calls(Database& db) {
           points, [&](const Statement& row, const std::vector<Range>& active) {
               for (const auto& frame : active)
                   if (std::ranges::none_of(
-                          active, [&](const Range& child) { return child.unit == frame.id; }))
+                          active, [&](const Range& child) { return child.context == frame.id; }))
                       db.run("INSERT INTO call_inline VALUES(?,?,?)", row.text(0), row.text(1),
                              frame.id);
           });
@@ -907,7 +1132,7 @@ void associate(Database& db, bool functions) {
               WHERE c.id=i.parent_id AND i.kind='inline' AND i.body_id IS NULL)
         UPDATE instance AS i SET body_id=c.body_id FROM children c WHERE c.id=i.id;
     )sql");
-    constexpr auto physical = "SELECT b.image_id,r.start,r.end,b.id,'' FROM body_range r "
+    constexpr auto physical = "SELECT b.image_id,r.start,r.end,b.id,r.start FROM body_range r "
                               "JOIN body b ON b.id=r.body_id ORDER BY 1,2,3,4";
     const auto link = [&](const Statement& row, const std::vector<Range>& active) {
         for (const auto& r : active)
@@ -916,6 +1141,21 @@ void associate(Database& db, bool functions) {
     };
     sweep(db, physical, "SELECT image_id,site,site,'caller' FROM transfer ORDER BY image_id,site",
           link);
+    // A join can discard the incoming register state inside a known procedure.
+    // Recover just the containing range; never restore the lost value or frame.
+    sweep(db, physical,
+          "SELECT image_id,site,evidence_id FROM pointer_fact WHERE entry IS NULL "
+          "ORDER BY image_id,site,evidence_id",
+          [&](const Statement& row, const std::vector<Range>& active) {
+              if (active.size() == 1)
+                  db.run("UPDATE pointer_fact SET entry=?,entry_basis='containing_range' "
+                         "WHERE evidence_id=?",
+                         active.front().context, row.text(2));
+              else if (!active.empty())
+                  db.run(
+                      "UPDATE pointer_fact SET entry_basis='ambiguous_owner' WHERE evidence_id=?",
+                      row.text(2));
+          });
     if (functions)
         return;
     sweep(db, physical,
@@ -926,15 +1166,16 @@ void associate(Database& db, bool functions) {
           "SELECT u.image_id,i.start,i.end,i.id,u.id FROM instance i JOIN definition d ON "
           "d.id=i.definition_id "
           "JOIN unit u ON u.id=d.unit_id WHERE i.end IS NOT NULL ORDER BY 1,2,3,4",
-          "SELECT u.image_id,l.start,l.id,u.id FROM line_span l JOIN source s ON s.id=l.source_id "
-          "JOIN unit u ON u.id=s.unit_id WHERE NOT EXISTS(SELECT 1 FROM line_instance a WHERE "
-          "a.line_id=l.id) "
-          "ORDER BY 1,2,3",
+          "SELECT u.image_id,l.start,l.id,u.id,l.end FROM line_span l "
+          "JOIN source s ON s.id=l.source_id JOIN unit u ON u.id=s.unit_id "
+          "WHERE NOT EXISTS(SELECT 1 FROM line_instance a WHERE a.line_id=l.id) ORDER BY 1,2,3",
           [&](const Statement& row, const std::vector<Range>& active) {
+              const auto unit = row.text(3);
+              const auto end = row.text(4);
               const auto matching = std::ranges::count_if(
-                  active, [&](const Range& r) { return r.unit == row.text(3); });
+                  active, [&](const Range& r) { return r.context == unit && r.end >= end; });
               for (const auto& r : active) {
-                  if (matching && r.unit != row.text(3))
+                  if (r.end < end || (matching && r.context != unit))
                       continue;
                   const auto status = matching == 1                   ? "exact"
                                       : matching || active.size() > 1 ? "ambiguous"
