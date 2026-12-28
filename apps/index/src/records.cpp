@@ -28,6 +28,11 @@ namespace {
 using Number = std::uint64_t;
 using Text = std::optional<std::string>;
 
+bool source_sha256(std::string_view digest) {
+    return digest.size() == 71 && digest.starts_with("sha256:") &&
+           digest.find_first_not_of("0123456789abcdef", 7) == digest.npos;
+}
+
 std::string match(IdentityVerdict verdict) {
     if (verdict == IdentityVerdict::Verified)
         return "matched";
@@ -450,6 +455,10 @@ void Collector::gap(const Loss& g) {
 void Collector::inventory() {
     provider_ = "manifest";
     digest_ = plan_.manifest_digest;
+    struct Declaration {
+        std::string id, source, name;
+    };
+    std::map<std::pair<std::string, std::string>, Declaration> declarations;
     const auto* entries = find_field(input_.records, "units");
     if (!entries && !out_.functions()) {
         missing("inventory", "missing_inventory",
@@ -461,8 +470,9 @@ void Collector::inventory() {
         for (const auto& entry : *entries->as_array()) {
             const auto& row = object(entry);
             const auto object_name = field(row, "object");
+            const auto* definitions = out_.functions() ? nullptr : find_field(row, "definitions");
             const auto uid = unit(field(row, "id", true), object_name, field(row, "library"));
-            if (!input_.objects.empty() && !object_name.empty()) {
+            if ((!input_.objects.empty() || definitions) && !object_name.empty()) {
                 const auto [it, added] = declared_objects_.emplace(uid, object_name);
                 if (!added && it->second != object_name)
                     throw std::runtime_error("conflicting unit object inventory");
@@ -482,9 +492,41 @@ void Collector::inventory() {
                      {},
                      {}});
             }
-            source(uid, field(row, "path", true), digest, ev, status);
+            const auto sid = source(uid, field(row, "path", true), digest, ev, status);
+            if (!definitions)
+                continue;
+            if (!definitions->as_array() || !source_sha256(digest))
+                throw std::runtime_error(
+                    "definitions require an array and a SHA-256 source identity");
+            Number position{};
+            for (const auto& item : *definitions->as_array()) {
+                const auto& decl = object(item);
+                const auto name = field(decl, "definition", true);
+                const auto compiler = field(decl, "compiler_id", true);
+                const auto* start = find_field(decl, "line");
+                const auto* column = find_field(decl, "column");
+                const auto line = start ? start->as_i64().value_or(0) : 0;
+                const auto col = column ? column->as_i64().value_or(0) : 0;
+                if (line <= 0 || line > UINT32_MAX || (column && (col <= 0 || col > UINT32_MAX)))
+                    throw std::runtime_error("invalid source definition position");
+                const auto id = std::format("{}:inventory:{}", id_, declarations.size());
+                if (!declarations.emplace(std::pair{uid, compiler}, Declaration{id, *sid, name})
+                         .second)
+                    throw std::runtime_error("duplicate compiler identity in unit inventory");
+                const auto witness =
+                    evidence(std::format("units:{}:definitions:{}", n - 1, position++));
+                out_.add(owner(uid, out_.count()), [=](Database& db) {
+                    db.run("INSERT INTO definition VALUES(?,?,?,?,nullif(?,0),?,?)", id, uid, sid,
+                           static_cast<Number>(line), static_cast<Number>(col), compiler, witness);
+                    db.run("INSERT INTO name VALUES(?,'original',?)", id, name);
+                });
+            }
         }
         counts({"inventory", {}, "manifest units", n, n, n});
+        if (!declarations.empty()) {
+            const auto count = declarations.size();
+            counts({"source_definitions", {}, "manifest definitions", count, count, count});
+        }
     }
     if (out_.functions())
         return;
@@ -506,11 +548,9 @@ void Collector::inventory() {
         const auto compiler = field(row, "compiler_id");
         const auto extent = field(row, "extent");
         const auto digest = field(row, "digest");
-        if (!extent.empty() &&
-            (extent != "all_instances_in_image" || compiler.empty() ||
-             (decision != "linker_discarded" && decision != "not_emitted") ||
-             field(row, "source", true).empty() || !digest.starts_with("sha256:") ||
-             digest.size() != 71 || digest.find_first_not_of("0123456789abcdef", 7) != digest.npos))
+        if (!extent.empty() && (extent != "all_instances_in_image" || compiler.empty() ||
+                                (decision != "linker_discarded" && decision != "not_emitted") ||
+                                field(row, "source", true).empty() || !source_sha256(digest)))
             throw std::runtime_error("invalid exhaustive disposition identity or scope");
         const auto locator = field(row, "locator", true);
         const auto artifact = field(row, "artifact", true);
@@ -530,11 +570,18 @@ void Collector::inventory() {
         const auto ev = evidence(locator);
         const auto key = id_ + ":decision:" + std::to_string(n++);
         const auto sid = source(uid, field(row, "source"), digest, ev);
+        const auto it = declarations.find({uid, compiler});
+        const auto definition =
+            it != declarations.end() && it->second.source == sid && it->second.name == name
+                ? it->second.id
+                : key;
         out_.add(owner(uid, out_.count()), [=, image = id_](Database& db) {
-            db.run("INSERT INTO definition VALUES(?,?,?,0,0,?,?)", key, uid, sid, compiler, ev);
-            db.run("INSERT INTO name VALUES(?,?,?)", key, "original", name);
-            db.run("INSERT INTO build_decision VALUES(?,?,?,?,?,?,?,?)", key, image, uid, key,
-                   decision, reason, ev, extent);
+            if (definition == key) {
+                db.run("INSERT INTO definition VALUES(?,?,?,0,0,?,?)", key, uid, sid, compiler, ev);
+                db.run("INSERT INTO name VALUES(?,?,?)", key, "original", name);
+            }
+            db.run("INSERT INTO build_decision VALUES(?,?,?,?,?,?,?,?)", key, image, uid,
+                   definition, decision, reason, ev, extent);
         });
     }
     digest_ = plan_.manifest_digest;
@@ -1032,6 +1079,49 @@ MatchedPdb match_pdb(sqlite3* db, std::string_view scope, const Options& opts) {
             std::move(debug.data), data};
 }
 
+namespace {
+void associate_declarations(Database& db) {
+    if (!Statement(db.get(), "SELECT 1 FROM coverage WHERE family='source_definitions' LIMIT 1")
+             .next())
+        return;
+    // Preserve instance IDs, parentage and the native evidence on each instance.
+    // Only a compiler ID or a positively bound COFF symbol can join a declaration.
+    db.exec(R"sql(
+        CREATE TEMP TABLE identity_match AS
+        SELECT a.id AS inventory_id,min(d.id) AS native_id
+        FROM definition a JOIN evidence e ON e.id=a.evidence_id AND e.format='manifest'
+        JOIN source s ON s.id=a.source_id AND s.compilation='compiled'
+        JOIN name n ON n.definition_id=a.id AND n.kind='original'
+        JOIN name k ON k.spelling=n.spelling AND k.kind='original'
+        JOIN definition d ON d.id=k.definition_id AND d.source_id=s.id AND d.unit_id=a.unit_id
+        WHERE a.id<>d.id AND a.line=d.line AND (a.col IS NULL OR d.col IS NULL OR a.col=d.col)
+          AND NOT EXISTS(SELECT 1 FROM gap g WHERE g.scope=a.unit_id AND g.code='object_unit_conflict')
+          AND ((d.compiler_id=a.compiler_id AND EXISTS(
+                 SELECT 1 FROM object_procedure p WHERE p.definition_id=d.id))
+            OR (d.compiler_id=a.compiler_id AND EXISTS(
+                 SELECT 1 FROM instance i WHERE i.definition_id=d.id AND i.attribution='exact'))
+            OR (d.compiler_id='' AND EXISTS(
+                 SELECT 1 FROM instance i JOIN object_line o ON o.instance_id=i.id
+                 JOIN line_span l ON l.id=o.line_id JOIN name link ON link.definition_id=i.definition_id
+                 WHERE i.definition_id=d.id AND i.kind='standalone' AND i.attribution='exact'
+                   AND link.kind='linkage' AND link.spelling=o.linkage AND o.linkage=a.compiler_id
+                   AND l.source_id=s.id AND l.start=i.start AND l.line=a.line)))
+        GROUP BY a.id HAVING count(*)=1;
+        UPDATE object_procedure AS p SET inventory_evidence_id=a.evidence_id
+          FROM identity_match x JOIN definition a ON a.id=x.inventory_id WHERE p.definition_id=x.native_id;
+        UPDATE definition AS d SET compiler_id=a.compiler_id,col=coalesce(a.col,d.col),
+          evidence_id=CASE WHEN EXISTS(SELECT 1 FROM object_procedure p WHERE p.definition_id=d.id)
+                           THEN d.evidence_id ELSE a.evidence_id END
+          FROM identity_match x JOIN definition a ON a.id=x.inventory_id WHERE d.id=x.native_id;
+        UPDATE build_decision AS b SET definition_id=x.native_id
+          FROM identity_match x WHERE b.definition_id=x.inventory_id;
+        DELETE FROM name WHERE definition_id IN (SELECT inventory_id FROM identity_match);
+        DELETE FROM definition WHERE id IN (SELECT inventory_id FROM identity_match);
+        DROP TABLE identity_match;
+    )sql");
+}
+} // namespace
+
 void record_lookups(Database& db, const Plan& plan) {
     for (const auto& in : plan.images) {
         if (!in.records.empty())
@@ -1085,6 +1175,8 @@ void record_lookups(Database& db, const Plan& plan) {
                    api, name, optional(3), optional(5), module_site, reason, sites.text(2));
         } while (sites.next());
     }
+    associate_object_lines(db, plan);
+    associate_declarations(db);
 }
 
 void extract(const Options& opts, const Plan& plan, Writers& out) {

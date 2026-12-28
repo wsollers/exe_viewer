@@ -18,6 +18,10 @@ CREATE TABLE unit(id TEXT PRIMARY KEY, image_id TEXT REFERENCES image, context T
 CREATE TABLE source(id TEXT PRIMARY KEY, unit_id TEXT REFERENCES unit, path TEXT, mapped_path TEXT,
                     digest TEXT, compilation TEXT, evidence_id TEXT REFERENCES evidence) WITHOUT ROWID;
 CREATE TABLE remap(original TEXT PRIMARY KEY, replacement TEXT) WITHOUT ROWID;
+-- Audit units[].definitions[]: definition (original spelling), compiler_id
+-- (unique in the unit), line and optional column, on a sha256: source. The
+-- manifest identifies a construct, not an emission or removal. A matching
+-- decision keeps its own artifact evidence even when sharing this definition.
 CREATE TABLE definition(id TEXT PRIMARY KEY, unit_id TEXT REFERENCES unit, source_id TEXT REFERENCES source,
                         line INTEGER, col INTEGER, compiler_id TEXT, evidence_id TEXT REFERENCES evidence) WITHOUT ROWID;
 CREATE TABLE name(definition_id TEXT REFERENCES definition, kind TEXT, spelling TEXT,
@@ -38,10 +42,12 @@ CREATE TABLE line_instance(line_id TEXT REFERENCES line_span, instance_id TEXT R
 CREATE TABLE object_input(image_id TEXT REFERENCES image, name TEXT, sha256 TEXT,
                           expected_sha256 TEXT, status TEXT,
                           evidence_id TEXT PRIMARY KEY REFERENCES evidence) WITHOUT ROWID;
+-- Local symbols need an exact positive static map row, addressed by
+-- (object_input.image_id, map_line). A missing static does not prove removal.
 CREATE TABLE object_line(line_id TEXT REFERENCES line_span, instance_id TEXT REFERENCES instance,
                          object_id TEXT REFERENCES object_input, linkage TEXT, symbol_index INTEGER,
-                         procedure_offset TEXT, line_offset TEXT,
-                         PRIMARY KEY(line_id,instance_id,object_id)) WITHOUT ROWID;
+                         procedure_offset TEXT, line_offset TEXT, map_line INTEGER,
+                         PRIMARY KEY(line_id,instance_id,object_id,line_offset)) WITHOUT ROWID;
 CREATE TABLE object_procedure(definition_id TEXT PRIMARY KEY REFERENCES definition,
                               object_id TEXT REFERENCES object_input, symbol_index INTEGER,
                               procedure_offset TEXT, line_offset TEXT, code_size INTEGER,
@@ -49,6 +55,7 @@ CREATE TABLE object_procedure(definition_id TEXT PRIMARY KEY REFERENCES definiti
                               anchor_line TEXT, anchor_instance TEXT REFERENCES instance,
                               anchor_linkage TEXT, anchor_line_number INTEGER, source_digest TEXT,
                               source_path TEXT, source_line INTEGER, procedure_name TEXT,
+                              inventory_evidence_id TEXT REFERENCES evidence,
                               FOREIGN KEY(anchor_line,anchor_instance) REFERENCES line_instance) WITHOUT ROWID;
 CREATE TABLE link_map(image_id TEXT PRIMARY KEY REFERENCES image, name TEXT, sha256 TEXT,
                       expected_sha256 TEXT, status TEXT, evidence_id TEXT REFERENCES evidence) WITHOUT ROWID;
@@ -292,6 +299,7 @@ CREATE INDEX virtual_by_body ON virtual_option(body_id,set_id);
 CREATE INDEX virtual_sites ON virtual_source(set_id,shared);
 CREATE INDEX source_origins ON pointer_target(source_id);
 CREATE INDEX map_spelling ON map_function(image_id,spelling,entry);
+CREATE INDEX object_instance ON object_line(instance_id,linkage);
 -- A complete record census requires an independently framed globals stream
 -- and all DBI modules. A missing count is not the same as a count of zero.
 CREATE VIEW checked_pdb_procedures AS
@@ -425,6 +433,8 @@ CREATE VIEW object_removal AS
    AND NOT EXISTS(SELECT 1 FROM link_map x WHERE x.image_id=m.id AND
                   (x.status IS NOT 'matched' OR x.sha256 IS NOT x.expected_sha256))
    AND NOT EXISTS(SELECT 1 FROM map_function x WHERE x.image_id=m.id AND x.spelling IN (n.spelling,link.spelling))
+   AND NOT EXISTS(SELECT 1 FROM definition other WHERE other.unit_id=u.id
+                  AND other.compiler_id=d.compiler_id AND other.id<>d.id)
    AND NOT EXISTS(SELECT 1 FROM name x JOIN definition other ON other.id=x.definition_id
                   JOIN unit owner ON owner.id=other.unit_id
                   WHERE x.spelling IN (n.spelling,link.spelling) AND owner.image_id=m.id AND other.id<>d.id)
@@ -438,12 +448,19 @@ CREATE VIEW removal_proof AS
  JOIN unit u ON u.id=x.unit_id AND u.id=d.unit_id
  JOIN image m ON m.id=x.image_id AND m.id=u.image_id
  JOIN companion c ON c.image_id=m.id
- JOIN evidence e ON e.id=x.evidence_id AND e.id=d.evidence_id AND e.image_id=m.id
+ JOIN evidence e ON e.id=x.evidence_id AND e.image_id=m.id
+ JOIN evidence decl ON decl.id=d.evidence_id AND decl.image_id=m.id
  JOIN evidence src ON src.id=s.evidence_id AND src.image_id=m.id
  JOIN build b ON b.id=m.build_id AND b.manifest_sha256=src.digest
  JOIN name n ON n.definition_id=d.id AND n.kind='original'
  WHERE x.extent='all_instances_in_image' AND x.decision IN ('linker_discarded','not_emitted')
    AND e.format='link_record' AND e.method='builtin' AND e.locator<>'' AND length(e.digest)=64
+   AND (e.id=d.evidence_id OR (decl.format='manifest' AND decl.method='builtin'
+        AND decl.digest=b.manifest_sha256 AND decl.locator GLOB 'units:*:definitions:*'
+        AND d.line>0 AND EXISTS(SELECT 1 FROM coverage f WHERE f.image_id=m.id AND f.scope=m.id
+          AND f.family='source_definitions' AND f.complete=1 AND f.expected=f.read
+          AND f.read=f.emitted AND f.emitted>0)))
+   AND NOT EXISTS(SELECT 1 FROM build_decision z WHERE z.definition_id=d.id AND z.id<>x.id)
    AND src.format='manifest' AND src.method='builtin' AND s.path<>'' AND s.compilation='compiled'
    AND d.compiler_id<>'' AND length(s.digest)=71 AND substr(s.digest,1,7)='sha256:'
    AND (SELECT count(DISTINCT f.family) FROM coverage f WHERE f.image_id=m.id AND f.scope=m.id
@@ -452,7 +469,8 @@ CREATE VIEW removal_proof AS
    AND m.status='matched' AND m.sha256=m.expected_sha256 AND c.status='matched'
    AND NOT EXISTS(SELECT 1 FROM instance i WHERE i.definition_id=d.id)
    AND NOT EXISTS(SELECT 1 FROM gap g WHERE (g.image_id=m.id OR g.image_id IS NULL)
-                  AND g.family IN ('decisions','inventory','remaining_records','link_map'))
+                  AND (g.family IN ('decisions','inventory','remaining_records','link_map','source_definitions')
+                       OR (g.scope=d.unit_id AND g.code='object_unit_conflict')))
    AND NOT EXISTS(SELECT 1 FROM map_function x WHERE x.image_id=m.id AND x.spelling IN (n.spelling,d.compiler_id))
    AND NOT EXISTS(SELECT 1 FROM definition other WHERE other.unit_id=u.id
                   AND other.compiler_id=d.compiler_id AND other.id<>d.id)
@@ -930,13 +948,15 @@ CREATE VIEW family_status AS
  FROM totals FULL OUTER JOIN losses USING(image_id,family);
 -- A state belongs to a particular recorded identity. An inline host is not
 -- an out-of-line body of its inlinee, and publics do not create folded owners.
+-- is_shared and is_split are independent positive record flags for physical
+-- owners. A zero is not a completeness claim. NULL means no such owner.
 CREATE VIEW function_state AS
  WITH physical AS (
    SELECT DISTINCT definition_id,body_id,kind FROM instance
    WHERE kind IN ('standalone','fragment') AND body_id IS NOT NULL
    UNION ALL SELECT DISTINCT definition_id,body_id,'public' FROM entry_alias
  ), states AS (
-   SELECT u.image_id,d.id AS definition_id,p.body_id,
+   SELECT u.image_id,d.id AS definition_id,p.body_id,p.kind,
           CASE WHEN p.kind='fragment' THEN 'code_part'
                WHEN p.kind='standalone' AND EXISTS(
                  SELECT 1 FROM instance i WHERE i.body_id=p.body_id AND i.kind='standalone'
@@ -944,6 +964,12 @@ CREATE VIEW function_state AS
                WHEN p.body_id IS NOT NULL THEN 'body'
                WHEN EXISTS(SELECT 1 FROM instance i WHERE i.definition_id=d.id AND i.kind='inline') THEN
                  CASE WHEN d.compiler_id<>'' AND u.image_id IN (SELECT image_id FROM checked_pdb_procedures)
+                       AND NOT EXISTS(
+                         SELECT 1 FROM instance i LEFT JOIN instance host ON host.id=i.parent_id
+                         WHERE i.definition_id=d.id AND i.kind='inline'
+                           AND (i.attribution IS NOT 'exact' OR i.body_id IS NULL OR host.attribution IS NOT 'exact'
+                                OR host.start IS NULL OR host.end IS NULL
+                                OR host.body_id IS NOT i.body_id OR host.start>i.start OR host.end<i.end))
                        AND NOT EXISTS(
                        SELECT 1 FROM name n JOIN name other ON other.spelling=n.spelling
                        JOIN instance i ON i.definition_id=other.definition_id
@@ -962,10 +988,22 @@ CREATE VIEW function_state AS
                THEN 'unverified_object_removal'
                WHEN EXISTS(SELECT 1 FROM instance i WHERE i.definition_id=states.definition_id AND i.kind='inline')
                THEN 'unverified_standalone_absence' ELSE 'missing_body_or_removal_proof' END
-        END AS reason,evidence_id
+        END AS reason,
+        CASE WHEN state='not_in_binary' THEN coalesce(
+            (SELECT x.evidence_id FROM build_decision x WHERE x.definition_id=states.definition_id),
+            evidence_id) ELSE evidence_id END AS evidence_id,
+        CASE WHEN kind IN ('standalone','fragment') THEN EXISTS(
+          SELECT 1 FROM instance i WHERE i.body_id=states.body_id AND i.kind IN ('standalone','fragment')
+            AND i.definition_id<>states.definition_id) END AS is_shared,
+        CASE WHEN kind IN ('standalone','fragment') THEN EXISTS(
+          SELECT 1 FROM instance f JOIN instance p ON p.id=f.parent_id AND p.kind='standalone'
+          WHERE f.kind='fragment' AND f.definition_id=states.definition_id AND f.definition_id=p.definition_id
+            AND f.attribution='exact' AND p.attribution='exact'
+            AND states.body_id IN (p.body_id,f.body_id) AND p.body_id IS NOT NULL AND f.body_id IS NOT NULL
+            AND (p.end<=f.start OR f.end<=p.start)) END AS is_split
  FROM states
- UNION ALL SELECT image_id,NULL,NULL,'import',NULL,evidence_id FROM import_slot
- UNION ALL SELECT image_id,NULL,NULL,'thunk',NULL,evidence_id FROM debug_thunk;
+ UNION ALL SELECT image_id,NULL,NULL,'import',NULL,evidence_id,NULL,NULL FROM import_slot
+ UNION ALL SELECT image_id,NULL,NULL,'thunk',NULL,evidence_id,NULL,NULL FROM debug_thunk;
 -- Count physical call references once per destination, not once per name,
 -- alternative path or logical caller. NULL owner includes competing owners.
 CREATE VIEW individual_reference AS
