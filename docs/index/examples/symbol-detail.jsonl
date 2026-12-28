@@ -1,0 +1,5 @@
+{"request":"formal","scope":"image-1","question":"symbol-detail","name":"inspect_message","local":"header","gap_detail":"grouped"}
+{"request":"shadow","scope":"image-1","question":"symbol-detail","name":"inspect_message","local":"stamp","gap_detail":"grouped"}
+{"request":"locations","scope":"image-1","question":"symbol-detail","name":"read_kind","local":"tag","gap_detail":"grouped"}
+{"request":"unavailable","scope":"image-1","question":"symbol-detail","name":"read_kind","local":"unused_code","gap_detail":"grouped"}
+{"request":"structure","scope":"image-1","question":"walk-functions","name":"main","direction":"callees","depth":2,"gap_detail":"grouped"}

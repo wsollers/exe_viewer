@@ -17,6 +17,16 @@ std::uint64_t number(std::string_view input, std::uint64_t maximum = UINT64_MAX)
 }
 
 int run(const std::vector<std::string>& args) {
+    if (args.size() == 2 && args[1] == "--capabilities") {
+        std::cout << R"({"schema_version":)" << schema_version
+                  << R"(,"modes":["audit","functions"],"symbol-detail":{"version":1,)"
+                     R"("mode":"functions","format":"PE","backend":"builtin","lazy":true,)"
+                     R"("inputs":["--image","--debug"],"companion":"pdb","scope":"image",)"
+                     R"("selectors":["name","definition_id","instance_id","body_id"],)"
+                     R"("filters":["local","rva"],"value_flow":false}})"
+                  << '\n';
+        return 0;
+    }
     if (args.size() == 2 && args[1] == "--version") {
         std::cout << "{\"schema_version\":" << schema_version
                   << ",\"backend\":\"builtin\",\"version\":" << quote(version)
@@ -26,15 +36,18 @@ int run(const std::vector<std::string>& args) {
         return 0;
     }
     if (args.size() < 2 || args[1] == "--help") {
-        std::cout << "peelf-index export|merge --output DIR (--image FILE [--debug FILE] | "
-                     "--manifest FILE)\n"
-                     "    [--mode audit|functions] [--threads N] [--shards N] [--output-map JSON] "
-                     "[--shard K/N] "
-                     "[--max-records N]\n"
-                     "peelf-index query --output DIR < requests.jsonl\n"
-                     "peelf-index import-run --output DIR --dataset DB --report FILE\n"
-                     "peelf-index test-observation --output DIR --dataset DB < requests.jsonl\n"
-                     "peelf-index compare --output DIR --other DIR < requests.jsonl\n";
+        std::cout
+            << "peelf-index export|merge --output DIR (--image FILE [--debug FILE] | "
+               "--manifest FILE)\n"
+               "    [--mode audit|functions] [--threads N] [--shards N] [--output-map JSON] "
+               "[--shard K/N] "
+               "[--max-records N]\n"
+               "peelf-index query --output DIR [--image PE --debug PDB] < requests.jsonl\n"
+               "    symbol-detail: opt-in functions query; exact pair required, no value flow\n"
+               "peelf-index --capabilities\n"
+               "peelf-index import-run --output DIR --dataset DB --report FILE\n"
+               "peelf-index test-observation --output DIR --dataset DB < requests.jsonl\n"
+               "peelf-index compare --output DIR --other DIR < requests.jsonl\n";
         return args.size() < 2 ? 1 : 0;
     }
     Options opts;
@@ -52,9 +65,9 @@ int run(const std::vector<std::string>& args) {
             std::u8string_view(reinterpret_cast<const char8_t*>(value.data()), value.size()));
         if (option == "--output")
             opts.output = path;
-        else if (producing && option == "--image")
+        else if ((producing || command == "query") && option == "--image")
             opts.image = path;
-        else if (producing && option == "--debug")
+        else if ((producing || command == "query") && option == "--debug")
             opts.debug = path;
         else if (producing && option == "--manifest")
             opts.manifest = path;
@@ -101,9 +114,11 @@ int run(const std::vector<std::string>& args) {
     Published index(opts.output);
     if (index.functions && command != "query")
         throw std::runtime_error("observations and comparisons require audit indexes");
-    if (command == "query")
-        query(index.db.get(), index.digest, index.functions, std::cin, std::cout);
-    else if (command == "import-run" && !opts.dataset.empty() && !opts.report.empty())
+    if (command == "query") {
+        if (opts.image.empty() != opts.debug.empty())
+            throw std::invalid_argument("query requires both --image and --debug or neither");
+        query(index.db.get(), index.digest, index.functions, opts, std::cin, std::cout);
+    } else if (command == "import-run" && !opts.dataset.empty() && !opts.report.empty())
         import_run(index.db.get(), index.digest, opts.report, opts.dataset);
     else if (command == "test-observation" && !opts.dataset.empty())
         observation(index.db.get(), index.digest, opts.dataset, std::cin, std::cout);

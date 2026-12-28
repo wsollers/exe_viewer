@@ -22,7 +22,8 @@ struct Options {
     bool merge{}, functions{};
 };
 int export_index(const Options&);
-void query(sqlite3*, std::string_view, bool functions, std::istream&, std::ostream&);
+void query(sqlite3*, std::string_view, bool functions, const Options&, std::istream&,
+           std::ostream&);
 void import_run(sqlite3*, std::string_view, const fs::path&, const fs::path&);
 void observation(sqlite3*, std::string_view, const fs::path&, std::istream&, std::ostream&);
 void compare(sqlite3*, sqlite3*, std::istream&, std::ostream&);

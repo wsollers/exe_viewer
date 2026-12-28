@@ -1,0 +1,20 @@
+// SPDX-License-Identifier: BSD-2-Clause
+#pragma once
+
+#include "index.hpp"
+
+#include <peelf/images/common/shared_image.hpp>
+#include <peelf/storage/bytes.hpp>
+
+namespace peelf::index {
+struct MatchedPdb {
+    std::string scope, digest;
+    std::unique_ptr<IBinaryImage> image;
+    storage::ByteLease debug;
+};
+
+MatchedPdb match_pdb(sqlite3*, std::string_view scope, const Options&);
+std::string_view append_symbol_detail(std::string&, sqlite3*, const MatchedPdb&,
+                                      std::string_view instance, std::string_view local,
+                                      std::string_view rva);
+} // namespace peelf::index

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause
 #include <peelf/symbols/index/records.hpp>
+#include <peelf/symbols/index/variable_records.hpp>
 #include <peelf/symbols/pdb/pdb.hpp>
 
 #include "pdb_builder.hpp"
@@ -406,6 +407,62 @@ struct InlineSymbols {
     }
 };
 
+TEST(IndexPdb, LazyProcedureUsesRecordedOffsetsWithoutScanningOtherSymbolsOrTypeBuckets) {
+    InlineSymbols symbols;
+    symbols.append(local(0x1001u, "header"));
+    const auto child = symbols.site(4u, 0x1000u, {12, 4, 8, 12, 5, 19});
+    symbols.append(local(0x75u, "omitted", 0x100u));
+    symbols.close(child);
+    auto msf = symbols.finish();
+    const auto pe = make_pe64_with_rsds_and_text(guid, 1u, "test.pdb");
+    const auto image = peelf::parse_image(pe);
+    ASSERT_TRUE(image);
+    // Deliberately break framing before the selected PROC and before its type
+    // bucket. An eager visitor cannot recover either by scanning from byte zero.
+    const auto child_end = static_cast<std::uint32_t>(symbols.bytes.size() - 4u);
+    symbols.bytes.insert(symbols.bytes.begin() + 4, 4u, 0xffu);
+    write_u32_at(symbols.bytes, 16u, static_cast<std::uint32_t>(symbols.bytes.size() - 4u));
+    write_u32_at(symbols.bytes, child + 8u, 8u);
+    write_u32_at(symbols.bytes, child + 12u, child_end);
+    ByteWriter module_data;
+    module_data.bytes(symbols.bytes);
+    const std::array modules{module(msf, 6u, module_data)};
+    msf.set_stream(3u, make_dbi_stream(1u, 0xffffu, modules));
+    const std::array types{std::vector<std::uint8_t>(4u, 0xffu), words(0x1002u, {0x75u, 0u})};
+    auto tpi = make_tpi_stream(types);
+    write_u16_at(tpi, 20u, 7u);
+    write_u32_at(tpi, 44u, 16u);
+    msf.set_stream(2u, tpi);
+    ByteWriter anchors;
+    for (auto field : {0x1000u, 0u, 0x1001u, 4u})
+        anchors.u32(field);
+    msf.set_stream(7u, anchors.take());
+    const auto pdb = msf.build();
+    constexpr idx::VariableRange extent{0x1020u, 0x11b0u};
+    auto result = idx::read_pdb_variables(pdb, **image, 6u, 8u, extent);
+    ASSERT_TRUE(result) << result.error().message;
+    ASSERT_EQ(result->variables.size(), 2u);
+    EXPECT_EQ(result->variables.front().type_name, "uint32_t*");
+    EXPECT_EQ(result->variables.front().pointer, true);
+    EXPECT_TRUE(result->variables.back().optimized_out);
+    ASSERT_EQ(result->scopes.size(), 2u);
+    ASSERT_EQ(result->scopes.back().extents.size(), 2u);
+    EXPECT_EQ(result->scopes.back().extents.front().start, 0x1028u);
+    EXPECT_EQ(result->scopes.back().extents.back().end, 0x1040u);
+    EXPECT_FALSE(idx::read_pdb_variables(pdb, **image, 6u, 4u, extent));
+    EXPECT_FALSE(idx::read_pdb_variables(pdb, **image, 6u, 8u, {0x1021u, 0x11b0u}));
+    EXPECT_FALSE(idx::read_pdb_variables(pdb, **image, 7u, 8u, extent));
+    write_u32_at(tpi, 44u, 15u);
+    msf.set_stream(2u, std::move(tpi));
+    result = idx::read_pdb_variables(msf.build(), **image, 6u, 8u, extent, "header");
+    ASSERT_TRUE(result);
+    EXPECT_TRUE(result->variables.front().type_name.empty());
+    EXPECT_FALSE(result->variables.front().pointer.has_value());
+    EXPECT_TRUE(std::ranges::any_of(result->losses, [](const auto& loss) {
+        return loss.code == "unavailable-type" && loss.variable && !loss.needed.empty();
+    }));
+}
+
 TEST(IndexPdb, DisjointInlineInstancesPreserveParentContainmentAndPhysicalRecordCounts) {
     InlineSymbols symbols;
     // [4,16) from adjacent line rows, then [24,32) and [37,39). ChangeCodeLength
@@ -426,6 +483,17 @@ TEST(IndexPdb, DisjointInlineInstancesPreserveParentContainmentAndPhysicalRecord
     CallOutput out;
     ASSERT_TRUE(visit(msf, out));
     ASSERT_EQ(out.functions.size(), 8u);
+    const auto pe = make_pe64_with_rsds_and_text(guid, 1u, "test.pdb");
+    const auto image = peelf::parse_image(pe);
+    ASSERT_TRUE(image);
+    const auto detail = idx::read_pdb_variables(msf.build(), **image, 6u, 4u, {0x1020u, 0x11b0u});
+    ASSERT_TRUE(detail) << detail.error().message;
+    ASSERT_EQ(detail->scopes.size(), 5u);
+    EXPECT_EQ(detail->scopes[2].extents.size(), 3u);
+    EXPECT_TRUE(detail->scopes[3].extents.empty());
+    EXPECT_TRUE(std::ranges::any_of(detail->losses, [&](const auto& loss) {
+        return loss.code == "unknown-inline-range" && loss.scope == detail->scopes[3].offset;
+    }));
     ASSERT_EQ(out.types.size(), out.functions.size());
     constexpr std::array starts{0x1024u, 0x1038u, 0x1045u, 0x1028u, 0x103bu, 0x1045u, 0x10a0u};
     constexpr std::array sizes{12u, 8u, 2u, 4u, 5u, 2u, 4u};

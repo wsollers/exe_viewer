@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause
 #include "index.hpp"
+#include "symbol_detail.hpp"
 
 #include <peelf/foundation/json.hpp>
 #include <peelf/foundation/sha256.hpp>
@@ -287,6 +288,9 @@ GROUP BY image_id,scope,family,code,needed ORDER BY image_id,scope,family,code,n
 )sql";
 
 std::string_view needed_evidence(std::string_view entity, const Fields& fields) {
+    if (entity == "symbol_detail")
+        return "A matching PDB procedure or inline instance with an extent covering the requested "
+               "PC";
     if (entity == "function")
         return "A recorded function definition, entry alias or physical body matching the selector";
     if (entity == "call")
@@ -784,6 +788,52 @@ Plan function_plan(const Fields& fields, bool walk) {
     return {selected_bodies(fields), "call", " ORDER BY b.image_id,b.id"};
 }
 
+Plan symbol_plan(const Fields& fields) {
+    if (text(fields, "scope") == "build")
+        throw std::invalid_argument("symbol-detail requires one image scope");
+    std::string hits;
+    for (const auto& [key, value] : fields) {
+        if (key == "limit" && value.as_i64().value_or(0) > 0)
+            continue;
+        if (!value.as_string() || value.as_string()->empty())
+            throw std::invalid_argument("Expected a nonempty string: " + key);
+        if (key == "request" || key == "scope" || key == "question" || key == "local" ||
+            key == "continuation" || (key == "gap_detail" && *value.as_string() == "grouped"))
+            continue;
+        if (key == "rva") {
+            const auto& pc = *value.as_string();
+            if (pc.size() != 16 || pc.find_first_not_of("0123456789abcdef") != pc.npos)
+                throw std::invalid_argument("Expected a fixed-width lower-case hex RVA");
+            continue;
+        }
+        if (!hits.empty())
+            throw std::invalid_argument("Expected exactly one function selector");
+        if (key == "name")
+            hits = R"sql(SELECT i.id FROM name n CROSS JOIN instance i USING(definition_id)
+                WHERE n.spelling=:name UNION SELECT i.id FROM entry_alias a
+                CROSS JOIN instance i USING(body_id) WHERE a.spelling=:name AND i.kind='standalone')sql";
+        else if (key == "body_id")
+            hits = "SELECT id FROM instance WHERE body_id=:body_id AND kind='standalone'";
+        else if (key == "definition_id")
+            hits = "SELECT id FROM instance WHERE definition_id=:definition_id";
+        else if (key == "instance_id")
+            hits = "SELECT :instance_id";
+        else
+            throw std::invalid_argument("Unsupported symbol-detail field: " + key);
+    }
+    if (hits.empty())
+        throw std::invalid_argument("Expected name, body_id, definition_id or instance_id");
+    auto sql = "WITH hits(id) AS (" + hits + R"sql()
+        SELECT e.image_id,i.id AS instance_id,i.definition_id,i.body_id,i.kind,i.parent_id,
+               i.start,i.end,i.evidence_id,e.locator,d.source_id,d.line AS definition_line
+        FROM hits h CROSS JOIN instance i ON i.id=h.id
+        CROSS JOIN evidence e ON e.id=i.evidence_id CROSS JOIN definition d ON d.id=i.definition_id
+        WHERE e.image_id=:scope AND e.format='pdb' AND i.kind IN ('standalone','inline'))sql";
+    if (fields.contains("rva"))
+        sql += " AND i.start<=:rva AND :rva<i.end";
+    return {sql, "symbol_detail", " ORDER BY i.id"};
+}
+
 // Seek only sites for the current body. UNION collapses competing evidence for a
 // physical edge, not different targets. CallDetails retains each evidence record.
 constexpr auto outgoing_edges = R"sql(
@@ -951,9 +1001,12 @@ Plan plan(sqlite3* db, const Fields& fields, bool functions) {
     if (text(fields, "request").empty() || question.empty() || text(fields, "scope").empty()) {
         throw std::invalid_argument("Expected nonempty request, question and scope strings");
     }
-    if (question == "lookup-function" || question == "walk-functions") {
+    if (question == "lookup-function" || question == "walk-functions" ||
+        question == "symbol-detail") {
         if (!functions)
             throw std::invalid_argument("This question requires a functions index");
+        if (question == "symbol-detail")
+            return symbol_plan(fields);
         return function_plan(fields, question == "walk-functions");
     }
     if (functions &&
@@ -1078,8 +1131,56 @@ std::int64_t resume(const Fields& fields, std::string_view digest) {
     return offset;
 }
 
-void run(sqlite3* db, bool functions, const Fields& fields, std::string_view digest,
-         std::ostream& output, const char* input_error = nullptr) {
+struct QueryInputs {
+    const Options& options;
+    std::optional<MatchedPdb> symbols;
+};
+
+// A popular function can have millions of edges. Bound the embedded preview,
+// then continue with the same ordered physical-edge query used by the graph.
+void append_edges(std::string& json, Statement& edges, const Statement& row, bool incoming,
+                  std::string_view digest) {
+    constexpr std::int64_t page = 64;
+    const auto key = incoming ? "incoming" : "outgoing";
+    const auto body = row.value("body_id");
+    edges.restart(body);
+    member(json, key);
+    json += '[';
+    std::int64_t count = 0;
+    while (count < page && edges.next()) {
+        if (count++)
+            json += ',';
+        json += '{';
+        edges.append_fields(json);
+        json += '}';
+    }
+    json += ']';
+    if (count != page || !edges.next())
+        return;
+    Fields next{{"question", JsonValue{std::string("walk-functions")}},
+                {"scope", JsonValue{std::string(row.value("image_id"))}},
+                {"body_id", JsonValue{std::string(body)}},
+                {"direction", JsonValue{std::string(incoming ? "callers" : "callees")}},
+                {"depth", JsonValue{std::int64_t{1}}},
+                {"limit", JsonValue{page}},
+                {"gap_detail", JsonValue{std::string("grouped")}}};
+    member(json, std::string(key) + "_next");
+    json += '{';
+    put(json, "request", key);
+    for (const auto& [name, value] : next) {
+        if (const auto* str = value.as_string())
+            put(json, name, *str);
+        else {
+            member(json, name);
+            json += std::to_string(*value.as_i64());
+        }
+    }
+    put(json, "continuation", cursor(next, digest, page));
+    json += '}';
+}
+
+void run(sqlite3* db, bool functions, QueryInputs& inputs, const Fields& fields,
+         std::string_view digest, std::ostream& output, const char* input_error = nullptr) {
     std::string base{"{"};
     for (const auto* key : {"request", "question", "scope"}) {
         const auto value = text(fields, key);
@@ -1103,6 +1204,7 @@ void run(sqlite3* db, bool functions, const Fields& fields, std::string_view dig
         }
         const auto selection = plan(db, fields, functions);
         const bool walking = text(fields, "question") == "walk-functions";
+        const bool symbols = selection.entity == "symbol_detail";
         auto sql = selection.sql;
         sql += selection.order;
         const auto offset = resume(fields, digest);
@@ -1118,7 +1220,14 @@ void run(sqlite3* db, bool functions, const Fields& fields, std::string_view dig
         std::optional<FunctionDetails> function_details;
         std::optional<CallDetails> call_details;
         std::optional<FunctionWalk> walk;
-        if (selection.entity == "source" || selection.entity == "definition") {
+        std::optional<Statement> incoming, outgoing;
+        if (symbols) {
+            const auto scope = text(fields, "scope");
+            if (!inputs.symbols || inputs.symbols->scope != scope)
+                inputs.symbols = match_pdb(db, scope, inputs.options);
+            incoming.emplace(db, std::string(incoming_edges) + edge_details);
+            outgoing.emplace(db, std::string(outgoing_edges) + edge_details);
+        } else if (selection.entity == "source" || selection.entity == "definition") {
             details.emplace(db);
         } else if (selection.entity == "function") {
             function_details.emplace(db);
@@ -1145,7 +1254,22 @@ void run(sqlite3* db, bool functions, const Fields& fields, std::string_view dig
             const auto& rows = walk ? walk->row() : selection_rows;
             rows.append_fields(result);
             std::string_view current;
-            if (details) {
+            if (symbols) {
+                current =
+                    append_symbol_detail(result, db, *inputs.symbols, rows.value("instance_id"),
+                                         text(fields, "local"), text(fields, "rva"));
+                put(result, "status", current);
+                result += R"(,"structural_calls":{"scope":"physical_body","value_flow":false)";
+                if (!rows.is_null("body_id")) {
+                    append_edges(result, *incoming, rows, true, digest);
+                    append_edges(result, *outgoing, rows, false, digest);
+                } else {
+                    result += R"(,"incoming":null,"outgoing":null)";
+                }
+                result += '}';
+                if (!valid_utf8(result))
+                    throw std::invalid_argument("Invalid UTF-8 in selected PDB records");
+            } else if (details) {
                 current = text(fields, "question") == "explain-presence" ? rows.value("presence")
                                                                          : "matched";
                 put(result, "status", current);
@@ -1187,6 +1311,7 @@ void run(sqlite3* db, bool functions, const Fields& fields, std::string_view dig
         }
     } catch (const std::invalid_argument& error) {
         put(summary, "error", error.what());
+        complete = false;
         status = "error";
     }
 
@@ -1215,8 +1340,9 @@ void run(sqlite3* db, bool functions, const Fields& fields, std::string_view dig
 
 } // namespace
 
-void query(sqlite3* db, std::string_view logical_digest, bool functions, std::istream& input,
-           std::ostream& output) {
+void query(sqlite3* db, std::string_view logical_digest, bool functions, const Options& options,
+           std::istream& input, std::ostream& output) {
+    QueryInputs inputs{options, {}};
     constexpr std::streamsize max_request = 1024 * 1024;
     std::string buffer(max_request + 1, '\0');
     while (input) {
@@ -1227,7 +1353,7 @@ void query(sqlite3* db, std::string_view logical_digest, bool functions, std::is
         if (input.fail()) {
             input.clear();
             input.ignore(std::numeric_limits<std::streamsize>::max(), '\n');
-            run(db, functions, {}, logical_digest, output, "Request exceeds 1 MiB");
+            run(db, functions, inputs, {}, logical_digest, output, "Request exceeds 1 MiB");
             continue;
         }
         const auto length = input.gcount() - (input.eof() ? 0 : 1);
@@ -1235,11 +1361,11 @@ void query(sqlite3* db, std::string_view logical_digest, bool functions, std::is
         if (valid_utf8(line)) {
             const auto parsed = parse_json(line);
             if (parsed && parsed->as_object()) {
-                run(db, functions, *parsed->as_object(), logical_digest, output);
+                run(db, functions, inputs, *parsed->as_object(), logical_digest, output);
                 continue;
             }
         }
-        run(db, functions, {}, logical_digest, output, "Expected a UTF-8 JSON object");
+        run(db, functions, inputs, {}, logical_digest, output, "Expected a UTF-8 JSON object");
     }
     if (input.bad() || !input.eof()) {
         throw std::runtime_error("Failed to read index query input");

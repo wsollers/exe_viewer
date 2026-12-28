@@ -8,6 +8,7 @@ peelf_module(peelf_symbols
     src/dwarf/section_bytes.cpp
     src/index/symbol_index.cpp
     src/pdb/pdb.cpp
+    src/pdb/variable_records.cpp
     src/servers/symbol_server.cpp
   PUBLIC peelf_images peelf_platform
   PRIVATE peelf_storage peelf_debug_compression

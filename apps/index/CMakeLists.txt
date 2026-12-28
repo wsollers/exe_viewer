@@ -27,6 +27,7 @@ add_executable(peelf_index
   src/facts.cpp
   src/resolution.cpp
   src/query.cpp
+  src/symbol_detail.cpp
   src/observations.cpp)
 target_include_directories(peelf_index PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
 target_link_libraries(peelf_index PRIVATE peelf_analysis peelf_sqlite)

@@ -2,6 +2,7 @@
 #include "export.hpp"
 #include "facts.hpp"
 #include "schema.hpp"
+#include "symbol_detail.hpp"
 
 #include <peelf/analysis/graphs/transfers.hpp>
 #include <peelf/foundation/endian_reader.hpp>
@@ -36,9 +37,9 @@ std::string match(IdentityVerdict verdict) {
 storage::ByteLease mapped(const fs::path& path, std::string_view expected) {
     auto input = storage::map_file(path);
     if (!input)
-        throw std::runtime_error(input.error().message);
+        throw std::invalid_argument(input.error().message);
     if (sha256_hex(input->bytes()) != expected)
-        throw std::runtime_error("input changed after work plan was frozen");
+        throw std::invalid_argument("input changed after work plan was frozen (SHA-256 mismatch)");
     return std::move(*input);
 }
 
@@ -784,6 +785,32 @@ void Collector::run() {
     }
 }
 } // namespace
+
+MatchedPdb match_pdb(sqlite3* db, std::string_view scope, const Options& opts) {
+    if (opts.image.empty() || opts.debug.empty())
+        throw std::invalid_argument("symbol-detail requires explicit --image PE and --debug PDB");
+    Statement row(db, R"sql(
+        SELECT i.sha256,i.identity,c.sha256,c.identity FROM image i
+        JOIN companion c ON i.id=c.image_id WHERE i.id=?1 AND i.format='PE'
+        AND i.status='matched' AND c.status='matched' AND c.kind='pdb'
+        AND c.method='rsds_guid_age')sql");
+    row.bind(1, scope);
+    if (!row.next())
+        throw std::invalid_argument("Expected a PE image scope with a matched indexed PDB");
+    Input input;
+    input.debug = opts.debug;
+    input.debug_digest = row.text(2);
+    const auto data = mapped(opts.image, row.text(0));
+    auto image = parse_mapping(data);
+    if (!image || (*image)->format() != Format::PE ||
+        extract_image_identity(**image).primary_identifier() != row.text(1))
+        throw std::invalid_argument("Image identity differs from the indexed PE");
+    auto debug = verify_debug(input, **image);
+    if (debug.status != "matched" || debug.identity != row.text(3))
+        throw std::invalid_argument("PDB identity differs from selected image or companion");
+    return {std::string(scope), std::move(input.debug_digest), std::move(*image),
+            std::move(debug.data)};
+}
 
 void extract(const Options& opts, const Plan& plan, Writers& out) {
     out.add(0, [&plan, max = opts.max_records, functions = opts.functions](Database& db) {

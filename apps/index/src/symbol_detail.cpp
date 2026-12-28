@@ -1,0 +1,240 @@
+// SPDX-License-Identifier: BSD-2-Clause
+#include "symbol_detail.hpp"
+#include "export.hpp"
+
+#include <peelf/symbols/index/variable_records.hpp>
+
+#include <algorithm>
+#include <charconv>
+#include <format>
+#include <set>
+
+namespace peelf::index {
+namespace {
+struct Locator {
+    std::uint32_t stream{}, record{};
+};
+
+std::uint64_t address_value(std::string_view text) {
+    std::uint64_t value{};
+    const auto end = text.data() + text.size();
+    const auto parsed = std::from_chars(text.data(), end, value, 16);
+    if (text.size() != 16 || parsed.ec != std::errc{} || parsed.ptr != end)
+        throw std::invalid_argument("Expected a fixed-width hex RVA");
+    return value;
+}
+
+Locator locator(std::string_view text) {
+    Locator result;
+    const auto number = [&](std::string_view prefix, std::uint32_t& value) {
+        if (!text.starts_with(prefix))
+            return false;
+        text.remove_prefix(prefix.size());
+        const auto parsed = std::from_chars(text.data(), text.data() + text.size(), value);
+        text.remove_prefix(static_cast<std::size_t>(parsed.ptr - text.data()));
+        return parsed.ec == std::errc{};
+    };
+    std::uint32_t range{};
+    if (!number("pdb:", result.stream) || !number(":", result.record) ||
+        (!text.empty() && !number(":range:", range)) || !text.empty())
+        throw std::invalid_argument("Invalid PDB evidence locator");
+    return result;
+}
+
+template <class T> std::string number(std::optional<T> n) {
+    return n ? std::to_string(*n) : "null";
+}
+
+void separate(std::string& json) {
+    if (json.back() != '[')
+        json += ',';
+}
+
+void append_range(std::string& json, VariableRange r) {
+    separate(json);
+    json += R"({"start":")" + hex(r.start) + R"(","end":")" + hex(r.end) + "\"}";
+}
+
+bool contains(VariableRange range, std::uint64_t pc) { return range.start <= pc && pc < range.end; }
+
+void append_variable(std::string& json, const VariableRecord& v, std::optional<std::uint64_t> pc,
+                     bool conflict) {
+    separate(json);
+    json +=
+        std::format(R"({{"record":{},"record_kind":{},"scope":{},"name":{},"role":{},)"
+                    R"("flags":{},"type_id":"tpi:{}","type_name":{},"pointer":{},)"
+                    R"("optimized_out":{},"locations":[)",
+                    v.offset, v.record_kind, v.scope, quote(v.name), quote(v.kind), number(v.flags),
+                    v.type_id, v.type_name.empty() ? "null" : quote(v.type_name),
+                    !v.pointer   ? "null"
+                    : *v.pointer ? "true"
+                                 : "false",
+                    !v.flags          ? "null"
+                    : v.optimized_out ? "true"
+                                      : "false");
+    bool gap = false, recorded = false;
+    for (const auto& loc : v.locations) {
+        separate(json);
+        json += std::format(R"({{"record":{},"record_kind":{},"kind":{},"register_id":{},)"
+                            R"("offset":{},"attributes":{},"subfield_offset":{},"ranges":)",
+                            loc.offset, loc.record_kind, quote(loc.kind), number(loc.register_id),
+                            number(loc.displacement), loc.attributes, number(loc.subfield_offset));
+        if (loc.range) {
+            json += '[';
+            auto begin = loc.range->start;
+            const auto emit = [&](std::uint64_t end) {
+                if (begin < end) {
+                    append_range(json, {begin, end});
+                    recorded |= !pc || contains({begin, end}, *pc);
+                }
+            };
+            for (const auto hole : loc.gaps) {
+                emit(hole.start);
+                gap |= pc && contains(hole, *pc);
+                begin = hole.end;
+            }
+            emit(loc.range->end);
+            json += ']';
+        } else {
+            json += "null";
+        }
+        json += R"(,"gaps":[)";
+        for (const auto hole : loc.gaps)
+            append_range(json, hole);
+        json += "]}";
+    }
+    const auto status = conflict          ? "conflicting"
+                        : v.optimized_out ? "optimized_out"
+                        : !v.flags        ? "legacy"
+                        : recorded        ? "recorded"
+                        : gap             ? "gap"
+                                          : "unavailable";
+    json += R"(],"location_status":)" + quote(status) + "}";
+}
+
+constexpr auto provenance =
+    R"(,"origin_evidence":"debug_declarations_only","provenance":{)"
+    R"("assignment":{"status":"unknown","needed":"Defining assignment or caller value linked to this declaration"},)"
+    R"("uses":{"status":"unknown","needed":"Explicit use records linked to this declaration, not storage lifetimes"},)"
+    R"("argument_mapping":{"status":"unknown","needed":"Call-site argument mapping at each hop; structural calls do not establish value flow"},)"
+    R"("pointee":{"status":"unknown","needed":"Separate allocation, alias and object-use evidence; locations describe the variable only"}})";
+
+std::string_view unavailable(std::string& json, std::string_view reason) {
+    json += R"(,"scopes":[],"variables":[],"detail_gaps":[{"code":"unavailable","needed":)" +
+            quote(reason) + "}]";
+    return "unknown";
+}
+} // namespace
+
+std::string_view append_symbol_detail(std::string& json, sqlite3* db, const MatchedPdb& inputs,
+                                      std::string_view instance, std::string_view local,
+                                      std::string_view rva) {
+    // Follow the indexed instance's actual parent links, never a nearest symbol or shared address.
+    Statement owner(db, R"sql(
+        WITH RECURSIVE owners(id) AS (
+          SELECT ?1 UNION SELECT i.parent_id FROM owners o JOIN instance i ON i.id=o.id
+          WHERE i.parent_id IS NOT NULL)
+        SELECT i.id,i.start,i.end,e.locator,e.digest FROM owners o
+        JOIN instance i ON i.id=o.id JOIN evidence e ON e.id=i.evidence_id
+        WHERE e.image_id=?2 AND e.format='pdb' AND i.kind='standalone')sql");
+    owner.bind(1, instance);
+    owner.bind(2, inputs.scope);
+    json += provenance;
+    if (local.empty())
+        json += R"(,"local":null)";
+    else
+        json += R"(,"local":)" + quote(local);
+    if (!rva.empty())
+        json += R"(,"rva":)" + quote(rva);
+    if (!owner.next() || owner.text(4) != inputs.digest || owner.text(2).empty())
+        return unavailable(json, "Matched module procedure with a recorded extent");
+    const auto proc = locator(owner.text(3));
+    const auto start = address_value(owner.text(1)), end = address_value(owner.text(2));
+    json += R"(,"procedure":)" + quote(owner.text(3));
+    if (owner.next())
+        return unavailable(json, "Unambiguous module procedure parent");
+    Statement selected(db, R"sql(SELECT e.locator,e.digest FROM instance i JOIN evidence e
+        ON e.id=i.evidence_id WHERE i.id=?1 AND e.image_id=?2 AND e.format='pdb')sql");
+    selected.bind(1, instance);
+    selected.bind(2, inputs.scope);
+    if (!selected.next() || selected.text(1) != inputs.digest)
+        return unavailable(json, "Matched debug record for selected instance");
+    const auto target = locator(selected.text(0));
+    if (target.stream != proc.stream)
+        return unavailable(json, "Procedure and selected instance in the same module stream");
+    auto records = read_pdb_variables(inputs.debug.bytes(), *inputs.image, proc.stream, proc.record,
+                                      {start, end}, local);
+    if (!records)
+        return unavailable(json, records.error().message);
+    // The graph producer validates the entire ordered x64 home-slot sequence
+    // against LF_ARGLIST. Never promote a legacy home by spelling or type alone.
+    if (records->rsp_frame) {
+        Statement homes(db, R"sql(SELECT evidence_id FROM function_type WHERE instance_id=?1
+            AND parameter_name_basis='S_REGREL32:x64_home')sql");
+        homes.bind(1, instance);
+        if (homes.next()) {
+            json += R"(,"home_signature_evidence":)" + quote(homes.text(0));
+            for (auto& variable : records->variables) {
+                if (variable.scope != proc.record || variable.record_kind != 0x1111 ||
+                    variable.locations.empty())
+                    continue;
+                const auto& home = variable.locations.front();
+                if (home.register_id == 335 && home.displacement && *home.displacement > 0 &&
+                    static_cast<std::uint32_t>(*home.displacement) > *records->rsp_frame)
+                    variable.kind = "parameter";
+            }
+        }
+    }
+    std::optional<std::uint64_t> pc;
+    if (!rva.empty())
+        pc = address_value(rva);
+
+    // Keep distinct records even for the same name, register, or lexical PC.
+    std::set<std::uint32_t> scopes;
+    json += R"(,"scopes":[)";
+    for (const auto& scope : records->scopes) {
+        if ((scope.offset == target.record || (scope.parent && scopes.contains(*scope.parent))) &&
+            (!pc || !scope.range || contains(*scope.range, *pc)) &&
+            (!pc || scope.extents.empty() ||
+             std::ranges::any_of(scope.extents, [&](auto range) { return contains(range, *pc); })))
+            scopes.insert(scope.offset);
+        separate(json);
+        json += std::format(R"({{"record":{},"parent":{},"kind":{},"name":{},"inlinee":{},)"
+                            R"("ranges":[)",
+                            scope.offset, number(scope.parent), quote(scope.kind),
+                            quote(scope.name), number(scope.inlinee));
+        if (scope.range)
+            append_range(json, *scope.range);
+        for (const auto range : scope.extents)
+            append_range(json, range);
+        json += "]}";
+    }
+    std::set<std::uint32_t> conflicts;
+    json += R"(],"detail_gaps":[)";
+    for (const auto& loss : records->losses) {
+        if (loss.variable &&
+            (loss.code == "conflicting-location" || loss.code == "overlapping-locations"))
+            conflicts.insert(*loss.variable);
+        separate(json);
+        json += std::format(R"({{"record":{},"scope":{},"variable":{},"record_kind":{},)"
+                            R"("code":{},"needed":{}}})",
+                            loss.offset, loss.scope, number(loss.variable), loss.record_kind,
+                            quote(loss.code), quote(loss.needed));
+    }
+    const auto matches = [&](const VariableRecord& v) {
+        return scopes.contains(v.scope) && (local.empty() || local == v.name);
+    };
+    const bool found = std::ranges::any_of(records->variables, matches);
+    if (!found) {
+        separate(json);
+        json +=
+            R"({"code":"no_matching_variable","needed":"Recorded local or parameter in the selected lexical scope; omission does not prove optimization"})";
+    }
+    json += R"(],"variables":[)";
+    for (const auto& variable : records->variables)
+        if (matches(variable))
+            append_variable(json, variable, pc, conflicts.contains(variable.offset));
+    json += ']';
+    return found ? "matched" : "unknown";
+}
+} // namespace peelf::index

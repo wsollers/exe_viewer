@@ -210,6 +210,76 @@ address-use or class inventory, comparisons and observations. `verify-build`,
 `explain-coverage`, `lookup-definition`, `callers-of`, `callees-of` and exact-PC
 `candidates-for-site` remain available within the function scope.
 
+### Lazy PDB detail (opt-in)
+
+`peelf-index --capabilities` advertises `symbol-detail` version 1. This read-only
+question works on existing schema 2 **functions** graphs. No local-variable
+rows are added on export. Supply both original files on the **command line**,
+not in the JSON. Ordinary graph questions never open them. On the first detail
+request for an image the reader maps the files as data, hashes both in full,
+checks the indexed identities and PE RSDS / PDB GUID and age, and retains that
+verified pair for the batch. Use immutable files. No symbol search, download,
+target execution or runtime DIA dependency is involved.
+
+For a [small compiler example](../../tests/fixtures/symbol_detail/README.md),
+generate the witness in an x64 Native Tools prompt. Then use PowerShell:
+
+```powershell
+python tests\fixtures\symbol_detail\build.py --out C:\scratch\detail
+$image = 'C:\scratch\detail\pe\detail.exe'
+$pdb = 'C:\scratch\detail\work-pe\detail.pdb'
+peelf-index export --mode functions --image $image --debug $pdb --output detail-graph
+Get-Content docs\index\examples\symbol-detail.jsonl | peelf-index query --output detail-graph --image $image --debug $pdb
+```
+
+The [batch](examples/symbol-detail.jsonl) starts with:
+
+```json
+{"request":"formal","scope":"image-1","question":"symbol-detail","name":"inspect_message","local":"header","gap_detail":"grouped"}
+```
+
+Use one image ID and exactly one of `name`, `body_id`, `definition_id` or
+`instance_id`. A spelling can select several procedures, aliases and inlines;
+`body_id` selects physical procedures. `limit` and `continuation` page matching
+instances. `local` is an optional exact variable name; optional `rva` is a
+16-digit lower-case hex instruction RVA. It filters known lexical extents
+and reports location availability **at that PC**, not a memory address.
+Shadowed variables remain separate; do not pick one by name. Join each
+variable's `scope` to `scopes[].record` and follow `parent` for lexical and
+inline context. Record offsets are in the module stream identified by
+`procedure` (`pdb:stream:offset`). `type_id` is local to the verified PDB.
+
+For example, one x64 build records `MessageHeader* header` at RSP+64 in
+`inspect_message`, with a complete typed x64 argument-home match but **no
+recorded live range**. `stamp` has distinct outer and inner records. In
+`read_kind`, `tag` has two register intervals separated by a recorded gap.
+Intervals and gaps are half-open. Legacy homes without a verified parameter
+match have unknown role; `S_LOCAL` flags distinguish parameters, locals and
+explicit optimization. A missing `unused_code` returns unknown, not evidence
+that it was optimized out. The result describes declarations and storage,
+not runtime values. `detail_gaps` records missing, competing or unsupported
+evidence within the procedure. `matched` means a declaration matched, not
+that all its type, location or provenance evidence exists.
+
+`structural_calls` previews 64 one-hop physical body edges per direction.
+When more exist, submit `incoming_next` or `outgoing_next` as a JSONL request
+to continue with `walk-functions`; this limit never drops variable matches.
+Follow body IDs with `walk-functions` for longer paths. `main` → `inspect_message` →
+`read_kind` does **not** establish that the same pointer was passed. The
+location of `header` is not the location, allocation or origin of its pointee.
+`provenance` reports unknown and the evidence needed for assignments, uses,
+per-call argument mapping and pointee history. No name, type, register reuse,
+lifetime overlap or graph path supplies that evidence.
+
+The built-in reader seeks to the indexed procedure via the MSF/DBI directory,
+not the global symbol walk. Limits per procedure: 8 MiB of symbol records,
+65,536 records, 256 scope levels and 262,144 location gaps. Referenced TPI
+leaves use the producer's type-offset buckets (at most 64 KiB to seek within
+a bucket, 32 MiB aggregate lookup budget); unsupported types retain the raw ID.
+Missing inputs or identity mismatches produce a request error. Missing extents,
+unresolved inline scopes, unsupported locations, separated code and resource
+limits can leave detail unknown. No DWARF variable query is advertised.
+
 ## Call evidence and read-only queries
 
 `transfer` is decoder evidence, including non-call branches. `call` has one row per

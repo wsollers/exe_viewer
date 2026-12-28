@@ -2,6 +2,9 @@
 
 Small binary samples used by the unit tests.
 
+The [PDB variable witnesses](symbol_detail/README.md) are source-only. Build
+them separately for the native `symbol-detail` integration check.
+
 ## Files
 
 - `hello.elf` — a 64-bit, little-endian, PIE ELF executable, dynamically linked

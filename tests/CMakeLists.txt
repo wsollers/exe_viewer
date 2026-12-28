@@ -70,6 +70,7 @@ add_executable(peelf_tests
   unit/symbol_index_test.cpp
   unit/pdb_parser_test.cpp
   unit/index_pdb_test.cpp
+  unit/index_variable_records_test.cpp
   unit/index_dwarf_test.cpp
   unit/index_transfers_test.cpp
   unit/index_image_facts_test.cpp
