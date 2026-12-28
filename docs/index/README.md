@@ -484,8 +484,10 @@ nor runtime behavior has been changed or verified.
 `transfer` is decoder evidence, including non-call branches. `call` has one row per
 recognized call or tail candidate. `raw_target`, `first_thunk`, `thunk.next_target`,
 `target` and `import_id` distinguish an instruction operand, intermediate jumps and
-final binding. A cycle, conflicting records or unavailable target can leave the latter
-unknown. `transfer_body` enumerates owners, `call_target` includes all candidate bodies,
+final binding. The JSONL `thunks` array follows `first_thunk` and `next_target`
+within the same image, stopping before a repeated or missing hop. A cycle,
+conflicting records or unavailable target can leave the final binding unknown.
+`transfer_body` enumerates owners, `call_target` includes all candidate bodies,
 and `instance` plus `name` enumerate recorded aliases. A null singular body ID can
 mean ambiguous ownership. `entry_alias` links extentless public spellings to **every**
 matching entry in the same image, not to an arbitrary source owner. These linkage

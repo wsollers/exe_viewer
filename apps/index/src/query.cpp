@@ -682,13 +682,7 @@ struct CallDetails {
               "SELECT * FROM call_source WHERE image_id=:image_id AND site=:site ORDER BY line_id"),
           frames(db, "SELECT * FROM call_inline WHERE image_id=:image_id AND site=:site ORDER BY "
                      "instance_id"),
-          chain(db, R"sql(
-            WITH RECURSIVE hops(start) AS (
-              SELECT :first_thunk WHERE :first_thunk IS NOT NULL
-              UNION SELECT t.next_target FROM hops h JOIN thunk t ON t.start=h.start
-                    AND t.image_id=:image_id WHERE t.next_target IS NOT NULL)
-            SELECT t.* FROM hops h JOIN thunk t ON t.start=h.start AND t.image_id=:image_id
-          )sql") {
+          hop(db, "SELECT * FROM thunk WHERE start=?1 AND image_id=?2") {
         Statement available(db, "SELECT 1 FROM sqlite_schema WHERE name='pointer_fact'");
         if (available.next()) {
             arguments.emplace(db, "SELECT * FROM call_argument WHERE image_id=:image_id AND "
@@ -707,6 +701,32 @@ struct CallDetails {
         }
     }
 
+    void append_thunks(std::string& json, const Statement& row) {
+        member(json, "thunks");
+        json += '[';
+        if (!row.is_null("first_thunk")) {
+            // The (image_id,start) key has at most one successor. Emit in traversal
+            // order, not the order in which SQLite happens to return a recursive set.
+            std::unordered_set<std::string> seen;
+            std::string start(row.value("first_thunk"));
+            while (seen.insert(start).second) {
+                hop.restart(start);
+                hop.bind(2, row.value("image_id"));
+                if (!hop.next())
+                    break;
+                if (json.back() != '[')
+                    json += ',';
+                json += '{';
+                hop.append_fields(json);
+                json += '}';
+                if (hop.is_null("next_target"))
+                    break;
+                start = hop.value("next_target");
+            }
+        }
+        json += ']';
+    }
+
     void append(std::string& json, const Statement& row) {
         callers.append_related(json, "callers", row);
         targets.append_related(json, "targets", row);
@@ -714,7 +734,7 @@ struct CallDetails {
         types.append_related(json, "site_types", row);
         source.append_related(json, "source", row);
         frames.append_related(json, "innermost", row);
-        chain.append_related(json, "thunks", row);
+        append_thunks(json, row);
         if (arguments) {
             arguments->append_related(json, "argument_registers", row);
             sources->append_related(json, "pointer_sources", row);
@@ -726,7 +746,7 @@ struct CallDetails {
         }
     }
 
-    Statement callers, targets, aliases, types, source, frames, chain;
+    Statement callers, targets, aliases, types, source, frames, hop;
     std::optional<Statement> arguments, sources, contexts, destinations, lines;
 };
 

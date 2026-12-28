@@ -21,6 +21,34 @@ def database(output):
     return closing(sqlite3.connect((output / "index.sqlite").resolve().as_uri() + "?mode=ro", uri=True))
 
 
+def check_thunk_order(request, graph, root):
+    # Exercise query ordering independently of the linker's choice of stub RVAs.
+    output = root / "thunk-order"
+    output.mkdir()
+    index = output / "index.sqlite"
+    shutil.copyfile(graph / index.name, index)
+    manifest = json.loads((graph / "manifest.json").read_bytes())
+    expected = {}
+    with closing(sqlite3.connect(index)) as db:
+        sites = db.execute("SELECT site,evidence_id FROM call_site ORDER BY site LIMIT 2").fetchall()
+        assert len(sites) == 2
+        for i, (site, evidence) in enumerate(sites):
+            hops = [f"{0x1000000 + 10 * i + n:016x}" for n in (3, 1, 2)]
+            expected[site] = hops
+            db.execute("UPDATE call_site SET first_thunk=? WHERE site=?", (hops[0], site))
+            end = hops[1] if i else None
+            for start, target in zip(hops, hops[1:] + [end]):
+                db.execute("INSERT INTO thunk VALUES('image-1',?,'jump_candidate',?,NULL,NULL,'unresolved',?)",
+                           (start, target, evidence))
+        db.commit()
+    manifest["sha256"] = hashlib.sha256(index.read_bytes()).hexdigest()
+    (output / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+    for site, hops in expected.items():
+        row, summary = request(output, question="call-targets", site=site)
+        assert summary["query_complete"]
+        assert [t["start"] for t in row["thunks"]] == hops
+
+
 def check_unwind_ranges(produce, functions, image, companion, root):
     with database(functions) as db:
         if not db.execute("SELECT 1 FROM image WHERE format='PE' AND machine='x86-64'").fetchone():
@@ -528,6 +556,7 @@ def run(exe, image, companion, root):
     assert request(elf)[-1]["status"] == "matched"
     graph_elf, _ = produce("elf-functions", "--mode", "functions",
                            inputs=["--image", base.with_suffix(".elf"), "--debug", base.with_suffix(".debug")])
+    check_thunk_order(request, graph_elf, root)
     with database(graph_elf) as db:
         assert not db.execute("SELECT 1 FROM line_span").fetchone()
         assert db.execute("SELECT 1 FROM function_range WHERE file_start IS NOT NULL").fetchone()
