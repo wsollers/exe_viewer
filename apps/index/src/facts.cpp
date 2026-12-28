@@ -229,6 +229,26 @@ Result<void> FactWriter::coverage(const ImageCoverage& row) {
     return {};
 }
 
+void FactWriter::pdb_class(const PdbClassLayout& cls, std::string locator) {
+    const auto [it, inserted] = primary_slots_.try_emplace(cls.unique_name, cls.slots);
+    if (!inserted && it->second != cls.slots)
+        it->second.reset();
+    write(0, std::move(locator), "INSERT INTO pdb_class VALUES(?,?,?,?,?,?,?,?)", cls.type_id,
+          cls.unique_name, cls.byte_size, cls.field_list, cls.shape, cls.slots);
+    for (const auto& b : cls.bases) {
+        consume_();
+        writers_.add(0, [image = image_, id = cls.type_id, b](Database& db) {
+            db.run("INSERT INTO pdb_base VALUES(?,?,?,?,?,?)", image, id, b.field_offset, b.type_id,
+                   b.unique_name, b.object_offset);
+        });
+    }
+}
+
+std::optional<std::uint16_t> FactWriter::primary_slots(std::string_view name) const {
+    const auto it = primary_slots_.find(name);
+    return it == primary_slots_.end() ? std::nullopt : it->second;
+}
+
 Result<void> FactWriter::on_class(const ClassFact& row) {
     write(0, locator(row.descriptor), "INSERT INTO class_descriptor VALUES(?,?,?,?,?,?,?,?,?)",
           hex(row.descriptor.begin_rva), hex(row.descriptor.end_rva),
@@ -254,6 +274,8 @@ Result<void> FactWriter::on_vtable(const VtableFact& row) {
 }
 
 Result<void> FactWriter::on_slot(const VtableSlotFact& row) {
+    if (writers_.functions() && row.target_rva)
+        stub_targets_.push_back(*row.target_rva);
     write(0, locator(row.record), "INSERT INTO slot_record VALUES(?,?,?,?,?,?,?,?,?,?,?)",
           hex(row.vtable_rva), row.slot_index, hex(row.record.begin_rva),
           row.record.begin_rva - row.vtable_rva, hex(row.raw_value), address(row.target_rva),
@@ -326,7 +348,7 @@ void FactWriter::signature(const CallSignature& sig, const std::string& location
     }
     names += ']';
     write(unit_shard(unit), location,
-          "INSERT INTO debug_signature VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+          "INSERT INTO debug_signature VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
           instance(function), std::string(site ? "site" : "function"),
           site ? address(site->site) : Text{}, site ? address(site->return_site) : Text{},
           site ? Text(site->origin) : Text{}, site ? site->tail : std::optional<bool>{},
@@ -340,10 +362,13 @@ void FactWriter::signature(const CallSignature& sig, const std::string& location
           sig.class_type_id.empty() ? Text{} : Text(sig.class_type_id),
           sig.first_pointee_unique_name.empty() ? Text{} : Text(sig.first_pointee_unique_name),
           sig.first_pointee_name.empty() ? Text{} : Text(sig.first_pointee_name),
-          sig.first_pointee_type_id.empty() ? Text{} : Text(sig.first_pointee_type_id));
+          sig.first_pointee_type_id.empty() ? Text{} : Text(sig.first_pointee_type_id),
+          sig.implicit_receiver);
 }
 
 void FactWriter::function_type(const FunctionType& row) {
+    member_calls_ |=
+        row.signature.implicit_receiver || !row.signature.first_pointee_unique_name.empty();
     signature(row.signature, row.locator, row.unit, row.function, nullptr);
 }
 
@@ -362,6 +387,8 @@ void FactWriter::compiler_relation(const CompilerRelation& row) {
 }
 
 void FactWriter::thunk(const DebugThunk& row) {
+    if (writers_.functions() && row.target)
+        stub_targets_.push_back(*row.target);
     if (writers_.functions() && row.size && row.size <= UINT64_MAX - row.start &&
         row.kind != "incremental" && row.kind != "branch-island")
         thunk_ranges_.push_back({row.start, row.start + row.size});

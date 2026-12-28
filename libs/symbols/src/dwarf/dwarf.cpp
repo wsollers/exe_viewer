@@ -49,6 +49,7 @@ constexpr std::uint64_t kDW_TAG_const_type            = 0x26;
 constexpr std::uint64_t kDW_TAG_subprogram            = 0x2e;
 constexpr std::uint64_t kDW_TAG_volatile_type         = 0x35;
 constexpr std::uint64_t kDW_TAG_restrict_type         = 0x37;
+constexpr std::uint64_t kDW_TAG_namespace             = 0x39;
 constexpr std::uint64_t kDW_TAG_partial_unit          = 0x3c;
 constexpr std::uint64_t kDW_TAG_type_unit             = 0x41;
 constexpr std::uint64_t kDW_TAG_rvalue_reference_type = 0x42;
@@ -2822,6 +2823,9 @@ void read_index_function(const MappedDwarf& views, const IndexUnit& unit, IndexF
 
 [[nodiscard]] bool signature_tag(std::uint64_t tag) {
     switch (tag) {
+    case kDW_TAG_compile_unit:
+    case kDW_TAG_partial_unit:
+    case kDW_TAG_namespace:
     case kDW_TAG_subprogram:
     case kDW_TAG_inlined_subroutine:
     case kDW_TAG_subroutine_type:
@@ -2914,6 +2918,8 @@ void record_reference(std::uint64_t& ref, const AttrValue& value) {
     }
     if (parent && die.callable() && !die.enclosing && unit.types[*parent].aggregate())
         die.enclosing = unit.types[*parent].offset;
+    if (die.aggregate() || die.tag == kDW_TAG_namespace)
+        die.enclosing = parent ? unit.types[*parent].offset : UINT64_MAX;
     return id;
 }
 
@@ -2998,6 +3004,10 @@ void read_index_call(const MappedDwarf& views, IndexUnit& unit, bool gnu,
         const bool call =
             stream.calls && (decl.tag == kDW_TAG_call_site || decl.tag == kDW_TAG_GNU_call_site);
         const auto parent = scopes.empty() ? Scope{} : scopes.back();
+        if (parent.type && unit.types[*parent.type].aggregate() &&
+            (decl.tag == 0x2f || decl.tag == 0x30 || decl.tag == 0x4106 || decl.tag == 0x4107))
+            unit.types[*parent.type].enclosing =
+                UINT64_MAX; // Template arguments need ABI encoding.
         Scope scope{parent.owner, {}};
         if (function) {
             auto& fn = unit.functions.emplace_back();
@@ -3103,6 +3113,50 @@ void read_index_call(const MappedDwarf& views, IndexUnit& unit, bool gnu,
     return {};
 }
 
+// Encode only ordinary identifiers whose entire lexical chain reaches this
+// CU. A local, anonymous or specialized class cannot use a bare display name.
+[[nodiscard]] std::string itanium_identity(const IndexUnit& unit, const IndexType& type) {
+    const IndexType* scope = &type;
+    std::string result;
+    for (unsigned depth = 0; scope && depth < kMaxReferenceDepth; ++depth) {
+        if (scope->tag == kDW_TAG_compile_unit || scope->tag == kDW_TAG_partial_unit)
+            return depth > 1 ? "N" + result + "E" : result;
+        const auto name = scope->name;
+        if ((!scope->aggregate() && scope->tag != kDW_TAG_namespace) || scope->origin ||
+            scope->incomplete || scope->tag == kDW_TAG_union_type || name.empty() ||
+            name.find_first_not_of(
+                "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_") != name.npos ||
+            (name.front() >= '0' && name.front() <= '9') ||
+            name.size() + result.size() + 8u > kMaxTypeName)
+            return {};
+        result.insert(0, std::format("{}{}", name.size(), name));
+        scope = unit.type_at(scope->enclosing);
+    }
+    return {};
+}
+
+[[nodiscard]] const IndexType* object_pointee(const IndexUnit& unit, std::uint64_t ref) {
+    bool pointer = false;
+    for (unsigned depth = 0; depth < kMaxReferenceDepth; ++depth) {
+        const auto* die = unit.type_at(ref);
+        if (!die)
+            break;
+        if (die->aggregate())
+            return pointer ? die : nullptr;
+        if (die->tag == kDW_TAG_pointer_type || die->tag == kDW_TAG_reference_type ||
+            die->tag == kDW_TAG_rvalue_reference_type) {
+            if (pointer)
+                break;
+            pointer = true;
+        } else if (die->tag != kDW_TAG_typedef && die->tag != kDW_TAG_const_type &&
+                   die->tag != kDW_TAG_volatile_type && die->tag != kDW_TAG_restrict_type) {
+            break;
+        }
+        ref = die->type;
+    }
+    return nullptr;
+}
+
 [[nodiscard]] std::string convention_name(std::uint64_t code) {
     switch (code) {
     case 1:
@@ -3202,6 +3256,16 @@ constexpr DwarfIssue kOversizedSignature{DwarfIssue::unsupported, "oversized-sig
             object_name = found_object ? std::string_view{} : name;
             found_object = true;
             sig.member = true;
+            const auto* cls = object_pointee(unit, type);
+            if (!ambiguous && !i && cls &&
+                (sig.class_type_id.empty() || sig.class_type_id == die_locator(cls->offset))) {
+                sig.class_type_id = die_locator(cls->offset);
+                sig.class_unique_name = itanium_identity(unit, *cls);
+                sig.implicit_receiver = !sig.class_unique_name.empty();
+            } else {
+                sig.class_unique_name.clear();
+                sig.implicit_receiver = false;
+            }
             if (sig.class_name.empty()) {
                 sig.class_name = type_spelling(unit, type, true);
                 bytes += sig.class_name.size();
@@ -3209,6 +3273,13 @@ constexpr DwarfIssue kOversizedSignature{DwarfIssue::unsupported, "oversized-sig
                     issue = kBadType;
             }
             continue;
+        }
+        if (!i && !sig.member && !ambiguous && !param->artificial) {
+            if (const auto* cls = object_pointee(unit, type)) {
+                sig.first_pointee_type_id = die_locator(cls->offset);
+                sig.first_pointee_name = cls->name;
+                sig.first_pointee_unique_name = itanium_identity(unit, *cls);
+            }
         }
         auto text = type_spelling(unit, type);
         if (text.empty()) {
@@ -3304,8 +3375,12 @@ constexpr DwarfIssue kOversizedSignature{DwarfIssue::unsupported, "oversized-sig
     }
     if (!result && !list && !object && sig.convention.empty())
         return kMissingSignature;
-    if (enclosing)
+    if (enclosing) {
         sig.class_name = type_spelling(unit, enclosing, true);
+        sig.class_type_id = die_locator(enclosing);
+        if (const auto* cls = unit.type_at(enclosing); cls && cls->aggregate() && sig.member)
+            sig.class_unique_name = itanium_identity(unit, *cls);
+    }
     sig.member = sig.member || object != 0;
     if (result)
         sig.return_type = type_spelling(unit, result);

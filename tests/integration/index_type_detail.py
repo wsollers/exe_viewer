@@ -131,6 +131,129 @@ extern "C" int main() {
             WHERE c.import_id IS NOT NULL AND (a.status<>'open' OR a.reason IS NULL)""").fetchone()
 
 
+def check_virtual_stubs(exe, work):
+    # These jump entries have no procedure record and are reached only via the
+    # vftable. Neither their aliases nor the intermediate jump are method bodies.
+    (work / "stubs.asm").write_text("""
+extern destination:proc
+public ?run@Concrete@@UEAAHXZ
+public ?cycle@Concrete@@UEAAHXZ
+.code
+?run@Concrete@@UEAAHXZ:
+    jmp intermediate
+intermediate:
+    jmp destination
+?cycle@Concrete@@UEAAHXZ:
+    jmp ?cycle@Concrete@@UEAAHXZ
+end
+""", encoding="ascii")
+    (work / "stubs.cpp").write_text("""
+struct Interface { virtual int run() = 0; virtual int cycle() = 0; };
+struct Concrete : Interface { int run() override; int cycle() override; };
+extern "C" __declspec(dllexport) int destination() { return 17; }
+extern "C" __declspec(dllexport) int invoke(Interface* p) { return p->run() + 1; }
+extern "C" __declspec(dllexport) int make() { Concrete c; return invoke(&c); }
+""", encoding="ascii")
+    subprocess.run(["ml64", "/nologo", "/c", "/Fojumps.obj", "stubs.asm"],
+                   cwd=work, check=True, timeout=60)
+    subprocess.run(["cl", "/nologo", "/Od", "/Z7", "/GS-", "/MD", "/Festubs.dll",
+                    "stubs.cpp", "jumps.obj", "vcruntime.lib", "ucrt.lib",
+                    "/link", "/dll", "/noentry", "/debug:full",
+                    "/incremental:no", "/opt:noicf"], cwd=work, check=True, timeout=60)
+    output = work / "stub-index"
+    assert subprocess.call([exe, "export", "--mode", "functions", "--image", work / "stubs.dll",
+                            "--debug", work / "stubs.pdb", "--output", output, "--threads", "1"],
+                           timeout=60) in (0, 3)
+    with closing(sqlite3.connect((output / "index.sqlite").as_uri() + "?mode=ro", uri=True)) as db:
+        paths = db.execute("""SELECT v.byte_offset,n.spelling,t.next_target<>s.target,
+                                      h.next_target=s.final_target
+            FROM virtual_target v JOIN vtable_slot s ON s.evidence_id=v.slot_evidence_id
+            JOIN thunk t ON t.image_id=s.image_id AND t.start=s.target
+            JOIN thunk h ON h.image_id=t.image_id AND h.start=t.next_target
+            JOIN instance i ON i.body_id=v.body_id JOIN name n USING(definition_id)
+            WHERE n.kind='original' AND s.raw_name='.?AUConcrete@@'""").fetchall()
+        assert paths == [(0, "destination", 1, 1)], paths
+        assert db.execute("""SELECT final_target,body_id FROM vtable_slot
+            WHERE raw_name='.?AUConcrete@@' AND byte_offset=8 AND thunk=target""").fetchall() == [
+                (None, None)]
+
+
+def check_pdb_only_dispatch(exe, work):
+    interface = "namespace api { template<class T> struct Base { virtual int run() = 0; }; }\n"
+    (work / "layout.cpp").write_text(interface + """
+namespace other { template<class T> struct Base { virtual int run() = 0; }; }
+struct Front { virtual int first() { return 1; } };
+struct One : Front, api::Base<int> { int run() override { return 2; } };
+struct Two : api::Base<int> { int run() override { return TWO_RESULT; } };
+struct WrongType : api::Base<long> { int run() override { return 4; } };
+struct WrongScope : other::Base<int> { int run() override { return 5; } };
+extern "C" __declspec(dllexport) int dispatch(api::Base<int>* p) { return p->run() + 1; }
+extern "C" __declspec(dllexport) int missing(api::Base<char>* p) { return p->run() + 1; }
+extern "C" __declspec(dllexport) int create() {
+    One one; Two two; WrongType a; WrongScope b;
+    return dispatch(&one) + dispatch(&two) + a.run() + b.run();
+}
+""", encoding="ascii")
+    (work / "observer.cpp").write_text(interface + """
+extern "C" __declspec(dllexport) int observe(api::Base<int>& p) { return p.run() + 1; }
+""", encoding="ascii")
+    images = []
+    def build(name, source, folded=False):
+        subprocess.run(["cl", "/nologo", "/Od", "/GR-", "/Z7", "/GS-", "/MD", f"/Fe{name}.dll",
+                        "/Gy", "/Gw", "/DTWO_RESULT=2" if folded else "/DTWO_RESULT=3",
+                        f"{source}.cpp", "vcruntime.lib", "ucrt.lib",
+                        "/link", "/dll", "/noentry", "/debug:full", "/incremental:no",
+                        "/opt:noref,icf" if folded else "/opt:noref,noicf"], cwd=work, check=True, timeout=60)
+
+    for name in ("layout", "observer"):
+        build(name, name)
+        path = work / f"{name}.dll"
+        images.append(dict(id=name, path=path.name, debug=path.with_suffix(".pdb").name,
+                           sha256=digest(path), debug_sha256=digest(path.with_suffix(".pdb"))))
+    manifest = work / "layout.json"
+    manifest.write_text(json.dumps(dict(id="layout", variant="pe", revision="one", images=images)))
+    output = work / "layout-index"
+    assert subprocess.call([exe, "export", "--mode", "functions", "--manifest", manifest,
+                            "--output", output, "--threads", "1"],
+                           timeout=60) in (0, 3)
+    with closing(sqlite3.connect((output / "index.sqlite").as_uri() + "?mode=ro", uri=True)) as db:
+        assert not db.execute("PRAGMA foreign_key_check").fetchall()
+        rows = db.execute("""SELECT s.image_id,s.identity,v.target_image_id,v.receiver_offset,
+                                   n.spelling,a.status,a.reason
+            FROM virtual_source x JOIN virtual_set s USING(set_id)
+            JOIN call_answer a ON a.image_id=x.image_id AND a.site=x.site
+            LEFT JOIN virtual_target v ON v.image_id=x.image_id AND v.site=x.site
+            LEFT JOIN instance i ON i.body_id=v.body_id AND i.kind='standalone'
+            LEFT JOIN name n ON n.definition_id=i.definition_id AND n.kind='original'
+            WHERE s.identity LIKE '.?AU?$Base@%@api@@' ORDER BY s.image_id,s.identity,n.spelling""").fetchall()
+        assert rows == [
+            ("layout", ".?AU?$Base@D@api@@", None, None, None, "open", "receiver_table_not_identified"),
+            *((image, ".?AU?$Base@H@api@@", "layout", offset, method, "open", "receiver_set_incomplete")
+              for image in ("layout", "observer") for offset, method in ((8, "One::run"), (0, "Two::run")))], rows
+        # Class/struct tags are not carried by the same vftable public. A
+        # competing definition must not be chosen based on its display name.
+        with closing(sqlite3.connect(":memory:")) as conflict:
+            db.backup(conflict)
+            conflict.execute("""INSERT INTO pdb_class SELECT image_id,0x7000,'.?AVTwo@@',
+                byte_size,field_list,shape,slots,evidence_id FROM pdb_class
+                WHERE image_id='layout' AND unique_name='.?AUTwo@@'""")
+            assert not conflict.execute("""SELECT 1 FROM pdb_receiver_layout r JOIN pdb_vftable p
+                ON p.evidence_id=r.public_id WHERE p.name='??_7Two@@6B@'""").fetchone()
+
+    # Identical overrides can fold the two tables too. Both subobjects
+    # survive, but there is only one physical slot/body candidate.
+    build("merged", "layout", folded=True)
+    output = work / "merged-index"
+    assert subprocess.call([exe, "export", "--mode", "functions", "--image", work / "merged.dll",
+                            "--debug", work / "merged.pdb", "--output", output, "--threads", "1"],
+                           timeout=60) in (0, 3)
+    with closing(sqlite3.connect((output / "index.sqlite").as_uri() + "?mode=ro", uri=True)) as db:
+        paths = db.execute("""SELECT receiver_offset,address_point,body_id FROM virtual_target
+                            ORDER BY receiver_offset""").fetchall()
+        assert [r[0] for r in paths] == [0, 8] and paths[0][1:] == paths[1][1:], paths
+        assert db.execute("SELECT count(*) FROM call_candidate WHERE kind='virtual_slot'").fetchone() == (1,)
+
+
 def check_folded_lines(exe, work):
     source = """extern "C" __declspec(noinline) int first(int x) { return x + 8; }
 extern "C" __declspec(noinline) int second(int x) { return x + 8; }
@@ -292,6 +415,8 @@ extern "C" int main() { return folded_inline(first(3)) + second(4); }
 
 def check_pages(exe, work):
     check_linked_calls(exe, work)
+    check_virtual_stubs(exe, work)
+    check_pdb_only_dispatch(exe, work)
     check_folded_lines(exe, work)
     # Two unrelated, internal types have the same display spelling, not the same identity.
     for unit, count in (("left", 2), ("right", 4)):

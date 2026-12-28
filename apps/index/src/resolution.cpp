@@ -43,6 +43,7 @@ void stubs(Database& db, std::string_view image) {
           OR (t.kind='unknown_jump' AND t.resolution='unowned' AND t.target IS NOT NULL AND (
               EXISTS(SELECT 1 FROM transfer r WHERE r.image_id=t.image_id AND r.target=t.site)
               OR EXISTS(SELECT 1 FROM address_use a WHERE a.image_id=t.image_id AND a.target=t.site)
+              OR EXISTS(SELECT 1 FROM debug_thunk h WHERE h.image_id=t.image_id AND h.target=t.site)
               OR EXISTS(SELECT 1 FROM slot_record s WHERE s.image_id=t.image_id AND s.target=t.site)))
           OR EXISTS(SELECT 1 FROM debug_thunk d WHERE d.image_id=t.image_id AND d.start=t.site))
           AND (NOT EXISTS(SELECT 1 FROM transfer_body b WHERE b.image_id=t.image_id AND
@@ -388,6 +389,7 @@ void assess_calls(Database& db) {
           WHEN EXISTS(SELECT 1 FROM call_operand o WHERE o.image_id=c.image_id AND o.site=c.site
                       AND o.slot_offset IS NOT NULL) THEN CASE
              WHEN EXISTS(SELECT 1 FROM image WHERE id=c.image_id AND format='ELF')
+               AND NOT EXISTS(SELECT 1 FROM virtual_source s WHERE s.image_id=c.image_id AND s.site=c.site)
                THEN 'receiver_type_link_unavailable' ELSE 'receiver_table_not_identified' END
           ELSE coalesce((SELECT CASE p.kind
                   WHEN 'parameter' THEN 'parameter_inputs_incomplete'
@@ -519,14 +521,22 @@ void resolve_calls(Database& db, const Plan& plan) {
           FROM loads l CROSS JOIN site_type s USING(image_id,site)
           WHERE s.member=1 AND s.class_unique_name IS NOT NULL
           UNION ALL
-          SELECT l.image_id,l.site,l.operand_site,l.slot_offset,f.evidence_id,f.first_pointee_unique_name
+          -- The decoder must independently show that the receiver still is
+          -- the incoming ABI value, not merely that a stack slot was read.
+          SELECT l.image_id,l.site,l.operand_site,l.slot_offset,f.evidence_id,
+                 CASE WHEN f.member THEN f.class_unique_name ELSE f.first_pointee_unique_name END
           FROM loads l CROSS JOIN call_operand o USING(image_id,site)
           CROSS JOIN transfer_body p USING(image_id,site)
           CROSS JOIN instance i ON i.body_id=p.body_id AND i.start=o.receiver_entry
-          CROSS JOIN function_type f ON f.instance_id=i.id
-          WHERE l.operand_site<>l.site AND p.role='caller' AND i.kind='standalone'
-            AND f.first_pointee_unique_name IS NOT NULL AND f.return_type IN
-              ('void','int32_t','uint32_t','int64_t','uint64_t','bool')
+          CROSS JOIN function_type f ON f.instance_id=i.id AND f.image_id=l.image_id
+          CROSS JOIN image m ON m.id=l.image_id
+          WHERE p.role='caller' AND i.kind='standalone' AND m.machine='x86-64'
+            AND ((f.member AND f.implicit_receiver AND f.class_unique_name IS NOT NULL)
+              OR (NOT f.member AND f.first_pointee_unique_name IS NOT NULL))
+            AND ((m.format='PE' AND f.convention IN ('__cdecl','__thiscall') AND f.return_type IN
+                 ('void','int32_t','uint32_t','int64_t','uint64_t','bool'))
+              OR (m.format='ELF' AND f.convention IN ('','DW_CC_normal') AND f.return_type IN
+                 ('void','int','unsigned int','long int','long unsigned int','bool')))
             AND NOT EXISTS(SELECT 1 FROM call_signature c WHERE c.image_id=l.image_id AND c.site=l.site)
         )
         SELECT DISTINCT * FROM types;
@@ -565,19 +575,28 @@ void resolve_calls(Database& db, const Plan& plan) {
                  r.path||b.class_rva||',',1
           FROM receivers r CROSS JOIN virtual_base b ON b.image_id=r.target_image_id AND b.base_rva=r.class_rva
           WHERE instr(r.path,','||b.class_rva||',')=0 AND r.path=','||r.class_rva||','
-        ), paths AS (
-          SELECT DISTINCT r.set_id,v.image_id,v.class_rva,r.subobject,v.address_point,b.entry,b.body_id,
-                 v.evidence_id AS table_id,s.evidence_id AS slot_id
+        ), tables(set_id,image_id,class_rva,subobject,address_point,table_id,offset) AS (
+          SELECT r.set_id,v.image_id,v.class_rva,r.subobject,v.address_point,v.evidence_id,r.offset
           FROM receivers r CROSS JOIN vtable v ON v.image_id=r.target_image_id AND v.class_rva=r.class_rva
             AND v.object_offset=r.subobject
-          CROSS JOIN slot_record s ON s.image_id=v.image_id AND s.address_point=v.address_point
+          UNION ALL
+          SELECT g.set_id,v.image_id,v.class_rva,p.displacement,v.address_point,v.evidence_id,g.byte_offset
+          FROM pdb_receiver_layout p CROSS JOIN virtual_set g
+            ON g.identity=p.unique_name AND g.byte_offset<p.slots*8
+          CROSS JOIN image i ON i.id=g.image_id AND i.format='PE' AND i.machine='x86-64'
+          CROSS JOIN vtable v ON v.evidence_id=p.table_evidence_id
+          WHERE g.image_id=p.image_id OR (i.status='matched' AND instr(g.identity,'?A0x')=0)
+        ), paths AS (
+          SELECT DISTINCT r.set_id,r.image_id,r.class_rva,r.subobject,r.address_point,b.entry,b.body_id,
+                 r.table_id,s.evidence_id AS slot_id
+          FROM tables r CROSS JOIN slot_record s ON s.image_id=r.image_id AND s.address_point=r.address_point
             AND s.byte_offset=r.offset
           LEFT JOIN thunk t ON t.image_id=s.image_id AND t.start=s.target
           CROSS JOIN body_entry b ON b.image_id=s.image_id AND b.entry=
             CASE WHEN t.start IS NULL THEN s.target ELSE t.target END
         )
         INSERT INTO virtual_option
-        SELECT *,row_number() OVER (PARTITION BY set_id,slot_id,body_id ORDER BY table_id)=1
+        SELECT *,row_number() OVER (PARTITION BY set_id,slot_id,body_id ORDER BY table_id,subobject)=1
         FROM paths;
 
         INSERT INTO candidate_record

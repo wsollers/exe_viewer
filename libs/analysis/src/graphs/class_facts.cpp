@@ -118,6 +118,7 @@ class Reader {
     std::map<Address, Table> tables_;
     std::set<Address> boundaries_;
     std::set<Address> pe_labels_;
+    std::set<Address> pe_points_;
     std::vector<std::uint32_t> pe_relocations_;
     std::map<Address, const ElfRelocation*> relocations_;
     std::map<std::string_view, std::optional<Address>> definitions_;
@@ -144,6 +145,7 @@ class Reader {
     [[nodiscard]] std::string_view name_at(Address va);
     [[nodiscard]] Word word(Address va, const EndianReader& rd, std::size_t offset) const;
     [[nodiscard]] std::optional<Address> msvc_ref(std::uint32_t value) const;
+    [[nodiscard]] std::string_view msvc_name(Address va);
     bool msvc_type(Address va, std::optional<Address> hierarchy);
     void msvc_symbols(std::span<const Address> pe_publics);
     void msvc_tables(std::span<const Address> pe_publics);
@@ -317,14 +319,21 @@ std::optional<Address> Reader::msvc_ref(std::uint32_t value) const {
     return checked_add_u64(layout_.is_64bit() ? base_ : 0, value);
 }
 
+std::string_view Reader::msvc_name(Address va) {
+    if (va % width_ || data(va).size() <= 2 * width_)
+        return {};
+    const auto name = name_at(va + 2 * width_);
+    if (name.size() < 7 || !(name.starts_with(".?AV") || name.starts_with(".?AU")) ||
+        !name.ends_with("@@"))
+        return {};
+    return name;
+}
+
 bool Reader::msvc_type(Address va, std::optional<Address> hierarchy) {
     auto found = types_.find(va);
     if (found == types_.end()) {
-        if (va % width_ || data(va).size() <= 2 * width_)
-            return false;
-        const auto name = name_at(va + 2 * width_);
-        if (name.size() < 7 || !(name.starts_with(".?AV") || name.starts_with(".?AU")) ||
-            !name.ends_with("@@"))
+        const auto name = msvc_name(va);
+        if (name.empty())
             return false;
         found = types_.try_emplace(va).first;
         found->second.fact = {RttiAbiKind::Msvc, range(va, 2 * width_ + name.size() + 1),
@@ -356,7 +365,7 @@ std::vector<Region> Reader::table_regions() {
         return regions_;
     std::vector<Region> result;
     if (image_.format() == Format::PE) {
-        for (const auto& [va, table] : tables_) {
+        for (const auto va : pe_points_) {
             if (va - base_ < width_ || data(va - width_).size() < 2 * width_)
                 continue;
             const auto header = va - width_;
@@ -387,8 +396,11 @@ void Reader::msvc_symbols(std::span<const Address> pe_publics) {
                  "aligned, file-backed MSVC vftable public");
             return;
         }
-        if (points_ && !selected && !tables_.contains(*va))
-            return;
+        if (points_) {
+            pe_points_.insert(*va);
+            if (!selected && !tables_.contains(*va))
+                return;
+        }
         auto [it, added] = tables_.try_emplace(*va);
         auto& table = it->second;
         if (added)
@@ -447,6 +459,16 @@ void Reader::msvc_tables(std::span<const Address> pe_publics) {
             const auto td = msvc_ref(*loc.read_u32(12));
             const auto chd = msvc_ref(*loc.read_u32(16));
             const bool self = !signature || msvc_ref(*loc.read_u32(20)) == col;
+            const auto header = r.start + off;
+            const auto point = header + width_;
+            // A neighboring public is a boundary, not a request to emit its
+            // class. Reserve its preceding word only for a validated locator.
+            if (points_ && !tables_.contains(point)) {
+                if (self && td && chd && (signature || data(*chd).size() >= 16) &&
+                    !msvc_name(*td).empty())
+                    boundaries_.insert(header);
+                continue;
+            }
             if (!td || !chd || (!signature && data(*chd).size() < 16)) {
                 if (signature && self)
                     loss(Family::Vtable, Loss::Malformed, range(col, col_size),
@@ -460,8 +482,6 @@ void Reader::msvc_tables(std::span<const Address> pe_publics) {
                          "invalid complete object locator", "matching self and type references");
                 continue;
             }
-            const auto header = r.start + off;
-            const auto point = header + width_;
             const auto offset = static_cast<std::int64_t>(*loc.read_u32(4));
             const auto cd = *loc.read_u32(8);
             auto& table = tables_[point];
@@ -549,6 +569,22 @@ Address Reader::msvc_end(Address va, const Table& table, Bytes bytes) {
             } else if (adjacent && cursor == limit) {
                 end = cursor;
                 reason = "MSVC vftable callable prefix reaches an adjacent record";
+            }
+        }
+    }
+    if (!table.symbol_end && layout_.architecture == Architecture::X86_64 && table.fact.class_rva &&
+        table.fact.object_offset == 0) {
+        const auto& owner = types_.at(base_ + *table.fact.class_rva);
+        const auto count = sink_.primary_slots(owner.fact.raw_name);
+        if (count && *count > (end - va) / width_ && *count <= (limit - va) / width_) {
+            const auto bytes_needed = *count * width_;
+            Address offset = 0;
+            while (offset < bytes_needed &&
+                   code(*rd.read_pointer(static_cast<std::size_t>(offset))))
+                offset += width_;
+            if (offset == bytes_needed) {
+                end = va + bytes_needed;
+                reason = "MSVC primary vftable callable prefix supported by CodeView shape";
             }
         }
     }

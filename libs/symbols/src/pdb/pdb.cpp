@@ -2945,6 +2945,8 @@ class PdbTypeRecords {
         return {std::move(*text), load_u32_le(data, 4u)};
     }
 
+    void layouts(index::Sink& sink) const;
+
   private:
     TypeAccess::Status walk(std::optional<std::uint32_t> wanted, std::vector<std::uint8_t>& scratch,
                             index::TypeRecord& stopped, const TypeAccess::Visitor& visit) const {
@@ -3028,12 +3030,130 @@ class PdbTypeRecords {
     MsfSlice anchors_;
 };
 
+void PdbTypeRecords::layouts(index::Sink& sink) const {
+    if (!count_ || !sink.wants_vtable_points())
+        return;
+    const PdbScope scope(sink, stream_);
+    auto counts = scope.counts("pdb.class", "Named definitions with native LF_VTSHAPE");
+    detail::ParseBudget work(detail::scaled_parse_limit(msf_.stream_size(stream_), 65536, 4,
+                                                        std::numeric_limits<std::uint64_t>::max()));
+    std::vector<std::uint8_t> scratch, fields, target;
+    const auto aggregate = [](std::uint16_t kind) {
+        return kind == kLfClass || kind == kLfStructure || kind == kLfInterface;
+    };
+    const auto decorated = [](std::string_view name) {
+        return name.size() >= 7u && (name.starts_with(".?AU") || name.starts_with(".?AV")) &&
+               name.ends_with("@@");
+    };
+    // Revisit only class payloads after the stream framing and lookup directory
+    // have been validated. Forward base references carry their own unique names.
+    std::size_t off = offsets_.front();
+    for (std::uint32_t i = 0; i < count_; ++i) {
+        const auto at = off;
+        const auto header = msf_.window(stream_, at, 4u, scratch);
+        const auto length = load_u16_le(header, 0u);
+        const auto kind = load_u16_le(header, 2u);
+        off += length + 2u;
+        if (!aggregate(kind) || length < 20u)
+            continue;
+        const auto data = msf_.window(stream_, at + 4u, length - 2u, scratch);
+        index::PdbClassLayout cls;
+        cls.shape = load_u32_le(data, 12u);
+        if (!cls.shape || (load_u16_le(data, 2u) & kCvPropForwardRef))
+            continue;
+        const auto owner = TpiTable::parse_aggregate_header(kind, data, &cls.unique_name);
+        if (!owner || !decorated(cls.unique_name) || !owner->byte_size ||
+            owner->byte_size > UINT32_MAX)
+            continue;
+        ++counts.read;
+        cls.type_id = first_ + i;
+        cls.byte_size = static_cast<std::uint32_t>(owner->byte_size);
+        cls.field_list = owner->field_list_ti;
+        const auto shape = lookup(cls.shape, target);
+        const auto list = lookup(cls.field_list, fields);
+        if (!work.charge(shape.data.size() + list.data.size() + 8u)) {
+            scope.resource(counts.family, at, "Bounded CodeView class and base records");
+            ++counts.unsupported;
+            break;
+        }
+        if (shape.kind == kLfVtShape && shape.data.size() >= 2u)
+            cls.slots = load_u16_le(shape.data, 0u);
+        if (!cls.slots || (cls.slots + 1u) / 2u > shape.data.size() - 2u ||
+            list.kind != kLfFieldList) {
+            scope.gap(counts.family, at, "invalid-class-layout", "Complete shape and field list");
+            ++counts.malformed;
+            continue;
+        }
+        bool native = true;
+        for (std::size_t slot = 0; slot < cls.slots; ++slot) {
+            const auto byte = shape.data[2u + slot / 2u];
+            if ((slot % 2u ? byte & 15u : byte >> 4u) != 5u) { // CV_VTS_near32
+                native = false;
+                break;
+            }
+        }
+        if (!native) {
+            scope.gap(counts.family, at, "unsupported-vtshape", "Native pointer slot descriptors");
+            ++counts.unsupported;
+            continue;
+        }
+        // MSVC places the direct bases first. Do not search arbitrary member
+        // bytes for leaf tags or treat a virtual-base displacement as fixed.
+        std::size_t pos = 0;
+        bool valid = true;
+        while (list.data.size() - pos >= 2u) {
+            const auto field = pos;
+            const auto leaf = load_u16_le(list.data, pos);
+            if (leaf != kLfBClass && leaf != kLfBInterface)
+                break;
+            if (list.data.size() - pos < 10u) {
+                valid = false;
+                break;
+            }
+            const auto id = load_u32_le(list.data, pos + 4u);
+            pos += 8u;
+            const auto offset = codeview::integer(list.data, pos);
+            const auto base = lookup(id, target);
+            if (!work.charge(base.data.size() + 4u))
+                break;
+            std::string name;
+            if (!offset || offset->value >= cls.byte_size || !aggregate(base.kind) ||
+                !TpiTable::parse_aggregate_header(base.kind, base.data, &name) ||
+                !decorated(name) || name == cls.unique_name) {
+                valid = false;
+                break;
+            }
+            cls.bases.push_back({id, static_cast<std::uint32_t>(field),
+                                 static_cast<std::uint32_t>(offset->value), std::move(name)});
+            while (pos % 4u && pos < list.data.size() && list.data[pos] == 0xf4u - pos % 4u)
+                ++pos;
+            if (pos % 4u && pos < list.data.size()) {
+                valid = false;
+                break;
+            }
+        }
+        if (!valid) {
+            scope.gap(counts.family, at, "invalid-fixed-base", "Scoped base and in-object offset");
+            ++counts.malformed;
+            continue;
+        }
+        if (work.exhausted()) {
+            scope.resource(counts.family, at, "Bounded CodeView base references");
+            ++counts.unsupported;
+            break;
+        }
+        sink.pdb_class(cls, scope.at(at));
+        ++counts.emitted;
+    }
+    sink.counts(counts);
+}
+
 struct PdbTypeIndex {
     index::CallRecordSink* calls;
     PdbTypeRecords tpi, ipi;
 
     PdbTypeIndex(const MsfMemoryReader& msf, index::Sink& sink)
-        : calls(sink.calls()), tpi(msf, 2u, sink, calls != nullptr),
+        : calls(sink.calls()), tpi(msf, 2u, sink, calls != nullptr || sink.wants_vtable_points()),
           ipi(msf, 4u, sink, calls != nullptr) {}
 };
 
@@ -3160,6 +3280,20 @@ class PdbCallDecoder {
             if (owner)
                 sig.class_type_id = std::format("tpi:{}", owner);
             sig.class_name = name(owner, depth + 1u, nullptr, &sig.class_unique_name);
+            if (!sig.class_unique_name.empty() && load_u32_le(data, 20u) == 0) {
+                std::vector<std::uint8_t> object;
+                const auto ptr = tpi_.lookup(load_u32_le(data, 8u), object);
+                if (ptr.kind == kLfPointer && ptr.data.size() >= 8u &&
+                    ((load_u32_le(ptr.data, 4u) >> 5u) & 7u) == 0) {
+                    auto id = load_u32_le(ptr.data, 0u);
+                    if (id != owner) {
+                        const auto mod = tpi_.lookup(id, object);
+                        if (mod.kind == kLfModifier && mod.data.size() >= 6u)
+                            id = load_u32_le(mod.data, 0u);
+                    }
+                    sig.implicit_receiver = id == owner;
+                }
+            }
         }
 
         // LF_MFUNCTION's implicit object has its own field, outside LF_ARGLIST.
@@ -3252,7 +3386,7 @@ class PdbCallDecoder {
                 }
                 const auto* suffix = mode == 1u ? "&" : mode == 4u ? "&&" : "*";
                 return name(load_u32_le(data, 0u), depth + 1u, nullptr, nullptr, nullptr,
-                            mode == 0u ? first_arg : nullptr) +
+                            mode == 0u || mode == 1u || mode == 4u ? first_arg : nullptr) +
                        suffix;
             }
             break;
@@ -4532,7 +4666,7 @@ class PdbSymbolVisitor {
             if (name->starts_with("??_8"))
                 scope_.sink.vbtable(*rva, std::move(*name), scope_.at(off));
             else
-                scope_.sink.vtable_point(*rva);
+                scope_.sink.vtable_point(*rva, std::move(*name), scope_.at(off));
             ++counts.coalesced;
             return;
         }
@@ -5029,6 +5163,7 @@ Result<void> index::visit_pdb(std::span<const std::uint8_t> bytes, const IBinary
     }
     const PdbScope dbi_scope(sink, 3u);
     const PdbTypeIndex types(*msf, sink);
+    types.tpi.layouts(sink);
 
     MsfSlice names;
     bool names_limited = false;

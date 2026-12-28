@@ -113,6 +113,16 @@ CREATE TABLE class_base(image_id TEXT REFERENCES image, class_rva TEXT, base_rva
                         entry TEXT, entry_index INTEGER, abi_offset INTEGER, object_offset INTEGER,
                         pdisp INTEGER, vdisp INTEGER, attributes INTEGER, virtual INTEGER, origin TEXT,
                         evidence_id TEXT PRIMARY KEY REFERENCES evidence) WITHOUT ROWID;
+-- TPI indices and field-list offsets belong to the matched companion, not to
+-- the image's RVA space. These witnesses are not part of the RTTI inventory.
+CREATE TABLE pdb_class(image_id TEXT REFERENCES image, type_id INTEGER, unique_name TEXT, byte_size INTEGER,
+                       field_list INTEGER, shape INTEGER, slots INTEGER, evidence_id TEXT REFERENCES evidence,
+                       PRIMARY KEY(image_id,type_id)) WITHOUT ROWID;
+CREATE TABLE pdb_base(image_id TEXT, type_id INTEGER, field_offset INTEGER, base_type_id INTEGER,
+                      base_name TEXT, object_offset INTEGER, PRIMARY KEY(image_id,type_id,field_offset),
+                      FOREIGN KEY(image_id,type_id) REFERENCES pdb_class) WITHOUT ROWID;
+CREATE TABLE pdb_vftable(image_id TEXT REFERENCES image, address_point TEXT, name TEXT,
+                         evidence_id TEXT PRIMARY KEY REFERENCES evidence) WITHOUT ROWID;
 CREATE TABLE vtable(image_id TEXT REFERENCES image, address_point TEXT, class_rva TEXT, abi TEXT,
                     header TEXT, locator TEXT, symbol TEXT, offset_to_top INTEGER, object_offset INTEGER,
                     cd_offset INTEGER, evidence_id TEXT PRIMARY KEY REFERENCES evidence) WITHOUT ROWID;
@@ -132,6 +142,7 @@ CREATE TABLE debug_signature(image_id TEXT REFERENCES image, instance_id TEXT, k
                              member INTEGER, pointer INTEGER, variadic INTEGER, parameter_names TEXT,
                              object_name TEXT, parameter_name_basis TEXT, class_unique_name TEXT, class_type_id TEXT,
                              first_pointee_unique_name TEXT, first_pointee_name TEXT, first_pointee_type_id TEXT,
+                             implicit_receiver INTEGER,
                              evidence_id TEXT PRIMARY KEY REFERENCES evidence) WITHOUT ROWID;
 CREATE TABLE compiler_relation(image_id TEXT REFERENCES image, instance_id TEXT REFERENCES instance,
                                owner_definition_id TEXT REFERENCES definition, kind TEXT, type_id TEXT,
@@ -188,7 +199,8 @@ CREATE TABLE virtual_option(set_id INTEGER REFERENCES virtual_set, target_image_
                             body_id TEXT REFERENCES body, table_evidence_id TEXT REFERENCES vtable,
                             slot_evidence_id TEXT REFERENCES slot_record,
                             representative INTEGER NOT NULL CHECK(representative IN (0,1)),
-                            PRIMARY KEY(set_id,table_evidence_id,slot_evidence_id,body_id)) WITHOUT ROWID;
+                            -- A folded public can describe different subobject displacements.
+                            PRIMARY KEY(set_id,table_evidence_id,slot_evidence_id,body_id,receiver_offset)) WITHOUT ROWID;
 CREATE TABLE pointer_target(image_id TEXT, site TEXT, source_id TEXT REFERENCES pointer_fact,
                             origin_id TEXT REFERENCES evidence, write_id TEXT REFERENCES pointer_fact,
                             argument_id TEXT REFERENCES pointer_fact, object_id TEXT REFERENCES pointer_fact,
@@ -240,7 +252,10 @@ CREATE INDEX class_names ON class_descriptor(image_id,raw_name);
 CREATE INDEX build_classes ON class_descriptor(raw_name,image_id);
 CREATE INDEX hierarchy ON class_base(image_id,class_rva);
 CREATE INDEX derived_classes ON class_base(image_id,base_rva);
+CREATE INDEX pdb_class_name ON pdb_class(image_id,unique_name);
+CREATE INDEX pdb_public_name ON pdb_vftable(image_id,name);
 CREATE INDEX debug_stub_entry ON debug_thunk(image_id,start);
+CREATE INDEX debug_stub_target ON debug_thunk(image_id,target) WHERE target IS NOT NULL;
 CREATE INDEX vtables ON vtable(image_id,address_point);
 CREATE INDEX class_vtables ON vtable(image_id,class_rva);
 CREATE INDEX vbtable_names ON vbtable(image_id,name);
@@ -255,6 +270,7 @@ CREATE INDEX calls_by_target ON call_site(image_id,target) WHERE target IS NOT N
 CREATE INDEX calls_by_line ON call_line(line_id);
 CREATE INDEX candidates_by_body ON candidate_record(body_id);
 CREATE INDEX virtual_by_body ON virtual_option(body_id,set_id);
+CREATE INDEX virtual_by_type ON virtual_set(identity,image_id,byte_offset);
 CREATE INDEX virtual_sites ON virtual_source(set_id,shared);
 CREATE INDEX source_origins ON pointer_target(source_id);
 CREATE INDEX map_spelling ON map_function(image_id,spelling,entry);
@@ -650,6 +666,52 @@ CREATE VIEW receiver_layout AS
  SELECT l.image_id,l.complete_rva,l.descriptor,d.raw_name,l.displacement,v.evidence_id AS table_evidence_id
  FROM layout l JOIN class_descriptor d ON d.image_id=l.image_id AND d.descriptor=l.descriptor
  LEFT JOIN vtable v ON v.image_id=l.image_id AND v.class_rva=l.complete_rva AND v.object_offset=l.displacement;
+-- Independent open-set witnesses. A public without a locator must name the
+-- entire decorated owner and, for a secondary table, its precise base.
+CREATE VIEW pdb_receiver_layout AS
+ WITH RECURSIVE classes AS MATERIALIZED (
+   SELECT p.* FROM pdb_class p WHERE p.byte_size>=8 AND NOT EXISTS(
+     SELECT 1 FROM pdb_class x WHERE x.image_id=p.image_id AND x.unique_name=p.unique_name
+       AND x.type_id<>p.type_id)
+ ), publics(image_id,owner,displacement,table_id,public_id) AS (
+   SELECT p.image_id,p.type_id,0,v.evidence_id,s.evidence_id
+   FROM classes p CROSS JOIN pdb_vftable s
+     ON s.image_id=p.image_id AND s.name='??_7'||substr(p.unique_name,5)||'6B@'
+   JOIN vtable v USING(image_id,address_point)
+   WHERE v.class_rva IS NULL AND v.locator IS NULL
+   UNION ALL
+   SELECT p.image_id,p.type_id,b.object_offset,v.evidence_id,s.evidence_id
+   FROM classes p JOIN pdb_base b USING(image_id,type_id)
+   CROSS JOIN pdb_vftable s ON s.image_id=p.image_id AND
+      s.name='??_7'||substr(p.unique_name,5)||'6B'||substr(b.base_name,5)||'@'
+   JOIN vtable v USING(image_id,address_point)
+   WHERE v.class_rva IS NULL AND v.locator IS NULL AND b.object_offset+8<=p.byte_size
+ ), anchors(image_id,owner,displacement,table_id,public_id) AS (
+   SELECT v.image_id,p.type_id,v.object_offset,v.evidence_id,NULL
+   FROM vtable v JOIN class_descriptor d ON d.image_id=v.image_id AND d.descriptor=v.class_rva
+   JOIN classes p ON p.image_id=d.image_id AND p.unique_name=d.raw_name
+   WHERE v.object_offset>=0 AND v.object_offset+8<=p.byte_size
+   UNION ALL
+   -- The public omits class/struct tags; do not pick one of two owners.
+   SELECT image_id,owner,displacement,table_id,public_id FROM publics
+   GROUP BY image_id,table_id,public_id HAVING count(*)=1
+ ), walk(image_id,owner,displacement,table_id,public_id,type_id,remaining) AS (
+   SELECT a.*,a.owner,a.displacement FROM anchors a JOIN image i ON i.id=a.image_id
+   WHERE i.format='PE' AND i.machine='x86-64' AND i.status='matched'
+   UNION
+   SELECT w.image_id,w.owner,w.displacement,w.table_id,w.public_id,c.type_id,w.remaining-b.object_offset
+   FROM walk w JOIN pdb_base b USING(image_id,type_id) JOIN classes p USING(image_id,type_id)
+   JOIN classes c ON c.image_id=b.image_id AND c.unique_name=b.base_name
+   WHERE b.object_offset<=w.remaining AND b.object_offset+c.byte_size<=p.byte_size
+     AND NOT EXISTS (
+       SELECT 1 FROM class_descriptor d JOIN class_base e ON e.image_id=d.image_id AND e.class_rva=d.descriptor
+       JOIN class_descriptor t ON t.image_id=e.image_id AND t.descriptor=e.base_rva
+       WHERE d.image_id=b.image_id AND d.raw_name=p.unique_name AND t.raw_name=b.base_name
+         AND (e.virtual OR e.object_offset IS NOT b.object_offset))
+ )
+ SELECT w.image_id,w.owner AS complete_type_id,w.type_id,p.unique_name,w.displacement,
+        w.table_id AS table_evidence_id,w.public_id,p.slots
+ FROM walk w JOIN classes p USING(image_id,type_id) WHERE w.remaining=0;
 CREATE VIEW receiver_assumptions AS
  SELECT '["build_complete","types_respected","abi_respected","msvc_x64_relocatable_rtti","readonly_data_unmodified","normal_entry","no_unrecorded_control_flow"]' AS assumptions;
 -- Status is about destinations, not whether a tail candidate executes, which
