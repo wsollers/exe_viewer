@@ -28,6 +28,8 @@ add_executable(peelf_index
   src/resolution.cpp
   src/query.cpp
   src/symbol_detail.cpp
+  src/type_query.cpp
+  src/type_image.cpp
   src/value_flow.cpp
   src/observations.cpp)
 target_include_directories(peelf_index PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")

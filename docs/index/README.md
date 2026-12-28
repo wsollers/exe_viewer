@@ -21,6 +21,7 @@ the stated inputs. **Unverified** means code exists but that acceptance case has
 | Manifest inventory, SHA-256, remaps, disposition evidence | Omission, wrong digest, scoped removal and conflict checked | Unverified | Normalized evidence supplied by the build; no automatic parsing of arbitrary compiler logs |
 | Whole-image calls, jumps and optimized tails | Verified on 11 x64 instruction witnesses | Unverified | Capstone 5.0.6; [architecture matrix](transfers.md) |
 | [Function graph](#symbol-first-function-graph) | Checked x64 PE boundaries, arguments, cycles, aliases, two-way traversal, CFG and CET; split x64 ELF ranges and GNU properties | Unverified | Recorded extents and selected target evidence only; no general value recovery |
+| [On-demand types and dispatch](#type-detail-and-virtual-dispatch-opt-in) | Checked MSVC x64 layouts and two spilled virtual calls against DIA, map, listing and image | Unverified | Exact PE/PDB only; not a runtime receiver observation |
 | SQLite publication, sharding, JSONL query | Verified on small inputs; large first-checkpoint 1/1 and 8/4 records and queries agreed | Unverified | Independent K/N jobs verified on small fixtures only |
 | Independent observations and two-build comparison | Verified fixture counters (including scoped loss, zero and shared body) and companion substitution | Unverified | [Body counters and digest comparisons](observations.md); no source-level execution inference from a body probe |
 | Automatic DWO/DWP discovery, DIA fallback, indirect-target proofs | Unsupported | Unsupported | Missing evidence stays unknown |
@@ -332,6 +333,89 @@ prefix, `depth` 1..8 calls including the selected site (default 4), 16
 incoming contexts per entry, 64 traversal/lookup steps per instance and
 16 destination names. `limit` and `continuation` page up to 16 matching
 instances at a time; they do not resume a truncated path.
+
+### Type detail and virtual dispatch (opt-in)
+
+`type-detail` version 1 reads the explicitly supplied, matching PE and PDB
+against an existing schema 2 **functions** index. Both file digests, image
+identity and PDB GUID/age must agree. No export change, target execution,
+source checkout, DIA installation or additional database is needed to query.
+The [original witness](../../tests/fixtures/type_detail/README.md) uses DIA
+only as an independent test oracle. From a Windows x64 developer shell:
+
+```powershell
+python tests\fixtures\type_detail\build.py --out C:\scratch\types
+$image = 'C:\scratch\types\pe\types.exe'
+$pdb = 'C:\scratch\types\work-pe\types.pdb'
+peelf-index export --mode functions --image $image --debug $pdb --output type-graph
+$batch = Get-Content docs\index\examples\type-detail.jsonl
+$rows = $batch | peelf-index query --output type-graph --image $image --debug $pdb | ForEach-Object { $_ | ConvertFrom-Json }
+$object = $rows | Where-Object { $_.request -eq 'variable' -and $_.type -eq 'result' }
+@{request='follow'; question='type-detail'; scope=$object.image_id; type_id=$object.variables[0].type_id; gap_detail='grouped'} | ConvertTo-Json -Compress | peelf-index query --output type-graph --image $image --debug $pdb
+```
+
+The [batch](examples/type-detail.jsonl) starts at `inspect_node.object`, a
+`Combined*`. Follow **each** matching variable's `type_id` (`tpi:<decimal>`,
+local to this PDB), or supply exactly one case-sensitive qualified `name`.
+`path` retains the wrappers; `declarations` separates forward references
+from `definitions`. Each result carries the PDB SHA-256. `limit` pages
+definitions within one result envelope; replay the request with its summary
+`continuation`. `query_complete` concerns pages, not whether all evidence
+exists. Inspect `search_complete`, `sources_complete`, `type_gaps` and
+individual `needed` fields. A missing class or incomplete `Opaque` is
+unknown, not a zero-byte object.
+
+`Combined` is 64 bytes in this build. The definition points to line 31 of
+`types.cpp`; IPI file/line records stay with their own declaration or
+definition. `path_matches` lists indexed source identities and checksums,
+not proof the current source tree matches. Follow field and base IDs as
+needed, including `Node.next` back to `Node`. The two `Packet` specializations
+are recorded types; their argument text is spelling only. `VirtualChild`
+has a virtual `Anchor` base: vbptr offset 0 and vbtable index 1 do **not**
+give a fixed object offset. `methods` keeps overloads, signatures, adjustments
+and introducing slot offsets. Raw field offsets in `record` are relative to
+the containing CodeView payload, not the object.
+
+`image_layout.tables` joins decorated type identities to RTTI, the public
+symbol address map, address points and linked slots. `Combined` has tables
+at object offsets 0 and 16. The first inherits `Primary::inherited` and
+overrides `transform`; the second points to `Combined::adjust`. Compare
+`bases_at_offset`, `shapes`, `method_record` and the implementation class.
+The byte offset **within the table** is not the object offset. Keep the raw
+pointer word, raw target RVA, optional thunk and final destination separate.
+Neither the last observed slot nor a shape alone proves a full table extent.
+
+For `site`, use the indirect call's 16-digit lowercase hex RVA from the
+current graph. The sample RVAs are build-specific. Both calls have the same
+declared `Primary*` and load slot byte offset 8:
+
+| Site in the verified build | Conditional static destination |
+|---|---|
+| `00000000000012e9` | `fixed_in_context`: `Combined::transform` at `1220` |
+| `000000000000141a` | `alternatives`: that body or `Alternative::transform` at `1200`; the selecting argument or branch outcome is missing |
+
+Use `dispatch.alternatives[].evidence.destination.body_id` with
+`lookup-function` or `walk-functions`. `candidates-for-site` still returns
+the original graph evidence. The optional x64 model requires an exact
+procedure and member-site signature, matching fixed stack frame, one local
+object or both arms of a masked argument choice, direct construction, final
+vfptr stores, matching class and base evidence, slot load, spill, receiver
+reload and call. It assumes the recorded entry executes under the MS x64
+ABI, constructors return normally and code, tables and frame are not
+externally modified. It stops on competing owners, missing evidence or
+unsupported code. It does not prove execution, infer a receiver from a
+signature, or follow arbitrary heap pointers. For a copied function pointer
+rather than a virtual method, use `value-flow`.
+
+The batch shares the matched mappings and MSF reader. Exact IDs seek type
+buckets first. Name/forward and source searches can stream TPI/IPI without
+materializing all types. Each lookup bounds each stream walk to 24 Mi
+records or 1 GiB and selected-record work to 64 MiB. Limits include 8 MiB
+of decoded detail, 16 wrapper steps, 64 field lists per layout, 64 declarations
+and 64 definitions. A page allows 4,096 source/layout lookups and rows,
+64 tables and up to 16 public records (64 KiB) per point. Dispatch allows
+128 instructions per procedure, at most two constructed objects and 64 KiB
+of stack or offsets. Paging does not bypass a search or evidence limit.
 
 ## Call evidence and read-only queries
 

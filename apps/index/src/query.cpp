@@ -1,10 +1,12 @@
 // SPDX-License-Identifier: BSD-2-Clause
 #include "index.hpp"
 #include "symbol_detail.hpp"
+#include "type_detail.hpp"
 
 #include <peelf/foundation/json.hpp>
 #include <peelf/foundation/sha256.hpp>
 
+#include <algorithm>
 #include <charconv>
 #include <cstdint>
 #include <deque>
@@ -791,6 +793,7 @@ Plan function_plan(const Fields& fields, bool walk) {
 }
 
 Plan symbol_plan(const Fields& fields) {
+    const bool types = text(fields, "question") == "type-detail";
     const bool flow = text(fields, "question") == "value-flow";
     if (text(fields, "scope") == "build")
         throw std::invalid_argument("PDB queries require one image scope");
@@ -808,13 +811,18 @@ Plan symbol_plan(const Fields& fields) {
             continue;
         if (!value.as_string() || value.as_string()->empty())
             throw std::invalid_argument("Expected a nonempty string: " + key);
-        if (key == "request" || key == "scope" || key == "question" || key == "local" ||
+        if (key == "request" || key == "scope" || key == "question" || (!types && key == "local") ||
             key == "continuation" || (key == "gap_detail" && *value.as_string() == "grouped"))
             continue;
-        if (!flow && key == "rva") {
+        if (!flow && key == (types ? "site" : "rva")) {
             const auto& pc = *value.as_string();
             if (pc.size() != 16 || pc.find_first_not_of("0123456789abcdef") != pc.npos)
                 throw std::invalid_argument("Expected a fixed-width lower-case hex RVA");
+            continue;
+        }
+        if (types) {
+            if (key != "name" && key != "type_id")
+                throw std::invalid_argument("Unsupported type-detail field: " + key);
             continue;
         }
         if (!hits.empty())
@@ -831,6 +839,11 @@ Plan symbol_plan(const Fields& fields) {
             hits = "SELECT :instance_id";
         else
             throw std::invalid_argument("Unsupported PDB query field: " + key);
+    }
+    if (types) {
+        if (fields.contains("name") == fields.contains("type_id"))
+            throw std::invalid_argument("Expected exactly one of name or type_id");
+        return {"SELECT id AS image_id FROM image WHERE id=:scope", "type_detail"};
     }
     if (hits.empty())
         throw std::invalid_argument("Expected name, body_id, definition_id or instance_id");
@@ -1013,10 +1026,10 @@ Plan plan(sqlite3* db, const Fields& fields, bool functions) {
         throw std::invalid_argument("Expected nonempty request, question and scope strings");
     }
     if (question == "lookup-function" || question == "walk-functions" ||
-        question == "symbol-detail" || question == "value-flow") {
+        question == "symbol-detail" || question == "value-flow" || question == "type-detail") {
         if (!functions)
             throw std::invalid_argument("This question requires a functions index");
-        if (question == "symbol-detail" || question == "value-flow")
+        if (question == "symbol-detail" || question == "value-flow" || question == "type-detail")
             return symbol_plan(fields);
         return function_plan(fields, question == "walk-functions");
     }
@@ -1146,6 +1159,7 @@ std::int64_t resume(const Fields& fields, std::string_view digest) {
 struct QueryInputs {
     const Options& options;
     std::optional<MatchedPdb> symbols;
+    std::optional<PdbTypeReader> types;
 };
 
 // A popular function can have millions of edges. Bound the embedded preview,
@@ -1218,6 +1232,7 @@ void run(sqlite3* db, bool functions, QueryInputs& inputs, const Fields& fields,
         const bool walking = text(fields, "question") == "walk-functions";
         const bool symbols = selection.entity == "symbol_detail";
         const bool flow = selection.entity == "value_flow";
+        const bool types = selection.entity == "type_detail";
         auto sql = selection.sql;
         sql += selection.order;
         const auto offset = resume(fields, digest);
@@ -1226,7 +1241,7 @@ void run(sqlite3* db, bool functions, QueryInputs& inputs, const Fields& fields,
             limit_field ? limit_field->as_i64().value() : std::numeric_limits<std::int64_t>::max();
         if (flow)
             limit = std::min<std::int64_t>(limit, 16);
-        if (!walking && limit < std::numeric_limits<std::int64_t>::max()) {
+        if (!walking && !types && limit < std::numeric_limits<std::int64_t>::max()) {
             sql += " LIMIT " + std::to_string(limit + 1) + " OFFSET " + std::to_string(offset);
         }
         Statement selection_rows(db, sql);
@@ -1236,10 +1251,18 @@ void run(sqlite3* db, bool functions, QueryInputs& inputs, const Fields& fields,
         std::optional<CallDetails> call_details;
         std::optional<FunctionWalk> walk;
         std::optional<Statement> incoming, outgoing;
-        if (symbols || flow) {
+        if (symbols || flow || types) {
             const auto scope = text(fields, "scope");
-            if (!inputs.symbols || inputs.symbols->scope != scope)
+            if (!inputs.symbols || inputs.symbols->scope != scope) {
+                inputs.types.reset();
                 inputs.symbols = match_pdb(db, scope, inputs.options);
+            }
+            if (types && !inputs.types) {
+                auto reader = PdbTypeReader::open(inputs.symbols->debug.bytes());
+                if (!reader)
+                    throw std::invalid_argument(reader.error().message);
+                inputs.types = std::move(*reader);
+            }
             if (symbols) {
                 incoming.emplace(db, std::string(incoming_edges) + edge_details);
                 outgoing.emplace(db, std::string(outgoing_edges) + edge_details);
@@ -1271,7 +1294,19 @@ void run(sqlite3* db, bool functions, QueryInputs& inputs, const Fields& fields,
             const auto& rows = walk ? walk->row() : selection_rows;
             rows.append_fields(result);
             std::string_view current;
-            if (flow) {
+            if (types) {
+                const auto page = append_type_detail(result, db, *inputs.symbols, *inputs.types,
+                                                     text(fields, "name"), text(fields, "type_id"),
+                                                     text(fields, "site"), offset, limit);
+                current = page.matched && page.complete ? "matched" : "unknown";
+                put(result, "status", current);
+                if (!valid_utf8(result))
+                    throw std::invalid_argument("Invalid UTF-8 in selected type records");
+                if (page.next) {
+                    complete = false;
+                    put(summary, "continuation", cursor(fields, digest, *page.next));
+                }
+            } else if (flow) {
                 const auto* depth = find_field(fields, "depth");
                 current = append_value_flow(result, db, *inputs.symbols, rows.value("instance_id"),
                                             text(fields, "local"),
@@ -1367,7 +1402,7 @@ void run(sqlite3* db, bool functions, QueryInputs& inputs, const Fields& fields,
 
 void query(sqlite3* db, std::string_view logical_digest, bool functions, const Options& options,
            std::istream& input, std::ostream& output) {
-    QueryInputs inputs{options, {}};
+    QueryInputs inputs{options, {}, {}};
     constexpr std::streamsize max_request = 1024 * 1024;
     std::string buffer(max_request + 1, '\0');
     while (input) {

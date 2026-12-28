@@ -1,0 +1,7 @@
+{"request":"variable","scope":"image-1","question":"symbol-detail","name":"inspect_node","local":"object","gap_detail":"grouped"}
+{"request":"layout","scope":"image-1","question":"type-detail","name":"Combined","gap_detail":"grouped"}
+{"request":"nested","scope":"image-1","question":"type-detail","name":"Packet<Packet<Node *,3>,7>","gap_detail":"grouped"}
+{"request":"virtual-base","scope":"image-1","question":"type-detail","name":"VirtualChild","gap_detail":"grouped"}
+{"request":"incomplete","scope":"image-1","question":"type-detail","name":"Opaque","gap_detail":"grouped"}
+{"request":"fixed","scope":"image-1","question":"type-detail","name":"Primary","site":"00000000000012e9","gap_detail":"grouped"}
+{"request":"selected","scope":"image-1","question":"type-detail","name":"Primary","site":"000000000000141a","gap_detail":"grouped"}

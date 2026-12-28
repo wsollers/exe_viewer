@@ -7,6 +7,8 @@
 #include <peelf/symbols/index/records.hpp>
 #include <peelf/symbols/index/variable_records.hpp>
 
+#include "type_detail_reader.hpp"
+
 #include <algorithm>
 #include <array>
 #include <cctype>
@@ -58,37 +60,7 @@ constexpr std::array<std::uint8_t, 32> kMsf7Magic = {
 
 constexpr std::uint32_t kPdbNamesMagic = 0xEFFE'EFFEu;
 
-// CodeView property flags (CV_prop_t).
-constexpr std::uint16_t kCvPropForwardRef = 0x0080u;
-
-// CodeView TPI leaf tags.
-constexpr std::uint16_t kLfModifier = 0x1001u;
-constexpr std::uint16_t kLfPointer = 0x1002u;
-constexpr std::uint16_t kLfProcedure = 0x1008u;
-constexpr std::uint16_t kLfMFunction = 0x1009u;
-constexpr std::uint16_t kLfArgList = 0x1201u;
-constexpr std::uint16_t kLfFieldList = 0x1203u;
-constexpr std::uint16_t kLfBitfield = 0x1205u;
-constexpr std::uint16_t kLfBClass = 0x1400u;
-constexpr std::uint16_t kLfVBClass = 0x1401u;
-constexpr std::uint16_t kLfIVBClass = 0x1402u;
-constexpr std::uint16_t kLfIndex16 = 0x0404u;
-constexpr std::uint16_t kLfIndex = 0x1404u;
-constexpr std::uint16_t kLfVFuncTab = 0x1409u;
-constexpr std::uint16_t kLfEnumerate = 0x1502u;
-constexpr std::uint16_t kLfArray = 0x1503u;
-constexpr std::uint16_t kLfClass = 0x1504u;
-constexpr std::uint16_t kLfStructure = 0x1505u;
-constexpr std::uint16_t kLfUnion = 0x1506u;
-constexpr std::uint16_t kLfEnum = 0x1507u;
-constexpr std::uint16_t kLfMember = 0x150du;
-constexpr std::uint16_t kLfStMember = 0x150eu;
-constexpr std::uint16_t kLfMethod = 0x150fu;
-constexpr std::uint16_t kLfNestType = 0x1510u;
-constexpr std::uint16_t kLfOneMethod = 0x1511u;
-constexpr std::uint16_t kLfInterface = 0x1519u;
-constexpr std::uint16_t kLfFuncId = 0x1601u;
-constexpr std::uint16_t kLfMFuncId = 0x1602u;
+using namespace codeview;
 
 // CodeView variable-length numeric leaf tags.
 constexpr std::uint16_t kLfNumericThreshold = 0x8000u;
@@ -2819,9 +2791,14 @@ struct PdbScope {
 // both streams; use a dense directory while it fits and a bounded stride beyond that.
 class PdbTypeRecords {
   public:
-    struct Record {
-        std::uint16_t kind{};
-        std::span<const std::uint8_t> data;
+    using Record = Leaf;
+
+    // Opt-in only for layout queries. Missing buckets can be recovered by a
+    // bounded sequential scan. Retain one offset per 256 frames, not one per ID.
+    struct Search {
+        detail::ParseBudget frames{24u << 20}, bytes{1u << 30};
+        std::vector<std::uint32_t> offsets;
+        bool valid{};
     };
     struct FunctionId {
         std::string name;
@@ -2829,9 +2806,10 @@ class PdbTypeRecords {
     };
 
     // Detail queries seek through the producer's TypeIndexOffset directory.
-    // Do not build the exporter's directory or enumerate unrelated type leaves.
-    PdbTypeRecords(const MsfMemoryReader& msf, std::uint32_t stream, detail::ParseBudget& budget)
-        : msf_(msf), stream_(stream), budget_(&budget) {
+    // Only a layout query can opt into a streaming fallback.
+    PdbTypeRecords(const MsfMemoryReader& msf, std::uint32_t stream, detail::ParseBudget& budget,
+                   Search* search = nullptr)
+        : msf_(msf), stream_(stream), budget_(&budget), search_(search) {
         const MsfSlice types(msf, stream);
         if (types.size() < 56u || load_u32_le(types, 0u) != 20040203u)
             return;
@@ -2847,10 +2825,15 @@ class PdbTypeRecords {
             const MsfSlice hash(msf, load_u16_le(types, 20u));
             anchors_ = hash.subspan(load_u32_le(types, 40u), length);
             if (anchors_.empty() || length % 8u || load_u32_le(anchors_, 0u) != first_ ||
-                load_u32_le(anchors_, 4u) != 0u)
-                return;
+                load_u32_le(anchors_, 4u) != 0u) {
+                if (!search_)
+                    return;
+                anchors_ = {};
+            }
         }
         count_ = last - first_;
+        if (search_)
+            search_->valid = true;
     }
 
     PdbTypeRecords(const MsfMemoryReader& msf, std::uint32_t stream, index::Sink& sink, bool calls)
@@ -2931,6 +2914,21 @@ class PdbTypeRecords {
     [[nodiscard]] Record lookup(std::uint32_t id, std::vector<std::uint8_t>& scratch) const {
         if (id < first_ || id - first_ >= count_)
             return {};
+        if (search_) {
+            if (!anchors_.empty()) {
+                const auto record = selected(id, scratch);
+                if (record.kind || budget_->exhausted())
+                    return record;
+            }
+            Record found;
+            index::TypeRecord stopped;
+            walk(id, scratch, stopped, [&](std::uint32_t, Record record) {
+                if (budget_->charge(record.data.size() + 4u))
+                    found = record;
+                return false;
+            });
+            return found;
+        }
         if (budget_)
             return selected(id, scratch);
         const auto index = id - first_;
@@ -2942,6 +2940,11 @@ class PdbTypeRecords {
         const auto length = load_u16_le(header, 0u);
         const auto kind = load_u16_le(header, 2u);
         return {kind, msf_.window(stream_, pos + 4u, length - 2u, scratch)};
+    }
+
+    TypeAccess::Status scan(const TypeAccess::Visitor& visit, index::TypeRecord& stopped) const {
+        std::vector<std::uint8_t> scratch;
+        return walk({}, scratch, stopped, visit);
     }
 
     [[nodiscard]] FunctionId function(std::uint32_t id) const {
@@ -2957,6 +2960,43 @@ class PdbTypeRecords {
     }
 
   private:
+    TypeAccess::Status walk(std::optional<std::uint32_t> wanted, std::vector<std::uint8_t>& scratch,
+                            index::TypeRecord& stopped, const TypeAccess::Visitor& visit) const {
+        using Status = TypeAccess::Status;
+        if (!search_ || !search_->valid)
+            return msf_.stream_size(stream_) ? Status::Malformed : Status::Unsupported;
+        constexpr std::uint32_t step = 256u;
+        auto& offsets = search_->offsets;
+        std::uint32_t n = 0, pos = 0;
+        if (wanted && !offsets.empty()) {
+            const auto bucket = std::min((*wanted - first_) / step,
+                                         static_cast<std::uint32_t>(offsets.size() - 1u));
+            n = bucket * step;
+            pos = offsets[bucket];
+        }
+        for (; n < count_; ++n) {
+            stopped = {first_ + n, 0, 0};
+            if (bytes_ - pos < 4u)
+                return Status::Malformed;
+            const auto header = msf_.window(stream_, base_ + pos, 4u, scratch);
+            const auto size = load_u16_le(header, 0u) + 2u;
+            stopped.leaf = load_u16_le(header, 2u);
+            if (size < 4u || size > bytes_ - pos)
+                return Status::Malformed;
+            if (!search_->frames.charge(1u) || !search_->bytes.charge(size))
+                return Status::Limited;
+            if (n % step == 0 && n / step == offsets.size())
+                offsets.push_back(pos);
+            if (wanted ? stopped.id == *wanted : candidate(stopped.leaf, stream_ == 4u)) {
+                const auto data = msf_.window(stream_, base_ + pos + 4u, size - 4u, scratch);
+                if (!visit(stopped.id, {stopped.leaf, data}))
+                    return Status::Limited;
+            }
+            pos += size;
+        }
+        return pos == bytes_ ? Status::Complete : Status::Malformed;
+    }
+
     [[nodiscard]] Record selected(std::uint32_t id, std::vector<std::uint8_t>& scratch) const {
         std::size_t lo = 0, hi = anchors_.size() / 8u;
         while (lo < hi) {
@@ -2975,7 +3015,7 @@ class PdbTypeRecords {
             stop > bytes_ || pos >= stop || limit - current > (stop - pos) / 4u)
             return {};
         const auto origin = pos;
-        // Even a missing/sparse directory never triggers a full-stream fallback.
+        // Bound this seek independently of any optional sequential fallback.
         while (pos - origin < 65536u && stop - pos >= 4u && budget_->charge(4u)) {
             const auto header = msf_.window(stream_, base_ + pos, 4u, scratch);
             const auto size = load_u16_le(header, 0u) + 2u;
@@ -2997,6 +3037,7 @@ class PdbTypeRecords {
     std::uint32_t stream_, first_{}, count_{}, stride_{128u};
     std::vector<std::uint32_t> offsets_;
     detail::ParseBudget* budget_{};
+    Search* search_{};
     std::uint32_t base_{}, bytes_{};
     MsfSlice anchors_;
 };
@@ -3020,9 +3061,23 @@ struct PdbParameter {
 // class's field list, and bound both depth and fan-out of nested callback types.
 class PdbCallDecoder {
   public:
-    enum class Status { Complete, Unsupported, Malformed, Limited };
+    using Status = TypeAccess::Status;
 
     explicit PdbCallDecoder(const PdbTypeRecords& tpi) : tpi_(tpi) {}
+
+    [[nodiscard]] Status describe(index::TypeRef& type) {
+        if (type.type_id && type.type_id < 0x1000u) {
+            auto builtin = resolve_builtin_cv_type(type.type_id);
+            if (builtin.byte_size && type.type_id < 0x800u)
+                type.byte_size = builtin.byte_size;
+            type.name = std::move(builtin.name);
+            return type.name.starts_with("cv_builtin_") || type.type_id >= 0x800u
+                       ? Status::Unsupported
+                       : Status::Complete;
+        }
+        type.name = name(type.type_id, 0u);
+        return work_.exhausted() ? Status::Limited : status_;
+    }
 
     void variable(index::VariableRecord& record) {
         bool pointer = false;
@@ -4654,7 +4709,186 @@ void variable_inlines(index::VariableRecords& records, std::span<const std::uint
         }
     }
 }
+
+class PdbLayoutAccess final : public TypeAccess {
+  public:
+    explicit PdbLayoutAccess(const MsfMemoryReader& msf)
+        : msf_(msf), tpi_(msf, 2u, work_, &types_), ipi_(msf, 4u, work_, &items_) {}
+
+    Leaf lookup(std::uint32_t id, std::vector<std::uint8_t>& scratch, bool ipi) override {
+        return (ipi ? ipi_ : tpi_).lookup(id, scratch);
+    }
+
+    Status scan(bool ipi, const Visitor& visit, index::TypeRecord& stopped) override {
+        return (ipi ? ipi_ : tpi_).scan(visit, stopped);
+    }
+
+    Status signature(std::uint32_t id, index::CallSignature& sig) override {
+        return PdbCallDecoder(tpi_).read(id, sig, {});
+    }
+
+    Status describe(index::TypeRef& type) override { return PdbCallDecoder(tpi_).describe(type); }
+
+    std::string filename(std::uint32_t offset) override {
+        if (!names_) {
+            names_.emplace();
+            const auto info = parse_pdb_info_stream(
+                MsfSlice(msf_, 1u), [&](MsfSlice data, std::size_t& cursor) -> Result<std::string> {
+                    std::string key;
+                    if (index_path(data, cursor, key) != PdbSource::Found ||
+                        !work_.charge(key.size() + 1u))
+                        return make_error("Invalid or excessive named stream keys");
+                    return key;
+                });
+            if (info && info->names_stream_index && *info->names_stream_index) {
+                const MsfSlice raw(msf_, *info->names_stream_index);
+                if (const auto size = PdbNamesTable::string_bytes(raw))
+                    *names_ = raw.subspan(12u, *size);
+            }
+        }
+        std::size_t pos = offset;
+        std::string path;
+        const auto status = index_path(*names_, pos, path);
+        if (!work_.charge(pos - offset) || status != PdbSource::Found)
+            return {};
+        return path;
+    }
+
+    [[nodiscard]] bool limited() const override {
+        return work_.exhausted() || types_.frames.exhausted() || types_.bytes.exhausted() ||
+               items_.frames.exhausted() || items_.bytes.exhausted();
+    }
+
+  private:
+    const MsfMemoryReader& msf_;
+    detail::ParseBudget work_{64u << 20};
+    PdbTypeRecords::Search types_, items_;
+    PdbTypeRecords tpi_, ipi_;
+    std::optional<MsfSlice> names_;
+};
 } // namespace
+
+std::optional<codeview::Integer> codeview::integer(std::span<const std::uint8_t> data,
+                                                   std::size_t& cursor) {
+    if (cursor > data.size() || data.size() - cursor < 2u)
+        return {};
+    const auto tag = load_u16_le(data, cursor);
+    if (tag >= kLfReal32 && tag <= kLfReal128)
+        return {};
+    const auto value = read_cv_numeric(data, cursor);
+    if (!value)
+        return {};
+    return Integer{value->uval, value->is_signed};
+}
+
+struct index::PdbTypeReader::Impl {
+    MsfMemoryReader msf;
+};
+
+index::PdbTypeReader::PdbTypeReader(std::shared_ptr<const Impl> impl) : impl_(std::move(impl)) {}
+
+Result<index::PdbTypeReader> index::PdbTypeReader::open(std::span<const std::uint8_t> pdb) {
+    auto msf = MsfMemoryReader::open(pdb, MsfAccess::Windowed);
+    if (!msf)
+        return std::unexpected(msf.error());
+    return PdbTypeReader(std::make_shared<Impl>(std::move(*msf)));
+}
+
+index::TypeDetails index::PdbTypeReader::find(std::uint32_t type_id, bool sources) const {
+    PdbLayoutAccess access(impl_->msf);
+    return codeview::read_types(access, type_id, {}, sources);
+}
+
+index::TypeDetails index::PdbTypeReader::find(std::string_view name, bool sources) const {
+    PdbLayoutAccess access(impl_->msf);
+    return codeview::read_types(access, {}, name, sources);
+}
+
+Result<std::vector<index::TablePublic>>
+index::PdbTypeReader::table_publics(const IBinaryImage& image, std::uint64_t rva) const {
+    const auto& msf = impl_->msf;
+    const MsfSlice dbi(msf, 3u);
+    const auto layout = parse_dbi_layout(dbi);
+    if (!layout)
+        return std::unexpected(layout.error());
+    for (const auto slot : {3u, 4u})
+        if (const auto id = layout->stream(slot); id && id != kInvalidStreamIndex16)
+            return make_error("OMAP translation for decorated public names");
+    const auto translator = index_translator(msf, *layout, image);
+    if (!translator)
+        return std::unexpected(translator.error());
+    const PdbAddressMap addresses{*translator, image, false};
+    const auto stream = load_u16_le(dbi, 20u);
+    const MsfSlice psi(msf, load_u16_le(dbi, 16u));
+    if (psi.size() < 28u || stream <= 3u || !msf.has_stream(stream))
+        return make_error("Public symbol index and symbol records");
+    const auto bytes = load_u32_le(psi, 4u);
+    const auto map = psi.subspan(28ull + load_u32_le(psi, 0u), bytes);
+    if (map.empty() || bytes % 4u)
+        return make_error("Complete public address map");
+
+    // The PSI address map orders offsets into the global symbol stream by
+    // section:offset. Seek just the equal range, not the whole public stream.
+    using Key = std::pair<std::uint16_t, std::uint32_t>;
+    std::optional<Key> wanted;
+    for (std::size_t i = 0; i < image.sections().size() && i < 0xffffu; ++i) {
+        const auto segment = static_cast<std::uint16_t>(i + 1u);
+        const auto base = translator->to_rva(segment, 0);
+        if (!base || rva < *base || rva - *base > UINT32_MAX)
+            continue;
+        const auto offset = static_cast<std::uint32_t>(rva - *base);
+        if (addresses.range(segment, offset, 1u) != rva)
+            continue;
+        if (wanted)
+            return make_error("Unique public symbol section");
+        wanted.emplace(segment, offset);
+    }
+    if (!wanted)
+        return make_error("Mapped public symbol address");
+    const MsfSlice symbols(msf, stream);
+    const auto key = [&](std::size_t i) -> std::optional<Key> {
+        const auto off = load_u32_le(map, i * 4u);
+        const auto record = symbols.subspan(off);
+        if (record.size() < 15u || load_u16_le(record, 2u) != kSPub32)
+            return {};
+        const auto size = load_u16_le(record, 0u) + 2u;
+        if (size < 15u || size > record.size())
+            return {};
+        return Key{load_u16_le(record, 12u), load_u32_le(record, 8u)};
+    };
+    std::size_t lo = 0, hi = bytes / 4u;
+    while (lo < hi) {
+        const auto mid = lo + (hi - lo) / 2u;
+        const auto at = key(mid);
+        if (!at)
+            return make_error("Valid PSI address entry");
+        if (*at < *wanted)
+            lo = mid + 1u;
+        else
+            hi = mid;
+    }
+    std::vector<TablePublic> results;
+    std::vector<std::uint8_t> scratch;
+    detail::ParseBudget names{64u << 10};
+    for (std::size_t i = lo; i < bytes / 4u; ++i) {
+        const auto at = key(i);
+        if (!at || *at < *wanted)
+            return make_error("Ordered PSI address entries");
+        if (*at != *wanted)
+            break;
+        const auto off = load_u32_le(map, i * 4u);
+        const auto size = load_u16_le(symbols, off) + 2u;
+        if (i - lo >= 16u || !names.charge(size))
+            return make_error("At most 16 public records and 64 KiB at one address");
+        std::size_t pos = 14u;
+        auto name = read_cstr(msf.window(stream, off, size, scratch), pos);
+        if (!name)
+            return std::unexpected(name.error());
+        if (name->starts_with("??_7"))
+            results.push_back({stream, off, std::move(*name)});
+    }
+    return results;
+}
 
 Result<index::VariableRecords>
 index::read_pdb_variables(std::span<const std::uint8_t> pdb, const IBinaryImage& image,

@@ -1,0 +1,390 @@
+// SPDX-License-Identifier: BSD-2-Clause
+#include "export.hpp"
+#include "type_detail.hpp"
+
+#include <peelf/analysis/graphs/receiver_flow.hpp>
+
+#include <algorithm>
+#include <format>
+#include <ranges>
+
+namespace peelf::index {
+namespace {
+using Address = std::uint64_t;
+std::string text(std::string_view s) { return s.empty() ? "null" : quote(s); }
+std::string integer(Statement& s, int col) {
+    return sqlite3_column_type(s.get(), col) == SQLITE_NULL
+               ? "null"
+               : std::to_string(sqlite3_column_int64(s.get(), col));
+}
+void add(std::string& list, std::string item) {
+    if (list.back() != '[')
+        list += ',';
+    list += item;
+}
+
+// Do not demangle to compare identities: the CodeView unique name and MSVC
+// RTTI descriptor carry the same decorated name, including qualifications.
+constexpr auto slots = R"sql(
+    SELECT s.byte_offset,s.slot,s.raw_value,s.target,s.thunk,s.final_target,
+           s.body_id,s.evidence_id,s.thunk_evidence_id,n.spelling,i.id,
+           f.class_name,f.type_id,f.evidence_id
+    FROM vtable_slot s LEFT JOIN instance i ON i.body_id=s.body_id AND i.kind='standalone'
+    LEFT JOIN name n ON n.definition_id=i.definition_id AND n.kind='original'
+    LEFT JOIN function_type f ON f.instance_id=i.id
+    WHERE s.image_id=? AND s.address_point=? AND s.class_rva=?
+)sql";
+
+std::string slot_json(Statement& s, const TypeDefinition& owner) {
+    const auto name = s.text(9);
+    std::string link = "null";
+    if (s.text(11) == owner.name && name.starts_with(owner.name + "::")) {
+        const auto method_name = name.substr(owner.name.size() + 2);
+        for (const auto& m : owner.methods) {
+            if (m.name != method_name || std::format("tpi:{}", m.type_id) != s.text(12))
+                continue;
+            if (link != "null") {
+                link = "null";
+                break;
+            }
+            link =
+                std::format(R"({{"field_list_id":"tpi:{}","offset":{},"property":{},"role":{}}})",
+                            m.record.id, m.record.offset, quote(m.property),
+                            m.property == "virtual"       ? "\"override\""
+                            : m.property == "introducing" ? "\"introducing\""
+                                                          : "null");
+        }
+    }
+    return std::format(
+        R"({{"offset":{},"slot_rva":{},"raw_value":{},"raw_target":{},"thunk":{},"final_target":{},"body_id":{},"slot_evidence":{},"thunk_evidence":{},"name":{},"instance_id":{},"implementation_class":{},"method_type_id":{},"signature_evidence":{},"method_record":{},"needed":{}}})",
+        integer(s, 0), text(s.text(1)), text(s.text(2)), text(s.text(3)), text(s.text(4)),
+        text(s.text(5)), text(s.text(6)), text(s.text(7)), text(s.text(8)), text(name),
+        text(s.text(10)), text(s.text(11)), text(s.text(12)), text(s.text(13)), link,
+        s.text(5).empty()                   ? "\"Resolved slot or thunk target\""
+        : s.text(6).empty() || name.empty() ? "\"Named body at the exact entry RVA\""
+        : link == "null" ? "\"Unique declaring method record; consult the implementation class for "
+                           "inherited slots\""
+                         : "null");
+}
+
+struct Body {
+    std::string id, instance, locator, name, owner;
+    Address entry{}, end{};
+    std::span<const std::uint8_t> bytes;
+};
+
+Result<Body> procedure(sqlite3* db, const MatchedPdb& pair, std::string_view body) {
+    Statement row(db, R"sql(
+        SELECT i.id,e.locator,i.start,i.end,r.file_start,r.file_end,n.spelling,f.class_name
+        FROM instance i JOIN evidence e ON e.id=i.evidence_id
+        JOIN body_range r ON r.body_id=i.body_id AND i.start=r.start AND i.end=r.end
+        JOIN name n ON n.definition_id=i.definition_id AND n.kind='original'
+        LEFT JOIN function_type f ON f.instance_id=i.id AND f.member
+        WHERE i.body_id=? AND i.kind='standalone' AND e.image_id=?
+          AND e.digest=? AND e.format='pdb' LIMIT 2)sql");
+    row.bind(1, body);
+    row.bind(2, pair.scope);
+    row.bind(3, pair.digest);
+    if (!row.next() || row.text(4).empty() || row.text(5).empty())
+        return make_error("File-backed PDB procedure with verified extent");
+    Body proc;
+    proc.id = body;
+    proc.instance = row.text(0);
+    proc.locator = row.text(1);
+    proc.entry = address_value(row.text(2));
+    proc.end = address_value(row.text(3));
+    proc.name = row.text(6);
+    proc.owner = row.text(7);
+    const auto start = address_value(row.text(4)), end = address_value(row.text(5));
+    const auto base = pair.image->image_base();
+    if (row.next() || start >= end || end > pair.binary.size() || proc.entry >= proc.end ||
+        proc.end > UINT32_MAX || proc.end > UINT64_MAX - base ||
+        proc.end - proc.entry != end - start ||
+        pair.image->va_to_file_offset(base + proc.entry) != start ||
+        pair.image->va_to_file_offset(base + proc.end - 1) != end - 1)
+        return make_error("Unique PDB owner and consistent file range");
+    proc.bytes = pair.binary.bytes().subspan(static_cast<std::size_t>(start),
+                                             static_cast<std::size_t>(end - start));
+    return proc;
+}
+
+Result<Body> constructor(sqlite3* db, const MatchedPdb& pair, const Body& parent, Address site,
+                         Address target) {
+    Statement row(db, R"sql(
+        SELECT target_body_id FROM call WHERE image_id=? AND site=? AND caller_body_id=?
+        AND transfer_kind='direct_call' AND raw_target=? AND first_thunk IS NULL)sql");
+    row.bind(1, pair.scope);
+    row.bind(2, hex(site));
+    row.bind(3, parent.id);
+    row.bind(4, hex(target));
+    if (!row.next() || row.text(0).empty())
+        return make_error("Unambiguous direct constructor call with a recorded target");
+    auto proc = procedure(db, pair, row.text(0));
+    if (!proc)
+        return proc;
+    const auto pos = proc->owner.rfind("::");
+    const auto simple = proc->owner.substr(pos == std::string::npos ? 0 : pos + 2);
+    if (proc->entry != target || simple.empty() || proc->name != proc->owner + "::" + simple)
+        return make_error("Constructor name, class signature and exact entry");
+    return proc;
+}
+
+Result<std::string> resolve(sqlite3* db, const MatchedPdb& pair, const PdbTypeReader& reader,
+                            const TypeDefinition& declared, const Body& caller,
+                            const VariableRecords& vars, const ReceiverPath& path) {
+    auto ctor = constructor(db, pair, caller, path.constructor_site, path.constructor_target);
+    if (!ctor)
+        return std::unexpected(ctor.error());
+    const VariableRecord* object = nullptr;
+    for (const auto& v : vars.variables) {
+        if (v.record_kind != 0x1111 || v.locations.size() != 1 ||
+            v.locations[0].register_id != 335 || !v.locations[0].displacement ||
+            v.scope != vars.scopes.front().offset ||
+            static_cast<std::int64_t>(*v.locations[0].displacement) - *vars.rsp_frame !=
+                path.entry_rsp_offset)
+            continue;
+        if (object)
+            return make_error("Competing stack-object declarations at the receiver address");
+        object = &v;
+    }
+    if (!object)
+        return make_error("Stack object with a matching CodeView home");
+    const auto facts = reader.find(object->type_id, false);
+    if (!facts.search_complete || facts.definitions.size() != 1 || !facts.path.empty())
+        return make_error("Unique complete local object type, not a pointer to another object");
+    const auto& concrete = facts.definitions.front();
+    if (!facts.losses.empty() || concrete.name != ctor->owner || concrete.unique_name.empty() ||
+        !concrete.byte_size || *concrete.byte_size > path.object_capacity)
+        return make_error("Concrete type, constructor and allocated storage must agree");
+    auto stores = constructor_stores(ctor->bytes, ctor->entry);
+    if (!stores)
+        return std::unexpected(stores.error());
+    const VfptrStore* selected = nullptr;
+    for (const auto& store : *stores) {
+        if (store.required_object_bytes > *concrete.byte_size)
+            return make_error("Constructor writes must fit the recorded object");
+        if (store.base_call_site && store.base_call_target) {
+            const auto base =
+                constructor(db, pair, *ctor, *store.base_call_site, *store.base_call_target);
+            if (!base || !std::ranges::any_of(concrete.bases, [&](const TypeBase& b) {
+                    return !b.is_virtual && b.offset == store.vfptr_offset &&
+                           b.type.name == base->owner;
+                }))
+                return make_error("Direct base constructor at the recorded subobject offset");
+        }
+        if (store.vfptr_offset == path.vfptr_offset) {
+            if (selected)
+                return make_error("Competing vfptr stores");
+            selected = &store;
+        }
+    }
+    if (!selected || (concrete.unique_name != declared.unique_name &&
+                      !std::ranges::any_of(concrete.bases, [&](const TypeBase& b) {
+                          return !b.is_virtual && b.offset == path.vfptr_offset &&
+                                 b.type.name == declared.name;
+                      })))
+        return make_error("Final vfptr store for this subobject");
+    Statement table(db, R"sql(
+        SELECT d.descriptor,v.evidence_id,d.evidence_id FROM class_descriptor d
+        JOIN vtable v ON v.image_id=d.image_id AND v.class_rva=d.descriptor
+        WHERE d.image_id=?1 AND d.raw_name=?2 AND v.address_point=?3 AND v.object_offset=?4
+        AND ( (d.raw_name=?5 AND v.object_offset=0) OR EXISTS (
+          SELECT 1 FROM class_base b JOIN class_descriptor p
+          ON p.image_id=b.image_id AND p.descriptor=b.base_rva
+          WHERE b.image_id=d.image_id AND b.class_rva=d.descriptor AND NOT b.virtual
+          AND b.object_offset=v.object_offset AND p.raw_name=?5))
+        LIMIT 2)sql");
+    table.bind(1, pair.scope);
+    table.bind(2, concrete.unique_name);
+    table.bind(3, hex(selected->table_rva));
+    table.bind(4, path.vfptr_offset);
+    table.bind(5, declared.unique_name);
+    if (!table.next())
+        return make_error("Matching RTTI class, base displacement and installed vftable");
+    const std::string descriptor(table.text(0)), evidence(table.text(1)), rtti(table.text(2));
+    if (table.next())
+        return make_error("Unambiguous vftable at this address point");
+    Statement slot(db, std::string(slots) + " AND s.byte_offset=? LIMIT 2");
+    slot.bind(1, pair.scope);
+    slot.bind(2, hex(selected->table_rva));
+    slot.bind(3, descriptor);
+    slot.bind(4, path.slot_offset);
+    if (!slot.next() || slot.text(5).empty() || slot.text(6).empty() || slot.text(9).empty())
+        return make_error("Image slot, resolved thunk and named implementation body");
+    const auto destination = slot_json(slot, concrete);
+    if (slot.next())
+        return make_error("Unique recorded implementation for this table slot");
+    return std::format(
+        R"({{"concrete_type":{},"type_id":"tpi:{}","object":{},"record":{},"entry_rsp_offset":{},"constructor_site":{},"constructor":{},"constructor_body":{},"vfptr_store":{},"table_rva":{},"table_evidence":{},"rtti_evidence":{},"object_offset":{},"vfptr_load":{},"slot_load":{},"spill":{},"this_load":{},"destination":{}}})",
+        quote(concrete.name), concrete.type_id, quote(object->name), object->offset,
+        path.entry_rsp_offset, quote(hex(path.constructor_site)), quote(ctor->name),
+        quote(ctor->id), quote(hex(selected->store_site)), quote(hex(selected->table_rva)),
+        quote(evidence), quote(rtti), path.vfptr_offset, quote(hex(path.vfptr_load)),
+        quote(hex(path.slot_load)), quote(hex(path.spill_site)), quote(hex(path.rcx_load)),
+        destination);
+}
+} // namespace
+
+std::string type_tables(sqlite3* db, const MatchedPdb& pair, const PdbTypeReader& reader,
+                        const TypeDefinition& def, std::size_t& remaining,
+                        std::size_t& table_budget) {
+    if (def.unique_name.empty())
+        return R"({"tables":[],"needed":"Decorated class identity to match PE RTTI"})";
+    Statement tables(db, R"sql(
+        SELECT d.descriptor,d.evidence_id,v.address_point,v.object_offset,v.evidence_id,
+               v.locator,v.symbol
+        FROM class_descriptor d JOIN vtable v ON v.class_rva=d.descriptor AND v.image_id=d.image_id
+        WHERE d.image_id=? AND d.raw_name=? ORDER BY v.object_offset,v.address_point,v.evidence_id
+        LIMIT 65)sql");
+    tables.bind(1, pair.scope);
+    tables.bind(2, def.unique_name);
+    std::string result = R"({"tables":[)";
+    unsigned count = 0;
+    bool limited = false;
+    while (tables.next()) {
+        if (!table_budget || !remaining) {
+            limited = true;
+            break;
+        }
+        ++count;
+        --table_budget;
+        --remaining;
+        std::string item = std::format(
+            R"({{"class_rva":{},"rtti_evidence":{},"address_point":{},"object_offset":{},"table_evidence":{},"locator":{},"symbol":{},"publics":[)",
+            text(tables.text(0)), text(tables.text(1)), text(tables.text(2)), integer(tables, 3),
+            text(tables.text(4)), text(tables.text(5)), text(tables.text(6)));
+        const auto names = reader.table_publics(*pair.image, address_value(tables.text(2)));
+        if (names)
+            for (const auto& pub : *names)
+                add(item, std::format(R"({{"stream":{},"offset":{},"name":{}}})", pub.stream,
+                                      pub.offset, quote(pub.name)));
+        item += ']';
+        if (!names || names->empty())
+            item += R"(,"public_needed":)" + quote(names ? "Decorated S_PUB32 at this address point"
+                                                         : names.error().message);
+        item += R"(,"bases_at_offset":[)";
+        Statement bases(db, R"sql(
+            SELECT d.raw_name,b.base_rva,b.evidence_id FROM class_base b
+            JOIN class_descriptor d ON d.image_id=b.image_id AND d.descriptor=b.base_rva
+            WHERE b.image_id=? AND b.class_rva=? AND NOT b.virtual AND b.object_offset=?
+            ORDER BY b.entry_index,b.evidence_id,d.evidence_id LIMIT 65)sql");
+        bases.bind(1, pair.scope);
+        bases.bind(2, tables.text(0));
+        bases.bind(3, static_cast<std::uint64_t>(sqlite3_column_int64(tables.get(), 3)));
+        unsigned edges = 0;
+        while (sqlite3_column_type(tables.get(), 3) != SQLITE_NULL && bases.next()) {
+            if (++edges > 64 || !remaining) {
+                limited = true;
+                break;
+            }
+            --remaining;
+            add(item, std::format(R"({{"unique_name":{},"descriptor":{},"evidence":{}}})",
+                                  text(bases.text(0)), text(bases.text(1)), text(bases.text(2))));
+        }
+        item += R"(],"slots":[)";
+        Statement rows(
+            db, std::string(slots) +
+                    " ORDER BY s.byte_offset,s.evidence_id,s.body_id,i.id,n.spelling,f.evidence_id "
+                    "LIMIT ?");
+        rows.bind(1, pair.scope);
+        rows.bind(2, tables.text(2));
+        rows.bind(3, tables.text(0));
+        rows.bind(4, static_cast<std::uint64_t>(remaining + 1));
+        while (rows.next()) {
+            if (!remaining) {
+                limited = true;
+                break;
+            }
+            --remaining;
+            auto slot = slot_json(rows, def);
+            if (item.size() + result.size() + slot.size() > (8u << 20)) {
+                limited = true;
+                remaining = 0;
+                break;
+            }
+            add(item, std::move(slot));
+        }
+        add(result, item + "]}");
+    }
+    result += R"(],"exhaustive":false,"needed":)";
+    return result +
+           quote(limited ? "Image-layout row budget reached"
+                 : count ? "Exact table extents; slots are recorded image evidence only"
+                         : "Matching RTTI and image vftable records") +
+           "}";
+}
+
+std::string type_dispatch(sqlite3* db, const MatchedPdb& pair, const PdbTypeReader& reader,
+                          const TypeDefinition& declared, std::string_view site) {
+    std::string result = R"({"site":)" + quote(site) + R"(,"runtime_proof":false)";
+    const auto unknown = [&](std::string_view reason) {
+        return result + R"(,"status":"unknown","needed":)" + quote(reason) + "}";
+    };
+    if (pair.image->architecture() != Architecture::X86_64 || !pair.image->is_64bit())
+        return unknown("MSVC x64 receiver sequence");
+    Statement row(db, R"sql(
+        SELECT c.caller_body_id,c.evidence_id,t.evidence_id,t.class_name,t.instance_id,t.type_id
+        FROM call c JOIN site_type t USING(image_id,site)
+        WHERE c.image_id=? AND c.site=? AND c.transfer_kind='indirect_call' AND t.member LIMIT 2)sql");
+    row.bind(1, pair.scope);
+    row.bind(2, site);
+    if (!row.next() || row.text(0).empty() || row.text(3) != declared.name ||
+        declared.unique_name.empty())
+        return unknown("Exact indirect call site with this PDB receiver type and a single owner");
+    result += std::format(R"(,"caller_body_id":{},"site_evidence":{},"signature_evidence":{})",
+                          text(row.text(0)), text(row.text(1)), text(row.text(2)));
+    const std::string signature(row.text(5));
+    auto caller = procedure(db, pair, row.text(0));
+    if (!caller || caller->instance != row.text(4) || row.next())
+        return unknown("Unique file-backed caller, signature and recorded procedure");
+    auto paths = receiver_dispatch(caller->bytes, caller->entry, address_value(site));
+    if (!paths)
+        return unknown(paths.error().message);
+    auto records = procedure_variables(pair, caller->locator, {caller->entry, caller->end}, {});
+    if (!records || !records->rsp_frame || records->scopes.empty() ||
+        std::ranges::any_of(records->losses,
+                            [](const auto& loss) { return loss.code != "unclassified-home"; }))
+        return unknown("Procedure-scope stack object and fixed RSP frame");
+    if (paths->empty() || paths->front().frame != records->rsp_frame)
+        return unknown("Receiver path and matching S_FRAMEPROC stack allocation");
+    const auto offset = paths->front().slot_offset;
+    const TypeMethod* declared_method = nullptr;
+    for (const auto& m : declared.methods) {
+        if (!m.slot_offset || !std::cmp_equal(*m.slot_offset, offset))
+            continue;
+        if (declared_method || std::format("tpi:{}", m.type_id) != signature)
+            return unknown("Unique declared virtual slot matching the exact call-site type ID");
+        declared_method = &m;
+    }
+    if (!declared_method)
+        return unknown("Recorded introducing method for the loaded slot");
+    result += std::format(R"(,"declared_method":{},"site_type_id":{})",
+                          quote(declared_method->name), quote(signature));
+    bool complete = true;
+    result += R"(,"alternatives":[)";
+    for (const auto& path : *paths) {
+        std::string item =
+            std::format(R"({{"selector_site":{},"taken":{},"slot_offset":{})",
+                        path.selector_site ? quote(hex(*path.selector_site)) : "null",
+                        !path.selector_site ? "null"
+                        : path.taken        ? "true"
+                                            : "false",
+                        path.slot_offset);
+        const auto resolved = resolve(db, pair, reader, declared, *caller, *records, path);
+        if (resolved)
+            item += R"(,"evidence":)" + *resolved;
+        else {
+            complete = false;
+            item += R"(,"needed":)" + quote(resolved.error().message);
+        }
+        add(result, item + "}");
+    }
+    result += ']';
+    if (!complete)
+        return unknown("Complete receiver, store and target evidence for each path");
+    if (paths->size() != 1 || paths->front().selector_site)
+        return result +
+               R"(,"status":"alternatives","needed":"Observed branch outcome or the selecting argument"})";
+    return result + R"(,"status":"fixed_in_context"})";
+}
+} // namespace peelf::index

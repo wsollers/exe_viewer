@@ -21,7 +21,8 @@ RELEASE = dict(tag=TAG, version="1.2.3", commit=SHA, schema_version=2, stage=Fal
 def document_blob(command, *args):
     if command == "ls-tree":
         return (b"docs/index/examples/build.json\ndocs/index/examples/queries.jsonl\n"
-                b"docs/index/examples/symbol-detail.jsonl\ndocs/index/examples/value-flow.jsonl\n")
+                b"docs/index/examples/symbol-detail.jsonl\ndocs/index/examples/value-flow.jsonl\n"
+                b"docs/index/examples/type-detail.jsonl\n")
     return args[-1].encode()
 
 
@@ -176,12 +177,14 @@ class Packages(unittest.TestCase):
             manifest = pkg.decode(archive.read("package.json"))
             for name in ("docs/index/transfers.md", "docs/index/observations.md",
                          "tests/fixtures/call_facts/README.md", "docs/index/examples/symbol-detail.jsonl",
-                         "tests/fixtures/symbol_detail/README.md", "docs/index/examples/value-flow.jsonl"):
+                         "tests/fixtures/symbol_detail/README.md", "docs/index/examples/value-flow.jsonl",
+                         "tests/fixtures/type_detail/README.md", "docs/index/examples/type-detail.jsonl"):
                 self.assertIn(f"]({name})".encode(), archive.read("README.md"))
                 self.assertEqual(manifest["files"][name], pkg.digest(archive.read(name)))
             for name in ("tests/fixtures/call_facts/build.py", "tests/fixtures/call_facts/calls.cpp",
                          "tests/fixtures/call_facts/provider.cpp", "tests/fixtures/call_facts/read_sites.cpp",
-                         "tests/integration/index_call_facts.py", *pkg.DETAIL_ORACLE, *pkg.FLOW_ORACLE):
+                         "tests/integration/index_call_facts.py", *pkg.DETAIL_ORACLE, *pkg.FLOW_ORACLE,
+                         *pkg.TYPE_ORACLE):
                 self.assertEqual(manifest["files"][name], pkg.digest(archive.read(name)))
             self.assertFalse(any("work-pe/" in name or "work-elf/" in name for name in archive.namelist()))
         with self.assertRaisesRegex(ValueError, "document differs"):

@@ -64,6 +64,9 @@ DETAIL_ORACLE = ("tests/fixtures/symbol_detail/README.md", "tests/fixtures/symbo
                  "tests/integration/index_symbol_detail.py")
 FLOW_ORACLE = ("tests/fixtures/value_flow/build.py", "tests/fixtures/value_flow/flow.cpp",
                "tests/integration/index_value_flow.py")
+TYPE_ORACLE = ("tests/fixtures/type_detail/README.md", "tests/fixtures/type_detail/build.py",
+               "tests/fixtures/type_detail/types.cpp", "tests/fixtures/type_detail/read_types.cpp",
+               "tests/integration/index_type_detail.py")
 # The x64 oracle records register-indirect witnesses. The scanner reports
 # addressing evidence, not a proof that a jump implements a tail call.
 WITNESSES = {
@@ -130,7 +133,7 @@ def documents(commit):
     examples = git("ls-tree", "-r", "--name-only", commit, "--", "docs/index/examples").decode().splitlines()
     require(examples and all(re.fullmatch(r"docs/index/examples/[\w-]+\.(jsonl?|sql|md)", name)
                              for name in examples), "missing or unexpected index example")
-    names = ["LICENSE", *GUIDES, SCHEMA, *examples, *CALL_ORACLE, *DETAIL_ORACLE, *FLOW_ORACLE]
+    names = ["LICENSE", *GUIDES, SCHEMA, *examples, *CALL_ORACLE, *DETAIL_ORACLE, *FLOW_ORACLE, *TYPE_ORACLE]
     require(len(set(name.lower() for name in names)) == len(names), "ambiguous document names")
     docs = {name: git("cat-file", "blob", f"{commit}:{name}") for name in names}
     docs["README.md"] = (
@@ -140,7 +143,9 @@ def documents(commit):
         b"[Call-fact witnesses](tests/fixtures/call_facts/README.md) | "
         b"[Lazy PDB examples](docs/index/examples/symbol-detail.jsonl) | "
         b"[Variable witnesses](tests/fixtures/symbol_detail/README.md) | "
-        b"[Value flow examples](docs/index/examples/value-flow.jsonl)\n"
+        b"[Value flow examples](docs/index/examples/value-flow.jsonl) | "
+        b"[Type and dispatch examples](docs/index/examples/type-detail.jsonl) | "
+        b"[Type witnesses](tests/fixtures/type_detail/README.md)\n"
     )
     return docs
 
