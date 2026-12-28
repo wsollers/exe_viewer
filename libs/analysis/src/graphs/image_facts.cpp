@@ -89,7 +89,7 @@ struct Visitor {
     const U64 width = wide ? 8 : 4;
     const bool pe = image.format() == Format::PE;
     std::vector<Region> regions;
-    std::array<ImageCoverage, static_cast<unsigned>(Family::DataSlots) + 1> counts{};
+    std::array<ImageCoverage, static_cast<unsigned>(Family::Dependencies) + 1> counts{};
 
     // Bound repeated walks through aliased descriptors, strings and sections,
     // not the number of functions or the size of a legitimate single table.
@@ -106,7 +106,8 @@ struct Visitor {
         : image(img), bytes(file), sink(out), functionSlots(selected) {}
 
     bool requested(Family f) const {
-        return !functionSlots || f == Family::Imports || f == Family::DataSlots ||
+        return !functionSlots || f == Family::Dependencies || f == Family::Imports ||
+               f == Family::DataSlots ||
                (pe && (f == Family::GuardCf || f == Family::DelayImports));
     }
 
@@ -400,11 +401,27 @@ void Visitor::peImports(bool delay) {
         const auto name = convert(u32(off + (delay ? 4 : 12)));
         const auto iat = convert(u32(off + (delay ? 12 : 16)));
         const auto lookup = !delay && !u32(off) ? iat : convert(u32(off + (delay ? 16 : 0)));
-        const auto library = name ? text({f, off}, window(*name), name) : std::string_view{};
-        if (!lookup || !iat || library.empty() || (delay && (u32(off) & ~1u))) {
+        const ImageSource dep{Family::Dependencies, off};
+        table(dep.family, 1);
+        raw(dep.family);
+        const auto library = name ? text(dep, window(*name), name) : std::string_view{};
+        if (budget(dep.family).exhausted()) {
+            count(dep.family).expected_records.reset();
             total.reset();
-            if (budget(f).exhausted())
-                return;
+            return loss({f, off}, "incomplete import libraries", "bounded descriptor names",
+                        d->rva + pos, stride);
+        }
+        const bool valid = !library.empty() && !(delay && (u32(off) & ~1u));
+        if (valid)
+            emit(dep, sink.dependency({dep, library, delay ? "delay_import" : "import"}));
+        else
+            loss(dep, "invalid import library", "descriptor flags and bounded name", d->rva + pos,
+                 stride, 1);
+        // A thunk budget stop need not lose the remaining loader requests.
+        if (budget(f).exhausted())
+            continue;
+        if (!lookup || !iat || !valid) {
+            total.reset();
             loss({f, off}, "invalid import descriptor", "library, lookup and address tables",
                  d->rva + pos, stride);
             continue;
@@ -421,7 +438,7 @@ void Visitor::peImports(bool delay) {
             }
             if (!charge(src, width + library.size(), *lookup + delta, t.size - delta)) {
                 total.reset();
-                return;
+                break;
             }
             raw(f);
             if (total)
@@ -442,19 +459,22 @@ void Visitor::peImports(bool delay) {
             if (!imp.ordinal && imp.name.empty()) {
                 if (budget(f).exhausted()) {
                     total.reset();
-                    return;
+                    break;
                 }
                 loss(src, "invalid import thunk", "name or ordinal", *lookup + delta, width, 1);
                 continue;
             }
             emit(src, sink.import(imp));
         }
-        if (!terminated) {
+        if (!terminated && !budget(f).exhausted()) {
             total.reset();
             loss({f, off}, "unterminated lookup table", "null thunk", lookup, t.size);
         }
     }
     total.reset();
+    count(Family::Dependencies).expected_records.reset();
+    loss({Family::Dependencies, w.offset}, "unterminated import directory", "null descriptor",
+         d->rva, d->size);
     loss({f, w.offset}, "unterminated import directory", "null descriptor", d->rva, d->size);
 }
 
@@ -708,6 +728,7 @@ void Visitor::addArray(U64 va, U64 size, U64 off) {
 }
 
 void Visitor::peInitializers() {
+    table(Family::Initializers, 0);
     for (const auto& s : image.sections()) {
         if (s.name.starts_with(".CRT$XI") || s.name.starts_with(".CRT$XC"))
             addArray(s.virtual_address, s.virtual_size ? s.virtual_size : s.file_size,
@@ -1173,15 +1194,25 @@ void Visitor::elfFacts() {
     };
     Window dyn{};
     Maybe dynRva;
+    bool dynamicSeen{};
+    auto dynamicTable = [&](U64 offset, U64 size, U64 va) {
+        if (dynamicSeen && (dyn.offset != offset || dynRva != rva(va)))
+            loss({Family::Dependencies, offset}, "conflicting dynamic tables",
+                 "one loader dynamic table", rva(va), size);
+        if (!size || !fits_range(offset, size, bytes.size()))
+            loss({Family::Dependencies, offset}, "invalid dynamic extent",
+                 "complete loader dynamic table", rva(va), size);
+        dynamicSeen = true;
+        dyn = {offset, size};
+        dynRva = rva(va);
+    };
     std::set<U64> symOffsets, relOffsets;
     for (U64 i = 0; i < sections.size(); ++i) {
         const auto& s = sections[i];
         if (s.type == 11 && symOffsets.insert(s.offset).second)
             elfSymbols(symbols(i));
-        if (s.type == 6) {
-            dyn = {s.offset, s.size};
-            dynRva = rva(s.address);
-        }
+        if (s.type == 6)
+            dynamicTable(s.offset, s.size, s.address);
         if (!(s.flags & 2))
             continue;
         if (s.type == 14 || s.type == 16 || s.name == ".ctors" || s.name == ".init_array" ||
@@ -1200,13 +1231,10 @@ void Visitor::elfFacts() {
             loss({Family::ExceptionHandlers, p.offset}, "sectionless unwind index",
                  "bounded .eh_frame extent", rva(p.virtual_address), p.file_size, none,
                  Status::Unsupported);
-        if (p.type == 2) {
-            dyn = {p.offset, p.file_size};
-            dynRva = rva(p.virtual_address);
-        }
+        if (p.type == 2)
+            dynamicTable(p.offset, p.file_size, p.virtual_address);
     }
-    // Only singleton tags used below. DT_NEEDED alone does not identify the
-    // supplying library of an undefined symbol.
+    // Resolve repeatable DT_NEEDED entries only after the string table is known.
     std::array<Maybe, 38> tags{};
     Maybe gnuHash;
     const U64 length =
@@ -1220,6 +1248,9 @@ void Visitor::elfFacts() {
             terminated = true;
             break;
         }
+        if ((tag == 5 || tag == 10) && tags[tag] && *tags[tag] != value)
+            loss({Family::Dependencies, off}, "conflicting dynamic string tables",
+                 "unique DT_STRTAB and DT_STRSZ", dynRva, dyn.size);
         if (tag < tags.size())
             tags[tag] = value;
         if (tag == 0x6ffffef5)
@@ -1237,9 +1268,34 @@ void Visitor::elfFacts() {
         }
     }
     if (!terminated)
-        for (auto f : {Family::Imports, Family::Exports, Family::Initializers, Family::Relocations})
+        for (auto f : {Family::Imports, Family::Exports, Family::Initializers, Family::Relocations,
+                       Family::Dependencies})
             loss({f, dyn.offset}, "unterminated dynamic table", "DT_NULL", dynRva, dyn.size);
     auto fromVA = [&](Maybe va) { return va && *va >= base ? window(*va - base) : Window{}; };
+    const auto strings = fromVA(tags[5]);
+    table(Family::Dependencies, 0);
+    for (U64 pos = 0; pos + width * 2 <= length; pos += width * 2) {
+        const U64 off = dyn.offset + pos, tag = word(off);
+        if (!tag)
+            break;
+        if (tag != 1)
+            continue;
+        const ImageSource dep{Family::Dependencies, off};
+        table(dep.family, 1);
+        raw(dep.family);
+        const U64 index = word(off + width);
+        std::string_view library;
+        if (tags[10] && *tags[10] <= strings.size && index < *tags[10])
+            library = text(dep, {strings.offset + index, *tags[10] - index}, dynRva);
+        if (budget(dep.family).exhausted()) {
+            count(dep.family).expected_records.reset();
+            break;
+        }
+        if (library.empty())
+            loss(dep, "invalid DT_NEEDED", "bounded DT_STRTAB and DT_STRSZ", dynRva, dyn.size, 1);
+        else
+            emit(dep, sink.dependency({dep, library, "needed"}));
+    }
     for (auto [ptr, size] : {std::pair{25u, 27u}, std::pair{32u, 33u}}) {
         if (tags[ptr] && tags[size])
             addArray(*tags[ptr], *tags[size], fromVA(tags[ptr]).offset);
@@ -1249,7 +1305,7 @@ void Visitor::elfFacts() {
     }
     SymbolTable dynamic{};
     if (tags[6]) {
-        const auto entries = fromVA(tags[6]), strings = fromVA(tags[5]);
+        const auto entries = fromVA(tags[6]);
         const U64 stride = tags[11].value_or(symSize);
         auto symbolCount = dynamicCount(fromVA(tags[4]), fromVA(gnuHash));
         if (symOffsets.contains(entries.offset)) {
@@ -1323,15 +1379,25 @@ void Visitor::elfFacts() {
 void Visitor::layoutLosses() {
     if (pe) {
         const auto* header = image.pe_header();
-        if (!header || bytes.size() < 64)
+        if (!header || bytes.size() < 64) {
+            loss({Family::Dependencies}, "missing PE header", "complete optional header");
             return;
+        }
         const U64 opt = U64{u32(60)} + 24, first = opt + (wide ? 112 : 96);
         if (header->number_of_sections != image.sections().size())
             loss({Family::DataSlots, opt + header->optional_header_size}, "missing PE sections",
                  "complete section table");
-        if (opt + header->optional_header_size < first || first > bytes.size())
+        if (opt + header->optional_header_size < first || first > bytes.size()) {
+            loss({Family::Dependencies, opt}, "missing PE directories", "directory count");
             return;
+        }
         const auto declared = u32(first - 4);
+        const bool complete = declared == image.pe_data_directories().size();
+        if (!complete)
+            loss({Family::Dependencies, first}, "incomplete PE directories",
+                 "all declared loader directories");
+        else
+            table(Family::Dependencies, 0);
         for (auto [index, family] : {std::pair{0u, Family::Exports},
                                      {1u, Family::Imports},
                                      {3u, Family::ExceptionHandlers},
@@ -1342,6 +1408,8 @@ void Visitor::layoutLosses() {
             if (declared > index && index >= image.pe_data_directories().size())
                 loss({family, first + index * 8}, "truncated PE directory list",
                      "declared optional header directories", first + index * 8, 8);
+            else if (complete && family != Family::GuardCf && !directory(index))
+                table(family, 0);
         }
         return;
     }
@@ -1359,7 +1427,7 @@ void Visitor::layoutLosses() {
             return;
         const bool capped = declared > limit;
         for (auto f : {Family::Exports, Family::Imports, Family::Relocations, Family::Initializers,
-                       Family::ExceptionHandlers, Family::DataSlots}) {
+                       Family::ExceptionHandlers, Family::DataSlots, Family::Dependencies}) {
             count(f).expected_records.reset();
             loss({f, off}, "incomplete ELF layout", unit, none, none, none,
                  capped ? Status::Budget : Status::Malformed, capped ? Maybe{limit} : none,
@@ -1501,7 +1569,8 @@ void Visitor::run() {
     init(Family::Exports, pe ? "EAT slots" : "dynamic symbols",
          pe ? "NumberOfFunctions" : "symbol table size or hash");
     init(Family::TlsCallbacks, "TLS slots", "null terminator");
-    init(Family::Initializers, "initializer slots", "array sizes and DT_INIT");
+    init(Family::Initializers, "initializer slots",
+         pe ? "named CRT arrays and boundary symbols" : "array sizes and DT_INIT");
     init(Family::ExceptionHandlers, pe ? "runtime functions or SafeSEH entries" : "frame records",
          pe ? "directory size or SafeSEH count" : "CIE and FDE lengths");
     init(Family::Imports, pe ? "import thunks" : "dynamic symbols",
@@ -1513,6 +1582,8 @@ void Visitor::run() {
     init(Family::DataSlots, "aligned pointer slots",
          functionSlots ? "file-backed call operand slots without relocations"
                        : "file-backed non-executable data extents");
+    init(Family::Dependencies, "loader requests",
+         pe ? "normal and delay import descriptors" : "DT_NEEDED entries");
     if (!pe) {
         if (!functionSlots)
             accept(sink.guard_table({{Family::GuardCf}}));

@@ -13,9 +13,9 @@ using Text = std::optional<std::string>;
 using Signed = std::optional<std::int64_t>;
 
 std::string family(ImageFamily f) {
-    constexpr std::array names{"entry",       "exports",   "tls_callbacks", "initializers",
-                               "handlers",    "imports",   "delay_imports", "guard_cf",
-                               "relocations", "data_slots"};
+    constexpr std::array names{"entry",       "exports",    "tls_callbacks", "initializers",
+                               "handlers",    "imports",    "delay_imports", "guard_cf",
+                               "relocations", "data_slots", "dependencies"};
     return names.at(std::to_underlying(f));
 }
 
@@ -147,6 +147,12 @@ Result<void> FactWriter::import(const ImageImport& row) {
     write(0, locator(row.source), "INSERT INTO import_slot VALUES(?,?,?,?,?,?,?)",
           address(row.slot_rva), std::string(row.library), std::string(row.name), row.ordinal,
           row.delay_load);
+    return {};
+}
+
+Result<void> FactWriter::dependency(const ImageDependency& row) {
+    write(0, locator(row.source), "INSERT INTO dependency VALUES(?,?,?,?,?)", std::string(row.kind),
+          std::string(row.library), hex(row.source.file_offset));
     return {};
 }
 

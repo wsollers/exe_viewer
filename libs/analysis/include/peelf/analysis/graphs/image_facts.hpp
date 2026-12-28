@@ -19,7 +19,8 @@ enum class ImageFamily : std::uint8_t {
     DelayImports,
     GuardCf,
     Relocations,
-    DataSlots
+    DataSlots,
+    Dependencies
 };
 enum class ImageStatus : std::uint8_t { Missing, Empty, Complete, Unsupported, Malformed, Budget };
 enum class ImageRootKind : std::uint8_t {
@@ -54,6 +55,13 @@ struct ImageImport {
     std::string_view name{};
     std::optional<std::uint16_t> ordinal{};
     bool delay_load{};
+};
+
+// A loader request is distinct from a symbol binding, even for an empty IAT.
+struct ImageDependency {
+    ImageSource source;
+    std::string_view library;
+    std::string_view kind;
 };
 
 struct ImageGuardTable {
@@ -123,6 +131,7 @@ struct ImageFactSink {
     virtual ~ImageFactSink() = default;
     virtual Result<void> root(const ImageRoot&) = 0;
     virtual Result<void> import(const ImageImport&) = 0;
+    virtual Result<void> dependency(const ImageDependency&) = 0;
     virtual Result<void> guard_table(const ImageGuardTable&) = 0;
     virtual Result<void> guard_target(const ImageGuardTarget&) = 0;
     virtual Result<void> relocation(const ImageRelocation&) = 0;
@@ -133,7 +142,7 @@ struct ImageFactSink {
 
 // Pass the original offline file bytes matching image. RVAs are byte offsets
 // from image.image_base(); a zero RVA is distinct from missing evidence. When
-// function_slots is supplied, visit only imports, Guard CF and the sorted,
+// function_slots is supplied, visit only dependencies, imports, Guard CF and the sorted,
 // unique pointer slots referenced by function instructions, not general data.
 [[nodiscard]] Result<void>
 visit_image_facts(const IBinaryImage& image, std::span<const std::uint8_t> bytes,

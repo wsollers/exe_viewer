@@ -694,7 +694,9 @@ void Collector::scan(const IBinaryImage& image, std::span<const std::uint8_t> by
             }
         });
     };
-    Number sites{};
+    Number sites{}, code_uses{};
+    auto partition = extents.begin();
+    bool exact_partition = !extents.empty();
     const SectionMap readonly_data(image, bytes.size(), SectionMap::Use::immutable_data);
     const auto scan_regions = code_ ? scan_function_transfers : scan_transfers;
     auto result = scan_regions(
@@ -713,12 +715,24 @@ void Collector::scan(const IBinaryImage& image, std::span<const std::uint8_t> by
                  end});
         },
         [&](Number start, Number end) {
+            if (!code_ && exact_partition) {
+                // Require a disjoint tiling of the actual decoded intervals,
+                // not equal byte sums which could hide a hole and an overlap.
+                auto cursor = start;
+                while (partition != extents.end() && partition->start == cursor &&
+                       partition->end <= end)
+                    cursor = (partition++)->end;
+                exact_partition = cursor == end;
+            }
             out_.add(0, [=, image_id = id_](Database& db) {
                 db.run("INSERT INTO decoded_range VALUES(?,?,?,?)", image_id, hex(start), hex(end),
                        ev);
             });
         },
-        [&](const CodeAddressUse& use) { facts_.code_use(use.site, use.target, use.kind); },
+        [&](const CodeAddressUse& use) {
+            facts_.code_use(use.site, use.target, use.kind);
+            ++code_uses;
+        },
         [&](const PointerFact& fact) {
             consume();
             const auto shard = static_cast<unsigned>((fact.site >> 16) % out_.count());
@@ -802,7 +816,7 @@ void Collector::scan(const IBinaryImage& image, std::span<const std::uint8_t> by
         }
         if (!result)
             return;
-    } else
+    } else {
         counts({"executable_bytes",
                 {},
                 "union of executable section and file-backed executable ELF load bytes",
@@ -811,6 +825,37 @@ void Collector::scan(const IBinaryImage& image, std::span<const std::uint8_t> by
                 result->processed,
                 0,
                 result->unread});
+        const bool tiled = exact_partition && partition == extents.end() && !result->unread;
+        counts({"caller_partition",
+                {},
+                "disjoint physical bodies tiling decoded executable intervals",
+                1,
+                tiled ? 1u : 0u,
+                tiled ? 1u : 0u,
+                0,
+                tiled ? 0u : 1u});
+        if (!tiled)
+            gap({"caller_partition",
+                 {},
+                 "decoded ranges",
+                 "incomplete_body_partition",
+                 "Unique physical owner for every executable byte",
+                 {},
+                 {}});
+        if (image.architecture() == Architecture::X86_64 ||
+            image.architecture() == Architecture::X86)
+            counts({"code_addresses",
+                    {},
+                    "static LEA and pointer-sized MOV operands",
+                    result->instructions,
+                    result->instructions,
+                    code_uses,
+                    0,
+                    result->unread ? 1u : 0u});
+        else
+            missing("code_addresses", "unsupported_address_operands",
+                    "Instruction address materialization for this architecture");
+    }
     counts({"transfers",
             {},
             code_ ? "recorded function instructions; edge and stub candidates only"

@@ -456,9 +456,10 @@ class Decoder {
         status(state, "signature", record, "Complete procedure type and arguments");
         if (sig.convention.empty())
             return {};
-        auto bytes = sizeof(sig) + sig.return_type.size() + sig.class_name.size() +
-                     sig.class_unique_name.size() + sig.class_type_id.size() +
-                     sig.first_pointee_unique_name.size() +
+        auto bytes = sizeof(sig) + sig.type_id.size() + sig.convention.size() +
+                     sig.return_type.size() + sig.class_name.size() + sig.class_unique_name.size() +
+                     sig.class_type_id.size() + sig.first_pointee_unique_name.size() +
+                     sig.first_pointee_name.size() + sig.first_pointee_type_id.size() +
                      sig.parameters.size() * sizeof(std::string);
         for (const auto& p : sig.parameters)
             bytes += p.size();

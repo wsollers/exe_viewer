@@ -288,7 +288,10 @@ std::string gap_query(std::string_view question, bool grouped, bool site, bool c
         sql += "FROM caller_gap";
     } else {
         sql += "FROM gap WHERE (?1='build' OR image_id IS NULL OR image_id=?1)";
-        if (question == "function-state")
+        if (question == "dependencies")
+            sql += " AND family IN ('remaining_records','image','identity','image_facts',"
+                   "'dependencies','imports','delay_imports')";
+        else if (question == "function-state")
             sql += R"sql( AND (
                 family IN ('remaining_records','image','identity','symbols','debug','inventory',
                            'decisions','link_map','inline','pdb.module','pdb.proc','pdb.symbol','pdb.public',
@@ -324,6 +327,10 @@ std::string_view needed_evidence(std::string_view entity, const Fields& fields) 
         return "A recorded definition, procedure, import, thunk or scoped removal certificate";
     if (entity == "caller_census")
         return "A physical body matching the requested function in this build";
+    if (entity == "caller_inventory")
+        return "Image and reader inventories for the requested scope";
+    if (entity == "dependency")
+        return "A recorded loader request; check dependencies coverage for an empty inventory";
     if (entity == "root")
         return "An image entry or registration matching this scope and selector";
     if (entity == "unresolved_site")
@@ -1252,7 +1259,10 @@ Plan plan(sqlite3* db, const Fields& fields, bool functions) {
             question == "pointer-writes" &&
                 Statement(db, "SELECT 1 FROM sqlite_schema WHERE name='pointer_extent'").next());
     }
-    if (!source && !definition && question != "verify-build" && question != "explain-coverage") {
+    const bool callers = question == "caller-inventory";
+    const bool dependencies = question == "dependencies";
+    if (!source && !definition && !callers && !dependencies && question != "verify-build" &&
+        question != "explain-coverage") {
         throw std::invalid_argument("Unsupported question");
     }
     std::string filters;
@@ -1314,6 +1324,17 @@ Plan plan(sqlite3* db, const Fields& fields, bool functions) {
     }
     if (question == "verify-build") {
         return {inventory, "image"};
+    }
+    if (callers || dependencies) {
+        if (!Statement(db, "SELECT 1 FROM sqlite_schema WHERE name='caller_inventory'").next())
+            throw std::invalid_argument("Caller inventory unavailable in this index; re-export it");
+        if (callers)
+            return {"SELECT *,CASE WHEN reason IS NULL THEN 'matched' ELSE 'unknown' END AS status "
+                    "FROM caller_inventory WHERE :scope='build' OR image_id=:scope",
+                    "caller_inventory", " ORDER BY image_id"};
+        return {"SELECT *,'unknown' AS status FROM dependency_provider "
+                "WHERE :scope='build' OR image_id=:scope",
+                "dependency", " ORDER BY image_id,file_offset,evidence_id,provider_image_id"};
     }
     if (question == "explain-coverage") {
         return {coverage + filters + " ORDER BY id", "coverage"};
@@ -1610,7 +1631,8 @@ void run(sqlite3* db, bool functions, QueryInputs& inputs, const Fields& fields,
     const bool site = (question == "call-targets" || question == "pointer-writes") &&
                       !text(fields, "site").empty();
     // The selector scopes the destination; missing callers can be in any image.
-    const bool incoming = question == "no-other-callers" || question == "callers-of";
+    const bool incoming = question == "no-other-callers" || question == "callers-of" ||
+                          question == "caller-inventory";
     const bool caller_view =
         incoming && Statement(db, "SELECT 1 FROM sqlite_schema WHERE name='caller_gap'").next();
     Statement losses(

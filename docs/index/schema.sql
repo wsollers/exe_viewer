@@ -89,6 +89,8 @@ CREATE TABLE root(image_id TEXT REFERENCES image, kind TEXT, target TEXT, name T
                   evidence_id TEXT PRIMARY KEY REFERENCES evidence) WITHOUT ROWID;
 CREATE TABLE import_slot(image_id TEXT REFERENCES image, slot TEXT, library TEXT, name TEXT,
                          ordinal INTEGER, delay_load INTEGER, evidence_id TEXT PRIMARY KEY REFERENCES evidence) WITHOUT ROWID;
+CREATE TABLE dependency(image_id TEXT REFERENCES image, kind TEXT, library TEXT, file_offset TEXT,
+                        evidence_id TEXT PRIMARY KEY REFERENCES evidence) WITHOUT ROWID;
 CREATE TABLE guard_table(image_id TEXT PRIMARY KEY REFERENCES image, present INTEGER, start TEXT,
                          declared_count TEXT, flags INTEGER, evidence_id TEXT REFERENCES evidence) WITHOUT ROWID;
 CREATE TABLE guard_target(image_id TEXT REFERENCES image, entry TEXT, target TEXT, flags TEXT,
@@ -162,6 +164,11 @@ CREATE TABLE candidate_record(image_id TEXT, site TEXT, target TEXT, body_id TEX
                             FOREIGN KEY(image_id,site) REFERENCES call_site) WITHOUT ROWID;
 CREATE TABLE caller_totals(body_id TEXT PRIMARY KEY REFERENCES body, reference_count INTEGER,
                            unknown_owner_count INTEGER) WITHOUT ROWID;
+-- One physical pass, independent of logical owners and shared candidate fanout.
+CREATE TABLE caller_scan(image_id TEXT PRIMARY KEY REFERENCES image, transfers INTEGER,
+                         call_sites INTEGER, indirect_sites INTEGER, open_sites INTEGER,
+                         other_paths INTEGER, address_records INTEGER, roots INTEGER,
+                         unbounded_bodies INTEGER, evidence_id TEXT REFERENCES evidence) WITHOUT ROWID;
 CREATE TABLE receiver_store(image_id TEXT, site TEXT, selector_site TEXT, taken INTEGER,
                             constructor_site TEXT, constructor_body TEXT REFERENCES body,
                             store_site TEXT, table_evidence_id TEXT REFERENCES vtable,
@@ -233,6 +240,10 @@ CREATE INDEX export_names ON root(image_id,name) WHERE kind='export';
 CREATE INDEX export_ordinals ON root(image_id,ordinal) WHERE kind='export';
 CREATE INDEX import_calls ON call_site(import_id) WHERE import_id IS NOT NULL;
 CREATE INDEX address_target ON address_use(image_id,target);
+CREATE INDEX root_target ON root(image_id,target);
+CREATE INDEX thunk_target ON thunk(image_id,target) WHERE target IS NOT NULL;
+CREATE INDEX pointer_value ON pointer_fact(image_id,value) WHERE kind='address' AND value IS NOT NULL;
+CREATE INDEX guard_by_target ON guard_target(image_id,target);
 CREATE INDEX relocation_site ON relocation(image_id,site);
 CREATE INDEX locator_headers ON relocation(image_id,site,target) WHERE locator_candidate=1;
 CREATE INDEX descriptors ON class_descriptor(image_id,descriptor);
@@ -873,19 +884,158 @@ CREATE VIEW caller_reference AS
  UNION ALL
  SELECT b.body_id,s.image_id,s.site,s.owner_id,s.evidence_id
  FROM shared_reference_site s JOIN virtual_body b USING(set_id);
+-- A filename match is a possible provider, not evidence of loader selection.
+-- Do not fold ELF names or assign its undefined symbols to a DT_NEEDED row.
+CREATE VIEW dependency_provider AS
+ WITH matches AS (
+   SELECT d.image_id,d.kind,d.library,d.file_offset,d.evidence_id,m.image_id AS provider_image_id,
+          count(m.image_id) OVER (PARTITION BY d.evidence_id) AS provider_count,
+          p.status,p.sha256,p.expected_sha256,p.format,p.machine,i.format AS requester_format,
+          i.machine AS requester_machine
+   FROM dependency d JOIN image i ON i.id=d.image_id
+   LEFT JOIN module m ON (i.format='PE' AND m.name=d.library)
+                      OR (i.format='ELF' AND m.name COLLATE BINARY=d.library)
+   LEFT JOIN image p ON p.id=m.image_id
+ )
+ SELECT image_id,kind,library,file_offset,evidence_id,provider_image_id,provider_count,
+        CASE WHEN provider_count=0 THEN 'provider_not_listed'
+             WHEN provider_count>1 THEN 'ambiguous_provider'
+             WHEN status IS NOT 'matched' OR format IS NOT requester_format
+               OR machine IS NOT requester_machine THEN 'incompatible_provider'
+             WHEN length(sha256) IS NOT 64 OR sha256 IS NOT expected_sha256 THEN 'unpinned_provider'
+             ELSE 'provider_candidate_only' END AS reason
+ FROM matches;
+-- Keep original evidence (including duplicates, interior addresses and
+-- addresses with no known body). Neither metadata nor a write is a call.
+CREATE VIEW caller_address(image_id,target,site,kind,evidence_id) AS
+ SELECT image_id,target,site,kind,evidence_id FROM address_use
+ UNION ALL SELECT image_id,target,NULL,'root:'||kind,evidence_id FROM root
+ UNION ALL SELECT image_id,target,entry,'guard_cf',evidence_id FROM guard_target
+ UNION ALL SELECT image_id,target,slot,'vtable',evidence_id FROM slot_record WHERE target IS NOT NULL
+ UNION ALL SELECT image_id,target,start,'thunk',evidence_id FROM thunk WHERE target IS NOT NULL
+ UNION ALL SELECT image_id,value,site,'pointer:'||role,evidence_id FROM pointer_fact
+           WHERE kind='address' AND value IS NOT NULL;
 CREATE VIEW caller_gap AS
  SELECT * FROM gap WHERE family IN ('remaining_records','symbols','debug','transfers','function_bytes',
    'executable_bytes','call','indirect_call','address_taken','thunk','imports','exports','root',
    'inventory','vtable','vtable_slot','class','class_base','pdb.proc','pdb.symbol','pdb.module',
-   'delay_imports','identity','image');
+   'delay_imports','identity','image','image_facts','entry','tls_callbacks','initializers','handlers',
+   'relocations','data_slots','guard_cf','guard_target','dependencies','caller_inventory',
+   'code_addresses','caller_partition','function_ranges','rtti','unscanned');
+-- The narrow closed case is about static entries in the pinned images, not
+-- runtime reachability or an exhaustive set of source-level names. Positive
+-- denominators are mandatory even when all the corresponding tables are empty.
+CREATE VIEW caller_inventory AS
+ WITH required(family) AS (VALUES ('dependencies'),('imports'),('delay_imports'),('exports'),
+    ('entry'),('handlers'),('initializers'),('tls_callbacks'),('data_slots'),('relocations')),
+ facts AS (
+   SELECT i.id AS image_id,i.status AS image_status,i.format,i.machine,
+          length(i.sha256)=64 AND i.sha256=i.expected_sha256 AS pinned,
+          CASE WHEN b.options LIKE 'mode=functions;%' THEN 'functions'
+               WHEN b.options LIKE 'max_records=%' THEN 'audit' END AS mode,
+          (SELECT count(*) FROM dependency d WHERE d.image_id=i.id) AS dependencies,
+          (SELECT count(*) FROM import_slot s WHERE s.image_id=i.id) AS imports,
+          s.transfers,s.call_sites,s.indirect_sites,s.open_sites,s.other_paths,
+          s.address_records,CASE WHEN b.options NOT LIKE 'mode=functions;%' THEN s.roots END AS roots,
+          s.unbounded_bodies,i.evidence_id
+   FROM image i JOIN build b ON b.id=i.build_id LEFT JOIN caller_scan s ON s.image_id=i.id
+ )
+ SELECT f.*,
+   CASE WHEN image_status IS NOT 'matched' THEN 'unverified_image'
+        WHEN EXISTS(SELECT 1 FROM gap g WHERE g.image_id=f.image_id
+          AND g.family IN ('remaining_records','image','identity','image_facts')) THEN 'incomplete_image'
+        WHEN NOT EXISTS(SELECT 1 FROM image_family d JOIN coverage c USING(image_id,family,evidence_id)
+          WHERE d.image_id=f.image_id AND d.family='dependencies' AND c.scope=d.image_id
+            AND d.status IN ('complete','empty') AND d.losses=0 AND d.expected=d.raw_records
+            AND d.raw_records=f.dependencies AND c.complete=1 AND c.emitted=f.dependencies)
+          THEN 'dependency_inventory_incomplete'
+        WHEN mode='functions' THEN 'function_scope_only'
+        WHEN mode IS NOT 'audit' THEN 'unsupported_caller_model'
+        WHEN pinned IS NOT 1 THEN 'unpinned_image'
+        WHEN format IS NOT 'PE' OR machine IS NOT 'x86-64' THEN 'unsupported_caller_model'
+        WHEN dependencies>0 OR imports>0 OR EXISTS(SELECT 1 FROM dynamic_lookup l
+          WHERE l.image_id=f.image_id) THEN 'provider_boundary'
+        WHEN NOT EXISTS(SELECT 1 FROM coverage c WHERE c.image_id=f.image_id
+          AND c.family='executable_bytes' AND c.scope=f.image_id AND c.complete=1
+          AND c.expected=c.read AND c.read>0 AND c.skipped=0) THEN 'code_not_decoded'
+        WHEN NOT EXISTS(SELECT 1 FROM coverage c WHERE c.image_id=f.image_id
+          AND c.family='caller_partition' AND c.scope=f.image_id AND c.complete=1
+          AND c.expected=1 AND c.read=1) THEN 'incomplete_body_partition'
+        WHEN EXISTS(SELECT 1 FROM required r WHERE NOT EXISTS(
+          SELECT 1 FROM image_family d JOIN coverage c USING(image_id,family,evidence_id)
+          WHERE d.image_id=f.image_id AND d.family=r.family AND c.scope=d.image_id
+            AND d.status IN ('complete','empty') AND d.losses=0 AND d.expected=d.raw_records
+            AND c.complete=1 AND c.read=d.raw_records AND c.emitted=d.emitted
+            AND c.expected=d.expected AND c.skipped=0 AND c.malformed=0 AND c.unsupported=0))
+          OR NOT EXISTS(SELECT 1 FROM guard_table t JOIN image_family d USING(image_id)
+            JOIN coverage c ON c.image_id=d.image_id AND c.evidence_id=d.evidence_id
+              AND c.family=d.family AND c.scope=d.image_id
+            WHERE t.image_id=f.image_id AND d.family='guard_cf' AND d.losses=0
+              AND ((t.present=0 AND d.status='missing') OR (t.present=1 AND c.complete=1
+                AND d.status IN ('complete','empty')
+                AND d.expected=d.raw_records AND d.emitted=d.raw_records)))
+          THEN 'address_inventory_incomplete'
+        WHEN open_sites>0 THEN 'open_call_targets'
+        WHEN indirect_sites>0 THEN 'indirect_paths'
+        WHEN other_paths>0 THEN 'unclassified_paths'
+        WHEN call_sites IS NOT (SELECT count(*) FROM transfer t WHERE t.image_id=f.image_id
+              AND t.kind IN ('direct_call','tail_candidate')) THEN 'missing_caller_coverage'
+        WHEN (SELECT count(DISTINCT c.family) FROM coverage c WHERE c.image_id=f.image_id
+          AND c.scope=f.image_id AND c.family IN ('identity','transfers','call','indirect_call',
+              'code_addresses','unscanned') AND c.complete=1 AND coalesce(c.skipped,0)=0
+          AND coalesce(c.unsupported,0)=0 AND coalesce(c.malformed,0)=0
+          AND CASE c.family WHEN 'transfers' THEN c.emitted=f.transfers
+                            WHEN 'call' THEN c.emitted=f.call_sites
+                            WHEN 'indirect_call' THEN c.emitted=f.indirect_sites
+                            WHEN 'code_addresses' THEN c.expected=c.read AND c.read>0
+                            WHEN 'unscanned' THEN c.emitted=0 ELSE c.read=1 END)<>6
+          OR EXISTS(SELECT 1 FROM gap g WHERE g.image_id=f.image_id AND g.family IN
+            ('transfers','executable_bytes','caller_partition','call','indirect_call','code_addresses',
+             'entry','initializers','exports','handlers','tls_callbacks','data_slots','relocations',
+             'imports','delay_imports','dependencies')) THEN 'missing_caller_coverage'
+        WHEN unbounded_bodies IS NOT 0 THEN 'possible_fallthrough'
+        WHEN EXISTS(SELECT 1 FROM thunk t WHERE t.image_id=f.image_id) THEN 'thunk_boundary'
+   END AS reason
+ FROM facts f;
 CREATE VIEW caller_census AS
- SELECT b.image_id,b.id AS body_id,coalesce(r.reference_count,0) AS reference_count,
-        coalesce(r.unknown_owner_count,0) AS unknown_owner_count,0 AS no_other_callers,
-        CASE WHEN r.unknown_owner_count>0 THEN 'unknown_reference_owner'
-             WHEN EXISTS(SELECT 1 FROM unscanned) THEN 'code_not_decoded'
-             WHEN EXISTS(SELECT 1 FROM call_answer WHERE status='open') THEN 'open_call_targets'
-             ELSE 'address_provenance_incomplete' END AS reason,b.evidence_id
- FROM body b LEFT JOIN caller_totals r ON r.body_id=b.id;
+ WITH inventory AS MATERIALIZED (
+   SELECT i.image_id,coalesce(i.reason,CASE WHEN NOT EXISTS(SELECT 1 FROM coverage c
+           WHERE c.image_id=i.image_id AND c.family='caller_inventory' AND c.scope=i.image_id
+             AND c.complete=1 AND c.expected=1 AND c.read=1 AND c.emitted=1)
+           THEN 'missing_caller_coverage' END) AS reason FROM caller_inventory i
+ ),
+ blocker AS MATERIALIZED (
+   SELECT image_id,reason FROM inventory WHERE reason IS NOT NULL ORDER BY image_id LIMIT 1
+ ), census AS (
+   SELECT b.image_id,b.id AS body_id,coalesce(r.reference_count,0) AS reference_count,
+          coalesce(r.unknown_owner_count,0) AS unknown_owner_count,
+          CASE WHEN r.unknown_owner_count>0 THEN 'unknown_reference_owner'
+               WHEN x.reason IS NOT NULL THEN x.reason
+               WHEN NOT EXISTS(SELECT 1 FROM body_range p WHERE p.body_id=b.id
+                               AND p.file_start IS NOT NULL) THEN 'unverified_body'
+               -- In the closed model every reference must be direct. Check the
+               -- indexed entry count before interpreting a missing total as zero.
+               WHEN coalesce(r.reference_count,0)<>(SELECT count(*) FROM body_range p
+                 CROSS JOIN call_site c INDEXED BY calls_by_target
+                   ON c.image_id=b.image_id AND c.target=p.start WHERE p.body_id=b.id)
+                 THEN 'missing_caller_coverage'
+               -- Keep the range terms inside each arm: joining a correlated
+               -- caller_address UNION can rescan every image for every body.
+               WHEN EXISTS(SELECT 1 FROM body_range p WHERE p.body_id=b.id AND EXISTS(
+                 SELECT 1 FROM address_use WHERE image_id=b.image_id AND target>=p.start AND target<p.end
+                 UNION ALL SELECT 1 FROM root WHERE image_id=b.image_id AND target>=p.start AND target<p.end
+                 UNION ALL SELECT 1 FROM guard_target WHERE image_id=b.image_id AND target>=p.start AND target<p.end
+                 UNION ALL SELECT 1 FROM slot_record WHERE image_id=b.image_id AND target>=p.start AND target<p.end
+                 UNION ALL SELECT 1 FROM pointer_fact WHERE image_id=b.image_id AND kind='address'
+                   AND value>=p.start AND value<p.end))
+                 THEN 'address_or_root_exposure' END AS reason,
+          x.image_id AS blocking_image_id,b.evidence_id
+   FROM body b LEFT JOIN caller_totals r ON r.body_id=b.id LEFT JOIN blocker x ON 1
+ )
+ SELECT *,reason IS NULL AS no_other_callers,'pinned_static_body_entries' AS proof_scope,
+        '["fixed_images","linear_instruction_boundaries","ordinary_returns","no_external_entry"]'
+          AS assumptions
+ FROM census;
 CREATE VIEW function_root AS
  SELECT r.image_id,r.kind,CASE WHEN t.start IS NULL THEN r.target ELSE t.target END AS target,
         b.body_id,NULL AS site,r.evidence_id,r.name,r.ordinal,r.target AS raw_target,
@@ -917,6 +1067,5 @@ CREATE VIEW source_instance AS
  FROM source s JOIN line_span l ON l.source_id=s.id
  LEFT JOIN line_instance a ON a.line_id=l.id LEFT JOIN instance i ON i.id=a.instance_id;
 -- Function indexes are not needed for the audit producer.
-CREATE INDEX guard_by_target ON guard_target(image_id,target);
 CREATE INDEX relation_instance ON compiler_relation(instance_id) WHERE instance_id IS NOT NULL;
 CREATE INDEX relation_definition ON compiler_relation(owner_definition_id) WHERE owner_definition_id IS NOT NULL;

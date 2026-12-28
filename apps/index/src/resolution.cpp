@@ -418,6 +418,63 @@ void assess_calls(Database& db) {
         SELECT body_id,sum(n),sum(missing) FROM totals GROUP BY body_id;
     )sql");
 }
+
+void inventory_callers(Database& db) {
+    // Never join the (potentially enormous) logical candidate sets here.
+    // A target proof alone doesn't close a dispatch, a registration or an
+    // unowned branch. Even a completely tiled image can have fall-through.
+    db.exec(R"sql(
+        WITH paths AS (
+          SELECT image_id,count(*) AS n,
+                 sum(kind IN ('indirect_call','indirect_tail_candidate')) AS indirect,
+                 sum(CASE WHEN kind IN ('direct_call','tail_candidate','indirect_call',
+                                        'indirect_tail_candidate','intra_body_jump')
+                                 OR (kind='return' AND mnemonic='ret') THEN 0 ELSE 1 END) AS other
+          FROM transfer GROUP BY image_id
+        ), sites AS (
+          SELECT image_id,count(*) AS n,sum(status='open') AS unresolved
+          FROM call_answer GROUP BY image_id
+        ), addresses AS (
+          SELECT image_id,count(*) AS n FROM address_use GROUP BY image_id
+        )
+        INSERT INTO caller_scan
+        SELECT i.id,coalesce(p.n,0),coalesce(s.n,0),coalesce(p.indirect,0),
+               coalesce(s.unresolved,0),coalesce(p.other,0),coalesce(a.n,0),
+               (SELECT count(*) FROM root WHERE image_id=i.id),
+               CASE WHEN EXISTS(SELECT 1 FROM coverage WHERE image_id=i.id
+                                AND family='caller_partition' AND complete=1)
+                    THEN (SELECT count(*) FROM body_entry b WHERE b.image_id=i.id AND NOT EXISTS(
+                        SELECT 1 FROM transfer t WHERE t.image_id=b.image_id
+                        AND t.site>=b.entry AND t.site<b.end AND t.next_pc=b.end
+                        AND (t.kind='tail_candidate' OR (t.kind='return' AND t.mnemonic='ret'))))
+               END,i.evidence_id
+        FROM image i LEFT JOIN paths p ON p.image_id=i.id
+        LEFT JOIN sites s ON s.image_id=i.id LEFT JOIN addresses a ON a.image_id=i.id;
+
+        WITH inventory AS MATERIALIZED (SELECT * FROM caller_inventory)
+        INSERT INTO gap
+        SELECT image_id||':caller-inventory',image_id,image_id,'caller_inventory',reason,
+               CASE reason
+                 WHEN 'function_scope_only' THEN 'Audit executable sections, roots, relocations and general data slots'
+                 WHEN 'unpinned_image' THEN 'Explicit image SHA-256 in the build manifest'
+                 WHEN 'unsupported_caller_model' THEN 'Static entry coverage for this format and architecture'
+                 WHEN 'provider_boundary' THEN 'Complete loader, binding and callback inventory across providers'
+                 WHEN 'dependency_inventory_incomplete' THEN 'All PE import descriptors or ELF DT_NEEDED names'
+                 WHEN 'open_call_targets' THEN 'Resolve all open call destinations'
+                 WHEN 'indirect_paths' THEN 'Independent proof of every indirect path and its inputs'
+                 WHEN 'unclassified_paths' THEN 'Classify all remaining branches, dispatches and system transfers'
+                 WHEN 'possible_fallthrough' THEN 'Return or terminal direct tail at each physical boundary'
+                 WHEN 'thunk_boundary' THEN 'Complete linker and thunk attribution'
+                 ELSE 'Verified images with decoded bytes, disjoint bodies, loader, address and root records'
+               END,NULL,NULL,evidence_id FROM inventory WHERE reason IS NOT NULL;
+
+        INSERT INTO coverage
+        SELECT image_id||':caller-inventory',image_id,image_id,'caller_inventory','images',
+               'pinned static entries; target-specific exposure checked separately',1,1,1,0,0,0,0,
+               NOT EXISTS(SELECT 1 FROM gap g WHERE g.id=s.image_id||':caller-inventory'),evidence_id
+        FROM caller_scan s;
+    )sql");
+}
 } // namespace
 
 void resolve_calls(Database& db, const Plan& plan) {
@@ -667,5 +724,6 @@ void resolve_calls(Database& db, const Plan& plan) {
         FROM evidence e LEFT JOIN totals t ON t.image_id=e.image_id AND t.family=e.locator
         WHERE e.method='normalized';
     )sql");
+    inventory_callers(db);
 }
 } // namespace peelf::index

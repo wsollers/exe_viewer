@@ -27,6 +27,7 @@ the stated inputs. **Unverified** means code exists but that acceptance case has
 | SQLite publication, sharding, JSONL query | Verified on small inputs; large first-checkpoint 1/1 and 8/4 records and queries agreed | Unverified | Independent K/N jobs verified on small fixtures only |
 | Independent observations and two-build comparison | Verified fixture counters (including scoped loss, zero and shared body) and companion substitution | Unverified | [Body counters and digest comparisons](observations.md); no source-level execution inference from a body probe |
 | Conditional indirect-target proofs | MSVC x64 address selection, read-only table, pinned lookup and nonempty receiver partitions checked | Unverified | No arbitrary memory, signature-only or empty receiver proof |
+| [Caller inventory](#caller-inventory) | Checked PE normal/delay and ELF `DT_NEEDED` requests; positive and open x64 PE static-entry controls | Unverified | No runtime, external caller or general indirect-call closure |
 | Automatic DWO/DWP discovery, DIA fallback | Unsupported | Unsupported | Missing evidence stays unknown |
 | Native packages and large-input certification | Local staging only; large exports published with explicit gaps | Unverified | Release, cross-host parity and scale completeness remain separate gates |
 
@@ -242,7 +243,8 @@ sized ELF groups). Stripped tables and unresolved dynamic targets can be missed.
 `unscanned` describes losses within that scope. No full line-span, general address-use,
 root or linker-disposition audit is produced. Use `audit` for source-line queries,
 address-use or class inventory, comparisons and observations. `verify-build`,
-`explain-coverage`, `lookup-definition`, `callers-of`, `callees-of` and exact-PC
+`explain-coverage`, `lookup-definition`, `dependencies`, `caller-inventory`,
+`no-other-callers`, `callers-of`, `callees-of` and exact-PC
 `candidates-for-site` remain available within the function scope.
 
 ### Lazy PDB detail (opt-in)
@@ -663,12 +665,47 @@ funclets and initializer pointers. The latter two are static evidence, not
 proof of registration or execution. Follow their outgoing calls to the user
 filter or constructor.
 
+### Caller inventory
+
+`dependency` preserves each PE normal or delay import descriptor and ELF
+`DT_NEEDED` entry, including duplicate requests and libraries with no recorded
+thunks. `dependencies` returns `dependency_provider` rows: every matching manifest
+basename (case-sensitive for ELF), or an explicit missing provider. `file_offset`
+identifies the descriptor or dynamic record in file order. Even a unique, compatible,
+digest-pinned basename is only a candidate. No loader search, automatic discovery
+or assignment of an ELF symbol to the first library takes place. Check the
+`dependencies` coverage denominator and gaps before interpreting an empty list.
+
+`caller-inventory` reports physical counts and the first blocking reason per
+image. `open_sites` counts open destination answers, not just sites with no
+candidates. `other_paths` includes conditional branches, dispatches and
+unclassified transfers. `address_records` counts raw `address_use` rows.
+`caller_address` additionally exposes roots, Guard entries, vtable slots,
+thunk targets and recorded pointer values without requiring an exact body
+start. These rows may corroborate one another; they are not distinct calls.
+Functions mode reports `function_scope_only` and null roots rather than
+treating selected slots or the recorded function union as a full inventory.
+
 `caller_reference` counts a physical call site only once per destination body,
 including possible indirect calls in other images. A null `owner_id` means there
 is no unique caller body. `caller_census` includes bodies with zero references.
 `no_other_callers=0` means **not proved**, not that another caller exists.
-Inspect `reason`, `caller_gap` across the build and the open `call_answer` rows.
-Address uses, registrations and compiler relations are not counted as calls.
+Inspect `reason`, `blocking_image_id`, `caller_gap` across the build and the
+open `call_answer` rows. Address uses, registrations and compiler relations
+are not counted as calls.
+
+`no_other_callers=1` is limited to **static physical body entries in the
+pinned build** (`proof_scope=pinned_static_body_entries`). Every image must
+be a SHA-256-pinned x64 PE audit with positive executable-byte coverage and
+disjoint bodies tiling every decoded interval. Each body must end in a return
+or direct tail. The gate requires loader, named initializer, handler, TLS,
+relocation, data-slot and instruction-address inventories and a known Guard
+table state. It rejects dependencies, imports, thunks, indirect or open calls,
+unclassified paths, missing owners and any recorded address or root into the
+selected body, **including its interior**. It assumes fixed images, linear
+instruction boundaries, ordinary returns and no external entry. This does not
+require source names or prove arbitrary pointer provenance, execution, absence
+of external callers, or unreachability. An empty selector still yields unknown.
 
 Example batched JSONL (illustrative names and addresses):
 
@@ -681,6 +718,8 @@ Example batched JSONL (illustrative names and addresses):
 {"request":"starts","scope":"build","question":"roots","kind":"thread_start"}
 {"request":"state","scope":"image-1","question":"function-state","name":"direct_target"}
 {"request":"census","scope":"image-1","question":"no-other-callers","name":"direct_target"}
+{"request":"blockers","scope":"build","question":"caller-inventory","gap_detail":"grouped"}
+{"request":"providers","scope":"build","question":"dependencies","limit":100}
 {"request":"source","scope":"image-1","question":"candidates-for-site","path":"calls.cpp","line":52}
 {"request":"uses","scope":"image-1","question":"address-uses-of","name":"table_only"}
 {"request":"slots","scope":"image-1","question":"slots-of-class","class_name":"First"}
@@ -815,8 +854,9 @@ SQLite SHA-256, normalized `counts` and a per-image `coverage` array. Its raw co
 use the reader's family names (`pdb.tpi`, `pdb.line`, `dwarf.ranges`, etc.); see
 `coverage.basis` for each denominator and `family_status` for rollups. The
 `decoded_range` and `unscanned` relations distinguish processed bytes from holes.
-`caller_evidence_complete` remains false: complete caller evidence requires an empty
-`unscanned` relation and complete `call`, `indirect_call` and `address_taken` families.
+`caller_evidence_complete` remains false even for a scoped static-entry proof:
+general completeness also requires all providers, roots and address provenance,
+not just an empty `unscanned` relation and complete `call` and `indirect_call` families.
 This index cannot prove exhaustive address provenance. A consumer must not turn
 empty results into proof of no callers. `query` checks publication and the database
 hash once per process, so send batches over one stdin stream for large products.

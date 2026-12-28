@@ -286,6 +286,50 @@ TEST(PdbTypeDetail, PreservesVirtualDisplacementsAndOverloadSlotsAcrossContinuat
     EXPECT_EQ(direct.definitions[0].signature->parameters, method.signature->parameters);
 }
 
+TEST(PdbTypeDetail, ChargesBothCopiesOfAnOverloadedMethodsPointeeName) {
+    constexpr std::uint16_t overloads = 400;
+    const std::string name(12000, 'P');
+    const Records tpi{tag(name, "unique", false),
+                      pointer(0x1000),
+                      leaf(0x1201,
+                           [](ByteWriter& w) {
+                               w.u32(1);
+                               w.u32(0x1001);
+                           }),
+                      leaf(0x1008,
+                           [](ByteWriter& w) {
+                               w.u32(3);
+                               w.u16(0);
+                               w.u16(1);
+                               w.u32(0x1002);
+                           }),
+                      leaf(0x1206,
+                           [](ByteWriter& w) {
+                               for (unsigned i = 0; i < overloads; ++i)
+                                   field(w, 11, 0, 0x1003);
+                           }),
+                      leaf(0x1203,
+                           [](ByteWriter& w) {
+                               field(w, 0x150f, overloads, 0x1004);
+                               w.cstr("run");
+                           }),
+                      tag("Owner", "", false, 0x1005)};
+    const auto bytes = database(make_tpi_stream(tpi));
+    const auto reader = PdbTypeReader::open(bytes);
+    ASSERT_TRUE(reader);
+    const auto details = reader->find(0x1006, false);
+    ASSERT_EQ(details.definitions.size(), 1u);
+    const auto& methods = details.definitions.front().methods;
+    ASSERT_FALSE(methods.empty());
+    ASSERT_TRUE(methods.front().signature);
+    EXPECT_EQ(methods.front().signature->first_pointee_name, name);
+    EXPECT_EQ(methods.front().signature->first_pointee_type_id, "tpi:4096");
+    EXPECT_LT(methods.size(), overloads);
+    ASSERT_FALSE(details.losses.empty());
+    EXPECT_EQ(details.losses.front().code, "resource-limit");
+    EXPECT_EQ(details.losses.front().scope, "signature");
+}
+
 TEST(PdbTypeDetail, DirectBucketCanBeIndependentOfAnIncompleteNameSearch) {
     auto tpi = make_tpi_stream(Records{pointer(0x1001), tag("Tail", "", false, 0, 24)});
     ByteWriter anchors;

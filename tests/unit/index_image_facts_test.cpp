@@ -151,6 +151,7 @@ struct Capture : ImageFactSink {
         ImageSource source;
     };
     std::vector<Import> imports;
+    std::vector<std::pair<std::string, std::string>> dependencies;
 
     Result<void> visit(const File& file, std::optional<std::span<const U64>> slots = {}) {
         auto parsed = peelf::parse_image(file.b);
@@ -166,6 +167,10 @@ struct Capture : ImageFactSink {
     Result<void> import(const ImageImport& i) override {
         imports.push_back({std::string(i.library), std::string(i.name), i.slot_rva, i.ordinal,
                            i.delay_load, i.source});
+        return {};
+    }
+    Result<void> dependency(const ImageDependency& d) override {
+        dependencies.emplace_back(d.kind, d.library);
         return {};
     }
     Result<void> guard_table(const ImageGuardTable& t) override {
@@ -238,7 +243,8 @@ TEST(IndexImageFacts, FunctionScopeReadsOnlySelectedDataSlotsAndKeepsGuardEviden
     EXPECT_EQ(c.guards, (std::vector<U64>{0x1030}));
     EXPECT_TRUE(c.roots.empty());
     EXPECT_TRUE(c.relocs.empty());
-    EXPECT_EQ(c.counts.size(), 4u);
+    EXPECT_EQ(c.counts.size(), 5u);
+    EXPECT_EQ(c.counts.at(ImageFamily::Dependencies).status, ImageStatus::Empty);
     EXPECT_EQ(c.counts.at(ImageFamily::DataSlots).raw_records, 1u);
     Capture empty;
     ASSERT_TRUE(empty.visit(p, std::span<const U64>{}));
@@ -336,7 +342,7 @@ TEST(IndexImageFacts, PeRootsAndUsesDistinguishExportsDataAndUnwindRanges) {
     Capture c;
     ASSERT_TRUE(c.visit(p));
     EXPECT_TRUE(c.errors.empty());
-    EXPECT_EQ(c.counts.size(), 10u);
+    EXPECT_EQ(c.counts.size(), 11u);
     EXPECT_EQ(c.roots.size(), 5u);
     EXPECT_TRUE(c.hasRoot(ImageRootKind::Entry, 0x1010));
     EXPECT_TRUE(c.hasRoot(ImageRootKind::Export, 0x1020));
@@ -392,6 +398,8 @@ TEST(IndexImageFacts, SharedThunkTableKeepsNormalDelayAndOrdinalIdentity) {
     Capture c;
     ASSERT_TRUE(c.visit(p));
     ASSERT_EQ(c.imports.size(), 4u);
+    EXPECT_EQ(c.dependencies,
+              (decltype(c.dependencies){{"import", "sample.dll"}, {"delay_import", "sample.dll"}}));
     EXPECT_EQ(c.imports[0].name, "named");
     EXPECT_EQ(c.imports[0].slot, 0x22c0u);
     EXPECT_EQ(c.imports[1].ordinal, 7u);
@@ -455,6 +463,28 @@ TEST(IndexImageFacts, Pe32SafeSehAndLegacyDelayAddressesUseThePreferredBase) {
     ASSERT_EQ(c.imports.size(), 1u);
     EXPECT_EQ(c.imports[0].slot, 0x23c0u);
     EXPECT_EQ(c.imports[0].name, "legacy");
+}
+
+TEST(IndexImageFacts, DynamicDependenciesRetainOrderAndDuplicatesWithoutGuessingProviders) {
+    Elf e;
+    e.tag(0, 1, 1);
+    e.tag(1, 5, Elf::base + 0x580);
+    e.tag(2, 1, 7);
+    e.tag(3, 10, 12);
+    e.tag(4, 1, 1);
+    e.str(0x581, "a.so");
+    e.str(0x587, "b.so");
+    Capture c;
+    ASSERT_TRUE(c.visit(e, std::span<const U64>{}));
+    EXPECT_EQ(c.dependencies, (decltype(c.dependencies){
+                                  {"needed", "a.so"}, {"needed", "b.so"}, {"needed", "a.so"}}));
+    EXPECT_TRUE(c.imports.empty());
+    EXPECT_EQ(c.counts.at(ImageFamily::Dependencies).expected_records, 3u);
+    e.tag(3, 10, 11); // Last name must terminate inside DT_STRSZ.
+    Capture partial;
+    ASSERT_TRUE(partial.visit(e));
+    EXPECT_EQ(partial.dependencies.size(), 2u);
+    EXPECT_EQ(partial.counts.at(ImageFamily::Dependencies).status, ImageStatus::Malformed);
 }
 
 TEST(IndexImageFacts, SectionlessElfHasDynamicSymbolsImportsAndRelocatedInitializers) {
@@ -571,6 +601,8 @@ TEST(IndexImageFacts, RepeatedStringBudgetIsScopedAndReportsTheRefusedExtent) {
     EXPECT_FALSE(status.expected_records);
     EXPECT_FALSE(status.affected_records);
     EXPECT_GT(c.imports.size(), 128u);
+    EXPECT_EQ(c.dependencies.size(), 3u);
+    EXPECT_EQ(c.counts.at(ImageFamily::Dependencies).status, ImageStatus::Complete);
     ASSERT_EQ(c.errors.size(), 1u);
     const auto& e = c.errors.front();
     ASSERT_TRUE(e.limit && e.observed && e.begin_rva && e.end_rva);
@@ -586,6 +618,7 @@ TEST(IndexImageFacts, IncompleteLayoutDoesNotTurnUnknownTablesIntoAbsence) {
     Capture pe;
     ASSERT_TRUE(pe.visit(p));
     EXPECT_EQ(pe.counts.at(ImageFamily::GuardCf).status, ImageStatus::Malformed);
+    EXPECT_EQ(pe.counts.at(ImageFamily::Dependencies).status, ImageStatus::Malformed);
     EXPECT_FALSE(pe.tables.at(0).present);
     Elf e;
     e.put(40, 0x800, 8);
@@ -594,6 +627,7 @@ TEST(IndexImageFacts, IncompleteLayoutDoesNotTurnUnknownTablesIntoAbsence) {
     Capture elf;
     ASSERT_TRUE(elf.visit(e));
     EXPECT_EQ(elf.counts.at(ImageFamily::ExceptionHandlers).status, ImageStatus::Budget);
+    EXPECT_EQ(elf.counts.at(ImageFamily::Dependencies).status, ImageStatus::Budget);
     EXPECT_FALSE(elf.counts.at(ImageFamily::Relocations).expected_records);
     ASSERT_FALSE(elf.errors.empty());
     EXPECT_EQ(elf.errors.front().observed, 262145u);

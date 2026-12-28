@@ -48,6 +48,7 @@ constexpr std::array tables{"build",
                             "decoded_range",
                             "root",
                             "import_slot",
+                            "dependency",
                             "guard_table",
                             "guard_target",
                             "image_protection",
@@ -73,6 +74,7 @@ constexpr std::array tables{"build",
                             "call_signature",
                             "candidate_record",
                             "caller_totals",
+                            "caller_scan",
                             "virtual_set",
                             "virtual_source",
                             "virtual_option"};
@@ -318,6 +320,7 @@ void verify_ownership(Database& shard, const Plan& plan, unsigned id, unsigned c
                                   "decoded_range",
                                   "root",
                                   "import_slot",
+                                  "dependency",
                                   "guard_table",
                                   "guard_target",
                                   "relocation",
@@ -521,10 +524,10 @@ int export_index(const Options& opts) {
     install(index);
     const auto scope =
         opts.functions
-            ? R"("mode":"functions","function_graph_version":1,"families":["identity","symbols","inline","function_bytes","function_ranges","function_protection","transfers","call","indirect_call","function_type","compiler_relation","thunk","guard_cf","guard_target","unscanned"],)"
-              R"("caller_evidence_requires":["complete_function_inventory","no_unscanned_ranges","call","indirect_call","audit_address_provenance"],)"
-            : R"("mode":"audit","families":["identity","symbols","lines","inline","transfers","inventory","decisions","call","indirect_call","address_taken","guard_cf","guard_target","vtable","vtable_slot","class_base","function_type","thunk","root","unscanned"],)"
-              R"("caller_evidence_requires":["no_unscanned_ranges","call","indirect_call","address_taken"],)";
+            ? R"("mode":"functions","function_graph_version":1,"families":["identity","symbols","inline","function_bytes","function_ranges","function_protection","transfers","call","indirect_call","function_type","compiler_relation","thunk","guard_cf","guard_target","unscanned","dependencies","caller_inventory"],)"
+              R"("caller_evidence_requires":["complete_function_inventory","no_unscanned_ranges","call","indirect_call","dependencies","providers","audit_address_provenance"],)"
+            : R"("mode":"audit","families":["identity","symbols","lines","inline","transfers","inventory","decisions","call","indirect_call","address_taken","guard_cf","guard_target","vtable","vtable_slot","class_base","function_type","thunk","root","unscanned","dependencies","caller_inventory","caller_partition","code_addresses"],)"
+              R"("caller_evidence_requires":["no_unscanned_ranges","call","indirect_call","dependencies","providers","caller_partition","code_addresses","address_taken","root"],)";
     publish(manifest,
             std::format(
                 R"({{"schema_version":{},"version":"{}","commit":"{}","plan":"{}","inputs":{}],)"

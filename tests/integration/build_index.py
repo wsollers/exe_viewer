@@ -21,6 +21,101 @@ def database(output):
     return closing(sqlite3.connect((output / "index.sqlite").resolve().as_uri() + "?mode=ro", uri=True))
 
 
+def check_static_callers(produce, request, root):
+    # Freestanding x64 PE: three disjoint runtime functions tile .text exactly.
+    # Entry calls the second body; the third has no incoming call.
+    data = bytearray(0x600)
+    data[:2] = b"MZ"
+    struct.pack_into("<I", data, 60, 0x40)
+    struct.pack_into("<4sHH12xHH", data, 0x40, b"PE", 0x8664, 2, 240, 0x22)
+    opt = 0x58
+    struct.pack_into("<H", data, opt, 0x20b)
+    struct.pack_into("<IIQII", data, opt + 16, 0x1000, 0x1000, 0x140000000, 0x1000, 0x200)
+    struct.pack_into("<II", data, opt + 56, 0x3000, 0x200)
+    struct.pack_into("<I", data, opt + 108, 16)
+    struct.pack_into("<II", data, opt + 112 + 3 * 8, 0x2000, 36)
+    for i, (name, size, flags) in enumerate(((b".text", 9, 0x60000020), (b".rdata", 512, 0x40000040))):
+        struct.pack_into("<8sIIII12xI", data, opt + 240 + 40 * i, name, size, 0x1000 * (i + 1),
+                         512, 0x200 * (i + 1), flags)
+    data[0x200:0x209] = bytes.fromhex("e8 01 00 00 00 c3 90 c3 c3")
+    for i, (begin, end) in enumerate(((0, 6), (6, 8), (8, 9))):
+        struct.pack_into("<III", data, 0x400 + 12 * i, 0x1000 + begin, 0x1000 + end, 0x2040)
+    data[0x440] = 1
+
+    def publish(label, contents, *options, other=()):
+        image = root / (label + ".exe")
+        image.write_bytes(contents)
+        row = dict(id="image-1", path=str(image), sha256=hashlib.sha256(contents).hexdigest())
+        manifest = root / (label + ".json")
+        manifest.write_text(json.dumps(dict(id="build", variant="test", revision="one",
+                                            images=[row, *other])), encoding="utf-8")
+        return produce(label, *options, inputs=["--manifest", manifest])[0]
+
+    def census(index, offset=6):
+        row, summary = request(index, question="no-other-callers", rva=f"{0x1000 + offset:016x}")
+        assert summary["query_complete"]
+        assert bool(row["no_other_callers"]) == (row["status"] == "matched") == (row["reason"] is None)
+        return row
+
+    complete = publish("static", data)
+    row = census(complete)
+    assert row["no_other_callers"] and row["reference_count"] == 1, row
+    assert row["proof_scope"] == "pinned_static_body_entries" and "ordinary_returns" in row["assumptions"]
+    assert census(complete, 8)["no_other_callers"]
+    assert census(complete, 0)["reason"] == "address_or_root_exposure"
+    inventory, _ = request(complete, question="caller-inventory")
+    assert inventory["call_sites"] == inventory["roots"] == 1 and not inventory["open_sites"]
+    with database(complete) as db, closing(sqlite3.connect(":memory:")) as missing:
+        db.backup(missing)
+        for change in ("DELETE FROM coverage WHERE family='code_addresses'",
+                       "DELETE FROM coverage WHERE family='caller_inventory'",
+                       "UPDATE coverage SET complete=0 WHERE family='data_slots'",
+                       "DELETE FROM image_family WHERE family='dependencies'",
+                       "UPDATE coverage SET skipped=1 WHERE family='call'",
+                       "DELETE FROM caller_scan"):
+            missing.execute(change)
+            assert not missing.execute("SELECT 1 FROM caller_census WHERE no_other_callers").fetchone(), change
+            missing.rollback()
+        missing.execute("DELETE FROM caller_totals")
+        assert missing.execute("SELECT reason FROM caller_census WHERE body_id=?",
+                               (row["body_id"],)).fetchone() == ("missing_caller_coverage",)
+
+    partial = publish("subset", data, "--mode", "functions")
+    assert census(partial)["reason"] == "function_scope_only"
+    absent = publish("missing-provider", data, other=[dict(id="other", path="missing.exe")])
+    assert census(absent)["blocking_image_id"] == "other"
+    changed = data.copy()
+    struct.pack_into("<Q", changed, 0x480, 0x140001007)  # Interior, not just the entry.
+    exposed = publish("exposed", changed)
+    assert census(exposed)["reason"] == "address_or_root_exposure"
+    assert census(exposed, 8)["no_other_callers"]
+    changed = data.copy()
+    changed[0x200:0x205] = bytes.fromhex("ff d0 90 90 90")
+    indirect = publish("indirect", changed)
+    assert census(indirect)["reason"] == "open_call_targets"
+    changed = data.copy()
+    changed[0x205] = 0x90
+    assert census(publish("fallthrough", changed))["reason"] == "possible_fallthrough"
+    changed = data.copy()
+    struct.pack_into("<II", changed, opt + 112 + 8, 0x2080, 40)
+    struct.pack_into("<III", changed, 0x48c, 0x20c0, 0x20e0, 0)
+    changed[0x4c0:0x4cb] = b"static.exe\0"  # Empty thunk table, still a dependency.
+    dependent = publish("dependency", changed)
+    dep, _ = request(dependent, question="dependencies")
+    assert dep["library"] == "static.exe" and dep["reason"] == "provider_not_listed"
+    assert int(dep["file_offset"], 16) == 0x480
+    assert census(dependent)["reason"] == "provider_boundary"
+    provider = dict(id="provider", path="static.exe", sha256=hashlib.sha256(data).hexdigest())
+    paired = publish("listed", changed, other=[provider])
+    dep, _ = request(paired, question="dependencies")
+    assert dep["provider_image_id"] == "provider" and dep["reason"] == "provider_candidate_only"
+    assert census(paired)["reason"] == "provider_boundary"
+    duplicate = publish("ambiguous", changed, other=[provider, dict(provider, id="another")])
+    a, b, _ = request(duplicate, question="dependencies")
+    assert [a["provider_image_id"], b["provider_image_id"]] == ["another", "provider"]
+    assert a["reason"] == b["reason"] == "ambiguous_provider"
+
+
 def check_thunk_order(request, graph, root):
     # Exercise query ordering independently of the linker's choice of stub RVAs.
     output = root / "thunk-order"
@@ -269,6 +364,7 @@ def run(exe, image, companion, root):
         return rows
 
     assert json.loads(call("--version", codes=(0,)).stdout)["schema_version"] == 3
+    check_static_callers(produce, request, root)
     first, one = produce("one")
     assert request(first)[-1]["status"] == "matched"
     assert one["counts"]["transfer"] and one["counts"]["body"] and one["counts"]["definition"]
