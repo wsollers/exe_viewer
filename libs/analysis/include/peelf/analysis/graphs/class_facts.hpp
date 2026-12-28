@@ -94,6 +94,8 @@ struct ClassFactCounts {
 
 // Synchronous, borrowed records. The first callback failure stops the visit;
 // on_counts closes a successful stream, not a claim of exhaustive recovery.
+// Supplying even an empty span limits discovery to PE address points from
+// matched symbols and sized ELF vtable groups, never anonymous section scans.
 class ClassFactSink {
   public:
     virtual ~ClassFactSink() = default;
@@ -105,8 +107,9 @@ class ClassFactSink {
     virtual Result<void> on_counts(const ClassFactCounts&) = 0;
 };
 
-[[nodiscard]] Result<void> visit_class_facts(const IBinaryImage& image,
-                                             std::span<const std::uint8_t> file_bytes,
-                                             ClassFactSink& sink);
+[[nodiscard]] Result<void>
+visit_class_facts(const IBinaryImage& image, std::span<const std::uint8_t> file_bytes,
+                  ClassFactSink& sink,
+                  std::optional<std::span<const std::uint64_t>> vtable_points = std::nullopt);
 
 } // namespace peelf::index

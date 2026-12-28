@@ -131,9 +131,12 @@ struct ImageFactSink {
 };
 
 // Pass the original offline file bytes matching image. RVAs are byte offsets
-// from image.image_base(); a zero RVA is distinct from missing evidence.
-[[nodiscard]] Result<void> visit_image_facts(const IBinaryImage& image,
-                                             std::span<const std::uint8_t> bytes,
-                                             ImageFactSink& sink);
+// from image.image_base(); a zero RVA is distinct from missing evidence. When
+// function_slots is supplied, visit only imports, Guard CF and the sorted,
+// unique pointer slots referenced by function instructions, not general data.
+[[nodiscard]] Result<void>
+visit_image_facts(const IBinaryImage& image, std::span<const std::uint8_t> bytes,
+                  ImageFactSink& sink,
+                  std::optional<std::span<const std::uint64_t>> function_slots = std::nullopt);
 
 } // namespace peelf::index

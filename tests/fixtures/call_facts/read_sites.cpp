@@ -28,7 +28,11 @@ static DWORD tag(IDiaSymbol* symbol) {
 
 static bool isUnsigned32(IDiaSymbol* owner) {
     ComPtr<IDiaSymbol> type;
-    check(owner->get_type(&type));
+    const HRESULT result = owner->get_type(&type);
+    if (result == S_FALSE) {
+        return false;
+    }
+    check(result);
     DWORD base{};
     ULONGLONG size{};
     return tag(type.Get()) == SymTagBaseType && type->get_baseType(&base) == S_OK &&
@@ -48,6 +52,44 @@ static bool hasSignature(IDiaSymbol* type) {
     return isUnsigned32(arg.Get());
 }
 
+static void reportFunction(IDiaSymbol* owner, DWORD start) {
+    ULONGLONG length{};
+    check(owner->get_length(&length));
+    std::printf("range %lu %llu\n", start, length);
+
+    ComPtr<IDiaSymbol> type;
+    if (owner->get_type(&type) != S_OK || tag(type.Get()) != SymTagFunctionType ||
+        !hasSignature(type.Get())) {
+        return;
+    }
+    DWORD convention{};
+    if (type->get_callingConvention(&convention) != S_OK) {
+        return;
+    }
+    ComPtr<IDiaEnumSymbols> data;
+    const HRESULT result = owner->findChildren(SymTagData, nullptr, nsNone, &data);
+    if (result == S_FALSE) {
+        return;
+    }
+    check(result);
+    LONG count{};
+    check(data->get_Count(&count));
+    for (LONG i = 0; i < count; ++i) {
+        ComPtr<IDiaSymbol> symbol;
+        check(data->Item(i, &symbol));
+        DWORD kind{};
+        if (symbol->get_dataKind(&kind) != S_OK || kind != DataIsParam ||
+            !isUnsigned32(symbol.Get())) {
+            continue;
+        }
+        BSTR name{};
+        if (symbol->get_name(&name) == S_OK && name != nullptr) {
+            std::printf("parameter %lu %lu %ls u32\n", start, convention, name);
+        }
+        SysFreeString(name);
+    }
+}
+
 static void report(IDiaSession* session, DWORD function) {
     ComPtr<IDiaSymbol> owner;
     check(session->findSymbolByRVA(function, SymTagFunction, &owner));
@@ -57,6 +99,7 @@ static void report(IDiaSession* session, DWORD function) {
         std::fprintf(stderr, "DIA did not find the exact owner at %lu\n", function);
         std::exit(1);
     }
+    reportFunction(owner.Get(), start);
     ComPtr<IDiaEnumSymbols> sites;
     check(owner->findChildren(SymTagCallSite, nullptr, nsNone, &sites));
     for (;;) {

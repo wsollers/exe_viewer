@@ -6,6 +6,13 @@ project's Capstone 5.0.6 backends in detail mode. A row is evidence of an instru
 at a possible boundary, **not** a proven call graph edge, executed path, source-level
 call, or compiler optimization decision.
 
+`--mode functions` instead uses `scan_function_transfers` over the union of
+recorded extents. It retains calls, possible tails, unresolved unconditional
+jumps and static-slot stub evidence, **not** ordinary intra-body jumps, returns,
+interrupts or a section-wide address inventory. A referenced x86/x64 destination
+outside the union can be probed for one near jump; this does not extend the
+coverage denominator. See [function queries](README.md#symbol-first-function-graph).
+
 ## What a row means
 
 `site` and non-null `target` are image-relative byte offsets. The decoder runs at the
@@ -70,7 +77,7 @@ and names are separate evidence.
 ## ISA review matrix
 
 Tests below are the exact GoogleTest names in
-[`index_transfers_test.cpp`](../../tests/unit/index_transfers_test.cpp). All 26 ran on
+[`index_transfers_test.cpp`](../../tests/unit/index_transfers_test.cpp). All 33 ran on
 a Windows x64 host with the built-in Capstone backends. These are synthetic instruction
 streams, not certification of every encoding, OS ABI, compiler or execution host. LE/BE
 refer to instruction bytes unless noted. Native Linux remains unverified.
@@ -83,6 +90,7 @@ candidates require separate evidence beyond these instruction classifications.
 
 | ISA / mode | Calls | Jumps, dispatch and returns | Capability boundary / untested variants | Test and status |
 |---|---|---|---|---|
+| Function mode, x64 | Deep direct and indirect sites; union of disjoint/overlapping extents | Selected tails, unresolved jumps and exact jump-stub probes | No padding rows. Missing backing is reported; non-x86 point stubs unsupported. No claim of per-ISA graph parity. | `IndexTransfers.FunctionScanVisitsOnlyRecordedRegionsWithoutAWindowLimit`, `IndexTransfers.FunctionScanClipsAtEntriesAndDoesNotProveTailsAcrossSections`, `IndexTransfers.FunctionScanDistinguishesAliasesOverlapsAndUnresolvedJumps`, `IndexTransfers.FunctionScanKeepsLoadAndEntryJumpSlotsWithoutAddressUseNoise`, `IndexTransfers.FunctionScanPartitionsOnlyRequestedBytesAcrossMappingsAndHoles`, `IndexTransfers.FunctionScanPreservesModesAndReportsUnsupportedOrAbsentCoverage`, `IndexTransfers.PointStubDecodesOneExactDirectOrImportJump` — passed (Windows x64) |
 | x86, 32-bit LE | Near relative, register and memory `call`; far immediate `lcall` is segmented, not a flat RVA. | Near `jmp`, far `ljmp`, Jcc/JCXZ family, LOOP family, XBEGIN abort target, RET/RETF/IRET and system exits. Same indirect-tail filter as x64. | No 16-bit mode, segment translation or indirect target recovery. High-bit 32-bit addresses preserved. | `IndexTransfers.X86HighAddressesLoopsAndFarTransfers` — passed (Windows x64) |
 | x86-64, LE | Relative `call`, register, RIP-relative and other memory calls. | Direct near jump classification, Jcc, loops, register/memory dispatch, returns. | No IAT/PLT dereference, switch expansion or proof of code boundaries. | `IndexTransfers.X64RelativeCallsSlotsAndTailEvidence`, `IndexTransfers.UnrepresentableTargetDoesNotWrapIntoAnRva` — passed (Windows x64) |
 | x86/x64 indirect tail heuristic | Does not change calls. | Only a terminal, uniquely owned near `jmp` with an unresolved register or unindexed memory operand. | Indexed branches, possible indexed switch sequences, incomplete bodies, overlaps and ordinary unresolved jumps remain `dispatch`. Synthetic case runs in x64 mode. | `IndexTransfers.IndirectTailsNeedCleanUniqueBodyEnds` — passed (Windows x64) |

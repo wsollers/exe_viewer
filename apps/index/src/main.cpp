@@ -18,7 +18,8 @@ std::uint64_t number(std::string_view input, std::uint64_t maximum = UINT64_MAX)
 
 int run(const std::vector<std::string>& args) {
     if (args.size() == 2 && args[1] == "--version") {
-        std::cout << "{\"schema_version\":1,\"backend\":\"builtin\",\"version\":" << quote(version)
+        std::cout << "{\"schema_version\":" << schema_version
+                  << ",\"backend\":\"builtin\",\"version\":" << quote(version)
                   << ",\"commit\":" << quote(commit)
                   << ",\"sqlite_version\":" << quote(sqlite3_libversion())
                   << ",\"capstone_version\":\"5.0.6\"}\n";
@@ -27,7 +28,8 @@ int run(const std::vector<std::string>& args) {
     if (args.size() < 2 || args[1] == "--help") {
         std::cout << "peelf-index export|merge --output DIR (--image FILE [--debug FILE] | "
                      "--manifest FILE)\n"
-                     "    [--threads N] [--shards N] [--output-map JSON] [--shard K/N] "
+                     "    [--mode audit|functions] [--threads N] [--shards N] [--output-map JSON] "
+                     "[--shard K/N] "
                      "[--max-records N]\n"
                      "peelf-index query --output DIR < requests.jsonl\n"
                      "peelf-index import-run --output DIR --dataset DB --report FILE\n"
@@ -58,7 +60,11 @@ int run(const std::vector<std::string>& args) {
             opts.manifest = path;
         else if (producing && option == "--output-map")
             opts.map = path;
-        else if (producing && option == "--threads")
+        else if (producing && option == "--mode") {
+            if (value != "functions" && value != "audit")
+                throw std::runtime_error("expected --mode audit or functions");
+            opts.functions = value == "functions";
+        } else if (producing && option == "--threads")
             opts.threads = static_cast<unsigned>(number(value, 256));
         else if (producing && option == "--shards")
             opts.shards = static_cast<unsigned>(number(value, 256));
@@ -93,14 +99,18 @@ int run(const std::vector<std::string>& args) {
         return export_index(opts);
     }
     Published index(opts.output);
+    if (index.functions && command != "query")
+        throw std::runtime_error("observations and comparisons require audit indexes");
     if (command == "query")
-        query(index.db.get(), index.digest, std::cin, std::cout);
+        query(index.db.get(), index.digest, index.functions, std::cin, std::cout);
     else if (command == "import-run" && !opts.dataset.empty() && !opts.report.empty())
         import_run(index.db.get(), index.digest, opts.report, opts.dataset);
     else if (command == "test-observation" && !opts.dataset.empty())
         observation(index.db.get(), index.digest, opts.dataset, std::cin, std::cout);
     else if (command == "compare" && !opts.other.empty()) {
         Published other(opts.other);
+        if (other.functions)
+            throw std::runtime_error("comparisons require two audit indexes");
         compare(index.db.get(), other.db.get(), std::cin, std::cout);
     } else
         throw std::runtime_error("unknown command or missing argument");

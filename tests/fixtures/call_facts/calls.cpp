@@ -62,6 +62,25 @@ NOINLINE unsigned delayed(unsigned x) { return late_api(x) + 71; }
 NOINLINE unsigned by_pointer(unsigned x) { return pointer_slot(x) + 73; }
 NOINLINE unsigned by_virtual(Operation* op, unsigned x) { return op->apply(x) + 79; }
 KEEP NOINLINE unsigned no_evidence(Action op, unsigned x) { return op(x) + 83; }
+
+NOINLINE unsigned repeated(unsigned x) { return direct_target(direct_target(x)) + 89; }
+
+// Keep the recursion as calls, not compiler-generated loops.
+#ifdef _MSC_VER
+#pragma optimize("", off)
+#else
+#pragma GCC push_options
+#pragma GCC optimize("no-optimize-sibling-calls")
+#endif
+NOINLINE unsigned recursive(unsigned x) { return x ? recursive(x - 1) + 97 : 1; }
+NOINLINE unsigned mutual_b(unsigned x);
+NOINLINE unsigned mutual_a(unsigned x) { return x ? mutual_b(x - 1) + 101 : 2; }
+NOINLINE unsigned mutual_b(unsigned x) { return x ? mutual_a(x - 1) + 103 : 3; }
+#ifdef _MSC_VER
+#pragma optimize("", on)
+#else
+#pragma GCC pop_options
+#endif
 }
 
 int main() {
@@ -75,5 +94,8 @@ int main() {
 #endif
     observed = by_pointer(x);
     observed = by_virtual(&first, x) + by_virtual(&second, x);
+    observed = repeated(x);
+    observed = recursive(x & 7);
+    observed = mutual_a(x & 7);
     return 0;
 }

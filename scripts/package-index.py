@@ -117,7 +117,7 @@ def identity(tag, commit, stage):
         require(actual == commit, "tag does not identify pinned commit")
     else:
         require(stage, "release tag is absent")
-    return {"tag": tag, "stage": stage, "version": tag[1:], "commit": commit, "schema_version": 1}
+    return {"tag": tag, "stage": stage, "version": tag[1:], "commit": commit, "schema_version": 2}
 
 
 def documents(commit):

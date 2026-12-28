@@ -68,6 +68,41 @@ means no such fact. Lists are selected witnesses, not exhaustive totals.
   instead of producing a successful bundle. Absent optional evidence is
   `unsupported`, not a passing product observation.
 
+## Function and graph witnesses
+
+These additional records use the same decimal byte units and carry `status`
+and `reason`. They do not add rows to `calls[]` or `site_types[]`.
+
+* `function_ranges[]`: `{name,start_rva,end_rva,length,start_file_offset,
+  end_file_offset,section}` for the named code symbols, not the two data
+  symbols. Both ends are **exclusive**. PE uses the link-map start, the
+  exact DIA `SymTagFunction` length and `dumpbin /headers` section bounds.
+  ELF requires GNU ld and `readelf` `FUNC` addresses to agree and uses the
+  symbol size and a file-backed section checked against `PT_LOAD`. Neither
+  uses the next symbol as an end. The first and last bytes are translated
+  separately, with one added to the last file offset.
+* `graph_edges[]`: `{source,source_rva,rva,kind,target,target_rva}`.
+  `source_rva` and `target_rva` are function starts; `rva` is the `direct`
+  call instruction. The compiler listing and linked disassembly must agree;
+  `--verify` also checks the linked `E8 rel32` bytes and owner bounds.
+  Selected paths are `main → far_call → direct_target`, `main → recursive`
+  with a self-call, `main → mutual_a → mutual_b → mutual_a` and
+  `main → repeated` with **two distinct** calls to `direct_target`.
+  These are static sites, not execution counts.
+* `function_parameters[]`: `{name,rva}` for `far_call`, `direct_target`,
+  `recursive`, `mutual_a`, `mutual_b` and `repeated`. Verified rows add
+  `parameters:[{name:"x",type:"u32"}]` and the raw DIA `calling_convention`.
+  DIA must report both a `DataIsParam` name/type and the matching `u32(u32)`
+  function type. Missing parameter evidence and unchecked DWARF parameters
+  are unsupported. A function parameter does not imply an exact site type.
+* `mitigations` records PE `dll_characteristics`, its `guard_cf` bit
+  (`0x4000`), load-config `guard_flags` and, when available,
+  `extended_dll_characteristics` and its `cet_compat` bit (`0x1`).
+  `dumpbin /headers /loadconfig` checks the linked `/GUARD:CF /CETCOMPAT`
+  image. Missing extended characteristics yield two `null` values and
+  `scenarios.cet_compat.status: "unsupported"`; ELF has no PE metadata.
+  Build flags do **not** establish runtime enforcement.
+
 ## Matching debug information (local only)
 
 Point integration explicitly at `ROOT/work-pe/calls.pdb` or

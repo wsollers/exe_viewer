@@ -54,4 +54,22 @@ struct ScanStats {
     const std::function<void(std::uint64_t start, std::uint64_t end)>& processed_range = {},
     const std::function<void(const CodeAddressUse&)>& use = {});
 
+// Scan only the union of recorded body RVAs, accounting for unmapped portions as
+// gaps. Exact aliases count once; other overlaps retain ambiguous ownership.
+// Emits calls, tail candidates, unresolved unconditional jumps (unknown_jump)
+// and static-slot jump stubs (dispatch). No address-use search; use is ignored.
+[[nodiscard]] Result<ScanStats> scan_function_transfers(
+    const IBinaryImage& image, std::span<const std::uint8_t> image_bytes,
+    std::span<const Extent> sorted, const std::function<void(const Transfer&)>& emit,
+    const std::function<void(std::uint64_t start, std::uint64_t end, std::string_view reason)>& gap,
+    const std::function<void(std::uint64_t start, std::uint64_t end)>& processed_range = {},
+    const std::function<void(const CodeAddressUse&)>& use = {});
+
+// For a referenced, unowned destination selected by the caller. Inspect just
+// the instruction at rva, without resynchronizing or claiming coverage. Only
+// an x86/x64 near JMP with a direct target or static pointer slot qualifies.
+[[nodiscard]] Result<std::optional<Transfer>>
+decode_jump_stub(const IBinaryImage& image, std::span<const std::uint8_t> image_bytes,
+                 std::uint64_t rva);
+
 } // namespace peelf::index

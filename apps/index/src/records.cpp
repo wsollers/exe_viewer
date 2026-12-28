@@ -4,6 +4,7 @@
 #include "schema.hpp"
 
 #include <peelf/analysis/graphs/transfers.hpp>
+#include <peelf/foundation/endian_reader.hpp>
 #include <peelf/images/common/shared_image.hpp>
 #include <peelf/storage/bytes.hpp>
 #include <peelf/symbols/dwarf/dwarf.hpp>
@@ -51,6 +52,51 @@ struct BudgetStop {};
 struct Body {
     Extent extent;
     std::string evidence, origin;
+};
+
+// An overlap, virtual-only suffix or split across sections does not identify
+// a single file interval. The prefix maximum also catches nested sections.
+class CodeMap {
+    struct Mapping {
+        Number start, end, file, backed, previous_end;
+        std::string section;
+    };
+    std::vector<Mapping> sections_;
+
+  public:
+    CodeMap(const IBinaryImage& image, Number length) {
+        for (const auto& s : image.sections()) {
+            const auto size = s.virtual_size ? s.virtual_size : s.file_size;
+            if (!size || s.virtual_address < image.image_base() ||
+                !checked_add_u64(s.virtual_address, size))
+                continue;
+            const auto start = s.virtual_address - image.image_base();
+            const auto available = s.file_offset < length ? length - s.file_offset : 0;
+            sections_.push_back({start, start + size, s.file_offset,
+                                 s.executable ? std::min(s.file_size, available) : 0, 0, s.name});
+        }
+        std::ranges::sort(sections_, {}, &Mapping::start);
+        Number previous{};
+        for (auto& s : sections_) {
+            s.previous_end = previous;
+            previous = std::max(previous, s.end);
+        }
+    }
+
+    std::optional<Number> offset(Number begin, Number end, std::string* name = nullptr) const {
+        const auto next = std::ranges::upper_bound(sections_, begin, {}, &Mapping::start);
+        if (next == sections_.begin() || begin >= end ||
+            (next != sections_.end() && next->start < end))
+            return {};
+        const auto& s = *std::prev(next);
+        if (s.previous_end > begin || end > s.end)
+            return {};
+        if (name)
+            *name = s.section;
+        if (end - s.start > s.backed)
+            return {};
+        return s.file + (begin - s.start);
+    }
 };
 
 struct Companion {
@@ -130,6 +176,9 @@ class Collector final : public Sink {
 
     void run();
     CallRecordSink* calls() noexcept override { return &facts_; }
+    bool wants_line_spans() const noexcept override { return !out_.functions(); }
+    bool wants_vtable_points() const noexcept override { return out_.functions(); }
+    void vtable_point(Number rva) override { vtable_points_.push_back(rva); }
     void function(const Function&) override;
     void line(const Line&) override;
     void counts(const Counts&) override;
@@ -144,10 +193,12 @@ class Collector final : public Sink {
     std::string id_, digest_, provider_{"image"};
     Number serial_{};
     std::vector<Body> bodies_;
+    std::vector<Number> vtable_points_;
     std::unordered_set<std::string> units_, populated_;
     std::map<std::string, std::string> inventory_;
     std::string last_source_, last_key_;
     FactWriter facts_;
+    std::optional<CodeMap> code_;
 
     void consume() {
         if (limit_) {
@@ -303,8 +354,10 @@ void Collector::counts(const Counts& c) {
                           (!c.expected || c.read == *c.expected) && c.basis != "unavailable";
     out_.add(0, [=, image = id_](Database& db) {
         db.run("INSERT INTO coverage VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", ev, image, scope,
-               c.family, c.family == "executable_bytes" ? "bytes" : "records", c.basis, c.expected,
-               c.read, c.emitted, c.coalesced, c.skipped, c.unsupported, c.malformed, complete, ev);
+               c.family,
+               c.family == "executable_bytes" || c.family == "function_bytes" ? "bytes" : "records",
+               c.basis, c.expected, c.read, c.emitted, c.coalesced, c.skipped, c.unsupported,
+               c.malformed, complete, ev);
     });
 }
 
@@ -321,10 +374,10 @@ void Collector::inventory() {
     provider_ = "manifest";
     digest_ = plan_.manifest_digest;
     const auto* entries = find_field(input_.records, "units");
-    if (!entries) {
+    if (!entries && !out_.functions()) {
         missing("inventory", "missing_inventory",
                 "authoritative compilation inventory and source digests");
-    } else {
+    } else if (entries) {
         if (!entries->as_array())
             throw std::runtime_error("units must be an array");
         Number n{};
@@ -351,6 +404,8 @@ void Collector::inventory() {
         }
         counts({"inventory", {}, "manifest units", n, n, n});
     }
+    if (out_.functions())
+        return;
     const auto* decisions = find_field(input_.records, "decisions");
     if (!decisions) {
         missing("decisions", "missing_link_decisions", "compiler and linker disposition records");
@@ -421,49 +476,95 @@ void Collector::record_bodies(const IBinaryImage& image) {
         const auto end = hex(b.extent.end);
         const auto body = id_ + ":" + start + ":" + end;
         std::string section;
-        for (const auto& s : image.sections()) {
-            if (s.virtual_address < image.image_base())
-                continue;
-            const Number base = s.virtual_address - image.image_base();
-            if (b.extent.start >= base &&
-                b.extent.end - base <= std::max(s.virtual_size, s.file_size)) {
-                section = s.name;
-                break;
+        std::optional<Number> file;
+        if (code_) {
+            file = code_->offset(b.extent.start, b.extent.end, &section);
+            if (!file)
+                gap({"function_ranges",
+                     {},
+                     "section table",
+                     "unavailable_file_interval",
+                     "One unambiguous file-backed executable section",
+                     b.extent.start,
+                     b.extent.end});
+        } else
+            for (const auto& s : image.sections()) {
+                if (s.virtual_address < image.image_base())
+                    continue;
+                const Number base = s.virtual_address - image.image_base();
+                if (b.extent.start >= base &&
+                    b.extent.end - base <= std::max(s.virtual_size, s.file_size)) {
+                    section = s.name;
+                    break;
+                }
             }
-        }
         out_.add(0, [=, image_id = id_](Database& db) {
             db.run("INSERT INTO body VALUES(?,?,?,?,?)", body, image_id, b.origin, "recorded",
                    b.evidence);
-            db.run("INSERT INTO body_range VALUES(?,?,?,?,?)", body, section, start, end,
-                   hex(b.extent.end - b.extent.start));
+            const auto length = b.extent.end - b.extent.start;
+            db.run("INSERT INTO body_range VALUES(?,?,?,?,?,?,?)", body, section, start, end,
+                   hex(length), address(file), file ? Text(hex(*file + length)) : Text{});
         });
     }
+    if (code_)
+        counts({"function_ranges",
+                {},
+                "distinct recorded physical extents",
+                {},
+                bodies_.size(),
+                bodies_.size()});
 }
 
 void Collector::scan(const IBinaryImage& image, std::span<const std::uint8_t> bytes) {
     std::vector<Extent> extents;
+    std::vector<Extent> covered;
     extents.reserve(bodies_.size());
-    for (const auto& body : bodies_)
+    for (const auto& body : bodies_) {
         extents.push_back(body.extent);
-    const auto ev = evidence("executable sections:capstone-5.0.6");
+        if (code_) {
+            if (covered.empty() || body.extent.start > covered.back().end)
+                covered.push_back(body.extent);
+            else
+                covered.back().end = std::max(covered.back().end, body.extent.end);
+        }
+    }
+    std::vector<Number> slots;
+    std::set<Number> pending, inspected;
+    const auto ev = evidence(code_ ? "recorded functions:capstone-5.0.6"
+                                   : "executable sections:capstone-5.0.6");
+    const auto store = [&](const Transfer& t, const std::string& witness) {
+        consume();
+        const auto next = t.site + t.instruction_size;
+        const auto file = code_ ? code_->offset(t.site, next) : std::nullopt;
+        if (code_) {
+            if (const auto slot = t.slot ? t.slot : t.loaded_slot)
+                slots.push_back(*slot);
+            if (t.target && !inspected.contains(*t.target)) {
+                const auto it = std::ranges::upper_bound(covered, *t.target, {}, &Extent::start);
+                if (it == covered.begin() || std::prev(it)->end <= *t.target)
+                    pending.insert(*t.target);
+            }
+        }
+        const auto shard = static_cast<unsigned>((t.site >> 16) % out_.count());
+        out_.add(shard, [=, image_id = id_](Database& db) {
+            db.run("INSERT INTO transfer VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)", image_id,
+                   hex(t.site), address(t.target), t.kind, t.resolution, t.mnemonic, witness,
+                   t.displacement, t.base_register, t.index_register, address(t.slot),
+                   address(t.loaded_slot), hex(next), address(file));
+        });
+    };
     Number sites{};
-    auto result = scan_transfers(
+    const auto scan_regions = code_ ? scan_function_transfers : scan_transfers;
+    auto result = scan_regions(
         image, bytes, extents,
         [&](const Transfer& t) {
-            consume();
+            store(t, ev);
             ++sites;
-            const auto shard = static_cast<unsigned>((t.site >> 16) % out_.count());
-            out_.add(shard, [=, image_id = id_](Database& db) {
-                db.run("INSERT INTO transfer VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)", image_id,
-                       hex(t.site), address(t.target), t.kind, t.resolution, t.mnemonic, ev,
-                       t.displacement, t.base_register, t.index_register, address(t.slot),
-                       address(t.loaded_slot), hex(t.site + t.instruction_size));
-            });
         },
         [&](Number start, Number end, std::string_view reason) {
             gap({"transfers",
                  {},
-                 "executable sections",
+                 code_ ? "recorded functions" : "executable sections",
                  std::string(reason),
                  "decodable executable bytes and instruction boundaries",
                  start,
@@ -478,19 +579,70 @@ void Collector::scan(const IBinaryImage& image, std::span<const std::uint8_t> by
         [&](const CodeAddressUse& use) { facts_.code_use(use.site, use.target, use.kind); });
     if (!result) {
         missing("transfers", "unsupported_decoder", result.error().message);
-        return;
+        if (!code_)
+            return;
+        missing("function_bytes", "unsupported_decoder", result.error().message);
     }
-    counts({"executable_bytes",
-            {},
-            "union of executable section and file-backed executable ELF load bytes",
-            result->processed + result->unread,
-            result->processed,
-            result->processed,
-            0,
-            result->unread});
+    if (code_) {
+        if (result && extents.empty())
+            missing("function_bytes", "no_function_extents",
+                    "Verified debug records or image functions with explicit boundaries");
+        else if (result)
+            counts({"function_bytes",
+                    {},
+                    "union of recorded function ranges only",
+                    result->processed + result->unread,
+                    result->processed,
+                    result->processed,
+                    0,
+                    result->unread});
+        Number stubs{};
+        const auto stub_ev = evidence("referenced unowned jump entries:capstone-5.0.6");
+        while (!pending.empty()) {
+            const auto rva = *pending.begin();
+            pending.erase(pending.begin());
+            inspected.insert(rva);
+            const auto row = decode_jump_stub(image, bytes, rva);
+            if (!row)
+                missing("thunk", "stub_decoder_failure", row.error().message);
+            else if (*row) {
+                store(**row, stub_ev);
+                ++stubs;
+            }
+        }
+        counts({"stub_probes",
+                {},
+                "distinct referenced destinations outside recorded ranges",
+                {},
+                inspected.size(),
+                stubs,
+                inspected.size() - stubs});
+        std::ranges::sort(slots);
+        slots.erase(std::unique(slots.begin(), slots.end()), slots.end());
+        if (const auto visited = visit_image_facts(image, bytes, facts_, std::span(slots));
+            !visited)
+            missing("image_facts", "image_facts_unavailable", visited.error().message);
+        if (facts_.needs_classes()) {
+            if (const auto visited =
+                    visit_class_facts(image, bytes, facts_, std::span(vtable_points_));
+                !visited)
+                missing("rtti", "class_facts_unavailable", visited.error().message);
+        }
+        if (!result)
+            return;
+    } else
+        counts({"executable_bytes",
+                {},
+                "union of executable section and file-backed executable ELF load bytes",
+                result->processed + result->unread,
+                result->processed,
+                result->processed,
+                0,
+                result->unread});
     counts({"transfers",
             {},
-            "decoded instruction stream",
+            code_ ? "recorded function instructions; edge and stub candidates only"
+                  : "decoded instruction stream",
             {},
             result->instructions,
             sites,
@@ -531,6 +683,12 @@ void Collector::run() {
     counts({"identity", {}, "manifest image", 1, image ? 1u : 0u, 1});
     if (status != "matched") {
         missing("image", status + "_image", "expected image with matching digest and identity");
+        if (out_.functions()) {
+            for (const auto* family : {"symbols", "inline", "transfers", "function_bytes",
+                                       "function_ranges", "function_protection"})
+                missing(family, "unavailable_image", "verified image for this scope");
+            return;
+        }
         for (const auto* family : {"symbols", "lines", "inline", "transfers", "executable_bytes",
                                    "inventory", "decisions"})
             missing(family, "unavailable_image", "verified image for this scope");
@@ -546,6 +704,8 @@ void Collector::run() {
                method, state, debug_ev);
     });
     inventory();
+    if (out_.functions())
+        code_.emplace(*image, data.bytes().size());
     provider_ = debug.kind;
     digest_ = debug.digest;
     bool recorded = false;
@@ -568,10 +728,13 @@ void Collector::run() {
                         ? "MSF resource limit; larger stream directory budget"
                         : "matching explicit companion or embedded debug records");
             for (const auto* family : {"symbols", "lines", "inline"})
-                missing(family, "unavailable_debug", "verified debug records");
+                if (!out_.functions() || std::string_view(family) != "lines")
+                    missing(family, "unavailable_debug", "verified debug records");
         }
         digest_ = in.digest;
         provider_ = "image";
+        if (out_.functions())
+            facts_.protection(*image, data.bytes());
         for (const auto& warning : image->parse_warnings())
             gap({"image",
                  {},
@@ -603,10 +766,12 @@ void Collector::run() {
         }
         record_bodies(*image);
         recorded = true;
-        if (const auto result = visit_image_facts(*image, data.bytes(), facts_); !result)
-            missing("image_facts", "image_facts_unavailable", result.error().message);
-        if (const auto result = visit_class_facts(*image, data.bytes(), facts_); !result)
-            missing("rtti", "class_facts_unavailable", result.error().message);
+        if (!out_.functions()) {
+            if (const auto result = visit_image_facts(*image, data.bytes(), facts_); !result)
+                missing("image_facts", "image_facts_unavailable", result.error().message);
+            if (const auto result = visit_class_facts(*image, data.bytes(), facts_); !result)
+                missing("rtti", "class_facts_unavailable", result.error().message);
+        }
         scan(*image, data.bytes());
     } catch (const BudgetStop&) {
         if (!recorded)
@@ -621,10 +786,10 @@ void Collector::run() {
 } // namespace
 
 void extract(const Options& opts, const Plan& plan, Writers& out) {
-    out.add(0, [&plan, max = opts.max_records](Database& db) {
+    out.add(0, [&plan, max = opts.max_records, functions = opts.functions](Database& db) {
         db.run("INSERT INTO build VALUES(?,?,?,?,?,?,?,?)", plan.id, plan.variant, plan.revision,
                plan.manifest_digest, version, commit, "builtin:1;capstone:5.0.6",
-               std::format("max_records={}", max));
+               std::format("{}max_records={}", functions ? "mode=functions;" : "", max));
         for (const auto& [from, to] : plan.remaps)
             db.run("INSERT INTO remap VALUES(?,?)", from, to);
     });
@@ -667,13 +832,16 @@ void sweep(Database& db, std::string_view intervals, std::string_view points, au
 
 void associate_calls(Database& db) {
     constexpr auto points = "SELECT image_id,site FROM call_site ORDER BY image_id,site";
-    sweep(db,
-          "SELECT u.image_id,l.start,l.end,l.id,'' FROM line_span l JOIN source s ON "
-          "s.id=l.source_id JOIN unit u ON u.id=s.unit_id WHERE l.end IS NOT NULL ORDER BY 1,2,3,4",
-          points, [&](const Statement& row, const std::vector<Range>& active) {
-              for (const auto& line : active)
-                  db.run("INSERT INTO call_line VALUES(?,?,?)", row.text(0), row.text(1), line.id);
-          });
+    if (Statement(db.get(), "SELECT 1 FROM line_span LIMIT 1").next())
+        sweep(db,
+              "SELECT u.image_id,l.start,l.end,l.id,'' FROM line_span l JOIN source s ON "
+              "s.id=l.source_id JOIN unit u ON u.id=s.unit_id WHERE l.end IS NOT NULL ORDER BY "
+              "1,2,3,4",
+              points, [&](const Statement& row, const std::vector<Range>& active) {
+                  for (const auto& line : active)
+                      db.run("INSERT INTO call_line VALUES(?,?,?)", row.text(0), row.text(1),
+                             line.id);
+              });
     sweep(db,
           "SELECT u.image_id,i.start,i.end,i.id,coalesce(i.parent_id,'') FROM instance i "
           "JOIN definition d ON d.id=i.definition_id JOIN unit u ON u.id=d.unit_id "
@@ -687,7 +855,7 @@ void associate_calls(Database& db) {
           });
 }
 
-void associate(Database& db) {
+void associate(Database& db, bool functions) {
     // Keep missing parentage visible, including a parser or budget stop partway through a unit.
     db.exec(R"sql(
         UPDATE instance AS i SET definition_id=p.definition_id
@@ -721,6 +889,8 @@ void associate(Database& db) {
     };
     sweep(db, physical, "SELECT image_id,site,site,'caller' FROM transfer ORDER BY image_id,site",
           link);
+    if (functions)
+        return;
     sweep(db, physical,
           "SELECT image_id,target,site,'target' FROM transfer WHERE target IS NOT NULL ORDER BY "
           "1,2,3",

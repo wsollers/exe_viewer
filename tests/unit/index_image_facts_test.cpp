@@ -152,11 +152,11 @@ struct Capture : ImageFactSink {
     };
     std::vector<Import> imports;
 
-    Result<void> visit(const File& file) {
+    Result<void> visit(const File& file, std::optional<std::span<const U64>> slots = {}) {
         auto parsed = peelf::parse_image(file.b);
         if (!parsed)
             return std::unexpected(parsed.error());
-        return visit_image_facts(**parsed, file.b, *this);
+        return visit_image_facts(**parsed, file.b, *this, slots);
     }
     Result<void> root(const ImageRoot& r) override {
         roots.emplace_back(r.kind, r.target_rva);
@@ -222,6 +222,37 @@ TEST(IndexImageFacts, GuardMetadataRetainsAllFlagBytesWithoutInferringCalls) {
     EXPECT_EQ(c.roots.size(), 1u);
     EXPECT_TRUE(c.uses.empty());
     EXPECT_EQ(c.counts.at(ImageFamily::GuardCf).raw_records, 2u);
+}
+
+TEST(IndexImageFacts, FunctionScopeReadsOnlySelectedDataSlotsAndKeepsGuardEvidence) {
+    Pe p;
+    p.guard(Pe::base + 0x2100, 1);
+    p.put(0x500, 0x1030);
+    p.put(0xb08, Pe::base + 0x1080, 8);
+    p.put(0xb10, Pe::base + 0x1090, 8);
+    const U64 selected[]{0x2710};
+    Capture c;
+    ASSERT_TRUE(c.visit(p, std::span(selected)));
+    ASSERT_EQ(c.uses.size(), 1u);
+    EXPECT_TRUE(c.used(ImageUseKind::DataSlot, 0x2710, 0x1090));
+    EXPECT_EQ(c.guards, (std::vector<U64>{0x1030}));
+    EXPECT_TRUE(c.roots.empty());
+    EXPECT_TRUE(c.relocs.empty());
+    EXPECT_EQ(c.counts.size(), 4u);
+    EXPECT_EQ(c.counts.at(ImageFamily::DataSlots).raw_records, 1u);
+    Capture empty;
+    ASSERT_TRUE(empty.visit(p, std::span<const U64>{}));
+    EXPECT_TRUE(empty.uses.empty());
+    const U64 duplicate[]{0x2708, 0x2708};
+    EXPECT_FALSE(empty.visit(p, std::span(duplicate)));
+    const U64 unordered[]{0x2710, 0x2708};
+    EXPECT_FALSE(empty.visit(p, std::span(unordered)));
+    p.put(0x490, 0x20000100);
+    Capture conflict;
+    ASSERT_TRUE(conflict.visit(p, std::span(selected)));
+    EXPECT_FALSE(conflict.tables.at(0).present.has_value());
+    EXPECT_EQ(conflict.guards, c.guards);
+    EXPECT_EQ(conflict.counts.at(ImageFamily::GuardCf).losses, 1u);
 }
 
 TEST(IndexImageFacts, MissingEmptyUnknownAndTruncatedGuardCountsAreDistinct) {

@@ -82,6 +82,7 @@ struct Visitor {
     const IBinaryImage& image;
     Bytes bytes;
     ImageFactSink& sink;
+    std::optional<std::span<const U64>> functionSlots;
     const U64 base = image.image_base();
     const bool wide = image.is_64bit();
     const bool big = image.endianness() == Endianness::Big;
@@ -100,8 +101,14 @@ struct Visitor {
     static constexpr U64 overrideLimit = 1u << 20;
     bool skipArrays{}, skipData{};
 
-    Visitor(const IBinaryImage& img, Bytes file, ImageFactSink& out)
-        : image(img), bytes(file), sink(out) {}
+    Visitor(const IBinaryImage& img, Bytes file, ImageFactSink& out,
+            std::optional<std::span<const U64>> selected)
+        : image(img), bytes(file), sink(out), functionSlots(selected) {}
+
+    bool requested(Family f) const {
+        return !functionSlots || f == Family::Imports || f == Family::DataSlots ||
+               (pe && (f == Family::GuardCf || f == Family::DelayImports));
+    }
 
     std::uint16_t u16(U64 off) const { return detail::rd16(bytes, off, big); }
     std::uint32_t u32(U64 off) const { return detail::rd32(bytes, off, big); }
@@ -131,6 +138,8 @@ struct Visitor {
     void loss(ImageSource src, std::string_view reason, std::string_view needed, Maybe begin = none,
               Maybe size = none, Maybe affected = none, Status status = Status::Malformed,
               Maybe limit = none, Maybe observed = none, std::string_view unit = {}) {
+        if (!requested(src.family) && src.family != Family::Relocations)
+            return;
         auto& c = count(src.family);
         c.status = std::max(c.status, status);
         ++c.losses;
@@ -226,6 +235,8 @@ struct Visitor {
 
     void root(ImageSource src, Root kind, U64 target, Maybe site = none, std::string_view name = {},
               std::optional<std::uint32_t> ordinal = none) {
+        if (functionSlots)
+            return;
         if (!executable(target)) {
             loss(src, "root is not mapped code", "file-backed executable target", site, width, 1);
             return;
@@ -302,7 +313,7 @@ void Visitor::loadConfig() {
         return;
     }
     const auto readable = std::min(cap, size);
-    if (image.architecture() == Architecture::X86 && !wide && readable >= 0x48) {
+    if (!functionSlots && image.architecture() == Architecture::X86 && !wide && readable >= 0x48) {
         constexpr auto h = Family::ExceptionHandlers;
         const U64 va = u32(w.offset + 0x40), n = u32(w.offset + 0x44);
         if (va || n) {
@@ -337,7 +348,12 @@ void Visitor::loadConfig() {
     const U64 stride = 4 + (flags >> 28);
     const auto start = va ? rva(va) : none;
     const bool present = va || (flags & 0x400) != 0;
-    accept(sink.guard_table({src, !present && n ? none : std::optional{present}, start, n, flags}));
+    const bool conflict = functionSlots && va && !(flags & 0x400);
+    accept(sink.guard_table(
+        {src, (!present && n) || conflict ? none : std::optional{present}, start, n, flags}));
+    if (conflict)
+        loss(src, "conflicting Guard CF declarations", "consistent GuardFlags and function table",
+             d->rva + field, 2 * width + 4);
     if (!present && !n)
         return;
     table(f, n);
@@ -713,9 +729,17 @@ void Visitor::peInitializers() {
 
 void Visitor::relocated(ImageRelocation rec) {
     const auto src = rec.source;
-    emit(src, sink.relocation(rec));
     const auto site = rec.site_rva;
     const bool code = rec.target_rva && executable(*rec.target_rva);
+    if (functionSlots) {
+        if (std::ranges::binary_search(*functionSlots, site)) {
+            overridden.insert(site);
+            if (code)
+                accept(sink.address_use({src, Use::Relocation, site, *rec.target_rva}));
+        }
+        return;
+    }
+    emit(src, sink.relocation(rec));
     if (code)
         emit(src, sink.address_use({src, Use::Relocation, site, *rec.target_rva}));
     const auto next = arrays.upper_bound(site);
@@ -816,6 +840,16 @@ void Visitor::dataSlots() {
             emit(src, sink.address_use({src, Use::DataSlot, site, va - base}));
         }
     };
+    if (functionSlots) {
+        table(f, 0);
+        for (const auto site : *functionSlots) {
+            const auto w = window(site);
+            if (overridden.contains(site) || executable(site) || site % width || w.size < width)
+                continue;
+            scan(site, width, w.offset);
+        }
+        return;
+    }
     if (!pe) {
         const auto& sections = image.elf_section_headers();
         if (sections.empty()) {
@@ -1271,6 +1305,8 @@ void Visitor::elfFacts() {
     dynamicRel(17, 18, 19, 9);  // DT_REL
     dynamicRel(36, 35, 37, 19); // DT_RELR
     dynamicRel(23, 2, tags[20] == 7 ? 9 : 19, tags[20] == 7 ? 4 : tags[20] == 17 ? 9 : 0);
+    if (functionSlots)
+        return;
     for (const auto& s : sections)
         if ((s.flags & 2) && s.name == ".eh_frame")
             elfFrames(s);
@@ -1466,9 +1502,12 @@ void Visitor::run() {
     init(Family::GuardCf, "Guard CF entries", "GuardCFFunctionCount");
     init(Family::Relocations, pe ? "fixup words" : "relocation entries",
          pe ? "block sizes" : "table sizes and strides");
-    init(Family::DataSlots, "aligned pointer slots", "file-backed non-executable data extents");
+    init(Family::DataSlots, "aligned pointer slots",
+         functionSlots ? "file-backed call operand slots without relocations"
+                       : "file-backed non-executable data extents");
     if (!pe) {
-        accept(sink.guard_table({{Family::GuardCf}}));
+        if (!functionSlots)
+            accept(sink.guard_table({{Family::GuardCf}}));
         for (auto f : {Family::GuardCf, Family::DelayImports, Family::TlsCallbacks})
             count(f).status = Status::Unsupported;
     }
@@ -1480,36 +1519,46 @@ void Visitor::run() {
                      none, none, Status::Unsupported);
     } else {
         mappings();
-        entry();
+        if (!functionSlots)
+            entry();
         if (pe) {
             layoutLosses();
             loadConfig();
             peImports(false);
             peImports(true);
-            peExports();
-            peTls();
-            peHandlers();
-            peRelocations();
-            peInitializers();
+            if (!functionSlots) {
+                peExports();
+                peTls();
+                peHandlers();
+                peRelocations();
+                peInitializers();
+            }
         } else {
             elfFacts();
         }
-        initializers();
+        if (!functionSlots)
+            initializers();
         dataSlots();
         if (!pe)
             layoutLosses();
     }
     for (const auto& c : counts)
-        accept(sink.coverage(c));
+        if (requested(c.family))
+            accept(sink.coverage(c));
 }
 
 } // namespace
 
-Result<void> visit_image_facts(const IBinaryImage& image, Bytes bytes, ImageFactSink& sink) {
+Result<void> visit_image_facts(const IBinaryImage& image, Bytes bytes, ImageFactSink& sink,
+                               std::optional<std::span<const U64>> function_slots) {
     if (image.format() != Format::PE && image.format() != Format::ELF)
         return make_error("image facts require a PE or ELF file");
     try {
-        Visitor(image, bytes, sink).run();
+        if (function_slots &&
+            (!std::ranges::is_sorted(*function_slots) ||
+             std::ranges::adjacent_find(*function_slots) != function_slots->end()))
+            return make_error("expected sorted unique function slots");
+        Visitor(image, bytes, sink, function_slots).run();
         return {};
     } catch (SinkFailure& failure) {
         return std::unexpected(std::move(failure.error));

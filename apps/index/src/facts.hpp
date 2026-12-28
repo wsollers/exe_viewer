@@ -36,6 +36,8 @@ class FactWriter final : public ImageFactSink, public ClassFactSink, public Call
     void compiler_relation(const CompilerRelation&) override;
     void thunk(const DebugThunk&) override;
     void code_use(std::uint64_t site, std::uint64_t target, std::string_view kind);
+    void protection(const IBinaryImage&, std::span<const std::uint8_t>);
+    bool needs_classes() const { return member_calls_; }
 
   private:
     Writers& writers_;
@@ -43,6 +45,7 @@ class FactWriter final : public ImageFactSink, public ClassFactSink, public Call
     Sink& sink_;
     std::function<std::string(std::string, unsigned)> evidence_;
     std::function<void()> consume_;
+    bool member_calls_{};
 
     template <class... Values>
     void write(unsigned shard, std::string locator, std::string_view sql, Values... values) {

@@ -1935,6 +1935,8 @@ struct IndexLines {
     }
 
     void row(const LineTable& table, const LineRegs& regs, std::size_t offset) {
+        if (!stream.sink.wants_line_spans())
+            return;
         close(regs.address);
         ++rows.read;
         index::Line line;
@@ -2492,6 +2494,9 @@ struct IndexType {
     [[nodiscard]] bool aggregate() const {
         return tag == kDW_TAG_class_type || tag == kDW_TAG_structure_type ||
                tag == kDW_TAG_union_type;
+    }
+    [[nodiscard]] bool implicit_object(std::uint64_t ref) const {
+        return offset == ref || (artificial && name == "this");
     }
 };
 
@@ -3122,8 +3127,32 @@ constexpr DwarfIssue kBadType{DwarfIssue::unsupported, "unresolved-signature-typ
 constexpr DwarfIssue kOversizedSignature{DwarfIssue::unsupported, "oversized-signature",
                                          "At most 1024 formal parameters and 64 KiB of type text"};
 
+// A specification may supply the types while only the definition names the
+// formals. Never zip a surviving subset of an optimized instance to that list.
+[[nodiscard]] bool matching_formals(const IndexUnit& unit, const IndexType& list,
+                                    const IndexType& definition) {
+    if (definition.incomplete || definition.oversized || definition.variadic != list.variadic ||
+        definition.parameters.size() != list.parameters.size())
+        return false;
+    for (std::size_t i = 0; i < list.parameters.size(); ++i) {
+        const auto& param = unit.types[list.parameters[i]];
+        const auto& other = unit.types[definition.parameters[i]];
+        if (other.origin) {
+            if (other.origin != param.offset || (other.type && other.type != param.type) ||
+                (other.implicit_object(definition.object) && !param.implicit_object(list.object)))
+                return false;
+        } else if (!other.type || other.type == UINT64_MAX || other.type != param.type ||
+                   other.artificial != param.artificial ||
+                   other.implicit_object(definition.object) != param.implicit_object(list.object)) {
+            return false;
+        }
+    }
+    return true;
+}
+
 [[nodiscard]] DwarfIssue read_parameters(const IndexUnit& unit, const IndexType& list,
-                                         std::uint64_t object, index::CallSignature& sig) {
+                                         const IndexType* definition, std::uint64_t object,
+                                         index::CallSignature& sig) {
     if (list.oversized)
         return kOversizedSignature;
     if (list.incomplete)
@@ -3131,26 +3160,46 @@ constexpr DwarfIssue kOversizedSignature{DwarfIssue::unsupported, "oversized-sig
     DwarfIssue issue;
     bool found_object = false;
     auto bytes = sig.class_name.size() + sig.return_type.size();
-    for (const auto id : list.parameters) {
-        const auto* param = &unit.types[id];
+    std::vector<std::string_view> names;
+    names.reserve(list.parameters.size());
+    std::string_view object_name;
+    std::size_t name_bytes = 0;
+    if (definition && !matching_formals(unit, list, *definition))
+        definition = nullptr;
+    for (std::size_t i = 0; i < list.parameters.size(); ++i) {
+        const auto* param = &unit.types[list.parameters[i]];
+        std::string_view name;
+        if (definition)
+            name = unit.types[definition->parameters[i]].name;
         std::uint64_t type = 0;
-        bool implicit = false;
+        bool implicit = false, ambiguous = false;
         for (unsigned depth = 0; depth < kMaxReferenceDepth; ++depth) {
             if (!param || param->tag != kDW_TAG_formal_parameter) {
                 issue = kBadType;
+                ambiguous = true;
                 break;
             }
+            if (name.empty())
+                name = param->name;
+            else if (!param->name.empty() && name != param->name)
+                ambiguous = true;
             if (!type)
                 type = param->type;
-            implicit =
-                implicit || object == param->offset || (param->artificial && param->name == "this");
+            else if (param->type && type != param->type)
+                ambiguous = true;
+            implicit = implicit || param->implicit_object(object);
             if (!param->origin)
                 break;
-            if (depth + 1 == kMaxReferenceDepth)
+            if (depth + 1 == kMaxReferenceDepth) {
                 issue = kBadType;
+                ambiguous = true;
+            }
             param = unit.type_at(param->origin);
         }
+        if (ambiguous)
+            name = {};
         if (implicit) {
+            object_name = found_object ? std::string_view{} : name;
             found_object = true;
             sig.member = true;
             if (sig.class_name.empty()) {
@@ -3172,6 +3221,8 @@ constexpr DwarfIssue kOversizedSignature{DwarfIssue::unsupported, "oversized-sig
             return kOversizedSignature;
         }
         sig.parameters.push_back(std::move(text));
+        names.push_back(name);
+        name_bytes += name.size();
     }
     if (object && !found_object) {
         sig.parameters.clear();
@@ -3179,6 +3230,16 @@ constexpr DwarfIssue kOversizedSignature{DwarfIssue::unsupported, "oversized-sig
                 "DW_AT_object_pointer identifying a formal parameter"};
     }
     sig.parameter_count = static_cast<std::uint32_t>(sig.parameters.size());
+    // Names are optional: exceeding the text budget must not erase the types.
+    bytes += object_name.size();
+    if (bytes <= kMaxSignatureBytes)
+        sig.object_name = object_name;
+    if (name_bytes && bytes + name_bytes <= kMaxSignatureBytes) {
+        sig.parameter_name_basis = "DW_TAG_formal_parameter";
+        sig.parameter_names.reserve(names.size());
+        for (const auto name : names)
+            sig.parameter_names.emplace_back(name);
+    }
     return issue;
 }
 
@@ -3187,6 +3248,7 @@ constexpr DwarfIssue kOversizedSignature{DwarfIssue::unsupported, "oversized-sig
     if (!ref)
         return kMissingSignature;
     const IndexType* list = nullptr;
+    const IndexType* definition = nullptr;
     std::uint64_t result = 0, object = 0, enclosing = 0;
     for (unsigned depth = 0;; ++depth) {
         if (depth == kMaxReferenceDepth)
@@ -3232,8 +3294,10 @@ constexpr DwarfIssue kOversizedSignature{DwarfIssue::unsupported, "oversized-sig
             sig.convention = convention_name(*die->convention);
         // Concrete inlines may contain only the subset of parameters that survived
         // optimization. Prefer the source declaration's list when present.
-        if (!die->parameters.empty() || die->variadic || (die->prototyped && !list))
+        if (!die->parameters.empty() || die->variadic || (die->prototyped && !list)) {
+            definition = list;
             list = die;
+        }
         if (!die->origin)
             break;
         ref = die->origin;
@@ -3253,7 +3317,7 @@ constexpr DwarfIssue kOversizedSignature{DwarfIssue::unsupported, "oversized-sig
         return {DwarfIssue::skipped, "missing-parameter-list",
                 "Formal parameters or an explicit prototype"};
     sig.variadic = list->variadic;
-    if (const auto issue = read_parameters(unit, *list, object, sig))
+    if (const auto issue = read_parameters(unit, *list, definition, object, sig))
         return issue;
     if ((result && sig.return_type.empty()) || (enclosing && sig.class_name.empty()))
         return kBadType;
@@ -3557,11 +3621,12 @@ struct DwarfIndex {
             stream.reject(programs, locator, issue);
         else
             ++programs.emitted;
-        if (!output.rows.read) {
+        if (stream.sink.wants_line_spans() && !output.rows.read) {
             ++output.rows.skipped;
             stream.gap(output.rows, locator, "no-line-rows", "Source line rows");
         }
-        stream.sink.counts(output.rows);
+        if (stream.sink.wants_line_spans())
+            stream.sink.counts(output.rows);
         if (unit.table.header_complete) {
             auto digests =
                 dwarf_counts("dwarf.source_digest", unit.unit, "Line-program file entries");

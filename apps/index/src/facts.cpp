@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: BSD-2-Clause
 #include "facts.hpp"
 
+#include <peelf/foundation/endian_reader.hpp>
+
 #include <array>
 #include <format>
 #include <utility>
@@ -24,7 +26,113 @@ std::string locator(const ImageSource& source) {
 std::string locator(ClassFactRange range) {
     return std::format("rtti:rva:{:x}-{:x}", range.begin_rva, range.end_rva);
 }
+
+// Unlike a positive feature check, a missing or conflicting declaration cannot
+// establish a clear bit. Keep all matching records in the consensus.
+struct FeatureBits {
+    std::optional<std::uint32_t> flags;
+    bool invalid{};
+
+    void add(std::uint32_t value) {
+        invalid |= flags && *flags != value;
+        flags = value;
+    }
+    std::string state(std::uint32_t mask) const {
+        if (invalid || !flags)
+            return "unknown";
+        return (*flags & mask) ? "set" : "clear";
+    }
+};
+
+FeatureBits extended_characteristics(const IBinaryImage& image, const EndianReader& file) {
+    FeatureBits bits;
+    for (const auto& record : image.pe_debug_directories()) {
+        if (record.type != 20) // IMAGE_DEBUG_TYPE_EX_DLLCHARACTERISTICS
+            continue;
+        std::uint64_t offset = record.pointer_to_raw_data;
+        if (record.address_of_raw_data) {
+            const auto va = checked_add_u64(image.image_base(), record.address_of_raw_data);
+            const auto mapped = va ? image.virtual_address_to_file_offset(*va) : std::nullopt;
+            const auto last = va ? checked_add_u64(*va, 3) : std::nullopt;
+            if (!mapped || (offset && *mapped != offset) || !last || *mapped > file.size() ||
+                image.virtual_address_to_file_offset(*last) != *mapped + 3) {
+                bits.invalid = true;
+                continue;
+            }
+            offset = *mapped;
+        }
+        if (!offset || record.size_of_data < 4 || offset > file.size() ||
+            record.size_of_data > file.size() - offset) {
+            bits.invalid = true;
+            continue;
+        }
+        bits.add(*file.read_u32(static_cast<std::size_t>(offset)) & 1u);
+    }
+    return bits;
+}
+
+FeatureBits gnu_x86_properties(const IBinaryImage& image) {
+    FeatureBits bits;
+    for (const auto& note : image.elf_notes()) {
+        if (note.type != 5 || note.name != "GNU")
+            continue;
+        const EndianReader data(note.descriptor, TargetLayout::from_image(image));
+        const auto align = data.pointer_size();
+        for (std::size_t off = 0; off < data.size();) {
+            if (!data.can_read(off, 8)) {
+                bits.invalid = true;
+                break;
+            }
+            const auto type = *data.read_u32(off);
+            const std::size_t size = *data.read_u32(off + 4);
+            off += 8;
+            const auto padding = (align - size % align) % align;
+            if (!data.can_read(off, size) || !data.can_read(off + size, padding)) {
+                bits.invalid = true;
+                break;
+            }
+            if (type == 0xc0000002u) { // GNU_PROPERTY_X86_FEATURE_1_AND
+                if (size != 4)
+                    bits.invalid = true;
+                else
+                    bits.add(*data.read_u32(off) & 3u);
+            }
+            off += size + padding;
+        }
+    }
+    return bits;
+}
 } // namespace
+
+void FactWriter::protection(const IBinaryImage& image, std::span<const std::uint8_t> bytes) {
+    const bool x86 =
+        image.architecture() == Architecture::X86 || image.architecture() == Architecture::X86_64;
+    const bool pe = image.format() == Format::PE;
+    std::string cfg = "not_applicable";
+    if (pe) {
+        const auto* header = image.pe_header();
+        cfg = !header ? "unknown" : (header->dll_characteristics & 0x4000u) ? "set" : "clear";
+    }
+    FeatureBits bits;
+    if (x86)
+        bits = pe ? extended_characteristics(image, EndianReader(bytes, Endianness::Little))
+                  : gnu_x86_properties(image);
+    const std::string where = pe ? "PE:DllCharacteristics,DebugDirectory:20"
+                                 : "ELF:NT_GNU_PROPERTY_TYPE_0:X86_FEATURE_1_AND";
+    write(0, where, "INSERT INTO image_protection VALUES(?,?,?,?,?,?)", cfg,
+          pe && x86 ? bits.state(1) : "not_applicable",
+          !pe && x86 ? bits.state(2) : "not_applicable",
+          !pe && x86 ? bits.state(1) : "not_applicable");
+    if (bits.invalid || cfg == "unknown")
+        sink_.gap({"function_protection",
+                   {},
+                   where,
+                   "invalid_protection_record",
+                   "Consistent, file-backed build declarations",
+                   {},
+                   {}});
+    sink_.counts({"function_protection", {}, "image declarations, not enforcement", 1, 1, 1});
+}
 
 Result<void> FactWriter::root(const ImageRoot& row) {
     constexpr std::array kinds{"entry", "export", "tls_callback", "initializer",
@@ -210,14 +318,24 @@ void FactWriter::signature(const CallSignature& sig, const std::string& location
         params += quote(param);
     }
     params += ']';
+    std::string names = "[";
+    for (const auto& name : sig.parameter_names) {
+        if (names.size() > 1)
+            names += ',';
+        names += name.empty() ? "null" : quote(name);
+    }
+    names += ']';
     write(unit_shard(unit), location,
-          "INSERT INTO debug_signature VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+          "INSERT INTO debug_signature VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
           instance(function), std::string(site ? "site" : "function"),
           site ? address(site->site) : Text{}, site ? address(site->return_site) : Text{},
           site ? Text(site->origin) : Text{}, site ? site->tail : std::optional<bool>{},
           sig.type_id, sig.convention, sig.return_type, sig.class_name, sig.parameter_count,
           sig.parameter_count || !sig.parameters.empty() ? Text(std::move(params)) : Text{},
-          sig.member, sig.pointer, sig.variadic);
+          sig.member, sig.pointer, sig.variadic,
+          sig.parameter_names.empty() ? Text{} : Text(std::move(names)),
+          sig.object_name.empty() ? Text{} : Text(sig.object_name),
+          sig.parameter_name_basis.empty() ? Text{} : Text(sig.parameter_name_basis));
 }
 
 void FactWriter::function_type(const FunctionType& row) {
@@ -225,6 +343,7 @@ void FactWriter::function_type(const FunctionType& row) {
 }
 
 void FactWriter::call_site(const DebugCallSite& row) {
+    member_calls_ |= row.signature.member;
     signature(row.signature, row.locator, row.unit, row.function, &row);
 }
 

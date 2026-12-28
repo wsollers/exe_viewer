@@ -172,14 +172,20 @@ void resolve_calls(Database& db) {
         FROM image i CROSS JOIN (
             SELECT 'guard_cf' AS name UNION ALL SELECT 'class' UNION ALL SELECT 'class_base'
             UNION ALL SELECT 'vtable' UNION ALL SELECT 'vtable_slot') f
-        WHERE NOT EXISTS(SELECT 1 FROM coverage c WHERE c.image_id=i.id AND c.family=f.name);
+        WHERE NOT EXISTS(SELECT 1 FROM build WHERE options LIKE 'mode=functions;%')
+          AND NOT EXISTS(SELECT 1 FROM coverage c WHERE c.image_id=i.id AND c.family=f.name);
 
         INSERT INTO evidence
         SELECT i.id||':derived:'||f.name,i.id,i.sha256,'image',f.name,'normalized'
         FROM image i CROSS JOIN (
             SELECT 'call' AS name UNION ALL SELECT 'indirect_call' UNION ALL SELECT 'address_taken'
             UNION ALL SELECT 'thunk' UNION ALL SELECT 'root' UNION ALL SELECT 'function_type'
-            UNION ALL SELECT 'unscanned' UNION ALL SELECT 'guard_target') f;
+            UNION ALL SELECT 'unscanned' UNION ALL SELECT 'guard_target'
+            UNION ALL SELECT 'compiler_relation' WHERE EXISTS(
+                SELECT 1 FROM build WHERE options LIKE 'mode=functions;%')) f
+        WHERE NOT EXISTS(SELECT 1 FROM build WHERE options LIKE 'mode=functions;%')
+           OR (f.name NOT IN ('address_taken','root') AND
+               (f.name<>'guard_target' OR EXISTS(SELECT 1 FROM guard_table WHERE image_id=i.id)));
         INSERT INTO gap
         SELECT e.id,e.image_id,e.image_id,e.locator,'unknown_guard_inventory',
                'Complete Guard CF table or verified absence',NULL,NULL,e.id
@@ -189,20 +195,24 @@ void resolve_calls(Database& db) {
                            AND c.complete AND t.present IS NOT NULL);
         INSERT INTO gap
         SELECT e.id,e.image_id,e.image_id,e.locator,'incomplete_instruction_scan',
-               'All executable bytes decoded in a supported mode',NULL,NULL,e.id
+               CASE WHEN EXISTS(SELECT 1 FROM build WHERE options LIKE 'mode=functions;%')
+                    THEN 'All recorded function ranges decoded in a supported mode'
+                    ELSE 'All executable bytes decoded in a supported mode' END,NULL,NULL,e.id
         FROM evidence e WHERE e.method='normalized' AND e.locator IN ('call','indirect_call','unscanned')
             AND (EXISTS (SELECT 1 FROM unscanned u WHERE u.image_id=e.image_id)
                  OR NOT EXISTS(SELECT 1 FROM coverage c WHERE c.image_id=e.image_id
-                               AND c.family='executable_bytes' AND c.complete));
+                               AND c.family IN ('executable_bytes','function_bytes') AND c.complete));
         INSERT INTO gap
         SELECT e.id,e.image_id,e.image_id,e.locator,'partial_evidence',
             CASE e.locator
                 WHEN 'address_taken' THEN 'Complete code and data pointer provenance; static operands and recorded data slots only'
                 WHEN 'function_type' THEN 'Recorded signatures for all definitions, including missing or unsupported type records'
+                WHEN 'compiler_relation' THEN 'Complete compiler caller and callee records; omission is not proof of no relationship'
                 WHEN 'root' THEN 'Complete runtime initialization and exception registration records'
                 WHEN 'thunk' THEN 'Authoritative linker stubs; recorded thunks and selected jump forms only'
             END,NULL,NULL,e.id
-        FROM evidence e WHERE e.method='normalized' AND e.locator IN ('address_taken','function_type','root','thunk');
+        FROM evidence e WHERE e.method='normalized' AND e.locator IN
+          ('address_taken','function_type','compiler_relation','root','thunk');
         INSERT INTO gap
         SELECT e.id,e.image_id,e.image_id,e.locator,'unresolved_indirect_targets',
                'Complete target evidence for each indirect transfer',NULL,NULL,e.id
@@ -216,10 +226,13 @@ void resolve_calls(Database& db) {
           UNION ALL SELECT c.image_id,'indirect_call',count(*) FROM call_site c JOIN transfer t
               USING(image_id,site) WHERE t.kind IN ('indirect_call','indirect_tail_candidate') GROUP BY c.image_id
           UNION ALL SELECT image_id,'thunk',count(*) FROM thunk GROUP BY image_id
-          UNION ALL SELECT image_id,'address_taken',count(*) FROM address_taken GROUP BY image_id
+          UNION ALL SELECT image_id,'address_taken',count(*) FROM address_taken
+            WHERE NOT EXISTS(SELECT 1 FROM build WHERE options LIKE 'mode=functions;%') GROUP BY image_id
           UNION ALL SELECT image_id,'root',count(*) FROM root GROUP BY image_id
           UNION ALL SELECT image_id,'guard_target',count(*) FROM guard_target GROUP BY image_id
           UNION ALL SELECT image_id,'function_type',count(*) FROM function_type GROUP BY image_id
+          UNION ALL SELECT image_id,'compiler_relation',count(*) FROM compiler_relation
+              WHERE EXISTS(SELECT 1 FROM build WHERE options LIKE 'mode=functions;%') GROUP BY image_id
           UNION ALL SELECT image_id,'unscanned',count(*) FROM unscanned GROUP BY image_id
         )
         INSERT INTO coverage

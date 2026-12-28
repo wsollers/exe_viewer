@@ -14,7 +14,9 @@ namespace {
 using peelf::Architecture;
 using peelf::Endianness;
 using peelf::index::CodeAddressUse;
+using peelf::index::decode_jump_stub;
 using peelf::index::Extent;
+using peelf::index::scan_function_transfers;
 using peelf::index::scan_transfers;
 using peelf::index::Transfer;
 using Bytes = std::vector<std::uint8_t>;
@@ -78,14 +80,19 @@ struct Capture {
     std::vector<Gap> gaps;
     std::vector<std::pair<Address, Address>> processed;
 
-    auto scan(const Image& image, const Bytes& bytes, std::span<const Extent> ranges = {}) {
-        return scan_transfers(
+    auto scan(const Image& image, const Bytes& bytes, std::span<const Extent> ranges = {},
+              decltype(&scan_transfers) scanner = scan_transfers) {
+        return scanner(
             image, bytes, ranges, [&](const Transfer& row) { rows.push_back(row); },
             [&](Address start, Address end, std::string_view reason) {
                 gaps.push_back({start, end, std::string(reason)});
             },
             [&](Address start, Address end) { processed.emplace_back(start, end); },
             [&](const CodeAddressUse& use) { uses.push_back(use); });
+    }
+
+    auto functions(const Image& image, const Bytes& bytes, std::span<const Extent> ranges) {
+        return scan(image, bytes, ranges, scan_function_transfers);
     }
 };
 
@@ -756,6 +763,202 @@ TEST(IndexTransfers, UnsupportedIsaAndAbsentSectionsAreNotCoverage) {
     ASSERT_TRUE(c.scan(image, bytes));
     ASSERT_EQ(c.gaps.size(), 1u);
     EXPECT_EQ(c.gaps.front().reason, "no_executable_sections");
+}
+
+TEST(IndexTransfers, FunctionScanVisitsOnlyRecordedRegionsWithoutAWindowLimit) {
+    Bytes bytes{0xff, 0xd0, 0xe8, 0, 0, 0, 0, 0xff, 0xd0};
+    bytes.insert(bytes.end(), 4097, 0x90);
+    bytes.insert(bytes.end(), {0xff, 0xd1, 0xff, 0xd2});
+    const Image image(Architecture::X86_64, bytes.size(), 0x14000'0000ULL);
+    Capture c;
+    const auto empty = c.functions(image, bytes, {});
+    ASSERT_TRUE(empty);
+    EXPECT_EQ(empty->instructions, 0u);
+    EXPECT_TRUE(c.rows.empty());
+    EXPECT_TRUE(c.processed.empty());
+    EXPECT_TRUE(c.gaps.empty());
+
+    const std::array ranges{Extent{0x1002, 0x1005}, Extent{0x1004, 0x1007}, Extent{0x1009, 0x200c}};
+    const auto result = c.functions(image, bytes, ranges);
+    ASSERT_TRUE(result);
+    EXPECT_EQ(result->processed, 4104u);
+    EXPECT_EQ(result->instructions, 4099u);
+    EXPECT_EQ(result->unread, 0u);
+    EXPECT_TRUE(c.gaps.empty());
+    const std::vector<std::pair<Address, Address>> decoded{{0x1002, 0x1007}, {0x1009, 0x200c}};
+    EXPECT_EQ(c.processed, decoded);
+    ASSERT_EQ(c.rows.size(), 2u);
+    EXPECT_EQ(c.rows[0].site, 0x1002u);
+    EXPECT_EQ(c.rows[0].kind, "direct_call");
+    EXPECT_EQ(c.rows[1].site, 0x200au);
+    EXPECT_EQ(c.rows[1].base_register, "rcx");
+}
+
+TEST(IndexTransfers, FunctionScanClipsAtEntriesAndDoesNotProveTailsAcrossSections) {
+    const Bytes bytes{0xe8, 0xff, 0xd0, 0x90, 0xff, 0xe0, 0xe8, 0, 0, 0, 0};
+    Image image(Architecture::X86_64, 4);
+    image.code.push_back({.name = ".next",
+                          .virtual_address = 0x1004,
+                          .file_offset = 4,
+                          .file_size = bytes.size() - 4,
+                          .executable = true});
+    const std::array ranges{Extent{0x1000, 0x1001}, Extent{0x1001, 0x1006}, Extent{0x1006, 0x1007}};
+    Capture c;
+    const auto result = c.functions(image, bytes, ranges);
+    ASSERT_TRUE(result);
+    EXPECT_EQ(result->processed, 5u);
+    EXPECT_EQ(result->unread, 2u);
+    const std::vector<Gap> gaps{{0x1000, 0x1001, "undecodable"}, {0x1006, 0x1007, "undecodable"}};
+    EXPECT_EQ(c.gaps, gaps);
+    ASSERT_EQ(c.rows.size(), 1u);
+    EXPECT_EQ(c.rows[0].site, 0x1001u);
+    EXPECT_EQ(c.rows[0].kind, "indirect_call");
+}
+
+TEST(IndexTransfers, FunctionScanDistinguishesAliasesOverlapsAndUnresolvedJumps) {
+    const Bytes bytes{
+        0xeb, 0x0e,             // jmp 0x1010
+        0xeb, 0xfc,             // jmp 0x1000 (local)
+        0x75, 0x0a,             // jne 0x1010
+        0xeb, 0x09,             // jmp 0x1011 (interior)
+        0xeb, 0x16,             // jmp 0x1020 (unowned)
+        0xeb, 0x04,             // jmp 0x1010 (overlapping source)
+        0xcc, 0xc3, 0xcc, 0x90, // padding
+        0xff, 0xe0              // jmp rax
+    };
+    const std::array ranges{Extent{0x1000, 0x100c}, Extent{0x1000, 0x100c}, Extent{0x100b, 0x100d},
+                            Extent{0x1010, 0x1012}, Extent{0x1010, 0x1012}};
+    Capture c;
+    const auto result = c.functions(Image(Architecture::X86_64, bytes.size()), bytes, ranges);
+    ASSERT_TRUE(result);
+    EXPECT_EQ(result->processed, 15u);
+    ASSERT_EQ(c.rows.size(), 5u);
+    EXPECT_EQ(c.rows[0].kind, "tail_candidate");
+    EXPECT_EQ(c.rows[0].target, 0x1010u);
+    for (const auto i : {1u, 2u, 3u})
+        EXPECT_EQ(c.rows[i].kind, "unknown_jump");
+    EXPECT_EQ(c.rows[1].resolution, "other_body_interior");
+    EXPECT_EQ(c.rows[2].resolution, "unowned");
+    EXPECT_EQ(c.rows[3].resolution, "ambiguous_ownership");
+    EXPECT_EQ(c.rows[4].kind, "indirect_tail_candidate");
+}
+
+TEST(IndexTransfers, FunctionScanKeepsLoadAndEntryJumpSlotsWithoutAddressUseNoise) {
+    const Bytes bytes{
+        0x48, 0x8d, 5,    0,   0, 0, 0, // lea rax,[rip]
+        0x4c, 0x8b, 0x1d, 2,   0, 0, 0, // mov r11,[rip+2]
+        0x41, 0xff, 0xd3,               // call r11
+        0xc3, 0xcc,                     // ret; int3
+        0xff, 0x25, 7,    0,   0, 0,    // jmp [rip+7] at a padded entry
+        0x90, 0xff, 0xe1, 0xc3          // nop; nonterminal jmp rcx; ret
+    };
+    const std::array ranges{Extent{0x1000, 0x1013}, Extent{0x1013, 0x101d}};
+    Capture c;
+    ASSERT_TRUE(c.functions(Image(Architecture::X86_64, bytes.size()), bytes, ranges));
+    EXPECT_TRUE(c.uses.empty());
+    ASSERT_EQ(c.rows.size(), 2u);
+    EXPECT_EQ(c.rows[0].kind, "indirect_call");
+    EXPECT_EQ(c.rows[0].loaded_slot, 0x1010u);
+    EXPECT_EQ(c.rows[1].kind, "dispatch");
+    EXPECT_EQ(c.rows[1].site, 0x1013u);
+    EXPECT_EQ(c.rows[1].slot, 0x1020u);
+}
+
+TEST(IndexTransfers, FunctionScanPartitionsOnlyRequestedBytesAcrossMappingsAndHoles) {
+    const Bytes bytes{0x90, 0x90, 0xff, 0xd0, 0xff, 0xd1, 0xff, 0xd2, 0xff, 0xd3};
+    Image image(Architecture::X86_64, 8, 0x400000);
+    image.code[0].file_size = 6;
+    image.code.push_back({.virtual_address = 0x401002, .file_size = 2, .executable = true});
+    image.code.push_back({.virtual_address = 0x401008, .file_size = 2});
+    image.code.push_back(
+        {.virtual_address = 0x401010, .file_offset = 8, .file_size = 4, .executable = true});
+    const std::array ranges{Extent{0xffd, 0x1005}, Extent{0x1004, 0x100a}, Extent{0x100f, 0x1016}};
+    Capture c;
+    const auto result = c.functions(image, bytes, ranges);
+    ASSERT_TRUE(result);
+    EXPECT_EQ(result->processed, 6u);
+    EXPECT_EQ(result->unread, 14u);
+    const std::vector<Gap> gaps{
+        {0xffd, 0x1000, "unmapped"},         {0x1002, 0x1004, "overlapping_sections"},
+        {0x1006, 0x1008, "not_file_backed"}, {0x1008, 0x100a, "unmapped"},
+        {0x100f, 0x1010, "unmapped"},        {0x1012, 0x1014, "truncated"},
+        {0x1014, 0x1016, "unmapped"}};
+    EXPECT_EQ(c.gaps, gaps);
+    const std::vector<std::pair<Address, Address>> decoded{
+        {0x1000, 0x1002}, {0x1004, 0x1006}, {0x1010, 0x1012}};
+    EXPECT_EQ(c.processed, decoded);
+    ASSERT_EQ(c.rows.size(), 2u);
+    EXPECT_EQ(c.rows[0].base_register, "rcx");
+    EXPECT_EQ(c.rows[1].base_register, "rbx");
+}
+
+TEST(IndexTransfers, FunctionScanPreservesModesAndReportsUnsupportedOrAbsentCoverage) {
+    const Bytes bytes{0, 0, 0, 0, 0x33, 0xff, 0x2f, 0xe1, 0, 0, 0, 0, 0x70, 0x47, 0x98, 0x47};
+    Image image(Architecture::ARM, bytes.size());
+    image.markers = {{.name = "$a", .value = 0x1000},
+                     {.name = "$d", .value = 0x1008},
+                     {.name = "$t", .value = 0x100c}};
+    const std::array ranges{Extent{0x1004, 0x1009}, Extent{0x100e, 0x1010}};
+    Capture c;
+    ASSERT_TRUE(c.functions(image, bytes, ranges));
+    ASSERT_EQ(c.rows.size(), 2u);
+    EXPECT_EQ(c.rows[0].kind, "indirect_call");
+    EXPECT_EQ(c.rows[1].kind, "indirect_call");
+    const std::vector<Gap> data{{0x1008, 0x1009, "mapped_data"}};
+    EXPECT_EQ(c.gaps, data);
+
+    Image unknown(Architecture::Unknown, bytes.size());
+    for (const auto* reason : {"unsupported_isa", "unmapped"}) {
+        Capture skipped;
+        const auto result = skipped.functions(unknown, bytes, ranges);
+        ASSERT_TRUE(result);
+        EXPECT_EQ(result->unread, 7u);
+        EXPECT_TRUE(skipped.processed.empty());
+        const std::vector<Gap> gaps{{0x1004, 0x1009, reason}, {0x100e, 0x1010, reason}};
+        EXPECT_EQ(skipped.gaps, gaps);
+        unknown.code.clear();
+    }
+}
+
+TEST(IndexTransfers, PointStubDecodesOneExactDirectOrImportJump) {
+    const Bytes bytes{0x90, 0xeb, 1, 0x06, 0xff, 0x25, 6, 0, 0, 0, 0xff, 0xe0, 0xff, 0xd0, 0x75, 0};
+    Image image(Architecture::X86_64, bytes.size(), 0x14000'0000ULL);
+    const auto direct = decode_jump_stub(image, bytes, 0x1001);
+    ASSERT_TRUE(direct && *direct);
+    EXPECT_EQ((*direct)->kind, "unknown_jump");
+    EXPECT_EQ((*direct)->resolution, "unowned");
+    EXPECT_EQ((*direct)->target, 0x1004u);
+    const auto stub = decode_jump_stub(image, bytes, 0x1004);
+    ASSERT_TRUE(stub && *stub);
+    EXPECT_EQ((*stub)->kind, "dispatch");
+    EXPECT_EQ((*stub)->slot, 0x1010u);
+    EXPECT_EQ((*stub)->instruction_size, 6u);
+    EXPECT_FALSE((*stub)->target);
+
+    const Bytes absolute{0xff, 0x25, 0x40, 0x10, 0x40, 0x80};
+    const auto x86 =
+        decode_jump_stub(Image(Architecture::X86, absolute.size(), 0x8040'0000), absolute, 0x1000);
+    ASSERT_TRUE(x86 && *x86);
+    EXPECT_EQ((*x86)->slot, 0x1040u);
+
+    const auto rejected = [&](Address rva) {
+        const auto result = decode_jump_stub(image, bytes, rva);
+        ASSERT_TRUE(result);
+        EXPECT_FALSE(*result);
+    };
+    for (const auto rva : {0xfffu, 0x1000u, 0x1003u, 0x100au, 0x100cu, 0x100eu})
+        rejected(rva);
+    rejected(std::numeric_limits<Address>::max());
+    image.code[0].virtual_size = 9;
+    rejected(0x1004);
+    image.code[0].virtual_size = bytes.size();
+    image.code[0].file_size = 9;
+    rejected(0x1004);
+    image.code[0].file_size = bytes.size();
+    image.code.push_back({.virtual_address = 0x14000'1008ULL, .file_size = 2, .executable = true});
+    rejected(0x1004);
+    image.code[0].executable = false;
+    rejected(0x1001);
 }
 
 } // namespace

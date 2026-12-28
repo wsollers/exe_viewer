@@ -205,6 +205,15 @@ TEST(IndexClassFacts, MsvcUsesDirectPreorderEdgesAndKeepsSecondaryAndFoldedSlots
         EXPECT_EQ(result.slots[2].target_rva, 0x108u);
         EXPECT_EQ(result.slots[2].slot_index, 0u);
         EXPECT_EQ(result.slots[2].record.end_rva, 0x1400 + 2 * w);
+        Capture selected, none;
+        const std::uint64_t points[]{0x1400 + w, 0x1400 + w, UINT64_MAX};
+        ASSERT_TRUE(visit_class_facts(f, f.bytes, selected, std::span(points)));
+        ASSERT_EQ(selected.tables.size(), 1u);
+        ASSERT_EQ(selected.slots.size(), 1u);
+        EXPECT_EQ(selected.slots[0].target_rva, 0x108u);
+        EXPECT_TRUE(selected.lost(ClassFactFamily::Vtable, ClassLossKind::Malformed));
+        ASSERT_TRUE(visit_class_facts(f, f.bytes, none, std::span<const std::uint64_t>{}));
+        EXPECT_TRUE(none.tables.empty());
     }
 }
 
@@ -283,6 +292,12 @@ TEST(IndexClassFacts, ItaniumPreservesVmiOffsetsUnknownSlotsAndRelocationEvidenc
         EXPECT_EQ(result.slots[5].slot_index, 2u);
         EXPECT_EQ(result.slots[5].target_rva, 0x100u);
         EXPECT_TRUE(result.lost(ClassFactFamily::Slot, ClassLossKind::Missing));
+        f.ptr(0x600 + w, f.va(0x100));
+        f.ptr(0x600 + 2 * w, f.code());
+        Capture selected;
+        ASSERT_TRUE(visit_class_facts(f, f.bytes, selected, std::span<const std::uint64_t>{}));
+        ASSERT_EQ(selected.tables.size(), 2u);
+        EXPECT_EQ(selected.slots.size(), 6u);
     }
 }
 

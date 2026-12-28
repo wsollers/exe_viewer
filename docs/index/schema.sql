@@ -1,6 +1,6 @@
--- PEELF build index v1. All addresses are fixed-width, lower-case hexadecimal
+-- PEELF build index v2. All addresses are fixed-width, lower-case hexadecimal
 -- image-relative byte offsets. An end address is exclusive; NULL means unknown.
-PRAGMA user_version=1;
+PRAGMA user_version=2;
 CREATE TABLE build(id TEXT PRIMARY KEY, variant TEXT, revision TEXT, manifest_sha256 TEXT,
                    version TEXT, commit_id TEXT, backend TEXT, options TEXT) WITHOUT ROWID;
 CREATE TABLE image(id TEXT PRIMARY KEY, build_id TEXT REFERENCES build, format TEXT, machine TEXT,
@@ -23,6 +23,7 @@ CREATE TABLE name(definition_id TEXT REFERENCES definition, kind TEXT, spelling 
 CREATE TABLE body(id TEXT PRIMARY KEY, image_id TEXT REFERENCES image, origin TEXT,
                   certainty TEXT, evidence_id TEXT REFERENCES evidence) WITHOUT ROWID;
 CREATE TABLE body_range(body_id TEXT REFERENCES body, section TEXT, start TEXT, end TEXT, size TEXT,
+                        file_start TEXT, file_end TEXT,
                         PRIMARY KEY(body_id,start,end)) WITHOUT ROWID;
 CREATE TABLE instance(id TEXT PRIMARY KEY, definition_id TEXT REFERENCES definition, body_id TEXT REFERENCES body,
                       start TEXT, end TEXT, kind TEXT, parent_id TEXT REFERENCES instance,
@@ -44,6 +45,7 @@ CREATE TABLE gap(id TEXT PRIMARY KEY, image_id TEXT REFERENCES image, scope TEXT
 CREATE TABLE transfer(image_id TEXT REFERENCES image, site TEXT, target TEXT, kind TEXT, resolution TEXT,
                       mnemonic TEXT, evidence_id TEXT REFERENCES evidence, displacement INTEGER,
                       base_register TEXT, index_register TEXT, slot TEXT, loaded_slot TEXT, next_pc TEXT,
+                      file_offset TEXT,
                       PRIMARY KEY(image_id,site)) WITHOUT ROWID;
 CREATE TABLE transfer_body(image_id TEXT, site TEXT, role TEXT, body_id TEXT REFERENCES body,
                            PRIMARY KEY(image_id,site,role,body_id), FOREIGN KEY(image_id,site) REFERENCES transfer) WITHOUT ROWID;
@@ -57,6 +59,9 @@ CREATE TABLE guard_table(image_id TEXT PRIMARY KEY REFERENCES image, present INT
                          declared_count TEXT, flags INTEGER, evidence_id TEXT REFERENCES evidence) WITHOUT ROWID;
 CREATE TABLE guard_target(image_id TEXT REFERENCES image, entry TEXT, target TEXT, flags TEXT,
                           evidence_id TEXT PRIMARY KEY REFERENCES evidence) WITHOUT ROWID;
+CREATE TABLE image_protection(image_id TEXT PRIMARY KEY REFERENCES image, cfg_declared TEXT,
+                              cet_compat TEXT, shstk TEXT, ibt TEXT,
+                              evidence_id TEXT REFERENCES evidence) WITHOUT ROWID;
 CREATE TABLE relocation(image_id TEXT REFERENCES image, site TEXT, kind INTEGER, symbol_index TEXT,
                         symbol_name TEXT, addend INTEGER, target TEXT, packed INTEGER,
                         evidence_id TEXT PRIMARY KEY REFERENCES evidence) WITHOUT ROWID;
@@ -82,7 +87,8 @@ CREATE TABLE slot_record(image_id TEXT REFERENCES image, address_point TEXT, slo
 CREATE TABLE debug_signature(image_id TEXT REFERENCES image, instance_id TEXT, kind TEXT, site TEXT,
                              return_site TEXT, origin TEXT, tail INTEGER, type_id TEXT, convention TEXT,
                              return_type TEXT, class_name TEXT, parameter_count INTEGER, parameters TEXT,
-                             member INTEGER, pointer INTEGER, variadic INTEGER,
+                             member INTEGER, pointer INTEGER, variadic INTEGER, parameter_names TEXT,
+                             object_name TEXT, parameter_name_basis TEXT,
                              evidence_id TEXT PRIMARY KEY REFERENCES evidence) WITHOUT ROWID;
 CREATE TABLE compiler_relation(image_id TEXT REFERENCES image, instance_id TEXT REFERENCES instance,
                                owner_definition_id TEXT REFERENCES definition, kind TEXT, type_id TEXT,
@@ -176,6 +182,37 @@ CREATE VIEW site_type AS
 CREATE VIEW body_entry AS
  SELECT b.image_id,r.start AS entry,b.id AS body_id,r.end,b.evidence_id
  FROM body b JOIN body_range r ON b.id=r.body_id;
+CREATE VIEW function_range AS
+ SELECT r.body_id,b.image_id,r.section,r.start,r.end,r.size,r.file_start,r.file_end,
+        b.evidence_id,b.origin,b.certainty
+ FROM body b JOIN body_range r ON b.id=r.body_id;
+-- These are image declarations and exact entry matches, not site instrumentation or
+-- runtime enforcement. A negative lookup requires a complete, present function table.
+CREATE VIEW function_protection AS
+ WITH entries AS (
+   SELECT image_id,body_id,entry FROM body_entry
+   UNION ALL SELECT image_id,NULL,NULL FROM image_protection
+ )
+ SELECT b.body_id,b.image_id,p.cfg_declared,
+   CASE WHEN p.cfg_declared='not_applicable' THEN 'not_applicable'
+        WHEN g.flags IS NULL THEN 'unknown'
+        WHEN g.flags & 256 THEN 'set' ELSE 'clear' END AS cfg_instrumented,
+   CASE WHEN p.cfg_declared='not_applicable' THEN 'not_applicable'
+        WHEN g.present IS NULL THEN 'unknown' WHEN g.present THEN 'present'
+        ELSE 'absent' END AS guard_table_present,
+   CASE WHEN p.cfg_declared='not_applicable' OR g.present=0 THEN 'not_applicable'
+        WHEN g.present IS NULL THEN 'unknown'
+        WHEN t.evidence_id IS NOT NULL THEN 'recorded'
+        WHEN b.entry IS NOT NULL AND g.present=1 AND c.status IN ('complete','empty')
+             AND c.losses=0 AND c.expected=c.raw_records THEN 'not_listed'
+        ELSE 'unknown' END AS guard_membership,
+   p.cet_compat,p.shstk,p.ibt,'unknown' AS runtime_enforcement,'image' AS scope,
+   p.evidence_id,g.evidence_id AS guard_evidence_id,t.evidence_id AS entry_evidence_id,
+   b.entry,g.flags AS guard_flags,t.flags AS entry_flags
+ FROM entries b JOIN image_protection p USING(image_id)
+ LEFT JOIN guard_table g USING(image_id)
+ LEFT JOIN image_family c ON c.image_id=b.image_id AND c.family='guard_cf'
+ LEFT JOIN guard_target t ON t.image_id=b.image_id AND t.target=b.entry;
 -- A public has no extent. Keep all exact entry matches without inventing
 -- a source definition or counting each linkage spelling as a measured owner.
 CREATE VIEW entry_alias AS
@@ -205,7 +242,7 @@ CREATE VIEW call AS
         (SELECT CASE WHEN count(*)=1 THEN min(body_id) END FROM transfer_body b
          WHERE b.image_id=c.image_id AND b.site=c.site AND b.role='caller') AS caller_body_id,
         (SELECT CASE WHEN count(*)=1 THEN min(body_id) END FROM body_entry b
-         WHERE b.image_id=c.image_id AND b.entry=c.target) AS target_body_id
+         WHERE b.image_id=c.image_id AND b.entry=c.target) AS target_body_id,t.file_offset
  FROM call_site c JOIN transfer t USING(image_id,site) LEFT JOIN import_slot i ON i.evidence_id=c.import_id;
 CREATE VIEW indirect_call AS
  SELECT c.*,t.base_register,t.index_register,t.displacement,t.loaded_slot,t.resolution AS operand
@@ -241,3 +278,7 @@ CREATE VIEW source_instance AS
         i.start, i.end, l.evidence_id, i.evidence_id AS instance_evidence_id
  FROM source s JOIN line_span l ON l.source_id=s.id
  LEFT JOIN line_instance a ON a.line_id=l.id LEFT JOIN instance i ON i.id=a.instance_id;
+-- Function indexes are not needed for the audit producer.
+CREATE INDEX guard_by_target ON guard_target(image_id,target);
+CREATE INDEX relation_instance ON compiler_relation(instance_id) WHERE instance_id IS NOT NULL;
+CREATE INDEX relation_definition ON compiler_relation(owner_definition_id) WHERE owner_definition_id IS NOT NULL;

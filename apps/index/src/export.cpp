@@ -14,7 +14,8 @@ namespace peelf::index {
 namespace {
 constexpr auto split = schema.find("-- Secondary");
 constexpr auto queries = schema.find("-- Query indexes");
-static_assert(split < queries && queries != schema.npos);
+constexpr auto function_indexes = schema.find("-- Function indexes");
+static_assert(split < queries && queries < function_indexes && function_indexes != schema.npos);
 constexpr std::array tables{"build",
                             "image",
                             "companion",
@@ -39,6 +40,7 @@ constexpr std::array tables{"build",
                             "import_slot",
                             "guard_table",
                             "guard_target",
+                            "image_protection",
                             "relocation",
                             "address_use",
                             "image_family",
@@ -135,16 +137,18 @@ Plan make_plan(const Options& opts) {
         }
     }
     Sha256Hasher hash;
-    hash.update(std::format("v1:{}:{}:{}:{}:{}", commit, version, opts.shards, opts.max_records,
-                            plan.manifest_digest));
+    hash.update(std::format("v{}:{}:{}:{}:{}:{}", schema_version, commit, version, opts.shards,
+                            opts.max_records, plan.manifest_digest));
     hash.update(sha256_hex(schema));
+    if (opts.functions)
+        hash.update("mode=functions:1");
     for (auto& image : plan.images) {
         image.digest = input_hash(image.path);
         image.debug_digest = input_hash(image.debug);
         hash.update(std::format("|{}:{}:{}:{}", image.id, image.digest, !image.debug.empty(),
                                 image.debug_digest));
         if (const auto* decisions = find_field(image.records, "decisions");
-            decisions && decisions->as_array()) {
+            !opts.functions && decisions && decisions->as_array()) {
             for (const auto& d : *decisions->as_array()) {
                 const auto path = field(object(d), "artifact", true);
                 if (!image.artifacts.contains(path)) {
@@ -245,10 +249,26 @@ void verify_ownership(Database& shard, const Plan& plan, unsigned id, unsigned c
                 throw std::runtime_error(sqlite3_errmsg(shard.get()));
         }
     } else {
-        for (const auto* table :
-             {"build", "image", "companion", "remap", "body", "body_range", "coverage", "gap",
-              "decoded_range", "root", "import_slot", "guard_table", "guard_target", "relocation",
-              "image_family", "class_descriptor", "class_base", "vtable", "slot_record"})
+        for (const auto* table : {"build",
+                                  "image",
+                                  "companion",
+                                  "remap",
+                                  "body",
+                                  "body_range",
+                                  "coverage",
+                                  "gap",
+                                  "decoded_range",
+                                  "root",
+                                  "import_slot",
+                                  "guard_table",
+                                  "guard_target",
+                                  "relocation",
+                                  "image_family",
+                                  "image_protection",
+                                  "class_descriptor",
+                                  "class_base",
+                                  "vtable",
+                                  "slot_record"})
             if (Statement(shard.get(), std::format("SELECT 1 FROM {} LIMIT 1", table)).next())
                 throw std::runtime_error("misplaced image metadata");
     }
@@ -282,10 +302,13 @@ std::string merge(const Options& opts, const Plan& plan, Database& db) {
         if (shard.scalar("SELECT count(*) FROM shard") != "1" ||
             shard.scalar("SELECT plan FROM shard") != plan.fingerprint ||
             shard.scalar("SELECT id FROM shard") != std::to_string(i) ||
-            shard.scalar("PRAGMA user_version") != "1" ||
+            shard.scalar("PRAGMA user_version") != std::to_string(schema_version) ||
             field(values, "totals", true) != sha256_hex(counts(shard)))
             throw std::runtime_error("shard inventory does not match plan");
         verify_ownership(shard, plan, i, opts.shards);
+        if (!i && opts.functions !=
+                      shard.scalar("SELECT options FROM build").starts_with("mode=functions;"))
+            throw std::runtime_error("mixed index modes");
         if (i)
             shards += ',';
         shards += std::format(R"({{"id":{},"sha256":"{}"}})", i, digest);
@@ -390,8 +413,10 @@ int export_index(const Options& opts) {
         shards = merge(opts, plan, db);
         db.exec("BEGIN");
         db.exec(schema.substr(split, queries - split));
-        associate(db);
-        db.exec(schema.substr(queries));
+        associate(db, opts.functions);
+        db.exec(schema.substr(queries, function_indexes - queries));
+        if (opts.functions)
+            db.exec(schema.substr(function_indexes));
         resolve_calls(db);
         associate_calls(db);
         db.finish();
@@ -412,22 +437,24 @@ int export_index(const Options& opts) {
                               input.digest, input.debug_digest);
     }
     install(index);
-    publish(
-        manifest,
-        std::format(
-            R"({{"schema_version":1,"version":"{}","commit":"{}","plan":"{}","inputs":{}],)"
-            R"("manifest_sha256":"{}","backend":"builtin:1","sqlite_version":"{}",)"
-            R"("capstone_version":"5.0.6","address":"image-relative-byte-rva-hex16",)"
-            R"("families":["identity","symbols","lines","inline","transfers","inventory","decisions",)"
-            R"("call","indirect_call","address_taken","guard_cf","guard_target","vtable","vtable_slot","class_base",)"
-            R"("function_type","thunk","root","unscanned"],)"
-            R"("coverage":{},"caller_evidence_complete":false,)"
-            R"("caller_evidence_requires":["no_unscanned_ranges","call","indirect_call","address_taken"],)"
-            R"("threads":{},"max_records":{},"shards":{},"counts":{},"gaps":{},"sha256":"{}",)"
-            R"("logical_digest":"{}","finished":true,"complete":{}}})",
-            version, commit, plan.fingerprint, inputs, plan.manifest_digest, sqlite3_libversion(),
-            coverage, opts.threads, opts.max_records, shards, totals, losses, file_digest(index),
-            logical, complete));
+    const auto scope =
+        opts.functions
+            ? R"("mode":"functions","function_graph_version":1,"families":["identity","symbols","inline","function_bytes","function_ranges","function_protection","transfers","call","indirect_call","function_type","compiler_relation","thunk","guard_cf","guard_target","unscanned"],)"
+              R"("caller_evidence_requires":["complete_function_inventory","no_unscanned_ranges","call","indirect_call","audit_address_provenance"],)"
+            : R"("mode":"audit","families":["identity","symbols","lines","inline","transfers","inventory","decisions","call","indirect_call","address_taken","guard_cf","guard_target","vtable","vtable_slot","class_base","function_type","thunk","root","unscanned"],)"
+              R"("caller_evidence_requires":["no_unscanned_ranges","call","indirect_call","address_taken"],)";
+    publish(manifest,
+            std::format(
+                R"({{"schema_version":{},"version":"{}","commit":"{}","plan":"{}","inputs":{}],)"
+                R"("manifest_sha256":"{}","backend":"builtin:1","sqlite_version":"{}",)"
+                R"("capstone_version":"5.0.6","address":"image-relative-byte-rva-hex16",)"
+                "{}"
+                R"("coverage":{},"caller_evidence_complete":false,)"
+                R"("threads":{},"max_records":{},"shards":{},"counts":{},"gaps":{},"sha256":"{}",)"
+                R"("logical_digest":"{}","finished":true,"complete":{}}})",
+                schema_version, version, commit, plan.fingerprint, inputs, plan.manifest_digest,
+                sqlite3_libversion(), scope, coverage, opts.threads, opts.max_records, shards,
+                totals, losses, file_digest(index), logical, complete));
     return complete ? 0 : 3;
 }
 } // namespace peelf::index

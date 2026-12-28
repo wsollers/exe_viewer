@@ -334,8 +334,8 @@ TEST(IndexDwarf, KeepsInstructionAndReturnPcsDistinctAndResolvesInlineMethodType
         3,  2,    1, 3,    8,    0,    0, // class
         4,  0x0f, 0, 0x49, 0x13, 0,    0, // pointer
         5,  0x2e, 1, 3,    8,    0x3c, 0x19, 0x49, 0x13, 0x36, 0x0b, 0x64, 0x13, 0,    0, // method
-        6,  5,    0, 0x34, 0x19, 0x49, 0x13, 0,    0,             // artificial object
-        7,  5,    0, 0x49, 0x13, 0,    0,                         // parameter
+        6,  5,    0, 0x34, 0x19, 0x49, 0x13, 3,    8,    0,    0, // artificial object
+        7,  5,    0, 0x49, 0x13, 3,    8,    0,    0,             // parameter
         8,  0x18, 0, 0,    0,                                     // variadic
         9,  0x2e, 1, 0x47, 0x13, 0x11, 1,    0x12, 0x0b, 0,    0, // concrete method
         10, 0x1d, 1, 0x31, 0x13, 0x11, 1,    0x12, 0x0b, 0,    0, // inline
@@ -363,8 +363,10 @@ TEST(IndexDwarf, KeepsInstructionAndReturnPcsDistinctAndResolvesInlineMethodType
     put(info, die_offset(info) + 4u);
     info.push_back(6);
     put(info, pointer);
+    put_text(info, "self");
     info.push_back(7);
     put(info, integer);
+    put_text(info, "count");
     info.insert(info.end(), {8, 0, 0});
     const auto prototype = die_offset(info);
     info.push_back(13);
@@ -436,9 +438,11 @@ TEST(IndexDwarf, KeepsInstructionAndReturnPcsDistinctAndResolvesInlineMethodType
         EXPECT_EQ(signature->return_type, "int");
         EXPECT_TRUE(signature->member);
         EXPECT_EQ(signature->class_name, "Widget");
+        EXPECT_EQ(signature->object_name, "self");
         EXPECT_TRUE(signature->variadic);
         EXPECT_EQ(signature->parameter_count, 1u);
         EXPECT_EQ(signature->parameters, std::vector<std::string>{"int"});
+        EXPECT_EQ(signature->parameter_names, std::vector<std::string>{"count"});
     }
     const auto& indirect = records.sites[2];
     EXPECT_EQ(indirect.function, physical.locator);
@@ -449,6 +453,8 @@ TEST(IndexDwarf, KeepsInstructionAndReturnPcsDistinctAndResolvesInlineMethodType
     EXPECT_TRUE(indirect.signature.pointer);
     EXPECT_EQ(indirect.signature.return_type, "int");
     EXPECT_EQ(indirect.signature.parameter_count, 0u);
+    EXPECT_TRUE(indirect.signature.parameter_names.empty());
+    EXPECT_TRUE(indirect.signature.object_name.empty());
     EXPECT_TRUE(records.lost("unsupported-call-target-expression"));
     EXPECT_EQ(records.family("dwarf.function_type").emitted, 2u);
     EXPECT_EQ(records.family("dwarf.call_site").emitted, 3u);
@@ -456,6 +462,61 @@ TEST(IndexDwarf, KeepsInstructionAndReturnPcsDistinctAndResolvesInlineMethodType
     records.stop = true;
     EXPECT_THROW((void)idx::visit_dwarf(debug, **companion, **original, records),
                  std::runtime_error);
+}
+
+TEST(IndexDwarf, RetainsUnnamedSlotsAndDoesNotShiftSurvivingInlineFormals) {
+    const Bytes abbrev{1, 0x11, 1, 0,    0,                                  // CU
+                       2, 0x24, 0, 3,    8,    0,    0,                      // base type
+                       3, 0x2e, 1, 3,    8,    0x3c, 0x19, 0,    0,          // declaration
+                       4, 5,    0, 0x49, 0x13, 0,    0,                      // unnamed formal
+                       5, 5,    0, 0x49, 0x13, 3,    8,    0,    0,          // named formal
+                       6, 0x2e, 1, 0x47, 0x13, 0x11, 1,    0x12, 0x0b, 0, 0, // definition
+                       7, 0x1d, 1, 0x31, 0x13, 0x11, 1,    0x12, 0x0b, 0, 0, // inline
+                       0};
+    Bytes info{5, 0, 1, 8, 0, 0, 0, 0, 1};
+    const auto integer = die_offset(info);
+    info.push_back(2);
+    put_text(info, "int");
+    const auto declaration = die_offset(info);
+    info.push_back(3);
+    put_text(info, "work");
+    info.push_back(4);
+    put(info, integer);
+    info.push_back(4);
+    put(info, integer);
+    info.push_back(5);
+    put(info, integer);
+    put_text(info, "last");
+    info.insert(info.end(), {0, 6});
+    put(info, declaration);
+    put<std::uint64_t>(info, 0x1000);
+    info.insert(info.end(), {64, 4});
+    put(info, integer);
+    info.push_back(5);
+    put(info, integer);
+    put_text(info, "middle");
+    info.push_back(4);
+    put(info, integer);
+    info.push_back(7);
+    put(info, declaration);
+    put<std::uint64_t>(info, 0x1010);
+    info.insert(info.end(), {16, 5});
+    put(info, integer);
+    put_text(info, "survivor");
+    info.insert(info.end(), {0, 0, 0});
+    const auto bytes =
+        make_debug_elf({.sections = {{.name = ".debug_info", .data = contribution(info)},
+                                     {.name = ".debug_abbrev", .data = abbrev}}});
+    const auto image = peelf::parse_image(bytes);
+    ASSERT_TRUE(image);
+    Records records;
+    records.collect_calls = true;
+    ASSERT_TRUE(idx::visit_dwarf(bytes, **image, **image, records));
+    ASSERT_EQ(records.types.size(), 2u);
+    EXPECT_EQ(records.types[0].signature.parameter_names,
+              (std::vector<std::string>{"", "middle", "last"}));
+    EXPECT_EQ(records.types[1].signature.parameter_names,
+              (std::vector<std::string>{"", "", "last"}));
 }
 
 TEST(IndexDwarf, KeepsGnuLowPcAsAContinuationAndDoesNotInventAnEmptyParameterList) {
@@ -500,6 +561,7 @@ TEST(IndexDwarf, KeepsGnuLowPcAsAContinuationAndDoesNotInventAnEmptyParameterLis
     EXPECT_EQ(site.tail, true);
     EXPECT_EQ(site.signature.return_type, "long");
     EXPECT_FALSE(site.signature.parameter_count);
+    EXPECT_TRUE(site.signature.parameter_names.empty());
     EXPECT_TRUE(records.lost("missing-parameter-list"));
 }
 
@@ -579,6 +641,7 @@ TEST(IndexDwarf, AssociatesColdInstancesOnlyWithExactPcsAndBoundsIncompleteSigna
     EXPECT_TRUE(records.lost("unresolved-call-owner"));
     EXPECT_FALSE(records.sites[1].signature.parameter_count);
     EXPECT_TRUE(records.sites[1].signature.parameters.empty());
+    EXPECT_TRUE(records.sites[1].signature.parameter_names.empty());
     EXPECT_TRUE(records.lost("oversized-signature"));
     EXPECT_FALSE(records.sites[2].site);
     EXPECT_TRUE(records.sites[2].origin.empty());

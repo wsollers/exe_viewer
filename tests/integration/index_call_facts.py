@@ -6,6 +6,7 @@ import hashlib
 import json
 from pathlib import Path
 import sqlite3
+import struct
 import subprocess
 import sys
 import tempfile
@@ -15,7 +16,7 @@ def rva(value):
     return f"{value:016x}"
 
 
-def query(exe, output, requests):
+def query(exe, output, requests, *, paged=False):
     lines = "".join(json.dumps(dict(request=key, scope="image-1", question=q,
                                     gap_detail="grouped", **fields)) + "\n"
                     for key, (q, fields) in requests.items())
@@ -28,7 +29,7 @@ def query(exe, output, requests):
         key = row["request"]
         assert key in requests and key not in summaries
         if row["type"] == "summary":
-            assert row["status"] != "error" and row["query_complete"], row
+            assert row["status"] != "error" and (paged or row["query_complete"]), row
             assert row["count"] == len(rows[key])
             summaries[key] = row
         else:
@@ -36,6 +37,113 @@ def query(exe, output, requests):
             rows[key].append(row)
     assert summaries.keys() == requests.keys()
     return rows, summaries
+
+
+def check_functions(exe, output, parallel, oracle):
+    ranges = {r["name"]: r for r in oracle["function_ranges"]}
+    calls = {c["kind"]: c for c in oracle["calls"]}
+    requests = {name: ("lookup-function", dict(name=name)) for name in ranges}
+    for key, name, direction, depth in (
+            ("forward", "main", "callees", 4), ("backward", "direct_target", "callers", 4),
+            ("recursive-loop", "recursive", "callees", 100), ("cycle", "mutual_a", "callees", 100),
+            ("one-hop", "main", "callees", 1), ("empty", "table_only", "callees", 1)):
+        requests[key] = ("walk-functions", dict(name=name, direction=direction, depth=depth))
+    for kind, site in calls.items():
+        requests["edge-" + kind] = ("walk-functions",
+                                   dict(name=site["source"], direction="callees", depth=1))
+    rows, summaries = query(exe, output, requests)
+    assert query(exe, parallel, requests) == (rows, summaries)
+    guard = {rva(r["rva"]) for r in oracle["roots"] if r["kind"] == "guard_cf"}
+    flags = oracle["mitigations"]
+    bodies = {}
+    for name, expected in ranges.items():
+        start = rva(expected["start_rva"])
+        matches = [r for row in rows[name] for r in row["ranges"] if r["start"] == start]
+        assert matches, name
+        actual = {(r["end"], r["size"], r["file_start"], r["file_end"], r["section"])
+                  for r in matches if r["image_id"] == "image-1" and r["evidence_id"]}
+        assert (rva(expected["end_rva"]), rva(expected["length"]), rva(expected["start_file_offset"]),
+                rva(expected["end_file_offset"]), expected["section"]) in actual, (name, actual)
+        bodies[name] = next(r["body_id"] for r in matches if r["end"] == rva(expected["end_rva"]))
+        for row in rows[name]:
+            if not any(r["body_id"] == bodies[name] for r in row["ranges"]):
+                continue
+            assert any(g["body_id"] == bodies[name] for g in row["graph"])
+            facts = [p for p in row["protections"] if p["body_id"] == bodies[name]]
+            assert facts
+            for p in facts:
+                assert p["scope"] == "image" and p["runtime_enforcement"] == "unknown"
+                if flags["status"] == "verified":
+                    assert p["cfg_declared"] == ("set" if flags["guard_cf"] else "clear")
+                    assert p["cfg_instrumented"] == ("set" if flags["guard_flags"] & 256 else "clear")
+                    assert p["guard_flags"] == flags["guard_flags"] and p["guard_evidence_id"]
+                    assert p["guard_membership"] == ("recorded" if start in guard else "not_listed")
+                    assert bool(p["entry_evidence_id"]) == (start in guard)
+                    if flags["cet_compat"] is not None:
+                        assert p["cet_compat"] == ("set" if flags["cet_compat"] else "clear")
+                    assert p["shstk"] == p["ibt"] == "not_applicable"
+                else:
+                    assert p["cfg_declared"] == p["guard_membership"] == "not_applicable"
+    for witness in oracle["function_parameters"]:
+        if witness["status"] == "verified":
+            signatures = [s for row in rows[witness["name"]] for s in row["signatures"]]
+            assert any(s["parameters"] == ["uint32_t"] and s["parameter_names"] == ["x"]
+                       and s["return_type"] == "uint32_t" and s["parameter_count"] == 1
+                       and s["convention"] == "__cdecl" and not s["member"] and not s["variadic"]
+                       for s in signatures), witness
+    if oracle["format"] == "pe":
+        assert any(s["parameters"] == [] and s["parameter_count"] == 0
+                   for row in rows["main"] for s in row["signatures"])
+        assert any(c["name"] == "direct_target" and "site" not in c
+                   for row in rows["far_call"] for c in row["compiler_callees"])
+        assert any(not row["signatures"] and i["end"] is None
+                   for row in rows["far_call"] for i in row["instances"] if i["kind"] == "public")
+    for edge in oracle["graph_edges"]:
+        source, target = edge["source"], edge["target"]
+        for key in (["forward", "backward"] if target in ("direct_target", "far_call", "repeated")
+                    else ["forward"]):
+            hits = [r for r in rows[key] if r["site"] == rva(edge["rva"])]
+            assert len(hits) == 1, (key, edge)
+            hit = hits[0]
+            assert hit["source_body_id"] == bodies[source] and hit["target_body_id"] == bodies[target]
+            assert hit["confidence"] == "definite"
+            assert hit["file_offset"] == rva(ranges[source]["start_file_offset"] +
+                                             edge["rva"] - edge["source_rva"])
+            if key == "forward":
+                assert hit["depth"] == {"main": 1, "mutual_b": 3}.get(source, 2), edge
+            else:
+                assert hit["depth"] == (1 if target == "direct_target" else 2), edge
+    assert summaries["one-hop"]["depth_limit_reached"]
+    assert not rows["empty"] and summaries["empty"]["status"] == "unknown"
+    for key, count in (("recursive-loop", 1), ("cycle", 2)):
+        assert len(rows[key]) == count and not summaries[key]["depth_limit_reached"]
+    for kind, expected in calls.items():
+        edges = [r for r in rows["edge-" + kind] if r["site"] == rva(expected["rva"])]
+        assert edges, kind
+        if kind == "unresolved":
+            assert edges[0]["confidence"] == "unknown" and not edges[0]["target_body_id"]
+        elif kind == "pointer":
+            assert {e["target_body_id"] for e in edges} == {bodies["pointer_target"]}
+            assert all(e["confidence"] == "candidate" for e in edges)
+        elif kind == "virtual" and flags["status"] == "verified":
+            assert {e["target_body_id"] for e in edges} == {bodies[s["target"]]
+                                                          for s in oracle["virtual_slots"]}
+            assert all(e["confidence"] == "candidate" for e in edges)
+        elif kind == "tail":
+            assert edges[0]["kind"] == "tail" and edges[0]["confidence"] == "candidate"
+        elif kind in ("stub", "import", "delay_import"):
+            assert edges[0]["import_name"] == expected["target"] and edges[0]["import_id"]
+    selector = dict(body_id=bodies["mutual_a"], direction="callees", depth=100, limit=1)
+    first, end = query(exe, output, {"cycle": ("walk-functions", selector)}, paged=True)
+    selector["continuation"] = end["cycle"]["continuation"]
+    last, _ = query(exe, output, {"cycle": ("walk-functions", selector)})
+    assert first["cycle"] + last["cycle"] == rows["cycle"]
+    with closing(sqlite3.connect((output / "index.sqlite").as_uri() + "?mode=ro", uri=True)) as db:
+        assert not db.execute("PRAGMA foreign_key_check").fetchall()
+        assert not db.execute("SELECT 1 FROM transfer WHERE mnemonic IN ('int3','nop','ret')").fetchone()
+        assert not db.execute("SELECT 1 FROM address_use WHERE kind NOT IN ('data_slot','relocation')").fetchone()
+        for table in ("line_span", "call_line", "line_instance", "root", "relocation"):
+            assert not db.execute(f"SELECT 1 FROM {table}").fetchone()
 
 
 def check(exe, root, fmt, scratch):
@@ -52,10 +160,10 @@ def check(exe, root, fmt, scratch):
                     uses=("address-uses-of", dict(name="table_only")),
                     empty=("callers-of", dict(name="table_only")))
 
-    def export(label, threads, shards):
+    def export(label, threads, shards, *options):
         output = scratch / label
         proc = subprocess.run([exe, "export", "--output", output, "--image", image, "--debug", debug,
-                               "--threads", str(threads), "--shards", str(shards)], timeout=120)
+                               "--threads", str(threads), "--shards", str(shards), *options], timeout=120)
         assert proc.returncode in (0, 3)
         manifest = json.loads((output / "manifest.json").read_bytes())
         assert manifest["finished"] and manifest["complete"] == (proc.returncode == 0)
@@ -150,6 +258,32 @@ def check(exe, root, fmt, scratch):
     parallel, other = export("parallel", 8, 4)
     assert manifest["logical_digest"] == other["logical_digest"]
     assert query(exe, parallel, requests) == (rows, summaries)
+    assert manifest["mode"] == "audit"
+    functions, graph = export("functions", 1, 1, "--mode", "functions")
+    workers, multi = export("workers", 8, 4, "--mode", "functions")
+    assert graph["mode"] == "functions" and graph["function_graph_version"] == 1
+    assert graph["plan"] != manifest["plan"] and "lines" not in graph["families"]
+    relations = next(c for c in graph["coverage"] if c["family"] == "compiler_relation")
+    assert relations["emitted"] == graph["counts"]["compiler_relation"] and not relations["complete"]
+    assert graph["logical_digest"] == multi["logical_digest"] and graph["counts"] == multi["counts"]
+    assert graph["coverage"] == multi["coverage"] and graph["counts"]["transfer"] < manifest["counts"]["transfer"]
+    check_functions(exe, functions, workers, oracle)
+    if fmt == "pe":
+        # Test the image alone; never attach symbols to an edited copy.
+        data = bytearray(image.read_bytes())
+        optional = struct.unpack_from("<I", data, 60)[0] + 24
+        for index in (6, 10):  # debug and load config
+            struct.pack_into("<II", data, optional + 112 + index * 8, 0, 0)
+        bare = scratch / "bare.exe"
+        bare.write_bytes(data)
+        missing = scratch / "bare"
+        result = subprocess.run([exe, "export", "--output", missing, "--mode", "functions",
+                                 "--image", bare], timeout=90)
+        assert result.returncode == 3
+        with closing(sqlite3.connect((missing / "index.sqlite").as_uri() + "?mode=ro", uri=True)) as db:
+            assert db.execute("""SELECT DISTINCT cfg_declared,cfg_instrumented,guard_table_present,
+                              guard_membership,cet_compat,runtime_enforcement FROM function_protection
+                              """).fetchall() == [("set", "unknown", "absent", "not_applicable", "unknown", "unknown")]
     print(f"{fmt}: {len(calls)} sites, {len(types)} verified types, {len(guard)} Guard targets")
 
 

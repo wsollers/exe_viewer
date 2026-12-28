@@ -6,6 +6,7 @@
 
 #include <charconv>
 #include <cstdint>
+#include <deque>
 #include <format>
 #include <istream>
 #include <limits>
@@ -15,6 +16,8 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <unordered_set>
+#include <utility>
 
 namespace peelf::index {
 namespace {
@@ -78,8 +81,30 @@ void merge_status(std::string& status, std::string_view current) {
     }
 }
 
+// Signature lists are stored as JSON text. Re-encode the individual values so a
+// malformed record cannot inject fields or new lines into the JSONL stream.
+void append_parameters(std::string& json, std::string_view value) {
+    const auto parsed = parse_json(value);
+    if (!parsed || !parsed->as_array())
+        throw std::runtime_error("Invalid function signature list");
+    json += '[';
+    for (const auto& parameter : *parsed->as_array()) {
+        if (json.back() != '[')
+            json += ',';
+        if (const auto* str = parameter.as_string())
+            append_json_escaped(json, *str);
+        else if (parameter.is_null())
+            json += "null";
+        else
+            throw std::runtime_error("Invalid function signature parameter");
+    }
+    json += ']';
+}
+
 class Statement {
   public:
+    Statement(sqlite3* db, const std::string& sql) : Statement(db, sql.c_str()) {}
+
     Statement(sqlite3* db, const char* sql) : db_(db) {
         sqlite3_stmt* raw{};
         const int rc = sqlite3_prepare_v2(db, sql, -1, &raw, nullptr);
@@ -90,6 +115,11 @@ class Statement {
     void bind(int index, std::string_view value) {
         check(sqlite3_bind_text64(stmt_.get(), index, value.data(), value.size(), SQLITE_TRANSIENT,
                                   SQLITE_UTF8));
+    }
+
+    void restart(std::string_view body) {
+        check(sqlite3_reset(stmt_.get()));
+        bind(1, body);
     }
 
     void bind(const Fields& fields) {
@@ -113,10 +143,15 @@ class Statement {
 
     std::string_view value(std::string_view name) const { return string_at(column(name)); }
 
-    void append_fields(std::string& json) const {
+    bool is_null(std::string_view name) const {
+        return sqlite3_column_type(stmt_.get(), column(name)) == SQLITE_NULL;
+    }
+
+    void append_fields(std::string& json, bool signature = false) const {
         auto* stmt = stmt_.get();
         for (int i = 0; i < sqlite3_column_count(stmt); ++i) {
-            member(json, sqlite3_column_name(stmt, i));
+            const std::string_view name = sqlite3_column_name(stmt, i);
+            member(json, name);
             switch (sqlite3_column_type(stmt, i)) {
             case SQLITE_NULL:
                 json += "null";
@@ -125,7 +160,10 @@ class Statement {
                 json += std::to_string(sqlite3_column_int64(stmt, i));
                 break;
             case SQLITE_TEXT:
-                append_json_escaped(json, string_at(i));
+                if (signature && (name == "parameters" || name == "parameter_names"))
+                    append_parameters(json, string_at(i));
+                else
+                    append_json_escaped(json, string_at(i));
                 break;
             default:
                 throw std::runtime_error("Unexpected index column type");
@@ -144,7 +182,9 @@ class Statement {
                 json += ',';
             }
             json += '{';
-            append_fields(json);
+            append_fields(json, key == "signatures");
+            if (key == "instances" && value("kind") == "inline")
+                append_inline_extent(json);
             json += '}';
         }
         json += ']';
@@ -161,6 +201,38 @@ class Statement {
     }
 
   private:
+    // Derive inline file offsets only inside a fully mapped parent interval.
+    // Inline frames never become independent graph nodes.
+    void append_inline_extent(std::string& json) const {
+        const auto address = [this](std::string_view name) {
+            const auto raw = value(name);
+            std::uint64_t n{};
+            const auto end = raw.data() + raw.size();
+            const auto parsed = std::from_chars(raw.data(), end, n, 16);
+            if (parsed.ec != std::errc{} || parsed.ptr != end || raw.size() != 16)
+                throw std::runtime_error("Invalid function interval");
+            return n;
+        };
+        if (is_null("start") || is_null("end")) {
+            json += R"(,"size":null,"file_start":null,"file_end":null)";
+            return;
+        }
+        const auto start = address("start"), end = address("end");
+        if (end <= start)
+            throw std::runtime_error("Invalid inline interval");
+        put(json, "size", std::format("{:016x}", end - start));
+        if (is_null("owner_file_start") || is_null("owner_file_end")) {
+            json += R"(,"file_start":null,"file_end":null)";
+            return;
+        }
+        const auto base = address("owner_start"), file = address("owner_file_start");
+        const auto limit = address("owner_file_end");
+        if (base > start || file > limit || end - base > limit - file)
+            throw std::runtime_error("Inconsistent mapped inline interval");
+        put(json, "file_start", std::format("{:016x}", file + (start - base)));
+        put(json, "file_end", std::format("{:016x}", file + (end - base)));
+    }
+
     void check(int rc) const {
         if (rc != SQLITE_OK) {
             throw std::runtime_error(sqlite3_errmsg(db_));
@@ -215,6 +287,8 @@ GROUP BY image_id,scope,family,code,needed ORDER BY image_id,scope,family,code,n
 )sql";
 
 std::string_view needed_evidence(std::string_view entity, const Fields& fields) {
+    if (entity == "function")
+        return "A recorded function definition, entry alias or physical body matching the selector";
     if (entity == "call")
         return "A decoded call site with matching source, caller, target or candidate evidence";
     if (entity == "address_taken")
@@ -404,28 +478,154 @@ struct Plan {
     std::string_view order{};
 };
 
+// Inline instances reference their containing body, not an extent of their own.
+// An extentless public, in contrast, can name several exact entry matches.
+constexpr auto function_bodies = R"sql(
+WITH bodies(body_id) AS (
+    SELECT body_id FROM instance WHERE definition_id=:definition_id
+      AND kind<>'inline' AND body_id IS NOT NULL
+    UNION SELECT body_id FROM entry_alias WHERE definition_id=:definition_id
+    UNION SELECT :body_id WHERE :body_id IS NOT NULL
+)
+)sql";
+
+constexpr auto compiler_relations = R"sql(
+SELECT * FROM compiler_relation
+WHERE (owner_definition_id=:definition_id OR instance_id IN
+       (SELECT id FROM instance WHERE definition_id=:definition_id))
+  AND kind='{}' ORDER BY evidence_id
+)sql";
+
+struct FunctionDetails {
+    explicit FunctionDetails(sqlite3* db)
+        : names(db, "SELECT kind,spelling FROM name WHERE definition_id=:definition_id "
+                    "ORDER BY kind,spelling"),
+          instances(db, R"sql(
+            SELECT i.id AS instance_id,i.definition_id,i.kind,i.body_id,i.start,i.end,i.parent_id,
+                   p.definition_id AS parent_definition_id,i.attribution,i.evidence_id,
+                   r.section,r.start AS owner_start,r.file_start AS owner_file_start,
+                   r.file_end AS owner_file_end
+            FROM instance i LEFT JOIN instance p ON p.id=i.parent_id
+            LEFT JOIN body_range r ON r.body_id=i.body_id AND r.start<=i.start AND r.end>=i.end
+            WHERE i.definition_id=:definition_id ORDER BY i.start,i.end,i.id)sql"),
+          ranges(db, std::string(function_bodies) + R"sql(
+            SELECT * FROM function_range WHERE body_id IN bodies
+            ORDER BY start,end,body_id)sql"),
+          aliases(db, std::string(function_bodies) + R"sql(
+            SELECT * FROM entry_alias WHERE body_id IN bodies
+            ORDER BY body_id,entry,instance_id,spelling)sql"),
+          peers(db, std::string(function_bodies) + R"sql(
+            SELECT i.body_id,i.id AS instance_id,i.definition_id,i.kind,i.start,i.end,i.parent_id,
+                   i.attribution,i.evidence_id,n.kind AS name_kind,n.spelling
+            FROM instance i LEFT JOIN name n ON n.definition_id=i.definition_id
+            WHERE i.body_id IN bodies AND i.definition_id IS NOT :definition_id
+            ORDER BY i.body_id,i.id,n.kind,n.spelling)sql"),
+          signatures(db, R"sql(
+            SELECT f.* FROM instance i CROSS JOIN function_type f ON f.instance_id=i.id
+            WHERE i.definition_id=:definition_id ORDER BY i.id,f.evidence_id)sql"),
+          callers(db, std::format(compiler_relations, "callers")),
+          callees(db, std::format(compiler_relations, "callees")),
+          graph(db, std::string(function_bodies) + R"sql(
+            SELECT b.body_id,b.entry,
+              (SELECT count(*) FROM transfer_body p CROSS JOIN call_site c USING(image_id,site)
+                 WHERE p.body_id=b.body_id AND p.role='caller') AS outgoing_sites,
+              (SELECT count(*) FROM call_site c WHERE c.image_id=b.image_id
+                 AND c.target=b.entry) AS incoming_address_sites,
+              (SELECT count(*) FROM (SELECT DISTINCT image_id,site FROM call_candidate
+                 WHERE body_id=b.body_id)) AS incoming_candidate_sites
+            FROM body_entry b WHERE b.body_id IN bodies ORDER BY b.body_id,b.entry)sql"),
+          protections(db, std::string(function_bodies) + R"sql(
+            SELECT * FROM function_protection WHERE image_id=:image_id AND body_id IN bodies
+            UNION ALL SELECT * FROM function_protection
+              WHERE image_id=:image_id AND body_id IS NULL AND NOT EXISTS(SELECT 1 FROM bodies)
+            ORDER BY body_id,entry_evidence_id)sql") {}
+
+    void append(std::string& json, const Statement& row) {
+        names.append_related(json, "names", row);
+        instances.append_related(json, "instances", row);
+        ranges.append_related(json, "ranges", row);
+        aliases.append_related(json, "entry_aliases", row);
+        peers.append_related(json, "other_instances", row);
+        signatures.append_related(json, "signatures", row);
+        callers.append_related(json, "compiler_callers", row);
+        callees.append_related(json, "compiler_callees", row);
+        graph.append_related(json, "graph", row);
+        protections.append_related(json, "protections", row);
+    }
+
+    Statement names, instances, ranges, aliases, peers, signatures, callers, callees, graph,
+        protections;
+};
+
+Plan lookup_function(bool by_name) {
+    constexpr auto named = R"sql(
+        SELECT d.id,u.image_id,NULL FROM name n CROSS JOIN definition d ON d.id=n.definition_id
+        CROSS JOIN unit u ON u.id=d.unit_id WHERE n.spelling=:name
+        UNION SELECT i.definition_id,a.image_id,NULL FROM entry_alias a
+        CROSS JOIN instance i USING(body_id) WHERE a.spelling=:name AND i.kind<>'inline'
+    )sql";
+    constexpr auto physical = R"sql(
+        SELECT x.definition_id,b.image_id,b.id FROM body b LEFT JOIN (
+            SELECT definition_id FROM instance WHERE body_id=:body_id AND kind<>'inline'
+            UNION SELECT definition_id FROM entry_alias WHERE body_id=:body_id
+        ) x ON true WHERE b.id=:body_id
+    )sql";
+    // Page logical definitions, not the Cartesian product of their names, signatures,
+    // aliases and fragments. A body without a symbol is still a valid physical lookup.
+    return {std::format(R"sql(
+        WITH hits(definition_id,image_id,body_id) AS ({}),
+        links AS (
+            SELECT * FROM hits
+            UNION ALL SELECT h.definition_id,h.image_id,i.body_id FROM hits h
+              CROSS JOIN instance i USING(definition_id) WHERE i.kind<>'inline'
+            UNION ALL SELECT h.definition_id,h.image_id,a.body_id FROM hits h
+              CROSS JOIN entry_alias a USING(definition_id)
+        ), matches AS (
+            SELECT definition_id,image_id,
+                   CASE WHEN count(DISTINCT body_id)=1 THEN min(body_id) END AS body_id,
+                   CASE WHEN count(body_id)=0 THEN 'unknown' ELSE 'matched' END AS status
+            FROM links WHERE :scope='build' OR image_id=:scope GROUP BY image_id,definition_id
+        )
+        SELECT x.image_id,x.body_id,x.definition_id,d.compiler_id,d.line AS definition_line,
+               d.col AS definition_col,d.evidence_id AS definition_evidence_id,
+               coalesce(d.evidence_id,b.evidence_id) AS evidence_id,
+               u.id AS unit_id,u.context,u.object,u.library,s.id AS source_id,s.path,s.mapped_path,
+               s.digest,s.compilation,s.evidence_id AS source_evidence_id,x.status
+        FROM matches x LEFT JOIN definition d ON d.id=x.definition_id
+        LEFT JOIN body b ON b.id=x.body_id
+        LEFT JOIN unit u ON u.id=d.unit_id LEFT JOIN source s ON s.id=d.source_id
+    )sql",
+                        by_name ? named : physical),
+            "function", " ORDER BY x.image_id,x.definition_id"};
+}
+
 struct CallDetails {
-    explicit CallDetails(sqlite3* db)
-        : callers(db, R"sql(
+    explicit CallDetails(sqlite3* db, bool edge = false)
+        : callers(db, std::format(R"sql(
             SELECT t.body_id,i.id AS instance_id,i.definition_id,n.spelling,n.kind,i.evidence_id
             FROM transfer_body t LEFT JOIN instance i ON i.body_id=t.body_id AND i.kind<>'inline'
             LEFT JOIN name n ON n.definition_id=i.definition_id
-            WHERE t.image_id=:image_id AND t.site=:site AND t.role='caller'
-            ORDER BY 1,2,4,5)sql"),
-          targets(db, R"sql(
+            WHERE t.image_id=:image_id AND t.site=:site AND t.role='caller' {}
+            ORDER BY 1,2,4,5)sql",
+                                  edge ? "AND t.body_id=:source_body_id" : "")),
+          targets(db, std::format(R"sql(
             SELECT a.body_id,a.kind AS evidence_kind,a.evidence_id,a.type_evidence_id,i.definition_id,
                    n.kind AS name_kind,n.spelling
             FROM call_target a LEFT JOIN instance i ON i.body_id=a.body_id AND i.kind<>'inline'
             LEFT JOIN name n ON n.definition_id=i.definition_id
-            WHERE a.image_id=:image_id AND a.site=:site ORDER BY 1,2,3,4,5,6)sql"),
-          aliases(db, R"sql(
-            WITH owners(role,body_id) AS (
+            WHERE a.image_id=:image_id AND a.site=:site {} ORDER BY 1,2,3,4,5,6,7)sql",
+                                  edge ? "AND a.body_id=:target_body_id" : "")),
+          aliases(db, std::format(
+                          R"sql(
+            WITH owners(role,body_id) AS ({})
+            SELECT o.role,a.* FROM owners o CROSS JOIN entry_alias a USING(body_id)
+            ORDER BY o.role,a.body_id,a.instance_id,a.spelling)sql",
+                          edge ? "VALUES ('caller',:source_body_id),('target',:target_body_id)"
+                               : R"sql(
                 SELECT 'caller',body_id FROM transfer_body
                 WHERE image_id=:image_id AND site=:site AND role='caller'
                 UNION SELECT 'target',body_id FROM call_target
-                WHERE image_id=:image_id AND site=:site)
-            SELECT o.role,a.* FROM owners o CROSS JOIN entry_alias a USING(body_id)
-            ORDER BY o.role,a.body_id,a.instance_id,a.spelling)sql"),
+                WHERE image_id=:image_id AND site=:site)sql")),
           types(db, "SELECT * FROM site_type WHERE image_id=:image_id AND site=:site ORDER BY "
                     "evidence_id"),
           source(
@@ -453,6 +653,22 @@ struct CallDetails {
 
     Statement callers, targets, aliases, types, source, frames, chain;
 };
+
+std::string selected_bodies(const Fields& fields) {
+    std::string selected = "SELECT b.id,b.image_id FROM body b WHERE 1";
+    if (text(fields, "scope") != "build")
+        selected += " AND b.image_id=:scope";
+    if (fields.contains("body_id"))
+        selected += " AND b.id=:body_id";
+    if (fields.contains("rva"))
+        selected += " AND b.id IN (SELECT body_id FROM body_range WHERE start=:rva)";
+    if (fields.contains("name"))
+        selected +=
+            " AND b.id IN (SELECT i.body_id FROM name n JOIN instance i USING(definition_id) "
+            "WHERE n.spelling=:name AND i.kind<>'inline' "
+            "UNION SELECT body_id FROM entry_alias WHERE spelling=:name)";
+    return selected;
+}
 
 Plan call_plan(const Fields& fields, std::string_view question) {
     const bool slots = question == "slots-of-class";
@@ -521,19 +737,7 @@ Plan call_plan(const Fields& fields, std::string_view question) {
     } else {
         if (!fields.contains("name") && !fields.contains("body_id") && !fields.contains("rva"))
             throw std::invalid_argument("Expected name, body_id or rva");
-        std::string selected =
-            "WITH selected AS MATERIALIZED (SELECT b.id,b.image_id FROM body b WHERE 1";
-        if (text(fields, "scope") != "build")
-            selected += " AND b.image_id=:scope";
-        if (fields.contains("body_id"))
-            selected += " AND b.id=:body_id";
-        if (fields.contains("rva"))
-            selected += " AND b.id IN (SELECT body_id FROM body_range WHERE start=:rva)";
-        if (fields.contains("name"))
-            selected +=
-                " AND b.id IN (SELECT i.body_id FROM name n JOIN instance i USING(definition_id) "
-                "WHERE n.spelling=:name AND i.kind<>'inline' "
-                "UNION SELECT body_id FROM entry_alias WHERE spelling=:name)";
+        auto selected = "WITH selected AS MATERIALIZED (" + selected_bodies(fields);
         if (incoming)
             selected += R"sql(), incoming AS MATERIALIZED (
                 SELECT c.image_id,c.site FROM selected b CROSS JOIN body_range r ON r.body_id=b.id
@@ -556,6 +760,137 @@ Plan call_plan(const Fields& fields, std::string_view question) {
         return {sql, "address_taken", " ORDER BY a.image_id,a.site,a.evidence_id,a.body_id"};
     return {sql, "call", " ORDER BY a.image_id,a.site"};
 }
+
+Plan function_plan(const Fields& fields, bool walk) {
+    for (const auto& [key, value] : fields) {
+        if (key == "limit" || (walk && key == "depth")) {
+            if (value.as_i64().value_or(0) <= 0)
+                throw std::invalid_argument("Expected a positive integer: " + key);
+        } else if (!value.as_string() || value.as_string()->empty()) {
+            throw std::invalid_argument("Expected a nonempty string: " + key);
+        } else if (key != "request" && key != "question" && key != "scope" && key != "name" &&
+                   key != "body_id" && key != "continuation" && !(walk && key == "direction") &&
+                   !(key == "gap_detail" && *value.as_string() == "grouped")) {
+            throw std::invalid_argument("Unsupported selector: " + key);
+        }
+    }
+    if (fields.contains("name") == fields.contains("body_id"))
+        throw std::invalid_argument("Expected exactly one of name or body_id");
+    if (!walk)
+        return lookup_function(fields.contains("name"));
+    const auto direction = text(fields, "direction");
+    if (!fields.contains("depth") || (direction != "callers" && direction != "callees"))
+        throw std::invalid_argument("Expected direction callers or callees and a positive depth");
+    return {selected_bodies(fields), "call", " ORDER BY b.image_id,b.id"};
+}
+
+// Seek only sites for the current body. UNION collapses competing evidence for a
+// physical edge, not different targets. CallDetails retains each evidence record.
+constexpr auto outgoing_edges = R"sql(
+WITH sites AS MATERIALIZED (
+    SELECT c.image_id,c.site,c.target FROM transfer_body p
+    CROSS JOIN call_site c USING(image_id,site)
+    WHERE p.body_id=?1 AND p.role='caller'
+), edges(image_id,site,source_body_id,target_body_id) AS (
+    SELECT s.image_id,s.site,?1,b.body_id FROM sites s
+      CROSS JOIN body_entry b ON b.image_id=s.image_id AND b.entry=s.target
+    UNION SELECT s.image_id,s.site,?1,c.body_id FROM sites s
+      CROSS JOIN call_candidate c USING(image_id,site)
+    UNION SELECT s.image_id,s.site,?1,NULL FROM sites s
+      WHERE NOT EXISTS(SELECT 1 FROM body_entry b WHERE b.image_id=s.image_id AND b.entry=s.target)
+        AND NOT EXISTS(SELECT 1 FROM call_candidate c WHERE c.image_id=s.image_id AND c.site=s.site)
+)
+)sql";
+
+constexpr auto incoming_edges = R"sql(
+WITH incoming AS (
+    SELECT c.image_id,c.site FROM body b CROSS JOIN body_range r ON r.body_id=b.id
+    CROSS JOIN call_site c INDEXED BY calls_by_target ON c.image_id=b.image_id AND c.target=r.start
+    WHERE b.id=?1
+    UNION SELECT image_id,site FROM call_candidate WHERE body_id=?1
+), edges(image_id,site,source_body_id,target_body_id) AS (
+    SELECT i.image_id,i.site,p.body_id,?1 FROM incoming i LEFT JOIN transfer_body p
+      ON p.image_id=i.image_id AND p.site=i.site AND p.role='caller'
+)
+)sql";
+
+constexpr auto edge_details = R"sql(
+SELECT e.image_id,e.site,e.source_body_id,e.target_body_id,a.file_offset,a.kind,a.target,a.slot,
+       a.first_thunk,a.import_id,a.resolution,a.evidence_id,a.transfer_kind,a.raw_target,
+       a.library,a.import_name,a.ordinal,a.caller_body_id,
+       a.target_body_id AS recorded_target_body_id,
+       t.base_register,t.index_register,t.displacement,t.loaded_slot,t.resolution AS operand,
+       CASE WHEN e.source_body_id IS NULL OR (e.target_body_id IS NULL AND a.import_id IS NULL)
+                  OR a.resolution IN ('unresolved','unresolved_thunk','ambiguous_import')
+            THEN 'unknown'
+            WHEN a.transfer_kind IN ('tail_candidate','indirect_tail_candidate')
+                  OR a.caller_body_id IS NULL OR a.resolution='candidates'
+                  OR e.target_body_id IS NOT a.target_body_id THEN 'candidate'
+            ELSE 'definite' END AS confidence
+FROM edges e CROSS JOIN call a USING(image_id,site) CROSS JOIN transfer t USING(image_id,site)
+ORDER BY e.image_id,e.site,e.source_body_id,e.target_body_id
+)sql";
+
+class FunctionWalk {
+  public:
+    FunctionWalk(sqlite3* db, const Fields& fields, Statement& roots)
+        : direction_(text(fields, "direction")), limit_(*fields.at("depth").as_i64()),
+          peer_(direction_ == "callers" ? "source_body_id" : "target_body_id"),
+          edges_(db, std::string(direction_ == "callers" ? incoming_edges : outgoing_edges) +
+                         edge_details) {
+        while (roots.next())
+            enqueue(roots.value("id"));
+    }
+
+    bool next() {
+        while (depth_ == 0 || !edges_.next()) {
+            if (frontier_.empty())
+                return false;
+            const auto [body, depth] = frontier_.front();
+            frontier_.pop_front();
+            depth_ = depth;
+            edges_.restart(*body);
+        }
+        if (!edges_.is_null(peer_))
+            enqueue(edges_.value(peer_));
+        return true;
+    }
+
+    const Statement& row() const { return edges_; }
+
+    void append(std::string& json, bool summary, bool complete = true) const {
+        put(json, "direction", direction_);
+        member(json, "depth");
+        json += std::to_string(summary ? limit_ : depth_);
+        if (summary) {
+            member(json, "depth_limit_reached");
+            json += stopped_ ? "true" : complete ? "false" : "null";
+        }
+    }
+
+  private:
+    void enqueue(std::string_view body) {
+        if (depth_ == limit_) {
+            if (!stopped_ && !seen_.contains(std::string(body)))
+                stopped_ = true;
+            return;
+        }
+        // Only bodies, never paths or edges, are retained. References to set
+        // elements remain valid across rehashes. FIFO gives shortest hop depth.
+        const auto [it, inserted] = seen_.emplace(body);
+        if (inserted)
+            frontier_.emplace_back(&*it, depth_ + 1);
+    }
+
+    std::string_view direction_;
+    std::int64_t limit_;
+    std::string_view peer_;
+    Statement edges_;
+    std::int64_t depth_{};
+    bool stopped_{};
+    std::unordered_set<std::string> seen_;
+    std::deque<std::pair<const std::string*, std::int64_t>> frontier_;
+};
 
 // An unknown end column is not an open-ended range. Reuse the same boundaries when
 // deciding whether an existing line association already represents a declaration.
@@ -605,7 +940,7 @@ Plan source_plan(const Fields& fields, const std::string& filters) {
             " ORDER BY source_id,line_id,instance_id,definition_id"};
 }
 
-Plan plan(sqlite3* db, const Fields& fields) {
+Plan plan(sqlite3* db, const Fields& fields, bool functions) {
     const auto question = text(fields, "question");
     const bool by_definition = fields.contains("definition_id") || fields.contains("name") ||
                                fields.contains("compiler_id") || fields.contains("id");
@@ -616,9 +951,25 @@ Plan plan(sqlite3* db, const Fields& fields) {
     if (text(fields, "request").empty() || question.empty() || text(fields, "scope").empty()) {
         throw std::invalid_argument("Expected nonempty request, question and scope strings");
     }
+    if (question == "lookup-function" || question == "walk-functions") {
+        if (!functions)
+            throw std::invalid_argument("This question requires a functions index");
+        return function_plan(fields, question == "walk-functions");
+    }
+    if (functions &&
+        (question == "address-uses-of" || question == "slots-of-class" ||
+         question == "lookup-source" || question == "explain-presence" ||
+         (question == "candidates-for-site" &&
+          (fields.contains("line") || fields.contains("path") || fields.contains("digest")))))
+        throw std::invalid_argument("This question or selector is unavailable in functions mode");
     if (question == "callers-of" || question == "callees-of" || question == "candidates-for-site" ||
-        question == "address-uses-of" || question == "slots-of-class")
+        question == "address-uses-of" || question == "slots-of-class") {
+        Statement available(db,
+                            "SELECT 1 FROM sqlite_schema WHERE type='view' AND name='entry_alias'");
+        if (!available.next())
+            throw std::invalid_argument("Call evidence unavailable in this index; re-export it");
         return call_plan(fields, question);
+    }
     if (!source && !definition && question != "verify-build" && question != "explain-coverage") {
         throw std::invalid_argument("Unsupported question");
     }
@@ -727,8 +1078,8 @@ std::int64_t resume(const Fields& fields, std::string_view digest) {
     return offset;
 }
 
-void run(sqlite3* db, const Fields& fields, std::string_view digest, std::ostream& output,
-         const char* input_error = nullptr) {
+void run(sqlite3* db, bool functions, const Fields& fields, std::string_view digest,
+         std::ostream& output, const char* input_error = nullptr) {
     std::string base{"{"};
     for (const auto* key : {"request", "question", "scope"}) {
         const auto value = text(fields, key);
@@ -750,26 +1101,39 @@ void run(sqlite3* db, const Fields& fields, std::string_view digest, std::ostrea
         if (input_error) {
             throw std::invalid_argument(input_error);
         }
-        const auto selection = plan(db, fields);
+        const auto selection = plan(db, fields, functions);
+        const bool walking = text(fields, "question") == "walk-functions";
         auto sql = selection.sql;
         sql += selection.order;
         const auto offset = resume(fields, digest);
         const auto* limit_field = find_field(fields, "limit");
         const auto limit =
             limit_field ? limit_field->as_i64().value() : std::numeric_limits<std::int64_t>::max();
-        if (limit < std::numeric_limits<std::int64_t>::max()) {
+        if (!walking && limit < std::numeric_limits<std::int64_t>::max()) {
             sql += " LIMIT " + std::to_string(limit + 1) + " OFFSET " + std::to_string(offset);
         }
-        Statement rows(db, sql.c_str());
-        rows.bind(fields);
+        Statement selection_rows(db, sql);
+        selection_rows.bind(fields);
         std::optional<Details> details;
+        std::optional<FunctionDetails> function_details;
         std::optional<CallDetails> call_details;
+        std::optional<FunctionWalk> walk;
         if (selection.entity == "source" || selection.entity == "definition") {
             details.emplace(db);
-        } else if (selection.entity == "call")
-            call_details.emplace(db);
+        } else if (selection.entity == "function") {
+            function_details.emplace(db);
+        } else if (selection.entity == "call") {
+            call_details.emplace(db, walking);
+            if (walking)
+                walk.emplace(db, fields, selection_rows);
+        }
         complete = true;
-        while (rows.next()) {
+        auto skip = walking ? offset : 0;
+        while (walk ? walk->next() : selection_rows.next()) {
+            if (skip > 0) {
+                --skip;
+                continue;
+            }
             if (count == limit) {
                 complete = false;
                 put(summary, "continuation", cursor(fields, digest, offset + count));
@@ -778,6 +1142,7 @@ void run(sqlite3* db, const Fields& fields, std::string_view digest, std::ostrea
             std::string result = base;
             put(result, "type", "result");
             put(result, "entity", selection.entity);
+            const auto& rows = walk ? walk->row() : selection_rows;
             rows.append_fields(result);
             std::string_view current;
             if (details) {
@@ -786,7 +1151,15 @@ void run(sqlite3* db, const Fields& fields, std::string_view digest, std::ostrea
                 put(result, "status", current);
                 details->append(result, rows);
             } else {
-                current = rows.value("status");
+                if (walk) {
+                    walk->append(result, false);
+                    current = rows.value("confidence") == "unknown" ? "unknown" : "matched";
+                    put(result, "status", current);
+                } else {
+                    current = rows.value("status");
+                }
+                if (function_details)
+                    function_details->append(result, rows);
                 if (call_details)
                     call_details->append(result, rows);
             }
@@ -797,6 +1170,8 @@ void run(sqlite3* db, const Fields& fields, std::string_view digest, std::ostrea
             }
             ++count;
         }
+        if (walk)
+            walk->append(summary, true, complete);
         if (count == 0) {
             missing_entity = selection.entity;
         } else if (text(fields, "question") == "explain-presence" && status != "present" &&
@@ -840,7 +1215,7 @@ void run(sqlite3* db, const Fields& fields, std::string_view digest, std::ostrea
 
 } // namespace
 
-void query(sqlite3* db, std::string_view logical_digest, std::istream& input,
+void query(sqlite3* db, std::string_view logical_digest, bool functions, std::istream& input,
            std::ostream& output) {
     constexpr std::streamsize max_request = 1024 * 1024;
     std::string buffer(max_request + 1, '\0');
@@ -852,7 +1227,7 @@ void query(sqlite3* db, std::string_view logical_digest, std::istream& input,
         if (input.fail()) {
             input.clear();
             input.ignore(std::numeric_limits<std::streamsize>::max(), '\n');
-            run(db, {}, logical_digest, output, "Request exceeds 1 MiB");
+            run(db, functions, {}, logical_digest, output, "Request exceeds 1 MiB");
             continue;
         }
         const auto length = input.gcount() - (input.eof() ? 0 : 1);
@@ -860,11 +1235,11 @@ void query(sqlite3* db, std::string_view logical_digest, std::istream& input,
         if (valid_utf8(line)) {
             const auto parsed = parse_json(line);
             if (parsed && parsed->as_object()) {
-                run(db, *parsed->as_object(), logical_digest, output);
+                run(db, functions, *parsed->as_object(), logical_digest, output);
                 continue;
             }
         }
-        run(db, {}, logical_digest, output, "Expected a UTF-8 JSON object");
+        run(db, functions, {}, logical_digest, output, "Expected a UTF-8 JSON object");
     }
     if (input.bad() || !input.eof()) {
         throw std::runtime_error("Failed to read index query input");

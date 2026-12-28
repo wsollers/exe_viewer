@@ -63,5 +63,6 @@ struct Published {
     explicit Published(const fs::path& output);
     Database db;
     std::string digest;
+    bool functions{};
 };
 } // namespace peelf::index

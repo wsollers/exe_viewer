@@ -90,9 +90,11 @@ struct Word {
 
 class Reader {
   public:
-    Reader(const IBinaryImage& image, Bytes bytes, ClassFactSink& sink)
-        : image_(image), bytes_(bytes), sink_(sink), layout_(TargetLayout::from_image(image)),
-          width_(layout_.pointer_size()), base_(image.image_base()),
+    Reader(const IBinaryImage& image, Bytes bytes, ClassFactSink& sink,
+           std::optional<std::span<const Address>> points)
+        : image_(image), bytes_(bytes), sink_(sink), points_(points),
+          layout_(TargetLayout::from_image(image)), width_(layout_.pointer_size()),
+          base_(image.image_base()),
           limit_(detail::scaled_parse_limit(bytes.size(), 65536, 4, max_address)), budget_(limit_) {
     }
 
@@ -102,6 +104,7 @@ class Reader {
     const IBinaryImage& image_;
     Bytes bytes_;
     ClassFactSink& sink_;
+    std::optional<std::span<const Address>> points_;
     TargetLayout layout_;
     std::size_t width_;
     Address base_;
@@ -131,6 +134,7 @@ class Reader {
 
     void charge(Address amount, Family family, ClassFactRange scope);
     void map_regions();
+    [[nodiscard]] std::vector<Region> table_regions();
     [[nodiscard]] const Region* region(Address va) const;
     [[nodiscard]] Bytes data(Address va) const;
     [[nodiscard]] std::optional<Address> code(Address va) const;
@@ -340,10 +344,41 @@ bool Reader::msvc_type(Address va, std::optional<Address> hierarchy) {
     return true;
 }
 
+std::vector<Region> Reader::table_regions() {
+    if (!points_)
+        return regions_;
+    std::vector<Region> result;
+    if (image_.format() == Format::PE) {
+        std::set<Address> points;
+        for (auto rva : *points_) {
+            const auto va = checked_add_u64(base_, rva);
+            if (va && rva >= width_ && *va % width_ == 0 && data(*va - width_).size() >= 2 * width_)
+                points.insert(*va);
+            else
+                loss(Family::Vtable, Loss::Malformed, {}, "invalid address point",
+                     "file-backed MSVC vftable and locator slot");
+        }
+        for (auto va : points) {
+            const auto header = va - width_;
+            boundaries_.insert(header);
+            result.push_back({header, data(header).first(width_), false});
+        }
+    } else {
+        for (const auto& [va, group] : groups_) {
+            if (!group || !group->size || group->size % width_ || group->size > data(va).size())
+                continue;
+            charge(group->size, Family::Vtable, range(va, group->size));
+            result.push_back({va, data(va).first(static_cast<std::size_t>(group->size)), false});
+        }
+    }
+    return result;
+}
+
 void Reader::msvc_tables() {
     const auto signature = layout_.is_64bit() ? 1u : 0u;
     const auto col_size = layout_.is_64bit() ? 24u : 20u;
-    for (const auto& r : regions_) {
+    const auto regions = table_regions();
+    for (const auto& r : regions) {
         if (r.executable)
             continue;
         const EndianReader rd(r.bytes, layout_);
@@ -393,6 +428,13 @@ void Reader::msvc_tables() {
             boundaries_.insert(col);
             tables_.emplace(point, Table{fact});
         }
+    }
+    if (points_) {
+        for (const auto& region : regions)
+            if (!tables_.contains(region.start + width_))
+                loss(Family::Vtable, Loss::Missing, range(region.start, width_),
+                     "vftable without validated locator", "MSVC RTTI or type records");
+        return;
     }
     for (const auto& symbol : image_.symbols()) {
         const auto va = symbol.virtual_address;
@@ -593,7 +635,7 @@ void Reader::elf_tables() {
     elf_symbols();
     std::set<Address> seen_groups;
     std::map<Address, Address> group_owners;
-    for (const auto& r : regions_) {
+    for (const auto& r : table_regions()) {
         if (r.executable)
             continue;
         const EndianReader rd(r.bytes, layout_);
@@ -905,9 +947,10 @@ Result<void> Reader::run() {
 } // namespace
 
 Result<void> visit_class_facts(const IBinaryImage& image, std::span<const std::uint8_t> file_bytes,
-                               ClassFactSink& sink) {
+                               ClassFactSink& sink,
+                               std::optional<std::span<const std::uint64_t>> vtable_points) {
     try {
-        return Reader(image, file_bytes, sink).run();
+        return Reader(image, file_bytes, sink, vtable_points).run();
     } catch (Error& error) {
         return std::unexpected(std::move(error));
     } catch (const std::exception& ex) {

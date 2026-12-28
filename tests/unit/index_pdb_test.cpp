@@ -85,6 +85,15 @@ std::vector<std::uint8_t> function_id(std::uint32_t type, std::string_view name,
     return make_cv_record(kind, id.data());
 }
 
+std::vector<std::uint8_t> local(std::uint32_t type, std::string_view name,
+                                std::uint16_t flags = 1u) {
+    ByteWriter body;
+    body.u32(type);
+    body.u16(flags);
+    body.cstr(name);
+    return make_cv_record(0x113eu, body.data());
+}
+
 peelf::Result<void> visit(const Msf7Builder& msf, idx::Sink& sink) {
     const auto pe = make_pe64_with_rsds_and_text(guid, 1u, "test.pdb");
     const auto image = peelf::parse_image(pe);
@@ -453,6 +462,116 @@ TEST(IndexPdb, DisjointInlineInstancesPreserveParentContainmentAndPhysicalRecord
     EXPECT_EQ(plain.find("pdb.symbol", "pdb:6").emitted, 4u);
 }
 
+TEST(IndexPdb, MatchesOnlyCompleteTypedParameterListsWithinEachPhysicalScope) {
+    InlineSymbols symbols;
+    symbols.append(local(0x74u, "first"));
+    symbols.append(local(0x74u, "ordinary_local", 0u));
+    symbols.append(local(0x74u, "second"));
+    const auto split = symbols.site(4u, 0x1000u, {12, 4, 8, 12, 5, 19});
+    symbols.append(local(0x74u, "", 0x101u)); // Optimized out, but the slot is recorded.
+    symbols.append(local(0x74u, "right"));
+    symbols.close(split);
+    const auto partial = symbols.site(4u, 0x1000u, {3, 36, 4, 4});
+    symbols.append(local(0x74u, "survivor")); // No way to tell which int survived.
+    symbols.close(partial);
+    const auto inconsistent = symbols.site(4u, 0x1000u, {3, 48, 4, 4});
+    symbols.append(local(0x75u, "wrong_type"));
+    symbols.append(local(0x74u, "other"));
+    symbols.close(inconsistent);
+    const auto truncated = symbols.site(4u, 0x1000u, {3, 56, 4, 4});
+    symbols.append(local(0x74u, "valid"));
+    symbols.append(local(0x74u, "prefix"));
+    symbols.append(words(0x113eu, {0x74u})); // Missing S_LOCAL flags and name.
+    symbols.close(truncated);
+    symbols.append(words(0x1139u, {0x24u, 1u, 0x1001u}));
+    auto msf = symbols.finish();
+    const std::array types{words(0x1201u, {3u, 0x74u, 0x74u, 0u}),
+                           words(0x1008u, {3u, 0x0003'0000u, 0x1000u})};
+    msf.set_stream(2u, make_tpi_stream(types));
+    CallOutput out;
+    ASSERT_TRUE(visit(msf, out));
+    ASSERT_EQ(out.types.size(), 6u);
+    for (const auto& type : out.types) {
+        EXPECT_EQ(type.signature.parameter_count, 2u);
+        EXPECT_TRUE(type.signature.variadic);
+        EXPECT_TRUE(type.signature.object_name.empty());
+    }
+    EXPECT_EQ(out.types[0].signature.parameter_names,
+              (std::vector<std::string>{"first", "second"}));
+    for (const auto n : {1u, 2u})
+        EXPECT_EQ(out.types[n].signature.parameter_names, (std::vector<std::string>{"", "right"}));
+    EXPECT_TRUE(out.types[3].signature.parameter_names.empty());
+    EXPECT_TRUE(out.types[4].signature.parameter_names.empty());
+    EXPECT_TRUE(out.types[5].signature.parameter_names.empty());
+    ASSERT_EQ(out.sites.size(), 1u);
+    EXPECT_TRUE(out.sites.front().signature.parameter_names.empty());
+    EXPECT_EQ(out.find("pdb.symbol", "pdb:6").read, 22u);
+    EXPECT_EQ(out.find("pdb.symbol", "pdb:6").emitted, 6u);
+}
+
+TEST(IndexPdb, MatchesCompleteX64FrameHomesButNotLocalsOrConflictingSlots) {
+    const auto decode = [](std::uint32_t second) {
+        InlineSymbols symbols;
+        ByteWriter frame;
+        frame.u32(56u);
+        frame.u64(0u);
+        frame.u64(0u);
+        frame.u16(0u);
+        frame.u32(0x114200u);
+        symbols.append(make_cv_record(0x1012u, frame.data()));
+        for (auto offset : {second, 32u, 64u}) {
+            ByteWriter reg;
+            reg.u32(offset);
+            reg.u32(0x74u);
+            reg.u16(335u);
+            reg.cstr(offset == 64u ? "first" : "second");
+            symbols.append(make_cv_record(0x1111u, reg.data()));
+        }
+        auto msf = symbols.finish();
+        const std::array types{words(0x1201u, {2u, 0x74u, 0x74u}),
+                               words(0x1008u, {3u, 0x0002'0000u, 0x1000u})};
+        msf.set_stream(2u, make_tpi_stream(types));
+        CallOutput out;
+        EXPECT_TRUE(visit(msf, out));
+        return out.types.at(0).signature;
+    };
+    const auto ok = decode(72u);
+    EXPECT_EQ(ok.parameter_names, (std::vector<std::string>{"first", "second"}));
+    EXPECT_EQ(ok.parameter_name_basis, "S_REGREL32:x64_home");
+    for (const auto offset : {32u, 64u, 68u, 80u})
+        EXPECT_TRUE(decode(offset).parameter_names.empty());
+}
+
+TEST(IndexPdb, SeparatesRecordedThisFromExplicitArgumentsAndNeverInfersItAtASite) {
+    InlineSymbols symbols;
+    symbols.append(local(0x1002u, "this", 5u));
+    symbols.append(local(0x74u, "amount"));
+    symbols.append(words(0x1139u, {0x24u, 1u, 0x1001u}));
+    auto msf = symbols.finish();
+    ByteWriter widget;
+    widget.u32(0x0080'0000u);
+    widget.u32(0u);
+    widget.u64(0u);
+    widget.u16(0u);
+    widget.cstr("Widget");
+    const std::array types{words(0x1201u, {1u, 0x74u}),
+                           words(0x1009u, {3u, 0x1003u, 0x1002u, 0x0001'000bu, 0x1000u, 0u}),
+                           words(0x1002u, {0x1003u, 0x1000cu}),
+                           make_cv_record(0x1505u, widget.data())};
+    msf.set_stream(2u, make_tpi_stream(types));
+    CallOutput out;
+    ASSERT_TRUE(visit(msf, out));
+    ASSERT_EQ(out.types.size(), 1u);
+    const auto& sig = out.types.front().signature;
+    EXPECT_EQ(sig.object_name, "this");
+    EXPECT_EQ(sig.parameter_count, 1u);
+    EXPECT_EQ(sig.parameters, std::vector<std::string>{"int32_t"});
+    EXPECT_EQ(sig.parameter_names, std::vector<std::string>{"amount"});
+    ASSERT_EQ(out.sites.size(), 1u);
+    EXPECT_TRUE(out.sites.front().signature.object_name.empty());
+    EXPECT_TRUE(out.sites.front().signature.parameter_names.empty());
+}
+
 TEST(IndexPdb, InlineProgramsRejectUnprovedEndsSeparatedBasesOverflowAndMalformedTails) {
     InlineSymbols symbols;
     const auto incomplete = symbols.site(4u, 0x1000u, {3, 8, 3, 4});
@@ -581,6 +700,7 @@ TEST(IndexPdb, CallSitesPreserveRawTypesAndDoNotTurnCompilerListsIntoTargets) {
     EXPECT_EQ(out.functions[0].compiler_id, "ipi:4096");
     EXPECT_EQ(out.types[0].signature.type_id, "tpi:4103");
     EXPECT_EQ(out.types[0].signature.parameter_count, 0u);
+    EXPECT_TRUE(out.types[0].signature.parameter_names.empty());
     EXPECT_EQ(out.types[1].function, out.functions[1].locator);
     EXPECT_EQ(out.types[1].signature.parameter_count, 1u);
     EXPECT_TRUE(out.types[1].signature.variadic);
@@ -753,6 +873,7 @@ TEST(IndexPdb, MissingMalformedAndRecursiveSignaturesAreNotEmptyPrototypes) {
         EXPECT_TRUE(site.function.empty()); // Past S_END, even though the RVA overlaps.
         EXPECT_FALSE(site.signature.parameter_count);
         EXPECT_TRUE(site.signature.parameters.empty());
+        EXPECT_TRUE(site.signature.parameter_names.empty());
         EXPECT_FALSE(site.signature.type_id.empty());
     }
     ASSERT_EQ(out.relations.size(), 1u);

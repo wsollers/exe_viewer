@@ -80,10 +80,11 @@ def run(exe, image, companion, root):
         output = root / name
         outcome = call(command, "--output", output, *inputs, *options)
         manifest = json.loads((output / "manifest.json").read_bytes())
-        assert manifest["finished"] and manifest["schema_version"] == 1
+        assert manifest["finished"] and manifest["schema_version"] == 2
         assert manifest["complete"] == (outcome.returncode == 0)
         assert manifest["sha256"] == hashlib.sha256((output / "index.sqlite").read_bytes()).hexdigest()
         with database(output) as db:
+            assert db.execute("PRAGMA user_version").fetchone() == (manifest["schema_version"],)
             assert not db.execute("PRAGMA foreign_key_check").fetchall()
             assert db.execute("PRAGMA integrity_check").fetchone() == ("ok",)
             assert manifest["coverage"] and not manifest["caller_evidence_complete"]
@@ -117,7 +118,7 @@ def run(exe, image, companion, root):
         assert rows[-1]["count"] == len(rows) - 1
         return rows
 
-    assert json.loads(call("--version", codes=(0,)).stdout)["schema_version"] == 1
+    assert json.loads(call("--version", codes=(0,)).stdout)["schema_version"] == 2
     first, one = produce("one")
     assert request(first)[-1]["status"] == "matched"
     assert one["counts"]["transfer"] and one["counts"]["body"] and one["counts"]["definition"]
@@ -129,14 +130,43 @@ def run(exe, image, companion, root):
     assert len(matches) == 2 and matches[0]["site"] == site[0]
     assert {r["body_id"] for r in matches[0]["targets"]} == {r[0] for r in targets}
     assert request(first, question="candidates-for-site", site="not-hex")[-1]["status"] == "error"
+    assert request(first, question="lookup-function", name="main")[-1]["status"] == "error"
     check_queries(exe, first)
     check_observations(exe, first)
+
+    functions, graph = produce("functions", "--mode", "functions")
+    assert graph["mode"] == "functions" and graph["plan"] != one["plan"]
+    for wrong in (dict(schema_version=1), dict(mode="audit"), dict(function_graph_version=2)):
+        (functions / "manifest.json").write_text(json.dumps(graph | wrong), encoding="utf-8")
+        call("query", "--output", functions, codes=(1,))
+    (functions / "manifest.json").write_text(json.dumps(graph), encoding="utf-8")
+    assert request(functions, question="lookup-source", line=1)[-1]["status"] == "error"
+    assert request(functions, question="address-uses-of", name="main")[-1]["status"] == "error"
+    assert request(functions, question="walk-functions", name="main", depth=0,
+                   direction="callees")[-1]["status"] == "error"
+    assert request(functions, question="lookup-function", name="__unrecorded__")[-1]["status"] == "unknown"
+    call("compare", "--output", first, "--other", functions, codes=(1,))
+    call("export", "--output", root / "invalid", *args, "--mode", "other", codes=(1,))
+    mixed = root / "mixed"
+    call("export", "--output", mixed, *args, "--mode", "functions", "--shard", "0/2", codes=(3,))
+    call("export", "--output", mixed, *args, "--mode", "audit", "--shard", "1/2", codes=(3,))
+    call("merge", "--output", mixed, *args, "--mode", "functions", "--shards", "2", codes=(1,))
+    assert not (mixed / "manifest.json").exists()
 
     oracle_file = image.with_name("expected.json")
     if oracle_file.is_file():
         oracle = json.loads(oracle_file.read_bytes())
         check_oracle(first, oracle)
         folded = oracle["scenarios"]["folding"]["names"]
+        folded_hits = [request(functions, question="lookup-function", name=name)[:-1] for name in folded]
+        assert len({r["body_id"] for hits in folded_hits for m in hits for r in m["ranges"]}) == 1
+        assert all(any(m["other_instances"] for m in hits) for hits in folded_hits)
+        inlines = [i for m in request(functions, question="lookup-function", name="inline_leaf")[:-1]
+                   for i in m["instances"] if i["kind"] == "inline"]
+        assert inlines and all(i["parent_id"] and i["body_id"] for i in inlines)
+        for i in inlines:
+            assert int(i["end"], 16) - int(i["start"], 16) == int(i["size"], 16)
+            assert int(i["file_end"], 16) - int(i["file_start"], 16) == int(i["size"], 16)
         callers = [request(first, question="callers-of", name=name)[:-1] for name in folded]
         assert callers[0] and all(rows == callers[0] for rows in callers)
         for call_row in callers[0]:
@@ -145,6 +175,12 @@ def run(exe, image, companion, root):
         bad = image.parent / oracle["mismatch"]
         wrong, _ = produce("substitution", inputs=["--image", image, "--debug", bad])
         assert request(wrong)[-1]["status"] == "mismatched"
+        swapped, _ = produce("wrong-functions", "--mode", "functions",
+                             inputs=["--image", image, "--debug", bad])
+        assert request(swapped)[-1]["status"] == "mismatched"
+        with database(swapped) as db:
+            assert not db.execute("SELECT 1 FROM debug_signature").fetchone()
+            assert not db.execute("SELECT 1 FROM instance WHERE kind='inline'").fetchone()
         check_counter_oracle(exe, first, oracle_file, missing_metadata=wrong)
         with database(wrong) as db:
             assert not db.execute("SELECT 1 FROM line_span").fetchone()
@@ -318,6 +354,11 @@ def run(exe, image, companion, root):
         assert not db.execute("SELECT * FROM call").fetchall()
 
     if companion:
+        absent, _ = produce("missing-functions", "--mode", "functions",
+                            inputs=["--image", image, "--debug", root / "missing.debug"])
+        assert any(g["code"] == "missing_companion" for g in request(absent)[-1]["gaps"])
+        with database(absent) as db:
+            assert not db.execute("SELECT 1 FROM debug_signature").fetchone()
         for name, reason in (("absent", "missing_companion"), ("truncated", "malformed_companion")):
             debug = root / name / companion.name
             if name == "truncated":
@@ -332,6 +373,35 @@ def run(exe, image, companion, root):
     elf, _ = produce("elf", inputs=["--image", base.with_suffix(".elf"),
                                     "--debug", base.with_suffix(".debug")])
     assert request(elf)[-1]["status"] == "matched"
+    graph_elf, _ = produce("elf-functions", "--mode", "functions",
+                           inputs=["--image", base.with_suffix(".elf"), "--debug", base.with_suffix(".debug")])
+    with database(graph_elf) as db:
+        assert not db.execute("SELECT 1 FROM line_span").fetchone()
+        assert db.execute("SELECT 1 FROM function_range WHERE file_start IS NOT NULL").fetchone()
+        assert db.execute("SELECT DISTINCT cfg_declared,cet_compat,guard_membership FROM function_protection"
+                          ).fetchall() == [("not_applicable",) * 3]
+        assert db.execute("SELECT shstk,ibt FROM image_protection").fetchone() == ("set", "set")
+        assert not db.execute("SELECT 1 FROM unscanned WHERE reason='uncovered_executable_segment'").fetchone()
+    # The bundled ELF has a GNU_PROPERTY_X86_FEATURE_1_AND followed by another property.
+    data = base.with_suffix(".elf").read_bytes()
+    feature = bytes.fromhex("020000c0 04000000 03000000 00000000")
+    assert data.count(feature) == 1
+    offset = data.index(feature)
+    for name, flags, expected in (("ibt", 1, ("clear", "set")), ("shstk", 2, ("set", "clear")),
+                                  ("conflict", None, ("unknown", "unknown"))):
+        changed = bytearray(data)
+        if flags is None:
+            changed[offset + 16:offset + 32] = feature
+            changed[offset + 24] = 1
+        else:
+            changed[offset + 8] = flags
+        path = root / (name + ".elf")
+        path.write_bytes(changed)
+        product, _ = produce("property-" + name, "--mode", "functions", inputs=["--image", path])
+        with database(product) as db:
+            assert db.execute("SELECT shstk,ibt FROM image_protection").fetchone() == expected
+            if flags is None:
+                assert db.execute("SELECT 1 FROM gap WHERE code='invalid_protection_record'").fetchone()
     with database(elf) as db:
         assert db.execute("SELECT count(*) FROM transfer").fetchone()[0]
         assert db.execute("SELECT count(*) FROM evidence WHERE format='split'").fetchone()[0] > 1

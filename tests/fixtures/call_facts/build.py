@@ -1,6 +1,7 @@
 """Compile and inspect call witnesses, or verify copied bundles. Never run a target."""
 
 import argparse
+from collections import Counter
 import hashlib
 import json
 import os
@@ -18,6 +19,10 @@ SITES = {"far_call": "direct", "tail_call": "tail", "imported": "import", "delay
          "stubbed": "stub", "by_pointer": "pointer", "by_virtual": "virtual", "no_evidence": "unresolved"}
 APIS = {"import": "normal_api", "delay_import": "late_api", "stub": "stub_api"}
 CLASSES = ("First", "Second")
+GRAPH = {"main": ("far_call", "recursive", "mutual_a", "repeated"), "far_call": ("direct_target",),
+         "recursive": ("recursive",), "mutual_a": ("mutual_b",), "mutual_b": ("mutual_a",),
+         "repeated": ("direct_target", "direct_target")}
+PARAMETERS = ("far_call", "direct_target", "recursive", "mutual_a", "mutual_b", "repeated")
 
 
 def require(ok, reason):
@@ -57,7 +62,7 @@ def build_pe(work):
     run(work, *cl, "/Z7", "/Zo", "/FAsc", "/Gy", "/experimental:deterministic",
         f"/pathmap:{work}=X:\\fixture", "calls.cpp")
     run(work, "link", "/nologo", "/WX", "/Brepro", "/debug:full", "/incremental:no", "/opt:ref,noicf",
-        "/map:calls.map", "/pdbaltpath:calls.pdb", "/delayload:late.dll", "/guard:cf",
+        "/map:calls.map", "/pdbaltpath:calls.pdb", "/delayload:late.dll", "/guard:cf", "/cetcompat",
         "/include:_load_config_used", "/entry:main", "/subsystem:console", "/out:calls.exe",
         "calls.obj", "normal.lib", "late.lib", "delayimp.lib", "kernel32.lib", "ucrt.lib", "vcruntime.lib")
     headers = run(work, "dumpbin", "/nologo", "/nopdb", "/headers", "/imports", "/exports",
@@ -71,9 +76,10 @@ def build_pe(work):
     base = int(match(r"Preferred load address is (\w+)", link_map, "missing PE base")[1], 16)
     symbols = {name: int(value, 16) - base for name, value in
                re.findall(r"^\s*\w+:\w+\s+(\S+)\s+([0-9a-fA-F]{16})\s", link_map, re.M)}
-    sections = re.findall(r"(\w+) virtual address \([^\n]+\n\s*(\w+) size of raw data\n"
-                          r"\s*(\w+) file pointer to raw data", headers)
-    segments = [(int(rva, 16), int(size, 16), int(offset, 16)) for rva, size, offset in sections]
+    sections = re.findall(r"(\S+) name\n\s*(\w+) virtual size\n\s*(\w+) virtual address \([^\n]+\n"
+                          r"\s*(\w+) size of raw data\n\s*(\w+) file pointer to raw data", headers)
+    segments = [(int(rva, 16), min(int(size, 16), int(raw, 16)), int(offset, 16), name)
+                for name, size, rva, raw, offset in sections]
     assembly = run(work, "dumpbin", "/nologo", "/nopdb", "/disasm:nobytes", "calls.exe")
     return base, symbols, segments, listing, assembly, headers, debug
 
@@ -98,26 +104,36 @@ def build_elf(work):
     rows = re.findall(r"^[ \t]*0x[0-9a-f]+[ \t]+\w+[ \t]*$", full, re.M)
     (work / "calls.map").write_text("\n".join(rows) + "\n", encoding="utf-8")
     symbols = {name: int(value, 16) for value, name in (row.split() for row in rows)}
-    headers = run(work, "readelf", "-hlWrd", "calls.elf")
+    headers = run(work, "readelf", "-hlWrdSs", "calls.elf")
     require("Shared library: [libnormal.so]" in headers, "missing normal import provider")
     loads = re.findall(r"^\s*LOAD\s+(\S+)\s+(\S+)\s+\S+\s+(\S+)", headers, re.M)
-    segments = [(int(va, 16), int(size, 16), int(offset, 16)) for offset, va, size in loads]
-    require(min(va for va, _, _ in segments) == 0, "expected a zero-based PIE")
+    loads = [(int(va, 16), int(size, 16), int(offset, 16)) for offset, va, size in loads]
+    require(min(va for va, _, _ in loads) == 0, "expected a zero-based PIE")
+    sections = re.findall(r"^\s*\[\s*\d+\]\s+(\S+)\s+PROGBITS\s+(\w+)\s+(\w+)\s+(\w+)\s+\w+\s+\w*A",
+                          headers, re.M)
+    segments = [(int(va, 16), int(size, 16), int(offset, 16), name) for name, va, offset, size in sections]
+    for start, size, offset, name in segments:
+        require(any(va <= start and start + size <= va + length and raw + start - va == offset
+                    for va, length, raw in loads), f"section and LOAD disagree for {name}")
     assembly = run(work, "objdump", "-d", "-M", "intel", "--no-show-raw-insn", "calls.elf")
     return 0, symbols, segments, listing, assembly, headers, debug
 
 
-def site_types(work, fmt, calls, symbols):
-    if fmt == "elf":
-        return [dict(source=c["source"], rva=c["rva"], **status("DWARF site type not checked", False))
-                for c in calls]
+def read_dia(work, functions, symbols):
     sdk = Path(os.environ["VSINSTALLDIR"]) / "DIA SDK"
     run(work, "cl", "/nologo", "/EHsc", "/W4", "/WX", "/std:c++latest", f"/I{sdk / 'include'}",
         "read_sites.cpp", "/link", f"/libpath:{sdk / 'lib' / 'amd64'}", "diaguids.lib",
         "ole32.lib", "oleaut32.lib", "advapi32.lib")
     text = run(work, str(work / "read_sites.exe"), str(sdk / "bin" / "amd64" / "msdia140.dll"),
-               "calls.pdb", *(str(symbols[c["source"]]) for c in calls))
+               "calls.pdb", *(str(symbols[name]) for name in functions))
     (work / "sites.txt").write_text(text, encoding="utf-8")
+    return text
+
+
+def site_types(fmt, calls, symbols, text):
+    if fmt == "elf":
+        return [dict(source=c["source"], rva=c["rva"], **status("DWARF site type not checked", False))
+                for c in calls]
     results = []
     for call in calls:
         source, rva = call["source"], call["rva"]
@@ -137,13 +153,17 @@ def site_types(work, fmt, calls, symbols):
     return results
 
 
+def file_location(segments, rva, width):
+    matches = [(name, offset + rva - start) for start, size, offset, name in segments
+               if start <= rva and rva + width <= start + size]
+    require(len(matches) == 1, f"missing or ambiguous file mapping at RVA {rva}")
+    return matches[0]
+
+
 def read_pointer(image, segments, rva):
-    for start, size, offset in segments:
-        if start <= rva and rva + 8 <= start + size:
-            at = offset + rva - start
-            require(at + 8 <= len(image), "truncated pointer")
-            return int.from_bytes(image[at:at + 8], "little")
-    raise ValueError(f"unmapped pointer at RVA {rva}")
+    _, at = file_location(segments, rva, 8)
+    require(at + 8 <= len(image), "truncated pointer")
+    return int.from_bytes(image[at:at + 8], "little")
 
 
 def code_rows(assembly, base):
@@ -178,18 +198,24 @@ def import_slot(fmt, symbols, headers, base, kind, name):
     return symbols["__imp_" + name]
 
 
-def find_site(fmt, source, kind, start, code, listing, assembly):
-    mnemonic = "jmp" if kind == "tail" else "call"
+def listing_sites(fmt, source, mnemonic, listing):
     if fmt == "pe":
         proc = match(rf"^{source}\s+PROC([\s\S]*?)^{source}\s+ENDP", listing, f"no listing for {source}")[1]
         rows = re.findall(rf"^ +([0-9a-f]+)\s+(?:[0-9a-f]{{2}}\s+)+{mnemonic}\s+([^\r\n]+)", proc, re.M)
-        require(len(rows) == 1, f"unexpected {source} listing")
-        pc = start + int(rows[0][0], 16)
+        return [(int(offset, 16), operand) for offset, operand in rows]
+    proc = match(rf"^{source}:([\s\S]*?)^\s*\.size\s+{source},", listing, f"no listing for {source}")[1]
+    return [(None, arg) for arg in re.findall(rf"^\s*{mnemonic}\s+([^\r\n]+)", proc, re.M)]
+
+
+def find_site(fmt, source, kind, start, code, listing, assembly):
+    mnemonic = "jmp" if kind == "tail" else "call"
+    rows = listing_sites(fmt, source, mnemonic, listing)
+    require(len(rows) == 1, f"unexpected {source} listing")
+    if fmt == "pe":
+        pc = start + rows[0][0]
         if kind in APIS:
             require(APIS[kind] in rows[0][1], f"wrong API in listing: {source}")
     else:
-        proc = match(rf"^{source}:([\s\S]*?)^\s*\.size\s+{source},", listing, f"no listing for {source}")[1]
-        require(len(re.findall(rf"^\s*{mnemonic}\s", proc, re.M)) == 1, f"unexpected {source} listing")
         linked = match(rf"^([0-9a-f]+) <{source}>:\n((?:[ \t]+[^\n]+\n)+)", assembly,
                        f"no disassembly for {source}")
         require(int(linked[1], 16) == start, f"map and ELF address disagree for {source}")
@@ -254,6 +280,83 @@ def call_records(fmt, base, symbols, code, listing, assembly, headers):
     return calls
 
 
+def function_ranges(fmt, functions, symbols, segments, headers, dia):
+    if fmt == "pe":
+        lengths = {int(start): int(size) for start, size in re.findall(r"^range (\d+) (\d+)$", dia, re.M)}
+        reason = "map RVA, DIA SymTagFunction length and dumpbin section"
+    else:
+        rows = re.findall(r"^\s*\d+:\s+(\w+)\s+(\w+)\s+FUNC\s+\S+\s+\S+\s+\d+\s+(\S+)", headers, re.M)
+        reason = "map RVA, readelf FUNC size and section/LOAD"
+    ranges = []
+    for name in functions:
+        start = symbols[name]
+        if fmt == "pe":
+            length = lengths[start]
+        else:
+            matches = {(int(va, 16), int(size, 0)) for va, size, symbol in rows if symbol == name}
+            require(len(matches) == 1, f"missing or conflicting ELF function: {name}")
+            va, length = matches.pop()
+            require(va == start, f"map and ELF symbol disagree for {name}")
+        require(length > 0, f"empty function: {name}")
+        end = start + length
+        section, begin = file_location(segments, start, length)
+        last_section, last = file_location(segments, end - 1, 1)
+        require(section == last_section, f"split function: {name}")
+        ranges.append(dict(name=name, start_rva=start, end_rva=end, length=length, section=section,
+                           start_file_offset=begin, end_file_offset=last + 1, **status(reason)))
+    return ranges
+
+
+def graph_edges(fmt, base, symbols, ranges, code, listing):
+    edges = []
+    for source, targets in GRAPH.items():
+        start = symbols[source]
+        end = next(r["end_rva"] for r in ranges if r["name"] == source)
+        rows = listing_sites(fmt, source, "call", listing)
+        for target in dict.fromkeys(targets):
+            offsets = [offset for offset, arg in rows if re.match(rf"^{target}\b", arg)]
+            pcs = sorted(pc for pc, (op, arg) in code.items() if start <= pc < end and op == "call"
+                         and re.match(r"^[0-9a-fA-F]+\b", arg) and direct(arg, base) == symbols[target])
+            require(len(pcs) == len(offsets) == targets.count(target), f"missing calls: {source} -> {target}")
+            if fmt == "pe":
+                require(pcs == [start + offset for offset in offsets], f"wrong call offsets in {source}")
+            for pc in pcs:
+                edges.append(dict(source=source, source_rva=start, rva=pc, kind="direct", target=target,
+                                  target_rva=symbols[target], **status("listing and linked direct call")))
+    return edges
+
+
+def function_parameters(fmt, symbols, dia):
+    results = []
+    for name in PARAMETERS:
+        start = symbols[name]
+        row = dict(name=name, rva=start)
+        params = re.findall(rf"^parameter {start} (\d+) (\w+) (\w+)$", dia, re.M)
+        if fmt == "elf":
+            row.update(status("DWARF function parameters not checked", False))
+        elif not params:
+            row.update(status("no verified DIA parameter and calling convention", False))
+        else:
+            require(len(params) == 1 and params[0][1:] == ("x", "u32"), f"unexpected parameter in {name}")
+            convention, param, kind = params[0]
+            row.update(status("DIA DataIsParam and function type"), calling_convention=int(convention),
+                       parameters=[dict(name=param, type=kind)])
+        results.append(row)
+    return results
+
+
+def mitigations(fmt, headers):
+    if fmt == "elf":
+        return status("PE build metadata is not applicable to ELF", False)
+    dll = int(match(r"^\s*(\w+) DLL characteristics$", headers, "missing DLL characteristics")[1], 16)
+    flags = int(match(r"^\s*(\w+) Guard Flags$", headers, "missing Guard Flags")[1], 16)
+    extended = re.search(r"^\s*(\w+) extended DLL characteristics$", headers, re.M)
+    bits = int(extended[1], 16) if extended else None
+    return dict(dll_characteristics=dll, guard_cf=bool(dll & 0x4000), guard_flags=flags,
+                extended_dll_characteristics=bits, cet_compat=None if bits is None else bool(bits & 1),
+                **status("dumpbin optional header, load config and available debug directories"))
+
+
 def data_records(fmt, base, symbols, code, image, segments, listing):
     taken = []
     slots = []
@@ -300,6 +403,54 @@ def root_records(fmt, base, symbols, headers):
     return roots
 
 
+def verify_functions(manifest, symbols, image):
+    ranges = {r["name"]: r for r in manifest["function_ranges"]}
+    require(len(ranges) == len(manifest["function_ranges"])
+            and set(ranges) == symbols.keys() - {"pointer_slot", "address_table"}, "wrong function set")
+    translations = {}
+    for name, row in ranges.items():
+        start, end = row["start_rva"], row["end_rva"]
+        begin, limit = row["start_file_offset"], row["end_file_offset"]
+        require(row["status"] == "verified" and start == symbols[name] and 0 <= begin < limit <= len(image)
+                and end - start == row["length"] == limit - begin, f"invalid function range: {name}")
+        require(row["section"] and translations.setdefault(row["section"], start - begin) == start - begin,
+                f"inconsistent section mapping: {name}")
+    for call in manifest["calls"]:
+        owner = ranges[call["source"]]
+        require(owner["start_rva"] <= call["rva"] < owner["end_rva"], "call outside function")
+    edges = manifest["graph_edges"]
+    expected = Counter((s, t) for s, targets in GRAPH.items() for t in targets)
+    require(Counter((e["source"], e["target"]) for e in edges) == expected
+            and len({e["rva"] for e in edges}) == len(edges), "missing or duplicate graph calls")
+    for edge in edges:
+        owner = ranges[edge["source"]]
+        start, pc, target = edge["source_rva"], edge["rva"], edge["target_rva"]
+        require(edge["status"] == "verified" and edge["kind"] == "direct" and start == owner["start_rva"]
+                and target == symbols[edge["target"]] and start <= pc and pc + 5 <= owner["end_rva"],
+                "invalid graph edge")
+        offset = owner["start_file_offset"] + pc - start
+        displacement = int.from_bytes(image[offset + 1:offset + 5], "little", signed=True)
+        require(image[offset] == 0xE8 and pc + 5 + displacement == target, "wrong linked call bytes")
+    params = manifest["function_parameters"]
+    require([p["name"] for p in params] == list(PARAMETERS), "missing function parameter status")
+    for row in params:
+        require(row["rva"] == symbols[row["name"]] and row["status"] in ("verified", "unsupported"),
+                "wrong function parameter identity")
+        if row["status"] == "verified":
+            require(manifest["format"] == "pe" and type(row["calling_convention"]) is int
+                    and row["parameters"] == [dict(name="x", type="u32")], "wrong function parameter")
+    metadata = manifest["mitigations"]
+    if manifest["format"] == "pe":
+        require(metadata["status"] == "verified" and metadata["guard_cf"] is True
+                and metadata["dll_characteristics"] & 0x4000 and metadata["guard_flags"] & 0x500 == 0x500,
+                "missing Guard CF build flags")
+        bits = metadata["extended_dll_characteristics"]
+        require((bits is None and metadata["cet_compat"] is None)
+                or (bits is not None and bits & 1 and metadata["cet_compat"] is True), "wrong CET metadata")
+    else:
+        require(metadata["status"] == "unsupported", "PE flags reported for ELF")
+
+
 def verify(bundle):
     fmt = bundle.name
     manifest = json.loads((bundle / "expected.json").read_text(encoding="utf-8"))
@@ -309,6 +460,7 @@ def verify(bundle):
     require(manifest["sha256"] == {name: digest(bundle / name) for name in (image, "calls.map", "LICENSE")},
             "bundle digest mismatch")
     symbols = {s["name"]: s["rva"] for s in manifest["symbols"]}
+    verify_functions(manifest, symbols, (bundle / image).read_bytes())
     calls = {c["source"]: c for c in manifest["calls"]}
     required = {name: kind for name, kind in SITES.items() if fmt == "pe" or name != "delayed"}
     require(len(calls) == len(manifest["calls"]) and {k: c["kind"] for k, c in calls.items()} == required,
@@ -341,7 +493,8 @@ def verify(bundle):
     if private.is_file():
         require(digest(private) == manifest["debug"]["sha256"], "wrong private debug companion")
     print(f"{fmt}: {len(calls)} calls; far_call +{calls['far_call']['rva'] - symbols['far_call']}; "
-          f"{len(manifest['virtual_slots'])} virtual slots; {len(manifest['roots'])} roots")
+          f"{len(manifest['virtual_slots'])} virtual slots; {len(manifest['roots'])} roots; "
+          f"{len(manifest['function_ranges'])} ranges; {len(manifest['graph_edges'])} graph calls")
 
 
 def generate(root):
@@ -360,18 +513,27 @@ def generate(root):
     (work / "headers.txt").write_text(headers, encoding="utf-8")
     code = code_rows(assembly, base)
     calls = call_records(fmt, base, symbols, code, listing, assembly, headers)
-    types = site_types(work, fmt, calls, symbols)
     image = IMAGES[fmt]
     taken, slots = data_records(fmt, base, symbols, code, (work / image).read_bytes(), segments, listing)
     roots = root_records(fmt, base, symbols, headers)
     names = [c["source"] for c in calls] + ["main", "direct_target", "pointer_target", "pointer_slot",
                                           "address_table", "table_only"] + [s["target"] for s in slots]
+    names.extend(name for name in GRAPH if name not in names)
+    functions = [name for name in names if name not in ("pointer_slot", "address_table")]
+    dia = read_dia(work, functions, symbols) if fmt == "pe" else ""
+    types = site_types(fmt, calls, symbols, dia)
+    ranges = function_ranges(fmt, functions, symbols, segments, headers, dia)
+    edges = graph_edges(fmt, base, symbols, ranges, code, listing)
+    params = function_parameters(fmt, symbols, dia)
+    metadata = mitigations(fmt, headers)
     scenarios = {c["kind"]: status("listing and linked instruction") for c in calls}
     if fmt == "elf":
         scenarios["delay_import"] = status("PE delay loading is not ELF lazy binding", False)
     guard = any(root["kind"] == "guard_cf" for root in roots)
     scenarios["guard_cf"] = status("load-config FIDs" if guard else "no Guard CF table", guard)
     scenarios["address_taken"] = status("linked data entries and distinct override slots")
+    cet = metadata.get("cet_compat") is not None
+    scenarios["cet_compat"] = status("extended DLL characteristics" if cet else "no PE CET metadata", cet)
     staging = work / fmt
     staging.mkdir()
     for name in (image, "calls.map"):
@@ -383,7 +545,8 @@ def generate(root):
                     map="calls.map", sha256={p.name: digest(p) for p in staging.iterdir()},
                     symbols=[dict(name=name, rva=symbols[name]) for name in names], calls=calls,
                     debug=debug, site_types=types, virtual_slots=slots, address_taken=taken,
-                    roots=roots, scenarios=scenarios)
+                    roots=roots, scenarios=scenarios, function_ranges=ranges, graph_edges=edges,
+                    function_parameters=params, mitigations=metadata)
     (staging / "expected.json").write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n",
                                            encoding="utf-8", newline="\n")
     verify(staging)

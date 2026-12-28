@@ -35,6 +35,7 @@ class Writers {
     void add(unsigned shard, std::function<void(Database&)> write);
     void finish();
     unsigned count() const { return opts_.shards; }
+    bool functions() const { return opts_.functions; }
     bool enabled(unsigned shard) const { return !opts_.single || *opts_.single == shard; }
 
   private:
@@ -50,7 +51,7 @@ class Writers {
 };
 
 void extract(const Options&, const Plan&, Writers&);
-void associate(Database&);
+void associate(Database&, bool functions);
 void resolve_calls(Database&);
 void associate_calls(Database&);
 } // namespace peelf::index

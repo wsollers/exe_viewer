@@ -113,6 +113,7 @@ constexpr std::uint16_t kSGData32 = 0x110du;
 constexpr std::uint16_t kSPub32 = 0x110eu;
 constexpr std::uint16_t kSLProc32 = 0x110fu;
 constexpr std::uint16_t kSGProc32 = 0x1110u;
+constexpr std::uint16_t kSFrameProc = 0x1012u;
 constexpr std::uint16_t kSRegRel32 = 0x1111u;
 constexpr std::uint16_t kSTrampoline = 0x112cu;
 constexpr std::uint16_t kSSepCode = 0x1132u;
@@ -2942,6 +2943,12 @@ struct PdbTypeIndex {
           ipi(msf, 4u, sink, calls != nullptr) {}
 };
 
+struct PdbParameter {
+    std::uint32_t type;
+    std::string name;
+    std::optional<std::uint32_t> home_slot{};
+};
+
 // Only follow types reachable from this signature. In particular, never walk a
 // class's field list, and bound both depth and fan-out of nested callback types.
 class PdbCallDecoder {
@@ -2950,13 +2957,14 @@ class PdbCallDecoder {
 
     explicit PdbCallDecoder(const PdbTypeRecords& tpi) : tpi_(tpi) {}
 
-    [[nodiscard]] Status read(std::uint32_t id, index::CallSignature& sig) {
+    [[nodiscard]] Status read(std::uint32_t id, index::CallSignature& sig,
+                              std::span<const PdbParameter> locals) {
         sig.type_id = std::format("tpi:{}", id);
         std::vector<std::uint8_t> scratch;
         for (std::size_t depth = 0; depth < kMaxTypeResolveDepth; ++depth) {
             const auto [kind, data] = tpi_.lookup(id, scratch);
             if (kind == kLfProcedure || kind == kLfMFunction) {
-                procedure(sig, kind, data, depth);
+                procedure(sig, kind, data, depth, locals);
                 if (sig.parameter_count && sig.parameters.size() != *sig.parameter_count) {
                     sig.parameter_count.reset();
                     sig.parameters.clear();
@@ -2980,8 +2988,44 @@ class PdbCallDecoder {
 
     void loss(Status reason) { status_ = std::max(status_, reason); }
 
+    void parameter_names(index::CallSignature& sig, std::span<const PdbParameter> locals,
+                         std::span<const std::uint8_t> args, std::uint32_t object) const {
+        if (locals.empty() || sig.pointer)
+            return;
+        const bool homes = locals.front().home_slot.has_value();
+        if (homes && (sig.convention != "__cdecl" || sig.variadic ||
+                      (object && locals.front().name != "this")))
+            return;
+        auto remaining = kIndexSignatureBytes - work_.used();
+        if (locals.front().name == "this") {
+            if (!object || object != locals.front().type || remaining < locals.front().name.size())
+                return;
+            sig.object_name = locals.front().name;
+            remaining -= sig.object_name.size();
+            locals = locals.subspan(1u);
+        }
+
+        // S_LOCAL has no ordinal. Missing, extra or reordered records must not
+        // shift names onto different LF_ARGLIST slots, even for repeated types.
+        if (locals.size() != sig.parameters.size())
+            return;
+        std::size_t bytes = 0;
+        for (std::size_t i = 0; i < locals.size(); ++i) {
+            if (locals[i].type != load_u32_le(args, 4u + i * 4u))
+                return;
+            bytes += locals[i].name.size();
+        }
+        if (!bytes || bytes + locals.size() * sizeof(std::string) > remaining)
+            return;
+        sig.parameter_name_basis = homes ? "S_REGREL32:x64_home" : "S_LOCAL";
+        sig.parameter_names.reserve(locals.size());
+        for (const auto& param : locals)
+            sig.parameter_names.push_back(param.name);
+    }
+
     void procedure(index::CallSignature& sig, std::uint16_t kind,
-                   std::span<const std::uint8_t> data, std::size_t depth) {
+                   std::span<const std::uint8_t> data, std::size_t depth,
+                   std::span<const PdbParameter> locals = {}) {
         sig.member = kind == kLfMFunction;
         if (data.size() < (sig.member ? 24u : 12u)) {
             loss(Status::Malformed);
@@ -3034,6 +3078,8 @@ class PdbCallDecoder {
                 return;
             sig.parameters.push_back(std::move(text));
         }
+        if (args.data.size() == 4u + count * 4u)
+            parameter_names(sig, locals, args.data, sig.member ? load_u32_le(data, 8u) : 0u);
     }
 
     [[nodiscard]] std::string name(std::uint32_t id, std::size_t depth) {
@@ -3738,7 +3784,7 @@ class PdbCallVisitor {
     index::Counts functions_, signatures_, sites_, callers_, callees_, thunks_;
 
     void signature(std::uint32_t off, std::uint64_t start, std::uint64_t size, std::uint32_t id,
-                   index::CallSignature& result) {
+                   index::CallSignature& result, std::span<const PdbParameter> locals = {}) {
         ++signatures_.read;
         const auto end = size ? std::optional{start + size} : std::nullopt;
         if (!id) {
@@ -3747,7 +3793,7 @@ class PdbCallVisitor {
                        "CodeView procedure type or IPI function ID with a type", start, end);
             return;
         }
-        switch (PdbCallDecoder(types_.tpi).read(id, result)) {
+        switch (PdbCallDecoder(types_.tpi).read(id, result, locals)) {
         case PdbCallDecoder::Status::Complete:
             ++signatures_.emitted;
             break;
@@ -3910,10 +3956,11 @@ class PdbCallVisitor {
           callees_(scope.counts("pdb.callees", "CodeView S_CALLEES IPI entries")),
           thunks_(scope.counts("pdb.thunk", "CodeView S_THUNK32 and S_TRAMPOLINE records")) {}
 
-    void function(const index::Function& fn, std::uint32_t off, std::uint32_t type) {
+    void function(const index::Function& fn, std::uint32_t off, std::uint32_t type,
+                  std::span<const PdbParameter> locals) {
         ++functions_.read;
         index::FunctionType result;
-        signature(off, fn.start, fn.size, type, result.signature);
+        signature(off, fn.start, fn.size, type, result.signature, locals);
         if (!type) {
             ++functions_.skipped;
             return;
@@ -3982,6 +4029,92 @@ class PdbSymbolVisitor {
             return false;
         const auto kind = load_u16_le(header, 2u);
         return site ? kind == kSInlineSiteEnd : (kind == kSEnd || kind == kSProcIdEnd);
+    }
+
+    // Look ahead once per validated scope, not once per disjoint inline extent.
+    // Only the main walk counts records. Skip nested scopes by their checked ends.
+    [[nodiscard]] std::vector<PdbParameter> parameters(const PdbOwner& owner,
+                                                       std::uint32_t pos) const {
+        std::vector<PdbParameter> result;
+        std::vector<PdbParameter> homes;
+        std::optional<std::uint32_t> frame;
+        const bool x64 = !owner.inlinee && addresses_.image.architecture() == Architecture::X86_64;
+        std::vector<std::uint8_t> scratch;
+        detail::ParseBudget work{kIndexSignatureBytes};
+        while (pos < owner.end) {
+            if (owner.end - pos < 4u)
+                return {};
+            const auto header = msf_.window(module_.stream, pos, 4u, scratch);
+            const auto length = load_u16_le(header, 0u);
+            const auto kind = load_u16_le(header, 2u);
+            if (length < 2u || length + 2u > owner.end - pos || !work.charge(length + 2u))
+                return {};
+            const auto next = pos + length + 2u;
+            const bool site = kind == kSInlineSite || kind == kSInlineSite2;
+            if (site || kind == kSBlock32 || kind == kSSepCode || kind == kSThunk32) {
+                if (length < 10u)
+                    return {};
+                const auto scope = msf_.window(module_.stream, pos + 4u, 8u, scratch);
+                const auto end = load_u32_le(scope, 4u);
+                if (load_u32_le(scope, 0u) != owner.record || end > owner.end - 4u ||
+                    !scope_end(end, next, site))
+                    return {};
+                pos = end + 4u;
+                continue;
+            }
+            if (procedure(kind) || kind == kSEnd || kind == kSProcIdEnd || kind == kSInlineSiteEnd)
+                return {};
+            if (x64 && kind == kSFrameProc) {
+                const auto data = msf_.window(module_.stream, pos + 4u, length - 2u, scratch);
+                if (data.size() < 26u || frame)
+                    return {};
+                const auto flags = load_u32_le(data, 22u);
+                if ((flags & 1u) == 0 && ((flags >> 16u) & 3u) == 1u)
+                    frame = load_u32_le(data, 0u);
+            } else if (kind == kSRegRel32 && frame && result.empty()) {
+                // Unoptimized x64 often records only frame-relative symbols. Match
+                // complete typed home slots above the return address, never locals.
+                const auto data = msf_.window(module_.stream, pos + 4u, length - 2u, scratch);
+                if (data.size() < 11u)
+                    return {};
+                const auto off = load_u32_le(data, 0u);
+                if (load_u16_le(data, 8u) == 335u && off > *frame && off <= INT32_MAX) {
+                    const auto delta = off - *frame;
+                    if (delta % 8u || !work.charge(sizeof(PdbParameter)))
+                        return {};
+                    std::size_t cursor = 10u;
+                    auto name = read_cstr(data, cursor);
+                    if (!name || name->empty())
+                        return {};
+                    homes.push_back({load_u32_le(data, 4u), std::move(*name), delta / 8u - 1u});
+                }
+            } else if (kind == kSLocal) {
+                const auto data = msf_.window(module_.stream, pos + 4u, length - 2u, scratch);
+                if (data.size() < 7u)
+                    return {};
+                const auto flags = load_u16_le(data, 4u);
+                if (flags & 1u) { // CV_LVARFLAGS.fIsParam
+                    // A component, alias or return slot is not a source formal.
+                    constexpr auto indirect = 0x10u | 0x40u | 0x80u;
+                    if ((flags & indirect) || !work.charge(sizeof(PdbParameter)))
+                        return {};
+                    std::size_t cursor = 6u;
+                    auto name = read_cstr(data, cursor);
+                    if (!name || (*name == "this" && !result.empty()))
+                        return {};
+                    result.push_back({load_u32_le(data, 0u), std::move(*name)});
+                }
+            }
+            pos = next;
+        }
+        if (result.empty() && !homes.empty()) {
+            std::ranges::sort(homes, {}, &PdbParameter::home_slot);
+            for (std::size_t i = 0; i < homes.size(); ++i)
+                if (homes[i].home_slot != i)
+                    return {};
+            return homes;
+        }
+        return result;
     }
 
     void emit(index::Function& fn, std::string locator, index::Counts& counts) const {
@@ -4082,6 +4215,9 @@ class PdbSymbolVisitor {
         fn.compiler_id = std::format("ipi:{}", id);
         if (c13_)
             c13_->inline_source(id, fn);
+        std::vector<PdbParameter> locals;
+        if (calls_ && inlinee.type)
+            locals = parameters(child, next);
         for (std::size_t i = 0; i < child.size(); ++i) {
             const auto range = child.extent(i);
             fn.start = child.base + range.start;
@@ -4092,7 +4228,7 @@ class PdbSymbolVisitor {
                            fn.start, fn.start + fn.size);
             emit(fn, child.locator(scope_, i), extents_);
             if (calls_)
-                calls_->function(fn, off, inlinee.type);
+                calls_->function(fn, off, inlinee.type, locals);
         }
         ++sites_.emitted;
         active_extents_ += child.more.capacity();
@@ -4149,7 +4285,12 @@ class PdbSymbolVisitor {
             malformed(counts, off, "invalid-symbol-name");
             return;
         }
-        if (pub && !(load_u32_le(data, 0u) & (kPubSymFlagFunction | 1u))) {
+        const bool data_public = pub && !(load_u32_le(data, 0u) & (kPubSymFlagFunction | 1u));
+        if (data_public && scope_.sink.wants_vtable_points() && !name->starts_with("??_7")) {
+            ++counts.coalesced;
+            return;
+        }
+        if (data_public && !scope_.sink.wants_vtable_points()) {
             ++counts.skipped;
             scope_.gap(counts.family, off, "noncode-public", "Code or function flag on S_PUB32");
             return;
@@ -4164,6 +4305,11 @@ class PdbSymbolVisitor {
         const auto rva = addresses_.range(segment, offset, size);
         if (!rva) {
             malformed(counts, off, "invalid-symbol-rva");
+            return;
+        }
+        if (data_public) {
+            scope_.sink.vtable_point(*rva);
+            ++counts.coalesced;
             return;
         }
         index::Function fn;
@@ -4189,7 +4335,11 @@ class PdbSymbolVisitor {
         emit(fn, scope_.at(off), counts);
         if (calls_ && !pub) {
             const auto id = load_u32_le(data, 24u);
-            calls_->function(fn, off, fn.compiler_id.empty() ? id : types_.ipi.function(id).type);
+            const auto type = fn.compiler_id.empty() ? id : types_.ipi.function(id).type;
+            std::vector<PdbParameter> locals;
+            if (type && !owners_.empty())
+                locals = parameters(owners_.back(), next);
+            calls_->function(fn, off, type, locals);
         }
     }
 
@@ -4200,7 +4350,10 @@ class PdbSymbolVisitor {
         : msf_(msf), addresses_(addresses), types_(types), module_(module), c13_(c13),
           scope_(sink, module.stream),
           procedures_(scope_.counts("pdb.proc", "CodeView PROC records")),
-          publics_(scope_.counts("pdb.public", "CodeView S_PUB32 records")),
+          publics_(scope_.counts("pdb.public", sink.wants_vtable_points()
+                                                   ? "CodeView S_PUB32; non-code publics counted "
+                                                     "together, vftable points retained for RTTI"
+                                                   : "CodeView S_PUB32 records")),
           sites_(scope_.counts("pdb.inline", "CodeView S_INLINESITE and S_INLINESITE2 records")),
           extents_(scope_.counts("pdb.inline_extent", "Disjoint decoded inline extents")),
           fragments_(scope_.counts("pdb.fragment", "CodeView S_SEPCODE records")) {
@@ -4423,7 +4576,8 @@ Result<void> index::visit_pdb(std::span<const std::uint8_t> bytes, const IBinary
         PdbC13 c13(scope, base, MsfSlice(*msf, stream).subspan(base, module->c13), names,
                    names_limited);
         PdbSymbolVisitor(*msf, addresses, types, *module, &c13, sink).walk();
-        c13.emit(addresses);
+        if (sink.wants_line_spans())
+            c13.emit(addresses);
         ++modules.emitted;
     }
     sink.counts(modules);

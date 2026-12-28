@@ -15,6 +15,11 @@ struct CallSignature {
     std::optional<std::uint32_t> parameter_count;
     std::vector<std::string> parameters;
     bool member{}, pointer{}, variadic{};
+    // Empty if no names were recorded; otherwise parallel to parameters, with
+    // an empty string for each unnamed slot. Never synthesize an object name.
+    std::vector<std::string> parameter_names{};
+    std::string object_name{};
+    std::string parameter_name_basis{};
 };
 
 struct FunctionType {

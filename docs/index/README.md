@@ -1,6 +1,6 @@
 # PEELF whole-image index
 
-**Living design, schema 1.** The question is about one source construct, one identified build
+**Living design, schema 2.** The question is about one source construct, one identified build
 and one declared scope. A name, the first address near a line, or a sample of the call graph
 cannot answer it. The index preserves competing records and distinguishes what the producer
 processed from what the build actually recorded. It does not execute the image, discover
@@ -14,20 +14,24 @@ the stated inputs. **Unverified** means code exists but that acceptance case has
 
 | Capability | Windows | Linux | Boundary |
 |---|---|---|---|
-| [Schema](schema.sql), SQL view creation | Verified with native SQLite | Unverified | Schema 1; reject incompatible `user_version` |
+| [Schema](schema.sql), SQL view creation | Verified with native SQLite | Unverified | Schema 2 writes; legacy schema 1 audit reads only |
 | PE with explicit MSF 7 PDB | Verified on optimized x64 pair and same-name substitution | Unverified | Built-in CodeView; GUID and age, not the filename |
 | ELF with explicit DWARF | Verified on split x64 example | Unverified | Separate build ID or applicable debuglink CRC; no symbol search |
 | Embedded ELF DWARF | Unverified | Unverified | Use the original image without `--debug` |
 | Manifest inventory, SHA-256, remaps, disposition evidence | Omission, wrong digest, scoped removal and conflict checked | Unverified | Normalized evidence supplied by the build; no automatic parsing of arbitrary compiler logs |
 | Whole-image calls, jumps and optimized tails | Verified on 11 x64 instruction witnesses | Unverified | Capstone 5.0.6; [architecture matrix](transfers.md) |
+| [Function graph](#symbol-first-function-graph) | Checked x64 PE boundaries, arguments, cycles, aliases, two-way traversal, CFG and CET; split x64 ELF ranges and GNU properties | Unverified | Recorded extents and selected target evidence only; no general value recovery |
 | SQLite publication, sharding, JSONL query | Verified on small inputs; large first-checkpoint 1/1 and 8/4 records and queries agreed | Unverified | Independent K/N jobs verified on small fixtures only |
 | Independent observations and two-build comparison | Verified fixture counters (including scoped loss, zero and shared body) and companion substitution | Unverified | [Body counters and digest comparisons](observations.md); no source-level execution inference from a body probe |
 | Automatic DWO/DWP discovery, DIA fallback, indirect-target proofs | Unsupported | Unsupported | Missing evidence stays unknown |
 | Native packages and large-input certification | Local staging only; large exports published with explicit gaps | Unverified | Release, cross-host parity and scale completeness remain separate gates |
 
-The windowed reader and manifest are the first checkpoint. The call-fact additions below
-require a new export; the first checkpoint's databases lack these tables. Do not mix
-shard receipts or assume that the same schema major guarantees the optional features.
+The default mode is `audit`. Schema 2 adds mode metadata, file offsets, parameter names
+and image declarations. Check the manifest version and SQLite `user_version` together;
+use explicit column lists rather than assuming the old `SELECT *` shapes. Existing
+schema 1 publications without a mode are read as audit indexes, not upgraded in place.
+The first checkpoint's databases lack the later call-fact tables. Re-export to add
+missing features. Do not mix shard receipts across schemas, builds or modes.
 Check `manifest.json` `families` and `sqlite_schema` before requesting the expanded views.
 Shards, disposition records, observations and comparisons have separate acceptance
 checks. The [native package workflow](../../.github/workflows/index-packages.yml)
@@ -41,7 +45,7 @@ are not a cross-host comparison.
 |---|---|---|
 | `call`, `thunk` | Verified direct call at +6,148 bytes, optimized tail, normal and delay imports and jump stub | Direct destination and final target are distinct. Not an exhaustive linker-stub recognizer |
 | `indirect_call`, `site_type` | Verified pointer slot, two override candidates at byte offset 8, typed but unresolved register call | No runtime target or object-type proof. Unrecorded signatures remain unknown |
-| `address_taken`, `root`, `guard_table`, `guard_target` | Verified four recorded data pointers including table-only use, entry, export and 21 Guard function IDs | Guard eligibility is not a root or a call. Runtime initialization, exception records and address provenance can be incomplete |
+| `address_taken`, `root`, `guard_table`, `guard_target` | Verified four recorded data pointers including table-only use, entry, export and the compiler fixture's Guard function IDs | Guard eligibility is not a root or a call. Runtime initialization, exception records and address provenance can be incomplete |
 | `class_base`, `vtable`, `vtable_slot` | Verified two MSVC overrides from RTTI | Raw descriptors and ABI offsets, not unique class names. Unknown array bounds and virtual-base offsets remain explicit |
 | `function_type`, `compiler_relation`, `debug_thunk` | Built-in CodeView reader; five exact-site signatures checked against independent DIA readings | Not general TPI layout export. DWARF same-unit type and call-site decoding implemented; no independent ELF site-type oracle |
 | `unscanned`, `family_status` | Executable intervals, plus scope-wide losses | Empty ranges alone do not certify transfer coverage |
@@ -62,7 +66,7 @@ are not a cross-host comparison.
    Preserve the source spelling and its remap, compilation context and content digest
    separately. All stored addresses are **16 lowercase hexadecimal digits**, in bytes
    relative to the image base. Ranges are half-open. Null endpoints are unknown.
-4. The scanner decodes file-backed executable sections, not an entry-root traversal. It
+4. In audit mode the scanner decodes file-backed executable sections, not an entry-root traversal. It
    retains instruction site, transfer kind, mnemonic, target when known and resolution.
    A direct jump to a different known entry is a *tail candidate*, not proof that a
    compiler optimized a call. Local branches, conditional transfers, dispatch and
@@ -122,6 +126,89 @@ Use `scope:"build"` or an image ID. Prefer a source digest and exact compilation
 Each request ends with a terminal summary even with zero rows. Continue a limited result
 with its `continuation` on the same query and immutable index. Do not interpret a partial
 page as complete.
+
+## Symbol-first function graph
+
+Use `--mode functions` for an offline graph instead of a whole-image instruction
+audit. Use a new output directory and the same mode for every shard and `merge`.
+The manifest identifies `mode:"functions"` and `function_graph_version:1`.
+For the [redistributable Windows example](../../tests/fixtures/call_facts/README.md),
+generate the matching image and PDB locally, then run in PowerShell:
+
+```powershell
+python tests\fixtures\call_facts\build.py --out C:\scratch\call-facts
+peelf-index export --mode functions --image C:\scratch\call-facts\pe\calls.exe --debug C:\scratch\call-facts\work-pe\calls.pdb --output graph-out --threads 8 --shards 4
+@'
+{"request":"fn","scope":"image-1","question":"lookup-function","name":"far_call","gap_detail":"grouped"}
+{"request":"out","scope":"image-1","question":"walk-functions","name":"main","direction":"callees","depth":2,"limit":100,"gap_detail":"grouped"}
+{"request":"in","scope":"image-1","question":"walk-functions","name":"direct_target","direction":"callers","depth":2,"limit":100,"gap_detail":"grouped"}
+'@ | peelf-index query --output graph-out
+```
+
+An incomplete export (exit 3) can still be queried if `finished:true`. With a split
+ELF, substitute `--image sample.elf --debug sample.debug`; omit `--debug` for
+embedded DWARF. Rejected or missing symbols do not contaminate independent image
+evidence. An empty answer is **unknown**, not a proof of no callers or unreachable code.
+
+`lookup-function` returns every matching definition, not just the first spelling.
+Both queries accept exactly one `name` or `body_id`. Use an ID from `ranges` to
+follow one physical body. `instances` retains inlines and parentage, `entry_aliases`
+and `other_instances` preserve competing names and owners. Each `ranges` item
+reports the image, section, start, exclusive end, byte size, file interval and
+extent evidence. All address and size strings are fixed-width hex. For example,
+these fields from one x64 `far_call` build agree with the map, DIA and section
+headers (addresses may vary by toolchain):
+
+```json
+{"image_id":"image-1","section":".text","start":"00000000000010d0","end":"00000000000028e1","size":"0000000000001811","file_start":"00000000000004d0","file_end":"0000000000001ce1"}
+```
+
+That is **6,161 bytes**. Endpoints are exclusive in both coordinate systems.
+Keep each disjoint range separate. An extentless symbol has a null instance end;
+no next symbol is used as a boundary. Missing or ambiguous backing gives null
+offsets. For a fully backed range, `file_start + (rva - start)` addresses its
+bytes, and the inverse subtracts `file_start` and adds `start`. Edge `site` and
+`file_offset` locate the instruction, not its target.
+
+The same lookup reports `graph` adjacency counts, `signatures`, separate
+`compiler_callers` and `compiler_callees`, and `protections`. The example records
+`uint32_t __cdecl far_call(uint32_t x)`. `parameters` holds ordered explicit types;
+`parameter_names` aligns names when available. Null means unavailable, not `[]`
+with a recorded count of zero. `parameter_name_basis` identifies CodeView
+`S_LOCAL`, a complete typed x64 frame-home match, or DWARF formal parameters.
+`member`, `object_name`, `variadic`, `return_type` and `convention` describe the
+record, not argument values. The implicit object is not an extra explicit parameter.
+Compiler relations without an exact PC are not turned into instruction edges.
+
+`walk-functions` follows `main` to `far_call` to `direct_target` or traverses
+the same chain backwards. It expands each body once in breadth-first order,
+retains recursion and repeated sites, and reports `depth_limit_reached` separately
+from result pagination. Use positive `depth` and an optional positive `limit`;
+resume an incomplete page with its `continuation` and the same request. Inspect
+`confidence` per edge: `definite` is a static binding, `candidate` includes tails,
+ambiguous ownership and pointer or virtual alternatives, and `unknown` preserves
+unresolved sites. A candidate path is not proof of execution. The type of an
+incoming function pointer alone cannot identify its value.
+
+On PE, `cfg_declared` is the optional-header flag and `cfg_instrumented` is the
+load-config flag. `guard_table_present` and `guard_membership` distinguish recorded
+entry membership from declaration; `not_listed` requires a complete present table.
+`cet_compat` is x86 extended DLL compatibility metadata. ELF x86 `shstk` and `ibt`
+are advertised GNU properties for shadow stacks and forward-edge branch tracking,
+respectively. Missing or conflicting declarations stay unknown; inapplicable fields
+are marked separately. Neither flags nor table membership prove that a particular
+site was checked, that enforcement is active or that a function is protected from ROP.
+
+The producer scans the union of recorded function ranges, including available PE
+unwind extents and sized ELF functions. It probes selected jump stubs, static pointer
+slots and, for typed virtual calls, symbol-backed tables (MSVC vftable publics or
+sized ELF groups). Stripped tables and unresolved dynamic targets can be missed.
+`function_bytes` measures only the requested union; code outside it is not covered.
+`unscanned` describes losses within that scope. No full line-span, general address-use,
+root or linker-disposition audit is produced. Use `audit` for source-line queries,
+address-use or class inventory, comparisons and observations. `verify-build`,
+`explain-coverage`, `lookup-definition`, `callers-of`, `callees-of` and exact-PC
+`candidates-for-site` remain available within the function scope.
 
 ## Call evidence and read-only queries
 
