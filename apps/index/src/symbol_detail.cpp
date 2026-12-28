@@ -2,19 +2,12 @@
 #include "symbol_detail.hpp"
 #include "export.hpp"
 
-#include <peelf/symbols/index/variable_records.hpp>
-
 #include <algorithm>
 #include <charconv>
 #include <format>
 #include <set>
 
 namespace peelf::index {
-namespace {
-struct Locator {
-    std::uint32_t stream{}, record{};
-};
-
 std::uint64_t address_value(std::string_view text) {
     std::uint64_t value{};
     const auto end = text.data() + text.size();
@@ -23,6 +16,11 @@ std::uint64_t address_value(std::string_view text) {
         throw std::invalid_argument("Expected a fixed-width hex RVA");
     return value;
 }
+
+namespace {
+struct Locator {
+    std::uint32_t stream{}, record{};
+};
 
 Locator locator(std::string_view text) {
     Locator result;
@@ -125,6 +123,13 @@ std::string_view unavailable(std::string& json, std::string_view reason) {
     return "unknown";
 }
 } // namespace
+
+Result<VariableRecords> procedure_variables(const MatchedPdb& inputs, std::string_view evidence,
+                                            VariableRange range, std::string_view local) {
+    const auto proc = locator(evidence);
+    return read_pdb_variables(inputs.debug.bytes(), *inputs.image, proc.stream, proc.record, range,
+                              local);
+}
 
 std::string_view append_symbol_detail(std::string& json, sqlite3* db, const MatchedPdb& inputs,
                                       std::string_view instance, std::string_view local,

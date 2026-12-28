@@ -73,6 +73,7 @@ add_executable(peelf_tests
   unit/index_variable_records_test.cpp
   unit/index_dwarf_test.cpp
   unit/index_transfers_test.cpp
+  unit/index_argument_flow_test.cpp
   unit/index_image_facts_test.cpp
   unit/index_class_facts_test.cpp
   unit/symbol_server_test.cpp

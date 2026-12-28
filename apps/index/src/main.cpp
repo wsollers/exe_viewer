@@ -18,13 +18,20 @@ std::uint64_t number(std::string_view input, std::uint64_t maximum = UINT64_MAX)
 
 int run(const std::vector<std::string>& args) {
     if (args.size() == 2 && args[1] == "--capabilities") {
-        std::cout << R"({"schema_version":)" << schema_version
-                  << R"(,"modes":["audit","functions"],"symbol-detail":{"version":1,)"
-                     R"("mode":"functions","format":"PE","backend":"builtin","lazy":true,)"
-                     R"("inputs":["--image","--debug"],"companion":"pdb","scope":"image",)"
-                     R"("selectors":["name","definition_id","instance_id","body_id"],)"
-                     R"("filters":["local","rva"],"value_flow":false}})"
-                  << '\n';
+        std::cout
+            << R"({"schema_version":)" << schema_version
+            << R"(,"modes":["audit","functions"],"symbol-detail":{"version":1,)"
+               R"("mode":"functions","format":"PE","backend":"builtin","lazy":true,)"
+               R"("inputs":["--image","--debug"],"companion":"pdb","scope":"image",)"
+               R"("selectors":["name","definition_id","instance_id","body_id"],)"
+               R"("filters":["local","rva"],"value_flow":false},)"
+               R"("value-flow":{"version":1,"mode":"functions","format":"PE","arch":"x64",)"
+               R"("inputs":["--image","--debug"],"companion":"pdb","scope":"image",)"
+               R"("selectors":["name","definition_id","instance_id","body_id"],)"
+               R"("required":["local"],"default_depth":4,"max_depth":8,"max_context_steps":64,)"
+               R"("max_incoming":16,"max_instances_per_page":16,"max_prefix_instructions":128,)"
+               R"("model":"straight_line_to_first_call","pointee":false,"runtime_proof":false}})"
+            << '\n';
         return 0;
     }
     if (args.size() == 2 && args[1] == "--version") {
@@ -44,6 +51,8 @@ int run(const std::vector<std::string>& args) {
                "[--max-records N]\n"
                "peelf-index query --output DIR [--image PE --debug PDB] < requests.jsonl\n"
                "    symbol-detail: opt-in functions query; exact pair required, no value flow\n"
+               "    value-flow: matched x64 PE/PDB, functions index, function selector + local;\n"
+               "      static copies to first call per procedure, depth 1..8 (default 4)\n"
                "peelf-index --capabilities\n"
                "peelf-index import-run --output DIR --dataset DB --report FILE\n"
                "peelf-index test-observation --output DIR --dataset DB < requests.jsonl\n"

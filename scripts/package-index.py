@@ -62,6 +62,8 @@ CALL_ORACLE = ("tests/fixtures/call_facts/README.md", "tests/fixtures/call_facts
 DETAIL_ORACLE = ("tests/fixtures/symbol_detail/README.md", "tests/fixtures/symbol_detail/build.py",
                  "tests/fixtures/symbol_detail/detail.cpp", "tests/fixtures/symbol_detail/read_detail.cpp",
                  "tests/integration/index_symbol_detail.py")
+FLOW_ORACLE = ("tests/fixtures/value_flow/build.py", "tests/fixtures/value_flow/flow.cpp",
+               "tests/integration/index_value_flow.py")
 # The x64 oracle records register-indirect witnesses. The scanner reports
 # addressing evidence, not a proof that a jump implements a tail call.
 WITNESSES = {
@@ -128,7 +130,7 @@ def documents(commit):
     examples = git("ls-tree", "-r", "--name-only", commit, "--", "docs/index/examples").decode().splitlines()
     require(examples and all(re.fullmatch(r"docs/index/examples/[\w-]+\.(jsonl?|sql|md)", name)
                              for name in examples), "missing or unexpected index example")
-    names = ["LICENSE", *GUIDES, SCHEMA, *examples, *CALL_ORACLE, *DETAIL_ORACLE]
+    names = ["LICENSE", *GUIDES, SCHEMA, *examples, *CALL_ORACLE, *DETAIL_ORACLE, *FLOW_ORACLE]
     require(len(set(name.lower() for name in names)) == len(names), "ambiguous document names")
     docs = {name: git("cat-file", "blob", f"{commit}:{name}") for name in names}
     docs["README.md"] = (
@@ -137,7 +139,8 @@ def documents(commit):
         b"[Run observations](docs/index/observations.md) | [SQL schema](docs/index/schema.sql) | "
         b"[Call-fact witnesses](tests/fixtures/call_facts/README.md) | "
         b"[Lazy PDB examples](docs/index/examples/symbol-detail.jsonl) | "
-        b"[Variable witnesses](tests/fixtures/symbol_detail/README.md)\n"
+        b"[Variable witnesses](tests/fixtures/symbol_detail/README.md) | "
+        b"[Value flow examples](docs/index/examples/value-flow.jsonl)\n"
     )
     return docs
 

@@ -280,6 +280,59 @@ Missing inputs or identity mismatches produce a request error. Missing extents,
 unresolved inline scopes, unsupported locations, separated code and resource
 limits can leave detail unknown. No DWARF variable query is advertised.
 
+### Value flow (opt-in, Windows x64 input)
+
+`value-flow` version 1 follows **copies of one value**, not pointee contents.
+It uses the same exact-pair checks and existing schema 2 functions index as
+`symbol-detail`. Supply an image scope, one function selector and a required
+`local` (parameter or local name). A graph walk still describes connectivity
+only. Neither export, `symbol-detail` nor the stored graph acquires inferred
+edges. In an x64 Native Tools prompt with Python 3.10+ and a free `X:` drive:
+
+```powershell
+python tests\fixtures\value_flow\build.py --out C:\scratch\flow
+$image = 'C:\scratch\flow\pe\flow.exe'
+$pdb = 'C:\scratch\flow\work-pe\flow.pdb'
+peelf-index export --mode functions --image $image --debug $pdb --output flow-graph
+Get-Content docs\index\examples\value-flow.jsonl | peelf-index query --output flow-graph --image $image --debug $pdb
+```
+
+The [example batch](examples/value-flow.jsonl) starts at `flow_first`'s
+`local`. In the verified compiler build, the graph leaves `flow_receive`'s
+indirect call at RVA `108b` unresolved. In the `flow_first` context, an
+RIP-relative address, store, reload, two direct calls (`103a`, `1066`)
+and the reload at `108b` lead to `flow_alpha` at `1000`. `target_status:
+fixed_in_context` means this address is fixed **if** the recorded entries and
+straight-line copies execute under the Windows x64 ABI with unmodified code
+and frame storage. It does not establish execution. `address_rva` is the
+materialized address, not the destination of any subsequent thunk. Use
+`target_body_id` with `lookup-function` or `walk-functions`, or a hop's
+`site` with `candidates-for-site`.
+
+Starting at `flow_receive.saved` retains distinct caller paths: `flow_second`
+and the last assignment in `flow_replace` reach `flow_beta`; `flow_unknown`
+has a runtime input and **no** known destination. Starting at
+`flow_forward.value` follows 17, 34, 51 and 68 separately. The one-based
+argument positions are 2, 2 and 1; this traces the integer, **not** the
+indirect target. Each hop identifies its body, signature, site and copy
+steps. Frame displacements are relative to RSP on entry. Integers are raw
+unsigned bits. `flow_gaps` explains missing evidence; `query_complete` is
+about pagination, not exhaustive data flow. There is no global uniqueness claim.
+
+The selected procedure needs a unique procedure-scope `S_REGREL32` RSP
+home and matching `S_FRAMEPROC`. Only 32/64-bit integer-class scalar copies
+in nonmember, nonvariadic signatures with up to four parameters are modeled.
+The reader follows immediate values, RIP-relative addresses and full-width
+register/stack moves. It stops at the **first call** per entry, taking
+incoming contexts only from matching direct sites. Branches, unsupported
+operations, partial writes, unknown aliases, missing or competing homes,
+signatures or entries, thunks and unrelated intervening calls can prevent
+continuation. Unsupported cases stay unknown. Limits: 128 instructions per
+prefix, `depth` 1..8 calls including the selected site (default 4), 16
+incoming contexts per entry, 64 traversal/lookup steps per instance and
+16 destination names. `limit` and `continuation` page up to 16 matching
+instances at a time; they do not resume a truncated path.
+
 ## Call evidence and read-only queries
 
 `transfer` is decoder evidence, including non-call branches. `call` has one row per

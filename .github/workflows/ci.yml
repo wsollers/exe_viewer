@@ -368,6 +368,10 @@ jobs:
           python -B tests\fixtures\symbol_detail\build.py --out "$env:RUNNER_TEMP\symbol-detail"
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           python -B tests\integration\index_symbol_detail.py out\build\msvc-Release\apps\index\peelf-index.exe "$env:RUNNER_TEMP\symbol-detail"
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          python -B tests\fixtures\value_flow\build.py --out "$env:RUNNER_TEMP\value-flow"
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          python -B tests\integration\index_value_flow.py out\build\msvc-Release\apps\index\peelf-index.exe "$env:RUNNER_TEMP\value-flow"
 
       - name: Verify headless CLI JSON, SARIF & CSV output
         shell: pwsh

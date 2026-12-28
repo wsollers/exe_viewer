@@ -788,7 +788,7 @@ void Collector::run() {
 
 MatchedPdb match_pdb(sqlite3* db, std::string_view scope, const Options& opts) {
     if (opts.image.empty() || opts.debug.empty())
-        throw std::invalid_argument("symbol-detail requires explicit --image PE and --debug PDB");
+        throw std::invalid_argument("PDB queries require explicit --image PE and --debug PDB");
     Statement row(db, R"sql(
         SELECT i.sha256,i.identity,c.sha256,c.identity FROM image i
         JOIN companion c ON i.id=c.image_id WHERE i.id=?1 AND i.format='PE'
@@ -809,7 +809,7 @@ MatchedPdb match_pdb(sqlite3* db, std::string_view scope, const Options& opts) {
     if (debug.status != "matched" || debug.identity != row.text(3))
         throw std::invalid_argument("PDB identity differs from selected image or companion");
     return {std::string(scope), std::move(input.debug_digest), std::move(*image),
-            std::move(debug.data)};
+            std::move(debug.data), data};
 }
 
 void extract(const Options& opts, const Plan& plan, Writers& out) {

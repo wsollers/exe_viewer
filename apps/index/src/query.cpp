@@ -288,6 +288,8 @@ GROUP BY image_id,scope,family,code,needed ORDER BY image_id,scope,family,code,n
 )sql";
 
 std::string_view needed_evidence(std::string_view entity, const Fields& fields) {
+    if (entity == "value_flow")
+        return "Matching x64 PDB procedure with an unambiguous recorded variable";
     if (entity == "symbol_detail")
         return "A matching PDB procedure or inline instance with an extent covering the requested "
                "PC";
@@ -789,10 +791,19 @@ Plan function_plan(const Fields& fields, bool walk) {
 }
 
 Plan symbol_plan(const Fields& fields) {
+    const bool flow = text(fields, "question") == "value-flow";
     if (text(fields, "scope") == "build")
-        throw std::invalid_argument("symbol-detail requires one image scope");
+        throw std::invalid_argument("PDB queries require one image scope");
+    if (flow && text(fields, "local").empty())
+        throw std::invalid_argument("value-flow requires a local or parameter name");
     std::string hits;
     for (const auto& [key, value] : fields) {
+        if (flow && key == "depth") {
+            const auto depth = value.as_i64().value_or(0);
+            if (depth < 1 || depth > 8)
+                throw std::invalid_argument("Expected depth from 1 to 8 calls");
+            continue;
+        }
         if (key == "limit" && value.as_i64().value_or(0) > 0)
             continue;
         if (!value.as_string() || value.as_string()->empty())
@@ -800,7 +811,7 @@ Plan symbol_plan(const Fields& fields) {
         if (key == "request" || key == "scope" || key == "question" || key == "local" ||
             key == "continuation" || (key == "gap_detail" && *value.as_string() == "grouped"))
             continue;
-        if (key == "rva") {
+        if (!flow && key == "rva") {
             const auto& pc = *value.as_string();
             if (pc.size() != 16 || pc.find_first_not_of("0123456789abcdef") != pc.npos)
                 throw std::invalid_argument("Expected a fixed-width lower-case hex RVA");
@@ -819,7 +830,7 @@ Plan symbol_plan(const Fields& fields) {
         else if (key == "instance_id")
             hits = "SELECT :instance_id";
         else
-            throw std::invalid_argument("Unsupported symbol-detail field: " + key);
+            throw std::invalid_argument("Unsupported PDB query field: " + key);
     }
     if (hits.empty())
         throw std::invalid_argument("Expected name, body_id, definition_id or instance_id");
@@ -831,7 +842,7 @@ Plan symbol_plan(const Fields& fields) {
         WHERE e.image_id=:scope AND e.format='pdb' AND i.kind IN ('standalone','inline'))sql";
     if (fields.contains("rva"))
         sql += " AND i.start<=:rva AND :rva<i.end";
-    return {sql, "symbol_detail", " ORDER BY i.id"};
+    return {sql, flow ? "value_flow" : "symbol_detail", " ORDER BY i.id"};
 }
 
 // Seek only sites for the current body. UNION collapses competing evidence for a
@@ -1002,10 +1013,10 @@ Plan plan(sqlite3* db, const Fields& fields, bool functions) {
         throw std::invalid_argument("Expected nonempty request, question and scope strings");
     }
     if (question == "lookup-function" || question == "walk-functions" ||
-        question == "symbol-detail") {
+        question == "symbol-detail" || question == "value-flow") {
         if (!functions)
             throw std::invalid_argument("This question requires a functions index");
-        if (question == "symbol-detail")
+        if (question == "symbol-detail" || question == "value-flow")
             return symbol_plan(fields);
         return function_plan(fields, question == "walk-functions");
     }
@@ -1124,7 +1135,8 @@ std::int64_t resume(const Fields& fields, std::string_view digest) {
     }
     std::int64_t offset{};
     const auto parsed = std::from_chars(token.data(), token.data() + token.size(), offset);
-    if (parsed.ec != std::errc{} || offset <= 0 || !fields.contains("limit") ||
+    if (parsed.ec != std::errc{} || offset <= 0 ||
+        (!fields.contains("limit") && text(fields, "question") != "value-flow") ||
         cursor(fields, digest, offset) != token) {
         throw std::invalid_argument("Invalid continuation for this query and index");
     }
@@ -1205,12 +1217,15 @@ void run(sqlite3* db, bool functions, QueryInputs& inputs, const Fields& fields,
         const auto selection = plan(db, fields, functions);
         const bool walking = text(fields, "question") == "walk-functions";
         const bool symbols = selection.entity == "symbol_detail";
+        const bool flow = selection.entity == "value_flow";
         auto sql = selection.sql;
         sql += selection.order;
         const auto offset = resume(fields, digest);
         const auto* limit_field = find_field(fields, "limit");
-        const auto limit =
+        auto limit =
             limit_field ? limit_field->as_i64().value() : std::numeric_limits<std::int64_t>::max();
+        if (flow)
+            limit = std::min<std::int64_t>(limit, 16);
         if (!walking && limit < std::numeric_limits<std::int64_t>::max()) {
             sql += " LIMIT " + std::to_string(limit + 1) + " OFFSET " + std::to_string(offset);
         }
@@ -1221,12 +1236,14 @@ void run(sqlite3* db, bool functions, QueryInputs& inputs, const Fields& fields,
         std::optional<CallDetails> call_details;
         std::optional<FunctionWalk> walk;
         std::optional<Statement> incoming, outgoing;
-        if (symbols) {
+        if (symbols || flow) {
             const auto scope = text(fields, "scope");
             if (!inputs.symbols || inputs.symbols->scope != scope)
                 inputs.symbols = match_pdb(db, scope, inputs.options);
-            incoming.emplace(db, std::string(incoming_edges) + edge_details);
-            outgoing.emplace(db, std::string(outgoing_edges) + edge_details);
+            if (symbols) {
+                incoming.emplace(db, std::string(incoming_edges) + edge_details);
+                outgoing.emplace(db, std::string(outgoing_edges) + edge_details);
+            }
         } else if (selection.entity == "source" || selection.entity == "definition") {
             details.emplace(db);
         } else if (selection.entity == "function") {
@@ -1254,7 +1271,15 @@ void run(sqlite3* db, bool functions, QueryInputs& inputs, const Fields& fields,
             const auto& rows = walk ? walk->row() : selection_rows;
             rows.append_fields(result);
             std::string_view current;
-            if (symbols) {
+            if (flow) {
+                const auto* depth = find_field(fields, "depth");
+                current = append_value_flow(result, db, *inputs.symbols, rows.value("instance_id"),
+                                            text(fields, "local"),
+                                            depth ? static_cast<unsigned>(*depth->as_i64()) : 4u);
+                put(result, "status", current);
+                if (!valid_utf8(result))
+                    throw std::invalid_argument("Invalid UTF-8 in flow evidence");
+            } else if (symbols) {
                 current =
                     append_symbol_detail(result, db, *inputs.symbols, rows.value("instance_id"),
                                          text(fields, "local"), text(fields, "rva"));
