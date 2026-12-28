@@ -3201,6 +3201,7 @@ constexpr DwarfIssue kOversizedSignature{DwarfIssue::unsupported, "oversized-sig
         if (implicit) {
             object_name = found_object ? std::string_view{} : name;
             found_object = true;
+            sig.has_object = true;
             sig.member = true;
             if (sig.class_name.empty()) {
                 sig.class_name = type_spelling(unit, type, true);

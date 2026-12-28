@@ -2,6 +2,7 @@
 #pragma once
 
 #include <capstone/x86.h>
+#include <initializer_list>
 
 namespace viewer {
 // clang-format off
@@ -28,3 +29,13 @@ namespace viewer {
 }
 // clang-format on
 } // namespace viewer
+
+namespace peelf::index {
+// The low scalar lanes alias writes through the wider vector registers.
+[[nodiscard]] inline int x64_vector_index(unsigned reg) noexcept {
+    for (const unsigned base : {X86_REG_XMM0, X86_REG_YMM0, X86_REG_ZMM0})
+        if (reg >= base && reg < base + 16u)
+            return static_cast<int>(reg - base);
+    return -1;
+}
+} // namespace peelf::index

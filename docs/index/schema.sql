@@ -76,6 +76,13 @@ CREATE TABLE call_operand(image_id TEXT, site TEXT, guard_slot TEXT, address TEX
                           vfptr_load TEXT, slot_load TEXT, slot_offset INTEGER, spill TEXT,
                           definition TEXT, receiver_entry TEXT, evidence_id TEXT REFERENCES evidence,
                           PRIMARY KEY(image_id,site), FOREIGN KEY(image_id,site) REFERENCES transfer) WITHOUT ROWID;
+-- Raw register/stack observations; a spill can also be a local. Indexes are
+-- zero-based within a bank, stack_offset is in bytes from RSP at the transfer.
+CREATE TABLE abi_input(image_id TEXT, site TEXT, abi TEXT, bank TEXT, location_index INTEGER,
+                       stack_offset INTEGER, kind TEXT, width INTEGER, definition TEXT,
+                       source_bank TEXT, source_position INTEGER, value TEXT, displacement INTEGER,
+                       spill TEXT, PRIMARY KEY(image_id,site,bank,location_index),
+                       FOREIGN KEY(image_id,site) REFERENCES transfer) WITHOUT ROWID;
 CREATE TABLE pointer_fact(image_id TEXT REFERENCES image, site TEXT, role TEXT, kind TEXT, entry TEXT,
                           definition TEXT, position INTEGER, base TEXT, last TEXT, value TEXT,
                           source_position INTEGER, displacement INTEGER, stride INTEGER,
@@ -135,6 +142,10 @@ CREATE TABLE debug_signature(image_id TEXT REFERENCES image, instance_id TEXT, k
                              object_name TEXT, parameter_name_basis TEXT, class_unique_name TEXT, class_type_id TEXT,
                              first_pointee_unique_name TEXT, first_pointee_name TEXT, first_pointee_type_id TEXT,
                              evidence_id TEXT PRIMARY KEY REFERENCES evidence) WITHOUT ROWID;
+CREATE TABLE abi_formal(signature_id TEXT REFERENCES debug_signature, ordinal INTEGER, abi TEXT,
+                        role TEXT, formal_position INTEGER, abi_position INTEGER, bank TEXT,
+                        location_index INTEGER, width INTEGER, reason TEXT,
+                        PRIMARY KEY(signature_id,ordinal)) WITHOUT ROWID;
 CREATE TABLE compiler_relation(image_id TEXT REFERENCES image, instance_id TEXT REFERENCES instance,
                                owner_definition_id TEXT REFERENCES definition, kind TEXT, type_id TEXT,
                                name TEXT, invocations INTEGER, evidence_id TEXT PRIMARY KEY REFERENCES evidence) WITHOUT ROWID;
@@ -500,6 +511,44 @@ CREATE VIEW pointer_return AS
              LEFT JOIN function_type t ON t.instance_id=i.id AND t.image_id=b.image_id
              WHERE b.image_id=f.image_id AND b.entry=f.entry AND f.site<b.end) AS pointer_result
  FROM pointer_fact f WHERE f.role='return' AND f.entry_basis='decoder_entry';
+-- Prefer exact site evidence. In its absence use only a direct, unthunked
+-- standalone entry. Keep competing signatures separate, never infer arity
+-- from occupied registers or promote a local stack store without a type.
+CREATE VIEW actual_argument AS
+ WITH signatures AS (
+   SELECT c.image_id,c.site,c.evidence_id AS signature_id,'site' AS signature_basis
+   FROM call_signature c
+   UNION ALL
+   SELECT c.image_id,c.site,s.evidence_id,'callee'
+   FROM call_site c JOIN transfer t USING(image_id,site)
+   JOIN body_entry b ON b.image_id=c.image_id AND b.entry=c.target
+   JOIN instance i ON i.body_id=b.body_id AND i.start=b.entry AND i.kind='standalone'
+   JOIN function_type s ON s.image_id=c.image_id AND s.instance_id=i.id
+   WHERE t.kind IN ('direct_call','tail_candidate') AND c.first_thunk IS NULL
+     AND c.target=t.target AND NOT s.pointer AND NOT EXISTS (
+       SELECT 1 FROM call_signature x WHERE x.image_id=c.image_id AND x.site=c.site)
+ )
+ SELECT c.image_id,c.site,c.signature_id,c.signature_basis,f.abi,f.ordinal,f.role,
+        f.formal_position,f.abi_position,f.bank,f.location_index,
+        CASE WHEN f.bank='stack' THEN 8*f.location_index + CASE f.abi WHEN 'windows_x64' THEN 32 ELSE 0 END
+             + CASE WHEN t.kind IN ('tail_candidate','indirect_tail_candidate') THEN 8 ELSE 0 END END AS stack_offset,
+        CASE WHEN f.role='object' THEN s.class_name
+             WHEN f.role='formal' THEN json_extract(s.parameters,'$['||f.formal_position||']') END AS type_name,
+        CASE WHEN f.role='object' THEN s.object_name
+             WHEN f.role='formal' THEN json_extract(s.parameter_names,'$['||f.formal_position||']') END AS parameter_name,
+        f.width AS type_width,a.width AS input_width,coalesce(a.kind,'unknown') AS kind,
+        a.definition,a.source_bank,a.source_position,
+        CASE WHEN a.kind='constant' AND f.width<a.width
+             THEN substr('0000000000000000'||substr(a.value,-2*f.width),-16)
+             ELSE a.value END AS value,a.displacement,a.spill,
+        coalesce(f.reason,CASE WHEN a.kind IS NULL THEN 'missing_reaching_value' END) AS reason,
+        t.evidence_id
+ FROM signatures c JOIN debug_signature s ON s.evidence_id=c.signature_id
+ JOIN abi_formal f USING(signature_id) JOIN transfer t ON t.image_id=c.image_id AND t.site=c.site
+ LEFT JOIN abi_input a ON a.image_id=c.image_id AND a.site=c.site AND a.abi=f.abi
+      AND a.bank=f.bank AND a.location_index=f.location_index
+      -- A 32-bit GPR write zero-extends a known constant, unlike an 8/16-bit write.
+      AND (a.width>=f.width OR (a.bank='gpr' AND a.width=4 AND a.kind='constant'));
 CREATE VIEW linked_export AS
  SELECT m.image_id,m.name AS module_name,i.machine,r.name,r.ordinal,r.target AS raw_target,
         h.evidence_id AS thunk_id,b.entry AS target,b.body_id,r.evidence_id AS export_id

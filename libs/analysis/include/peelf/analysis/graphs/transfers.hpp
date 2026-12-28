@@ -10,6 +10,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <vector>
 
 namespace peelf::index {
 
@@ -25,6 +26,18 @@ struct IndirectOperand {
         spill, definition, receiver_entry;
 };
 
+enum class X64Abi { unsupported, windows, sysv };
+[[nodiscard]] X64Abi x64_abi(const IBinaryImage& image);
+
+// Reaching locations, not a formal argument list. Indexes are zero-based
+// within each bank. Stack offsets are bytes above RSP at the transfer.
+struct AbiInput {
+    std::string_view bank, kind, source_bank;
+    std::uint64_t index{}, width{}, definition{};
+    std::optional<std::uint64_t> stack_offset, source_position, value, spill;
+    std::optional<std::int64_t> displacement;
+};
+
 struct Transfer {
     std::uint64_t site{};
     std::optional<std::uint64_t> target;
@@ -36,6 +49,7 @@ struct Transfer {
     std::optional<std::uint64_t> loaded_slot{}; // Adjacent MOV's source RVA for a register call.
     std::uint64_t instruction_size{};
     std::optional<IndirectOperand> operand{};
+    std::vector<AbiInput> inputs{};
 };
 
 // A possible address materialized by code, not a transfer or a known function.

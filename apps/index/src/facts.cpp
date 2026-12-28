@@ -314,6 +314,95 @@ Text FactWriter::instance(const std::string& function) const {
     return function.empty() ? Text{} : Text(image_ + ":d:" + function);
 }
 
+namespace {
+struct Scalar {
+    unsigned width{};
+    bool floating{};
+};
+
+Scalar scalar_type(std::string_view type, bool sysv) {
+    for (auto qualifier :
+         {std::string_view(" const"), std::string_view(" volatile"), std::string_view(" restrict")})
+        if (type.ends_with(qualifier))
+            type.remove_suffix(qualifier.size());
+    if (type.ends_with('*') || type.ends_with('&') || type == "int64_t" || type == "uint64_t" ||
+        type == "long long" || type == "long long int" || type == "unsigned long long" ||
+        type == "long long unsigned int")
+        return {8};
+    if (type == "long" || type == "long int" || type == "unsigned long" ||
+        type == "long unsigned int")
+        return {sysv ? 8u : 4u};
+    if (type == "int" || type == "unsigned int" || type == "int32_t" || type == "uint32_t" ||
+        type == "char32_t")
+        return {4};
+    if (type == "short" || type == "unsigned short" || type == "short int" ||
+        type == "short unsigned int" || type == "int16_t" || type == "uint16_t" ||
+        type == "char16_t")
+        return {2};
+    if (type == "char" || type == "unsigned char" || type == "signed char" || type == "bool" ||
+        type == "int8_t" || type == "uint8_t" || type == "char8_t")
+        return {1};
+    if (type == "double" || type == "float")
+        return {type == "double" ? 8u : 4u, true};
+    return {};
+}
+
+// A type spelling alone cannot decide aggregate classification, including
+// whether the return uses a hidden pointer. Do not shift later parameters.
+struct Formal {
+    std::string_view role;
+    std::optional<unsigned> formal, position;
+    Text bank;
+    std::optional<unsigned> index, width;
+    Text reason;
+};
+
+std::vector<Formal> layout(const CallSignature& sig, X64Abi abi) {
+    std::vector<Formal> rows;
+    if (abi == X64Abi::unsupported)
+        return rows;
+    const bool sysv = abi == X64Abi::sysv;
+    Text reason;
+    if (sysv ? !sig.convention.empty() && sig.convention != "DW_CC_normal"
+             : sig.convention != "__cdecl")
+        reason = "unsupported_convention";
+    else if (sig.return_type != "void" && !scalar_type(sig.return_type, sysv).width) {
+        reason = "unknown_return_abi";
+        rows.push_back({"possible_result", {}, {}, {}, {}, {}, reason});
+    }
+    unsigned integer{}, vector{}, stack{}, position{};
+    const auto append = [&](std::string_view role, std::optional<unsigned> formal, Scalar type) {
+        if (!reason && !type.width)
+            reason = "unknown_parameter_abi";
+        if (reason) {
+            rows.push_back({role, formal, {}, {}, {}, {}, reason});
+            return;
+        }
+        const auto index = sysv ? (type.floating ? vector++ : integer++) : position;
+        const bool via_stack = index >= (sysv ? (type.floating ? 8u : 6u) : 4u);
+        rows.push_back({role,
+                        formal,
+                        position++,
+                        via_stack       ? "stack"
+                        : type.floating ? "xmm"
+                                        : "gpr",
+                        via_stack ? stack++ : index,
+                        type.width,
+                        {}});
+    };
+    if (sig.has_object)
+        append("object", {}, {8});
+    if (!sig.parameter_count || sig.parameters.size() != *sig.parameter_count)
+        rows.push_back({"unknown", {}, {}, {}, {}, {}, "missing_parameter_list"});
+    else
+        for (unsigned i = 0; i < sig.parameters.size(); ++i)
+            append("formal", i, scalar_type(sig.parameters[i], sysv));
+    if (sig.variadic)
+        rows.push_back({"variadic", {}, {}, {}, {}, {}, "unknown_variadic_arguments"});
+    return rows;
+}
+} // namespace
+
 void FactWriter::signature(const CallSignature& sig, const std::string& location,
                            const std::string& unit, const std::string& function,
                            const DebugCallSite* site) {
@@ -331,22 +420,36 @@ void FactWriter::signature(const CallSignature& sig, const std::string& location
         names += name.empty() ? "null" : quote(name);
     }
     names += ']';
-    write(unit_shard(unit), location,
-          "INSERT INTO debug_signature VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-          instance(function), std::string(site ? "site" : "function"),
-          site ? address(site->site) : Text{}, site ? address(site->return_site) : Text{},
-          site ? Text(site->origin) : Text{}, site ? site->tail : std::optional<bool>{},
-          sig.type_id, sig.convention, sig.return_type, sig.class_name, sig.parameter_count,
-          sig.parameter_count || !sig.parameters.empty() ? Text(std::move(params)) : Text{},
-          sig.member, sig.pointer, sig.variadic,
-          sig.parameter_names.empty() ? Text{} : Text(std::move(names)),
-          sig.object_name.empty() ? Text{} : Text(sig.object_name),
-          sig.parameter_name_basis.empty() ? Text{} : Text(sig.parameter_name_basis),
-          sig.class_unique_name.empty() ? Text{} : Text(sig.class_unique_name),
-          sig.class_type_id.empty() ? Text{} : Text(sig.class_type_id),
-          sig.first_pointee_unique_name.empty() ? Text{} : Text(sig.first_pointee_unique_name),
-          sig.first_pointee_name.empty() ? Text{} : Text(sig.first_pointee_name),
-          sig.first_pointee_type_id.empty() ? Text{} : Text(sig.first_pointee_type_id));
+    const auto shard = unit_shard(unit);
+    const auto signature_id = write(
+        shard, location,
+        "INSERT INTO debug_signature VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        instance(function), std::string(site ? "site" : "function"),
+        site ? address(site->site) : Text{}, site ? address(site->return_site) : Text{},
+        site ? Text(site->origin) : Text{}, site ? site->tail : std::optional<bool>{}, sig.type_id,
+        sig.convention, sig.return_type, sig.class_name, sig.parameter_count,
+        sig.parameter_count || !sig.parameters.empty() ? Text(std::move(params)) : Text{},
+        sig.member, sig.pointer, sig.variadic,
+        sig.parameter_names.empty() ? Text{} : Text(std::move(names)),
+        sig.object_name.empty() ? Text{} : Text(sig.object_name),
+        sig.parameter_name_basis.empty() ? Text{} : Text(sig.parameter_name_basis),
+        sig.class_unique_name.empty() ? Text{} : Text(sig.class_unique_name),
+        sig.class_type_id.empty() ? Text{} : Text(sig.class_type_id),
+        sig.first_pointee_unique_name.empty() ? Text{} : Text(sig.first_pointee_unique_name),
+        sig.first_pointee_name.empty() ? Text{} : Text(sig.first_pointee_name),
+        sig.first_pointee_type_id.empty() ? Text{} : Text(sig.first_pointee_type_id));
+    auto rows = layout(sig, abi_);
+    if (rows.empty())
+        return;
+    for (std::size_t i = 0; i < rows.size(); ++i)
+        consume_();
+    writers_.add(shard, [signature_id, rows = std::move(rows), abi = abi_](Database& db) {
+        unsigned ordinal{};
+        for (const auto& row : rows)
+            db.run("INSERT INTO abi_formal VALUES(?,?,?,?,?,?,?,?,?,?)", signature_id, ordinal++,
+                   abi == X64Abi::windows ? "windows_x64" : "sysv_x64", row.role, row.formal,
+                   row.position, row.bank, row.index, row.width, row.reason);
+    });
 }
 
 void FactWriter::function_type(const FunctionType& row) {

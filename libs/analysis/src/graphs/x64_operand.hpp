@@ -8,6 +8,7 @@
 
 #include <capstone/capstone.h>
 
+#include <algorithm>
 #include <array>
 #include <map>
 #include <memory>
@@ -30,9 +31,16 @@ class X64OperandFlow {
         load,
         frame,
         argument,
+        scalar_argument,
+        vector_argument,
+        literal,
+        derived_address,
+        stack_load,
+        scalar_load,
         mask,
         table,
         alternatives,
+        loop_seed,
         advanced,
         iterator,
         result
@@ -45,6 +53,8 @@ class X64OperandFlow {
         Rva token{}, from{}, receiver{}, definition{}, vfptr{};
         Rva address{};
         Offset offset{};
+        int induction_reg{-1};
+        unsigned width{8};
         std::optional<Rva> spill;
         std::shared_ptr<const Addresses> choices;
         std::shared_ptr<const Sequence> sequence;
@@ -57,10 +67,16 @@ class X64OperandFlow {
         Rva frame{}, branch{};
         std::map<unsigned, Value> registers;
         std::map<Offset, Value> homes;
-        bool compatible{true}, escaped{};
+        bool compatible{true};
     };
     std::array<Value, 16> regs_{};
+    std::array<Value, 16> vectors_{};
     std::map<Offset, Value> homes_;
+    // Address expressions survive stores; read identities do not. Key zero
+    // denotes the current frame, independent of RSP adjustments and RBP copies.
+    std::map<std::pair<Rva, Offset>, Rva> addresses_;
+    std::map<Rva, Rva> reads_;
+    std::map<Rva, Rva> globals_;
     std::map<Rva, Incoming> joins_;
     struct StackStep {
         Rva start{}, header{}, step{}, stride{};
@@ -72,6 +88,7 @@ class X64OperandFlow {
         Rva site{}, next{}, end{};
         Value cursor;
         Offset home{};
+        int reg{-1};
     } comparison_;
     struct Deferred {
         PointerFact fact;
@@ -81,7 +98,7 @@ class X64OperandFlow {
     Rva token_{}, base_, incoming_{}, entry_{}, frame_{};
     std::optional<Rva> guard_;
     const std::function<void(const PointerFact&)>& report_;
-    bool escaped_{}, falls_through_{true}, known_entry_{};
+    bool falls_through_{true}, known_entry_{}, private_homes_{};
     static constexpr std::array windows_registers{1u, 2u, 8u, 9u};
     static constexpr std::array sysv_registers{7u, 6u, 2u, 1u, 8u, 9u};
     bool sysv_;
@@ -96,11 +113,33 @@ class X64OperandFlow {
 
     void forget() {
         homes_.clear();
+        addresses_.clear();
+        reads_.clear();
+        globals_.clear();
         regs_.fill({});
+        vectors_.fill({});
         regs_[4] = fresh(Source::frame);
         incoming_ = 0;
         frame_ = 0;
-        escaped_ = false;
+        private_homes_ = false;
+    }
+
+    Rva effective(const Value& p, Offset disp) {
+        if (!disp && p.source != Source::frame)
+            return p.token;
+        const auto key = p.source == Source::frame ? std::pair{Rva{}, p.offset + disp}
+                                                   : std::pair{p.token, disp};
+        auto& id = addresses_[key];
+        if (!id)
+            id = ++token_;
+        return id;
+    }
+
+    Rva read(Rva address) {
+        auto& id = reads_[address];
+        if (!id)
+            id = ++token_;
+        return id;
     }
 
     Value reg(x86_reg r) {
@@ -116,7 +155,7 @@ class X64OperandFlow {
     Value combine(const Value& a, const Value& b) {
         if (!a.materialized() || !b.materialized())
             return {};
-        if (a.token == b.token)
+        if (a.token == b.token && a.definition == b.definition)
             return a;
         auto choices = std::make_shared<Addresses>();
         for (const auto* value : {&a, &b}) {
@@ -133,13 +172,12 @@ class X64OperandFlow {
     void branch(Rva target, Rva site) {
         auto [it, first] = joins_.try_emplace(target);
         auto& path = it->second;
-        path.escaped |= escaped_;
         if (first) {
             path.rsp = regs_[4].offset;
             path.frame = frame_;
             path.branch = site;
             for (unsigned i = 0; i < regs_.size(); ++i)
-                if (regs_[i].materialized())
+                if (regs_[i].materialized() || regs_[i].source == Source::loop_seed)
                     path.registers.emplace(i, regs_[i]);
             for (const auto& [offset, v] : homes_)
                 if (v.materialized() || v.source == Source::advanced)
@@ -201,15 +239,19 @@ class X64OperandFlow {
         const auto& src = x.operands[1];
         if (insn.id == X86_INS_CMP && x.op_count == 2 && dst.size == 8 && src.type == X86_OP_REG) {
             const auto end = reg(src.reg);
-            if (dst.type == X86_OP_REG && end.source == Source::address) {
+            if (dst.type == X86_OP_REG && end.source == Source::loop_seed &&
+                end.induction_reg == viewer::cfg_norm_x86_gpr(src.reg)) {
                 const auto cursor = reg(dst.reg);
-                if (cursor.source == Source::advanced)
-                    comparison_ = {site, site + insn.size, end.address, cursor};
+                if (cursor.source == Source::advanced &&
+                    cursor.induction_reg == viewer::cfg_norm_x86_gpr(dst.reg))
+                    comparison_ = {site,        site + insn.size,
+                                   end.address, cursor,
+                                   0,           viewer::cfg_norm_x86_gpr(dst.reg)};
             } else if (increment_.stored && stack_word(dst) && dst.mem.disp == increment_.offset &&
                        end.source == Source::advanced) {
                 const auto home = regs_[4].offset + dst.mem.disp;
                 const auto it = homes_.find(home);
-                if (it != homes_.end() && it->second.source == Source::address &&
+                if (it != homes_.end() && it->second.source == Source::loop_seed &&
                     it->second.address == end.from)
                     comparison_ = {site, site + insn.size, end.address, it->second, home};
             }
@@ -230,7 +272,8 @@ class X64OperandFlow {
                 if (path.branch < target || path.branch >= v.definition || exit <= site)
                     continue;
                 for (auto& [index, cursor] : path.registers) {
-                    if (cursor.token != v.receiver)
+                    if (cursor.source != Source::loop_seed || cursor.token != v.receiver ||
+                        !std::cmp_equal(index, cmp.reg) || cursor.from != target)
                         continue;
                     cursor.source = Source::iterator;
                     cursor.from = cmp.end;
@@ -239,7 +282,7 @@ class X64OperandFlow {
                 }
             }
         } else if (insn.id == X86_INS_JE && site == cmp.next && increment_.stored &&
-                   target > site && cmp.cursor.source == Source::address &&
+                   target > site && cmp.cursor.source == Source::loop_seed &&
                    range(cmp.cursor.address, cmp.end, increment_.stride)) {
             const auto it = homes_.find(cmp.home);
             if (it == homes_.end() || it->second.token != cmp.cursor.token)
@@ -337,7 +380,7 @@ class X64OperandFlow {
             if (v.source == Source::address) {
                 arg.kind = "address";
                 arg.value = v.address;
-            } else if (v.source == Source::result) {
+            } else if (v.source == Source::result && v.width == 8) {
                 arg.kind = "return_value";
             } else if (v.source == Source::argument && v.address != i) {
                 arg.kind = "parameter";
@@ -399,9 +442,89 @@ class X64OperandFlow {
         report_(out);
     }
 
+    bool incoming_home(Offset offset, const Value& value) const {
+        return private_homes_ && regs_[4].offset <= -32 && value.source == Source::argument &&
+               value.width == 8 && offset == 8 + 8 * static_cast<Offset>(value.address);
+    }
+
+    void inputs(Transfer& row) const {
+        const auto add = [&](const Value& v, std::string_view bank, Rva index,
+                             std::optional<Rva> stack = {}) {
+            AbiInput input{};
+            input.bank = bank;
+            input.index = index;
+            input.stack_offset = stack;
+            input.definition = v.definition;
+            input.width = v.width;
+            input.spill = v.spill;
+            switch (v.source) {
+            case Source::argument:
+            case Source::scalar_argument:
+            case Source::vector_argument:
+                input.kind = "incoming";
+                input.source_bank = v.source == Source::vector_argument ? "xmm" : "gpr";
+                input.source_position = v.address;
+                break;
+            case Source::literal:
+            case Source::address:
+            case Source::storage:
+                input.kind = v.source == Source::literal   ? "constant"
+                             : v.source == Source::address ? "address"
+                                                           : "global_load";
+                input.value = v.address;
+                break;
+            case Source::frame:
+                if (!v.definition)
+                    return;
+                input.kind = "frame_address";
+                input.displacement = v.offset;
+                break;
+            case Source::load:
+            case Source::scalar_load:
+            case Source::stack_load:
+            case Source::derived_address:
+                input.kind = v.source == Source::stack_load        ? "stack_load"
+                             : v.source == Source::derived_address ? "derived_address"
+                                                                   : "memory_load";
+                input.displacement = v.offset;
+                if (v.address) {
+                    input.source_bank = "gpr";
+                    input.source_position = v.address - 1;
+                }
+                break;
+            case Source::result:
+                input.kind = "return_value";
+                break;
+            default:
+                return;
+            }
+            row.inputs.push_back(input);
+        };
+        for (unsigned i = 0; i < argument_registers_.size(); ++i)
+            add(regs_[argument_registers_[i]], "gpr", i);
+        for (unsigned i = 0; i < (sysv_ ? 8u : 4u); ++i)
+            add(vectors_[i], "xmm", i);
+        const bool tail = row.kind == "tail_candidate" || row.kind == "indirect_tail_candidate";
+        const Offset bias = (sysv_ ? 0 : 32) + (tail ? 8 : 0);
+        const auto start = regs_[4].offset + bias;
+        for (auto it = homes_.lower_bound(start); it != homes_.end(); ++it) {
+            const auto& [offset, value] = *it;
+            if (!value.spill || (offset - start) % 8 || incoming_home(offset, value))
+                continue;
+            add(value, "stack", static_cast<Rva>(offset - start) / 8,
+                static_cast<Rva>(offset - regs_[4].offset));
+        }
+    }
+
     Value load(const cs_x86_op& op, Rva site, std::optional<Rva> global, bool lea = false) {
-        if (op.type == X86_OP_REG && op.size == 8)
-            return reg(op.reg);
+        if (op.type == X86_OP_REG && op.size == 8) {
+            auto v = reg(op.reg);
+            if (op.reg == X86_REG_RSP) {
+                v.token = effective(v, 0);
+                v.definition = site;
+            }
+            return v;
+        }
         if (op.type != X86_OP_MEM || op.size != 8 || op.mem.segment)
             return {};
         if (op.mem.index) {
@@ -414,31 +537,45 @@ class X64OperandFlow {
             auto v = fresh(lea ? Source::address : Source::storage);
             v.definition = site;
             v.address = *global;
+            auto& id = globals_[*global];
+            if (!id)
+                id = ++token_;
+            v.from = id;
+            v.token = lea ? id : read(id);
             return v;
         }
-        const auto p = reg(op.mem.base);
+        auto p = reg(op.mem.base);
         if (!p.token)
             return {};
         const auto disp = op.mem.disp;
         if (p.source == Source::frame) {
             const auto offset = p.offset + disp;
             if (lea) {
-                escaped_ = true;
                 auto v = fresh(Source::frame);
                 v.offset = offset;
                 v.definition = site;
+                v.token = effective(p, disp);
                 return v;
             }
-            if (const auto it = homes_.find(offset); it != homes_.end())
+            if (const auto it = homes_.find(offset); it != homes_.end() && it->second.width == 8)
                 return it->second;
-            if (op.mem.base == X86_REG_RSP || op.mem.base == X86_REG_RBP) {
-                // Reloading one unchanged word establishes copy identity, not
-                // its value. An overlapping store, alias or join kills it.
-                return homes_.emplace(offset, fresh()).first->second;
-            }
+            auto word = fresh(Source::stack_load);
+            word.from = effective(p, disp);
+            word.offset = offset;
+            word.definition = site;
+            return homes_.insert_or_assign(offset, word).first->second;
         }
-        if (lea)
-            return disp == 0 ? p : Value{};
+        if (lea) {
+            if (!disp)
+                return p;
+            auto address = fresh(Source::derived_address);
+            address.token = effective(p, disp);
+            address.offset = disp;
+            address.definition = site;
+            if (p.source == Source::argument)
+                address.address = p.address + 1;
+            return address;
+        }
         if (p.source == Source::iterator && disp >= 0 && disp % 8 == 0 &&
             static_cast<Rva>(disp) < p.sequence->stride) {
             auto v = fresh(Source::table);
@@ -449,12 +586,14 @@ class X64OperandFlow {
             return v;
         }
         auto v = fresh(Source::load);
-        v.from = p.token;
+        v.from = effective(p, disp);
+        v.token = read(v.from);
         v.definition = site;
         v.offset = disp;
         if (p.source == Source::argument)
             v.address = p.address + 1;
-        if (p.source == Source::load && p.offset == 0) {
+        if (p.width == 8 && (p.source == Source::load || p.source == Source::stack_load ||
+                             p.source == Source::storage)) {
             v.receiver = p.from;
             v.vfptr = p.definition;
         }
@@ -462,31 +601,82 @@ class X64OperandFlow {
     }
 
     void store(const cs_x86_op& to, Value value, Rva site) {
+        reads_.clear();
         const auto p = reg(to.mem.base);
         if (p.source != Source::frame || to.mem.index || to.mem.segment) {
-            if (to.mem.base != X86_REG_RIP)
+            if (to.mem.base != X86_REG_RIP || to.mem.segment || to.mem.index)
                 homes_.clear();
             return;
         }
         const auto offset = p.offset + to.mem.disp;
         homes_.erase(homes_.lower_bound(offset - 7), homes_.lower_bound(offset + to.size));
-        if (to.size == 8 && value.token) {
+        if (to.size <= 8 && value.token && value.width <= to.size) {
             value.spill = site;
             homes_.emplace(offset, value);
         }
     }
 
-  public:
-    static bool supported(const IBinaryImage& image) {
-        if (image.architecture() != Architecture::X86_64 || !image.is_64bit())
-            return false;
-        if (image.format() == Format::PE)
-            return true;
-        const auto* elf = image.elf_header();
-        return image.format() == Format::ELF && elf && (elf->type == 2 || elf->type == 3) &&
-               (elf->os_abi == 0 || elf->os_abi == 3);
+    static bool high_byte(x86_reg reg) {
+        return reg == X86_REG_AH || reg == X86_REG_CH || reg == X86_REG_DH || reg == X86_REG_BH;
     }
 
+    Value scalar(const cs_x86_op& src, unsigned width, Rva site, std::optional<Rva> memory) {
+        Value v;
+        if (src.type == X86_OP_IMM) {
+            v = fresh(Source::literal);
+            v.address = static_cast<Rva>(src.imm);
+            v.definition = site;
+        } else if (src.type == X86_OP_REG) {
+            const int lane = x64_vector_index(src.reg);
+            if (high_byte(src.reg))
+                return {};
+            v = lane >= 0 ? vectors_[static_cast<unsigned>(lane)] : reg(src.reg);
+        } else if (src.type == X86_OP_MEM && !src.mem.segment && !src.mem.index) {
+            const auto p = reg(src.mem.base);
+            if (p.source == Source::frame) {
+                const auto offset = p.offset + src.mem.disp;
+                const auto it = homes_.find(offset);
+                if (it != homes_.end() && it->second.width >= width)
+                    v = it->second;
+                else {
+                    v = fresh(Source::stack_load);
+                    v.offset = offset;
+                    v.definition = site;
+                }
+            } else if (memory) {
+                v = fresh(Source::storage);
+                v.address = *memory;
+                v.definition = site;
+            } else if (p.token) {
+                v = fresh(Source::scalar_load);
+                v.definition = site;
+                v.offset = src.mem.disp;
+                if (p.source == Source::argument)
+                    v.address = p.address + 1;
+            }
+        }
+        if (!v.token || v.width < width)
+            return {};
+        if (width < 8) {
+            // A low lane can describe a scalar, never a copy of a pointer.
+            v.token = ++token_;
+            if (v.source == Source::argument)
+                v.source = Source::scalar_argument;
+            else if (v.source == Source::load)
+                v.source = Source::scalar_load;
+            else if (v.source == Source::literal)
+                v.address &= (Rva{1} << (8 * width)) - 1;
+            else if (v.source != Source::scalar_argument && v.source != Source::vector_argument &&
+                     v.source != Source::stack_load && v.source != Source::scalar_load &&
+                     v.source != Source::storage && !(v.source == Source::mask && width == 4) &&
+                     v.source != Source::result)
+                return {};
+        }
+        v.width = width;
+        return v;
+    }
+
+  public:
     X64OperandFlow(const IBinaryImage& image, const std::function<void(const PointerFact&)>& report)
         : base_(image.image_base()), report_(report), sysv_(image.format() == Format::ELF),
           argument_registers_(sysv_ ? std::span<const unsigned>(sysv_registers)
@@ -506,10 +696,17 @@ class X64OperandFlow {
             comparison_ = {};
             forget();
             known_entry_ = entry;
+            private_homes_ = entry && !sysv_;
             if (entry) {
                 for (unsigned i = 0; i < argument_registers_.size(); ++i) {
                     auto& v = regs_[argument_registers_[i]];
                     v = fresh(Source::argument);
+                    v.address = i;
+                    v.definition = site;
+                }
+                for (unsigned i = 0; i < (sysv_ ? 8u : 4u); ++i) {
+                    auto& v = vectors_[i];
+                    v = fresh(Source::vector_argument);
                     v.address = i;
                     v.definition = site;
                 }
@@ -529,7 +726,15 @@ class X64OperandFlow {
                     for (const auto& [index, value] : it->second.registers)
                         regs_[index] = value;
                 homes_ = std::move(it->second.homes);
-                escaped_ = it->second.escaped;
+                if (skipped) {
+                    const auto cursor = regs_[4].offset + increment_.offset;
+                    std::erase_if(homes_, [&](const auto& home) {
+                        return home.first != cursor && home.second.source != Source::advanced;
+                    });
+                    if (auto h = homes_.find(cursor);
+                        h != homes_.end() && h->second.source == Source::address)
+                        h->second.source = Source::loop_seed;
+                }
             } else {
                 known_entry_ = false;
             }
@@ -540,29 +745,58 @@ class X64OperandFlow {
         falls_through_ = true;
     }
 
-    IndirectOperand operand(const cs_insn& insn, const Transfer& row) {
+    void loop_header(Rva site, bool unique) {
+        // Reaching values on the first iteration need not survive the backedge.
+        // Only the induction recognizer can consume a pre-loop address seed.
+        const auto before = regs_;
+        forget();
+        frame_ = site;
+        if (!unique || !report_)
+            return;
+        for (unsigned i = 0; i < regs_.size(); ++i) {
+            if (before[i].source != Source::address)
+                continue;
+            auto& seed = regs_[i];
+            seed = before[i];
+            seed.token = ++token_;
+            seed.source = Source::loop_seed;
+            seed.from = site;
+            seed.induction_reg = static_cast<int>(i);
+        }
+    }
+
+    IndirectOperand operand(const cs_insn& insn, Transfer& row) {
         IndirectOperand out;
         const auto& receiver = regs_[argument_registers_.front()];
         if (incoming_ && incoming_ == receiver.token)
             out.receiver_entry = entry_;
-        auto v = load(insn.detail->x86.operands[0], row.site, row.slot);
-        if (guard_ && v.source == Source::storage && v.address == *guard_) {
+        const auto& x = insn.detail->x86;
+        auto v = x.addr_size == 8 || row.slot || x.operands[0].type == X86_OP_REG
+                     ? load(x.operands[0], row.site, row.slot)
+                     : Value{};
+        if (guard_ && v.source == Source::storage && v.width == 8 && v.address == *guard_) {
             out.guard_slot = guard_;
             v = reg(X86_REG_RAX);
         }
-        report_call(row.site, v);
+        if (v.width != 8)
+            v = {};
+        if (row.kind != "dispatch") {
+            inputs(row);
+            report_call(row.site, v);
+        }
         // SysV register addresses are open pointer candidates, not direct bindings.
         if (!sysv_ && v.source == Source::address)
             out.address = v.address;
         if (v.source == Source::storage)
             out.storage = v.address;
-        if (v.source == Source::load && v.receiver && v.receiver == receiver.token &&
-            v.offset >= 0 && v.offset % 8 == 0) {
+        if (x.addr_size == 8 && v.source == Source::load && v.receiver &&
+            v.receiver == receiver.token && v.offset >= 0 && v.offset % 8 == 0) {
             out.vfptr_load = v.vfptr;
             out.slot_load = v.definition;
             out.slot_offset = static_cast<Rva>(v.offset);
         }
-        if (v.source != Source::opaque && v.source != Source::frame)
+        if (v.source != Source::opaque && v.source != Source::frame &&
+            v.source != Source::loop_seed)
             out.definition = v.definition;
         out.spill = v.spill;
         return out;
@@ -578,52 +812,93 @@ class X64OperandFlow {
             loop(insn, site);
         }
         if (insn.id == X86_INS_CALL) {
+            reads_.clear();
+            vectors_.fill({});
             for (auto i : {0u, 1u, 2u, 8u, 9u, 10u, 11u})
                 regs_[i] = {};
             if (sysv_) {
                 regs_[6] = {};
                 regs_[7] = {};
             }
-            const auto rsp = regs_[4].offset;
-            // No Windows home space on SysV. The red zone and outgoing stack
-            // arguments may both be overwritten; we do not know their extent.
-            if (sysv_ || escaped_)
-                homes_.clear();
-            else {
-                homes_.erase(homes_.begin(), homes_.lower_bound(rsp + 32));
-                std::erase_if(
-                    homes_, [](const auto& home) { return home.second.source == Source::opaque; });
-            }
+            // Outgoing stack arguments are writable. A Win64 incoming register
+            // home lies above our return address, outside a nested callee's
+            // argument area. Retain it only until the frame may be aliased.
+            std::erase_if(homes_, [&](const auto& h) { return !incoming_home(h.first, h.second); });
             regs_[0] = fresh(Source::result);
             regs_[0].definition = site;
             return;
         }
-        if (sysv_ && insn.id == X86_INS_PUSH && x.op_count == 1 && dst.type == X86_OP_REG &&
-            dst.size == 8 && x.addr_size == 8) {
+        if (private_homes_) {
+            for (unsigned i = 0; i < x.op_count; ++i) {
+                const auto& op = x.operands[i];
+                if ((op.type == X86_OP_REG && op.reg == X86_REG_RSP &&
+                     !(i == 0 && (insn.id == X86_INS_SUB || insn.id == X86_INS_ADD))) ||
+                    (insn.id == X86_INS_LEA && op.type == X86_OP_MEM && op.mem.base == X86_REG_RSP))
+                    private_homes_ = false;
+            }
+        }
+        if (insn.id == X86_INS_PUSH && x.op_count == 1 && dst.size == 8 && x.addr_size == 8) {
+            auto value = dst.type == X86_OP_IMM ? scalar(dst, 8, site, {}) : load(dst, site, {});
             regs_[4].offset -= 8;
-            homes_.clear();
+            regs_[4].token = ++token_;
+            cs_x86_op word{};
+            word.type = X86_OP_MEM;
+            word.mem.base = X86_REG_RSP;
+            word.size = 8;
+            store(word, value, site);
             return;
         }
-        if (sysv_ && (insn.id == X86_INS_SYSCALL || insn.id == X86_INS_SYSENTER)) {
+        if (insn.id == X86_INS_POP && x.op_count == 1 && dst.size == 8 && x.addr_size == 8 &&
+            dst.type == X86_OP_REG && dst.reg != X86_REG_RSP) {
+            const auto index = viewer::cfg_norm_x86_gpr(dst.reg);
+            const auto home = homes_.find(regs_[4].offset);
+            if (index >= 0)
+                regs_[static_cast<unsigned>(index)] =
+                    home != homes_.end() && home->second.width == 8 ? home->second : Value{};
+            regs_[4].offset += 8;
+            regs_[4].token = ++token_;
+            return;
+        }
+        if (insn.id == X86_INS_SYSCALL || insn.id == X86_INS_SYSENTER || insn.id == X86_INS_LCALL ||
+            insn.id == X86_INS_VZEROALL) {
             forget();
             return;
         }
-        if (report_ && insn.id == X86_INS_RET && regs_[0].source == Source::argument) {
+        if (report_ && insn.id == X86_INS_RET && regs_[0].width == 8 &&
+            (regs_[0].source == Source::argument || regs_[0].source == Source::address ||
+             regs_[0].source == Source::result)) {
             auto returned = fact(site, "return");
-            returned.kind = "parameter";
-            returned.source_position = regs_[0].address;
+            if (regs_[0].source == Source::argument) {
+                returned.kind = "parameter";
+                returned.source_position = regs_[0].address;
+            } else if (regs_[0].source == Source::address) {
+                returned.kind = "address";
+                returned.value = regs_[0].address;
+            } else {
+                returned.kind = "return_value";
+            }
             returned.definition = regs_[0].definition;
             report_(returned);
         }
-        for (unsigned i = 0; i < detail.groups_count; ++i) {
-            if (detail.groups[i] == CS_GRP_JUMP && x.op_count && dst.type == X86_OP_IMM &&
-                std::cmp_greater(dst.imm, insn.address))
-                branch(static_cast<Rva>(dst.imm) - base_, site);
+        if (insn.id == X86_INS_LOOP || insn.id == X86_INS_LOOPE || insn.id == X86_INS_LOOPNE ||
+            insn.id == X86_INS_XBEGIN)
+            forget();
+        if (x.op_count == 1 && dst.type == X86_OP_IMM && std::cmp_greater(dst.imm, insn.address)) {
+            for (unsigned i = 0; i < detail.groups_count; ++i) {
+                if (detail.groups[i] == CS_GRP_JUMP || detail.groups[i] == CS_GRP_BRANCH_RELATIVE) {
+                    branch(static_cast<Rva>(dst.imm) - base_, site);
+                    break;
+                }
+            }
         }
         if (insn.id == X86_INS_JMP || insn.id == X86_INS_RET || insn.id == X86_INS_INT3 ||
-            insn.id == X86_INS_UD2 || x.addr_size != 8) {
+            insn.id == X86_INS_UD2) {
             forget();
             falls_through_ = false;
+            return;
+        }
+        if (x.addr_size != 8) {
+            forget();
             return;
         }
         if (insn.id == X86_INS_CDQE && regs_[0].source == Source::mask)
@@ -631,16 +906,45 @@ class X64OperandFlow {
         if (x.op_count == 2) {
             const auto& src = x.operands[1];
             const auto index = dst.type == X86_OP_REG ? viewer::cfg_norm_x86_gpr(dst.reg) : -1;
+            const auto lane = dst.type == X86_OP_REG ? x64_vector_index(dst.reg) : -1;
+            if (index >= 0 && index != 4 && dst.size >= 4 && src.type == X86_OP_REG &&
+                src.reg == dst.reg && (insn.id == X86_INS_XOR || insn.id == X86_INS_SUB)) {
+                auto& v = regs_[static_cast<unsigned>(index)];
+                v = fresh(Source::literal);
+                v.definition = site;
+                return;
+            }
+            if ((insn.id == X86_INS_MOVSS || insn.id == X86_INS_MOVSD ||
+                 insn.id == X86_INS_MOVAPS || insn.id == X86_INS_MOVAPD ||
+                 insn.id == X86_INS_MOVD || insn.id == X86_INS_MOVQ) &&
+                (lane >= 0 || (src.type == X86_OP_REG && x64_vector_index(src.reg) >= 0))) {
+                const auto width = insn.id == X86_INS_MOVSS || insn.id == X86_INS_MOVD ? 4u : 8u;
+                auto v = scalar(src, width, site, memory);
+                if (lane >= 0) {
+                    vectors_[static_cast<unsigned>(lane)] = v;
+                    return;
+                }
+                if (dst.type == X86_OP_MEM) {
+                    store(dst, v, site);
+                    return;
+                }
+                if (index >= 0 && index != 4) {
+                    regs_[static_cast<unsigned>(index)] = v;
+                    return;
+                }
+            }
             if (index >= 0 && index != 4 && dst.size == 8 && insn.id == X86_INS_ADD &&
                 src.type == X86_OP_IMM && src.imm > 0) {
                 auto& v = regs_[static_cast<unsigned>(index)];
-                if (v.source == Source::address) {
+                if (v.source == Source::address ||
+                    (v.source == Source::loop_seed && v.induction_reg == index)) {
                     const auto end = checked_apply_signed_displacement(v.address, src.imm);
                     if (end) {
                         auto next = fresh(Source::advanced);
                         next.address = *end;
                         next.from = v.address;
                         next.receiver = v.token;
+                        next.induction_reg = v.induction_reg;
                         next.offset = src.imm;
                         next.definition = site;
                         v = next;
@@ -657,15 +961,6 @@ class X64OperandFlow {
                 v.definition = site;
                 return;
             }
-            if (index >= 0 && index != 4 && dst.size == 4 && insn.id == X86_INS_MOV &&
-                src.type == X86_OP_REG && src.size == 4) {
-                // MSVC zero-extends unsigned subscripts with mov eax,eax.
-                // A tracked mask fits in 31 bits; an arbitrary pointer does not.
-                const auto value = reg(src.reg);
-                regs_[static_cast<unsigned>(index)] =
-                    value.source == Source::mask ? value : Value{};
-                return;
-            }
             if (index >= 0 && index != 4 && dst.size == 8 &&
                 std::string_view(insn.mnemonic).starts_with("cmov")) {
                 auto& v = regs_[static_cast<unsigned>(index)];
@@ -676,22 +971,29 @@ class X64OperandFlow {
                 dst.reg == X86_REG_RSP && src.type == X86_OP_IMM &&
                 std::in_range<std::int32_t>(src.imm)) {
                 regs_[4].offset += insn.id == X86_INS_ADD ? src.imm : -src.imm;
+                regs_[4].token = ++token_;
                 return;
             }
-            if (insn.id == X86_INS_MOV || insn.id == X86_INS_LEA) {
-                auto value = load(src, site, memory, insn.id == X86_INS_LEA);
+            if (insn.id == X86_INS_MOV || insn.id == X86_INS_MOVABS || insn.id == X86_INS_LEA) {
+                auto value = insn.id != X86_INS_LEA && (dst.size < 8 || src.type == X86_OP_IMM)
+                                 ? scalar(src, dst.size, site, memory)
+                                 : load(src, site, memory, insn.id == X86_INS_LEA);
                 if (dst.type == X86_OP_MEM) {
                     report_store(dst, value, site, memory);
                     store(dst, value, site);
                     return;
                 }
                 if (index >= 0 && index != 4) {
-                    regs_[static_cast<unsigned>(index)] = dst.size == 8 ? value : Value{};
+                    regs_[static_cast<unsigned>(index)] =
+                        high_byte(dst.reg) || (dst.size != 8 && insn.id == X86_INS_LEA) ? Value{}
+                                                                                        : value;
                     return;
                 }
             }
         }
         const auto kill = [&](unsigned r) {
+            if (const auto lane = x64_vector_index(r); lane >= 0)
+                vectors_[static_cast<unsigned>(lane)] = {};
             const int i = viewer::cfg_norm_x86_gpr(r);
             if (i == 4)
                 forget();
