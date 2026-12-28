@@ -235,7 +235,17 @@ class Collector final : public Sink {
     CallRecordSink* calls() noexcept override { return &facts_; }
     bool wants_line_spans() const noexcept override { return !out_.functions(); }
     bool wants_vtable_points() const noexcept override { return true; }
-    void vtable_point(Number rva) override { vtable_points_.push_back(rva); }
+    void vtable_point(Number rva, std::string name, std::string locator) override {
+        consume();
+        vtable_points_.push_back(rva);
+        const auto ev = evidence(std::move(locator));
+        out_.add(0, [=, image = id_](Database& db) {
+            db.run("INSERT INTO pdb_vftable VALUES(?,?,?,?)", image, hex(rva), name, ev);
+        });
+    }
+    void pdb_class(const PdbClassLayout& cls, std::string locator) override {
+        facts_.pdb_class(cls, std::move(locator));
+    }
     void vbtable(Number rva, std::string name, std::string locator) override {
         consume();
         const auto ev = evidence(std::move(locator));
@@ -708,6 +718,11 @@ void Collector::scan(const IBinaryImage& image, std::span<const std::uint8_t> by
     }
     std::vector<Number> slots;
     std::set<Number> pending, inspected;
+    const auto probe = [&](Number target) {
+        const auto it = std::ranges::upper_bound(covered, target, {}, &Extent::start);
+        if ((it == covered.begin() || std::prev(it)->end <= target) && !inspected.contains(target))
+            pending.insert(target);
+    };
     const auto ev = evidence(code_ ? "recorded functions:capstone-5.0.6"
                                    : "executable sections:capstone-5.0.6");
     const auto abi = x64_abi(image) == X64Abi::windows ? "windows_x64" : "sysv_x64";
@@ -720,11 +735,8 @@ void Collector::scan(const IBinaryImage& image, std::span<const std::uint8_t> by
                 slots.push_back(*slot);
             if (t.operand && t.operand->storage)
                 slots.push_back(*t.operand->storage);
-            if (t.target && !inspected.contains(*t.target)) {
-                const auto it = std::ranges::upper_bound(covered, *t.target, {}, &Extent::start);
-                if (it == covered.begin() || std::prev(it)->end <= *t.target)
-                    pending.insert(*t.target);
-            }
+            if (t.target)
+                probe(*t.target);
         }
         const auto shard = static_cast<unsigned>((t.site >> 16) % out_.count());
         for (std::size_t i = 0; i < t.inputs.size(); ++i)
@@ -837,6 +849,14 @@ void Collector::scan(const IBinaryImage& image, std::span<const std::uint8_t> by
                     result->processed,
                     0,
                     result->unread});
+        if (facts_.needs_classes() || !vtable_points_.empty()) {
+            if (const auto visited =
+                    visit_class_facts(image, bytes, facts_, std::span(vtable_points_));
+                !visited)
+                missing("rtti", "class_facts_unavailable", visited.error().message);
+        }
+        for (auto target : facts_.stub_targets())
+            probe(target);
         Number stubs{};
         const auto stub_ev = evidence("referenced unowned jump entries:capstone-5.0.6");
         while (!pending.empty()) {
@@ -863,12 +883,6 @@ void Collector::scan(const IBinaryImage& image, std::span<const std::uint8_t> by
         if (const auto visited = visit_image_facts(image, bytes, facts_, std::span(slots));
             !visited)
             missing("image_facts", "image_facts_unavailable", visited.error().message);
-        if (facts_.needs_classes() || !vtable_points_.empty()) {
-            if (const auto visited =
-                    visit_class_facts(image, bytes, facts_, std::span(vtable_points_));
-                !visited)
-                missing("rtti", "class_facts_unavailable", visited.error().message);
-        }
         if (!result)
             return;
     } else {

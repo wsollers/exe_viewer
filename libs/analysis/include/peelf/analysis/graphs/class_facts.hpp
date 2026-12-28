@@ -101,6 +101,8 @@ struct ClassFactCounts {
 class ClassFactSink {
   public:
     virtual ~ClassFactSink() = default;
+    // Optional matched CodeView shape, keyed by the complete decorated name.
+    virtual std::optional<std::uint16_t> primary_slots(std::string_view) const { return {}; }
     virtual Result<void> on_class(const ClassFact&) = 0;
     virtual Result<void> on_base(const ClassBaseFact&) = 0;
     virtual Result<void> on_vtable(const VtableFact&) = 0;

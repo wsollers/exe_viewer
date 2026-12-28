@@ -8,6 +8,7 @@
 #include <optional>
 #include <span>
 #include <string>
+#include <vector>
 
 namespace peelf::index {
 
@@ -40,13 +41,27 @@ struct Loss {
     std::optional<std::uint64_t> start, end;
 };
 
+// Complete, named CodeView class with a primary vfptr shape. Offsets below
+// describe fixed direct bases, never vbtable indices or complete-object PMDs.
+struct PdbClassLayout {
+    struct Base {
+        std::uint32_t type_id{}, field_offset{}, object_offset{};
+        std::string unique_name;
+    };
+    std::uint32_t type_id{}, field_list{}, shape{}, byte_size{};
+    std::uint16_t slots{};
+    std::string unique_name;
+    std::vector<Base> bases;
+};
+
 class Sink {
   public:
     virtual ~Sink() = default;
     virtual CallRecordSink* calls() noexcept { return nullptr; }
     virtual bool wants_line_spans() const noexcept { return true; }
     virtual bool wants_vtable_points() const noexcept { return false; }
-    virtual void vtable_point(std::uint64_t) {}
+    virtual void vtable_point(std::uint64_t, std::string, std::string) {}
+    virtual void pdb_class(const PdbClassLayout&, std::string) {}
     virtual void vbtable(std::uint64_t, std::string, std::string) {}
     virtual void function(const Function&) = 0;
     virtual void line(const Line&) = 0;

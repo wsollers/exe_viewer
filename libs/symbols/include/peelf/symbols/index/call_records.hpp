@@ -20,7 +20,7 @@ struct CallSignature {
     std::vector<std::string> parameter_names{};
     std::string object_name{};
     std::string parameter_name_basis{};
-    // Verbatim CodeView unique name of the member's class, never inferred from class_name.
+    // CodeView unique name or scoped Itanium type encoding, never the display name.
     std::string class_unique_name{};
     std::string class_type_id{};
     std::string first_pointee_unique_name{};
@@ -28,6 +28,7 @@ struct CallSignature {
     std::string first_pointee_type_id{};
     // Static LF_MFUNCTION records have a class but no implicit argument.
     bool has_object{};
+    bool implicit_receiver{}; // Unadjusted object pointer is the first ABI input.
 };
 
 struct FunctionType {

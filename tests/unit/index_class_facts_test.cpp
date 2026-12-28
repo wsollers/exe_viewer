@@ -118,7 +118,12 @@ struct Capture final : ClassFactSink {
     std::vector<VtableSlotFact> slots;
     std::vector<ClassFactLoss> losses;
     std::optional<ClassFactCounts> counts;
+    std::optional<std::uint16_t> shape;
     bool reject_slot{};
+
+    std::optional<std::uint16_t> primary_slots(std::string_view name) const override {
+        return name == ".?AVLeaf@@" ? shape : std::nullopt;
+    }
 
     Result<void> on_class(const ClassFact& item) override {
         classes.push_back(item);
@@ -328,6 +333,27 @@ TEST(IndexClassFacts, MsvcSymbolExtentKeepsUnresolvedInteriorButNotAdjacentCodeW
     }
 }
 
+TEST(IndexClassFacts, CodeViewShapeExtendsOnlyTheMatchingPrimaryCallableRun) {
+    Fixture f(Format::PE);
+    f.leaf(0);
+    f.ptr(120, f.code() + 8);
+    f.ptr(128, f.code() + 16);
+    const std::uint64_t points[]{0x1070};
+    for (const auto offset : {0u, 8u}) {
+        f.u32(84, offset);
+        Capture selected;
+        selected.shape = std::uint16_t{2};
+        ASSERT_TRUE(visit_class_facts(f, f.bytes, selected, std::span(points)));
+        EXPECT_EQ(selected.slots.size(), offset ? 1u : 2u);
+    }
+    f.u32(84, 0);
+    f.ptr(120, f.va(80));
+    Capture bad;
+    bad.shape = std::uint16_t{3};
+    ASSERT_TRUE(visit_class_facts(f, f.bytes, bad, std::span(points)));
+    EXPECT_EQ(bad.slots.size(), 1u);
+}
+
 TEST(IndexClassFacts, MsvcOverlappingSymbolCannotSwallowLocatorAndBareCodeRunIsNotAnExtent) {
     Fixture f(Format::PE);
     f.leaf(0);
@@ -348,6 +374,35 @@ TEST(IndexClassFacts, MsvcOverlappingSymbolCannotSwallowLocatorAndBareCodeRunIsN
         EXPECT_EQ(result->slots[2].slot_index, 0u);
         EXPECT_TRUE(result->table_gap(0x1070, 0x1080, ClassLossKind::Ambiguous));
         EXPECT_TRUE(result->table_gap(0x1088, 0x1090, ClassLossKind::Missing));
+    }
+}
+
+TEST(IndexClassFacts, SelectedPublicStopsAtUnselectedLocatorWithoutPublishingItsOwner) {
+    for (bool wide : {false, true}) {
+        Fixture f(Format::PE, wide);
+        const auto w = f.width;
+        f.leaf(0x100);
+        const auto header = 0x200;
+        f.ptr(header, f.va(0x100 + 80));
+        f.ptr(header + w, f.code());
+        const auto first = header - 2 * w;
+        f.ptr(first, f.code());
+        f.ptr(first + w, f.code() + 8);
+        const std::uint64_t points[]{0x1000 + first, 0x1000 + header + w};
+        for (bool sized : {false, true}) {
+            if (sized)
+                f.symbol(first, "??_7First@@6B@", 3 * w);
+            Capture selected;
+            ASSERT_TRUE(
+                visit_class_facts(f, f.bytes, selected, std::span(points).first(1), points));
+            ASSERT_EQ(selected.tables.size(), 1u);
+            EXPECT_TRUE(selected.classes.empty());
+            ASSERT_EQ(selected.slots.size(), 2u);
+            EXPECT_EQ(selected.slots.back().record.end_rva, 0x1000 + header);
+            EXPECT_TRUE(
+                selected.table_gap(points[0], 0x1000 + header,
+                                   sized ? ClassLossKind::Ambiguous : ClassLossKind::Missing));
+        }
     }
 }
 

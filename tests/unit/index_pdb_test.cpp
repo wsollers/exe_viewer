@@ -670,6 +670,7 @@ TEST(IndexPdb, SeparatesRecordedThisFromExplicitArgumentsAndNeverInfersItAtASite
     EXPECT_EQ(sig.class_name, "ns::Widget<int>");
     EXPECT_EQ(sig.class_unique_name, ".?AU?$Widget@H@ns@@");
     EXPECT_EQ(sig.class_type_id, "tpi:4099");
+    EXPECT_TRUE(sig.implicit_receiver);
     EXPECT_EQ(sig.object_name, "this");
     EXPECT_EQ(sig.parameter_count, 1u);
     EXPECT_EQ(sig.parameters, std::vector<std::string>{"int32_t"});
@@ -720,18 +721,22 @@ TEST(IndexPdb, UsesOnlyTheRecordedClassIdentityForIdenticalAnonymousScopeNames) 
         words(0x1008u, {0x74u, 0x10000u, 0x100du}), // Handler* in the first parameter.
         words(0x1002u, {0x100cu, 0x1000cu}),
         words(0x1201u, {1u, 0x100fu}),
-        words(0x1008u, {0x74u, 0x10000u, 0x1010u})}; // Handler** is not Handler*.
+        words(0x1008u, {0x74u, 0x10000u, 0x1010u}), // Handler** is not Handler*.
+        words(0x1002u, {0x1004u, 0x1002cu}),
+        words(0x1201u, {1u, 0x1012u}),
+        words(0x1008u, {0x74u, 0x10000u, 0x1013u})}; // Handler&.
     InlineSymbols symbols;
-    for (const auto id : {0x1003u, 0x1005u, 0x1007u, 0x1009u, 0x100bu, 0x100eu, 0x1011u})
+    for (const auto id : {0x1003u, 0x1005u, 0x1007u, 0x1009u, 0x100bu, 0x100eu, 0x1011u, 0x1014u})
         symbols.append(words(0x1139u, {0x24u, 1u, id}));
     auto msf = symbols.finish();
     msf.set_stream(2u, make_tpi_stream(types));
     CallOutput out;
     ASSERT_TRUE(visit(msf, out));
     ASSERT_EQ(out.types.size(), 1u);
-    ASSERT_EQ(out.sites.size(), 7u);
+    ASSERT_EQ(out.sites.size(), 8u);
     EXPECT_EQ(out.types.front().signature.class_name, display);
     EXPECT_EQ(out.types.front().signature.class_unique_name, first);
+    EXPECT_FALSE(out.types.front().signature.implicit_receiver);
     EXPECT_EQ(out.sites[0].signature.class_name, display);
     EXPECT_EQ(out.sites[0].signature.class_unique_name, second);
     for (const auto i : {1u, 2u, 3u}) {
@@ -747,6 +752,55 @@ TEST(IndexPdb, UsesOnlyTheRecordedClassIdentityForIdenticalAnonymousScopeNames) 
     EXPECT_EQ(receiver.first_pointee_unique_name, second);
     EXPECT_EQ(receiver.first_pointee_type_id, "tpi:4100");
     EXPECT_TRUE(out.sites[6].signature.first_pointee_unique_name.empty());
+    EXPECT_EQ(out.sites[7].signature.first_pointee_unique_name, second);
+}
+
+TEST(IndexPdb, RequiresNativeShapeAndACompleteInBoundsFixedBase) {
+    struct Layouts final : Output {
+        std::vector<idx::PdbClassLayout> rows;
+        bool wants_vtable_points() const noexcept override { return true; }
+        void pdb_class(const idx::PdbClassLayout& cls, std::string) override {
+            rows.push_back(cls);
+        }
+    };
+    const auto tag = [](bool forward) {
+        ByteWriter body;
+        body.u32(forward ? 0x0280'0000u : 0x0200'0001u);
+        body.u32(forward ? 0u : 0x1002u);
+        body.u32(0u);
+        body.u32(forward ? 0u : 0x1001u);
+        body.u16(forward ? 0u : 16u);
+        body.cstr(forward ? "Base" : "Derived");
+        body.cstr(forward ? ".?AUBase@api@@" : ".?AUDerived@api@@");
+        body.align4_cv_pad();
+        return make_cv_record(0x1505u, body.data());
+    };
+    for (const auto variant : {0, 1, 2, 3}) {
+        ByteWriter list;
+        list.u32(0x0003'1400u); // LF_BCLASS, public.
+        list.u32(0x1000u);
+        if (variant != 1) {
+            list.u16(variant == 2 ? 16u : 8u);
+            list.align4_cv_pad();
+        }
+        const std::array types{tag(true), words(0x000au, {variant == 3 ? 0x220002u : 0x550002u}),
+                               make_cv_record(0x1203u, list.data()), tag(false)};
+        auto msf = InlineSymbols{}.finish();
+        msf.set_stream(2u, make_tpi_stream(types));
+        Layouts out;
+        ASSERT_TRUE(visit(msf, out));
+        if (variant) {
+            EXPECT_TRUE(out.rows.empty());
+            EXPECT_TRUE(
+                out.loss(variant == 3 ? "unsupported-vtshape" : "invalid-fixed-base", "pdb:2"));
+            continue;
+        }
+        ASSERT_EQ(out.rows.size(), 1u);
+        EXPECT_EQ(out.rows[0].slots, 2u);
+        ASSERT_EQ(out.rows[0].bases.size(), 1u);
+        EXPECT_EQ(out.rows[0].bases[0].unique_name, ".?AUBase@api@@");
+        EXPECT_EQ(out.rows[0].bases[0].object_offset, 8u);
+    }
 }
 
 TEST(IndexPdb, InlineProgramsRejectUnprovedEndsSeparatedBasesOverflowAndMalformedTails) {

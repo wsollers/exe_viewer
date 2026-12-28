@@ -175,7 +175,7 @@ class Statement {
         }
     }
 
-    void append_array(std::string& json, std::string_view key, std::string* status = nullptr) {
+    bool append_array(std::string& json, std::string_view key, std::string* status = nullptr) {
         member(json, key);
         json += '[';
         while (next()) {
@@ -191,17 +191,19 @@ class Statement {
                 append_inline_extent(json);
             json += '}';
         }
+        const bool found = json.back() != '[';
         json += ']';
+        return found;
     }
 
     // Reuse detail queries without turning names, ranges and decisions into a Cartesian product.
-    void append_related(std::string& json, std::string_view key, const Statement& row) {
+    bool append_related(std::string& json, std::string_view key, const Statement& row) {
         check(sqlite3_reset(stmt_.get()));
         for (int i = 1; i <= sqlite3_bind_parameter_count(stmt_.get()); ++i) {
             const int col = row.column(sqlite3_bind_parameter_name(stmt_.get(), i) + 1);
             check(sqlite3_bind_value(stmt_.get(), i, sqlite3_column_value(row.stmt_.get(), col)));
         }
-        append_array(json, key);
+        return append_array(json, key);
     }
 
   private:
@@ -294,7 +296,7 @@ std::string gap_query(std::string_view question, bool grouped, bool site, bool c
         else if (question == "function-state")
             sql += R"sql( AND (
                 family IN ('remaining_records','image','identity','symbols','debug','inventory',
-                           'decisions','link_map','inline','pdb.module','pdb.proc','pdb.symbol','pdb.public',
+                           'decisions','source_definitions','link_map','inline','pdb.module','pdb.proc','pdb.symbol','pdb.public',
                            'pdb.inline','pdb.inline_extent','pdb.ipi','pdb.fragment','pdb.address',
                            'imports','delay_imports','thunk')
                 OR (family='lines' AND (code GLOB 'object_*'
@@ -305,11 +307,13 @@ std::string gap_query(std::string_view question, bool grouped, bool site, bool c
                 " AND family IN ('remaining_records','image','identity','root','entry','exports',"
                 "'tls_callbacks','handlers','initializers','imports','delay_imports','symbols',"
                 "'debug','pdb.proc','thunk','data_slots','transfers')";
-        else if (question == "call-targets" || question == "pointer-writes") {
+        else if (question == "call-targets" || question == "pointer-writes" ||
+                 question == "virtual-paths" || question == "callback-invocations") {
             sql += " AND family IN "
                    "('remaining_records','image','identity','symbols','debug','transfers',"
                    "'call','indirect_call','imports','delay_imports','exports','pdb.signature',"
-                   "'lines','inline','thunk','class','class_base','vtable','vtable_slot','data_"
+                   "'pdb.tpi','pdb.class','pdb.thunk','rtti','lines','inline','thunk','class',"
+                   "'class_base','vtable','vtable_slot','data_"
                    "slots')";
             if (site)
                 sql += " AND (start IS NULL OR (start<=?2 AND (end>?2 OR (end IS NULL AND "
@@ -346,6 +350,10 @@ std::string_view needed_evidence(std::string_view entity, const Fields& fields) 
         return "A decoded call site with matching source, caller, target or candidate evidence";
     if (entity == "pointer_write")
         return "A recorded pointer source and value path at the selected call instruction";
+    if (entity == "callback_invocation")
+        return "A recorded registration or write linked to an indirect call in this build";
+    if (entity == "virtual_path")
+        return "A compatible receiver, table, slot and target body for the selected call";
     if (entity == "address_taken")
         return "A recorded address operand or data reference to an exact function entry";
     if (entity == "vtable_slot")
@@ -698,6 +706,21 @@ struct CallDetails {
                                 "site=:site ORDER BY evidence_id");
         }
         if (answers) {
+            if (Statement(db, "SELECT 1 FROM sqlite_schema WHERE name='argument_signature'")
+                    .next()) {
+                signatures.emplace(db, R"sql(
+                    SELECT a.signature_id,a.signature_basis,s.type_id,s.convention,s.parameter_count,
+                           s.variadic,s.member,s.implicit_receiver,s.return_type
+                    FROM argument_signature a JOIN debug_signature s ON s.evidence_id=a.signature_id
+                    WHERE a.image_id=:image_id AND a.site=:site ORDER BY a.signature_id)sql");
+                inputs.emplace(db, "SELECT * FROM abi_input WHERE image_id=:image_id AND "
+                                   "site=:site ORDER BY bank,location_index");
+                actuals.emplace(db, "SELECT * FROM actual_argument WHERE image_id=:image_id AND "
+                                    "site=:site ORDER BY signature_id,ordinal");
+                escapes.emplace(
+                    db, "SELECT * FROM argument_escape WHERE image_id=:image_id AND "
+                        "site=:site ORDER BY position,argument_id,effect,via_id,witness_id");
+            }
             contexts.emplace(db, "SELECT * FROM context_answer WHERE image_id=:image_id AND "
                                  "site=:site ORDER BY context_id,owner_id");
             destinations.emplace(db, "SELECT * FROM context_destination WHERE image_id=:image_id "
@@ -746,6 +769,13 @@ struct CallDetails {
             arguments->append_related(json, "argument_registers", row);
             sources->append_related(json, "pointer_sources", row);
         }
+        if (signatures) {
+            if (!signatures->append_related(json, "argument_signatures", row))
+                put(json, "argument_gap", "missing_signature");
+            inputs->append_related(json, "abi_inputs", row);
+            actuals->append_related(json, "actual_arguments", row);
+            escapes->append_related(json, "argument_escapes", row);
+        }
         if (contexts) {
             contexts->append_related(json, "contexts", row);
             destinations->append_related(json, "context_destinations", row);
@@ -755,6 +785,7 @@ struct CallDetails {
 
     Statement callers, targets, aliases, types, source, frames, hop;
     std::optional<Statement> arguments, sources, contexts, destinations, lines;
+    std::optional<Statement> signatures, inputs, actuals, escapes;
 };
 
 std::string selected_bodies(const Fields& fields) {
@@ -771,6 +802,43 @@ std::string selected_bodies(const Fields& fields) {
             "WHERE n.spelling=:name AND i.kind<>'inline' "
             "UNION SELECT body_id FROM entry_alias WHERE spelling=:name)";
     return selected;
+}
+
+bool valid_rva(std::string_view value) {
+    return value.size() == 16 && value.find_first_not_of("0123456789abcdef") == value.npos;
+}
+
+Plan path_plan(sqlite3* db, const Fields& fields, bool callbacks) {
+    const bool registration = fields.contains("registration_site");
+    if ((registration && !callbacks) || registration == fields.contains("site") ||
+        !valid_rva(text(fields, registration ? "registration_site" : "site")))
+        throw std::invalid_argument(callbacks ? "Expected a hex16 site or registration_site"
+                                              : "Expected a hex16 site");
+    for (const auto& [key, value] : fields) {
+        if (key == "limit" && value.as_i64().value_or(0) > 0)
+            continue;
+        if (!value.as_string() || value.as_string()->empty())
+            throw std::invalid_argument("Expected a nonempty string: " + key);
+        if (key != "request" && key != "question" && key != "scope" && key != "site" &&
+            key != "registration_site" && key != "continuation" &&
+            !(key == "gap_detail" && *value.as_string() == "grouped"))
+            throw std::invalid_argument("Unsupported selector: " + key);
+    }
+    const auto view = callbacks ? "callback_invocation" : "virtual_target";
+    if (!Statement(db, std::format("SELECT 1 FROM sqlite_schema WHERE name='{}'", view)).next())
+        throw std::invalid_argument("Path evidence unavailable in this index; re-export it");
+    auto sql = std::format("SELECT *,'matched' AS status FROM {} WHERE ", view);
+    sql += registration ? "registration_site=:registration_site" : "site=:site";
+    if (text(fields, "scope") != "build")
+        sql += registration ? " AND registration_image_id=:scope" : " AND image_id=:scope";
+    if (callbacks)
+        return {
+            sql, "callback_invocation",
+            " ORDER BY "
+            "image_id,site,source_id,origin_id,body_id,write_id,argument_id,object_id,setter_id"};
+    return {sql, "virtual_path",
+            " ORDER BY image_id,site,type_evidence_id,operand_site,table_evidence_id,"
+            "slot_evidence_id,body_id,receiver_offset"};
 }
 
 Plan call_plan(const Fields& fields, std::string_view question, bool extents = false) {
@@ -820,9 +888,6 @@ Plan call_plan(const Fields& fields, std::string_view question, bool extents = f
     }
     // For callers-of the scope selects the callee, not the image of its callers.
     sql += incoming || text(fields, "scope") == "build" ? "WHERE 1" : "WHERE a.image_id=:scope";
-    const auto rva = [](std::string_view value) {
-        return value.size() == 16 && value.find_first_not_of("0123456789abcdef") == value.npos;
-    };
     for (const auto& [key, value] : fields) {
         if (key == "line" || key == "limit") {
             if (value.as_i64().value_or(0) < 1 || (key == "line" && !sites))
@@ -834,17 +899,18 @@ Plan call_plan(const Fields& fields, std::string_view question, bool extents = f
         if (key == "request" || key == "question" || key == "scope" || key == "continuation" ||
             (key == "gap_detail" && *value.as_string() == "grouped"))
             continue;
-        if (slots && key == "class_rva" && rva(*value.as_string()))
+        if (slots && key == "class_rva" && valid_rva(*value.as_string()))
             sql += " AND a.class_rva=:class_rva";
         else if (slots && key == "class_name")
             sql += " AND a.raw_name IN "
                    "(:class_name,'.?AV'||:class_name||'@@','.?AU'||:class_name||'@@')";
-        else if (sites && key == "site" && rva(*value.as_string()))
+        else if (sites && key == "site" && valid_rva(*value.as_string()))
             sql += " AND a.site=:site";
         else if (sites && (key == "path" || key == "digest"))
             continue;
         else if (!sites && !slots &&
-                 (key == "body_id" || key == "name" || (key == "rva" && rva(*value.as_string()))))
+                 (key == "body_id" || key == "name" ||
+                  (key == "rva" && valid_rva(*value.as_string()))))
             continue;
         else
             throw std::invalid_argument("Unsupported selector: " + key);
@@ -927,9 +993,7 @@ Plan evidence_plan(const Fields& fields, std::string_view question) {
                             SELECT evidence_id FROM import_slot WHERE name=:name))
                         OR (a.state='thunk' AND a.evidence_id IN (
                             SELECT evidence_id FROM debug_thunk WHERE name=:name))))sql";
-        else if (key == "name" ||
-                 (census && key == "rva" && value.as_string()->size() == 16 &&
-                  value.as_string()->find_first_not_of("0123456789abcdef") == std::string::npos))
+        else if (key == "name" || (census && key == "rva" && valid_rva(*value.as_string())))
             continue;
         else
             throw std::invalid_argument("Unsupported selector: " + key);
@@ -1221,6 +1285,8 @@ Plan plan(sqlite3* db, const Fields& fields, bool functions) {
     if (text(fields, "request").empty() || question.empty() || text(fields, "scope").empty()) {
         throw std::invalid_argument("Expected nonempty request, question and scope strings");
     }
+    if (question == "callback-invocations" || question == "virtual-paths")
+        return path_plan(db, fields, question == "callback-invocations");
     const bool pdb_query = question == "symbol-detail" || question == "value-flow" ||
                            question == "type-detail" || question == "unresolved-sites";
     if (question == "lookup-function" || question == "walk-functions" || pdb_query) {
@@ -1638,7 +1704,10 @@ void run(sqlite3* db, bool functions, QueryInputs& inputs, const Fields& fields,
     Statement losses(
         db, gap_query(question, text(fields, "gap_detail") == "grouped", site, caller_view));
     if (!caller_view)
-        losses.bind(1, incoming || scope.empty() ? "build" : scope);
+        losses.bind(1, incoming || scope.empty() || question == "callback-invocations" ||
+                               question == "virtual-paths"
+                           ? "build"
+                           : scope);
     if (site)
         losses.bind(2, text(fields, "site"));
     put(summary, "status", status.empty() ? "unknown" : status);

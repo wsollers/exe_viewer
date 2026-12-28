@@ -63,6 +63,13 @@ def check_static_callers(produce, request, root):
     assert row["proof_scope"] == "pinned_static_body_entries" and "ordinary_returns" in row["assumptions"]
     assert census(complete, 8)["no_other_callers"]
     assert census(complete, 0)["reason"] == "address_or_root_exposure"
+    call, _ = request(complete, question="call-targets", site="0000000000001000")
+    assert call["argument_gap"] == "missing_signature"
+    assert call["argument_signatures"] == call["actual_arguments"] == []
+    assert request(complete, question="callback-invocations", site=call["site"])[-1]["status"] == "unknown"
+    assert request(complete, question="callback-invocations", site=call["site"],
+                   registration_site=call["site"])[-1]["status"] == "error"
+    assert request(complete, question="virtual-paths", site="1000")[-1]["status"] == "error"
     inventory, _ = request(complete, question="caller-inventory")
     assert inventory["call_sites"] == inventory["roots"] == 1 and not inventory["open_sites"]
     with database(complete) as db, closing(sqlite3.connect(":memory:")) as missing:
@@ -116,7 +123,7 @@ def check_static_callers(produce, request, root):
     assert a["reason"] == b["reason"] == "ambiguous_provider"
 
 
-def check_msvc_arguments(graph):
+def check_msvc_arguments(graph, request):
     with database(graph) as db:
         if not db.execute("SELECT 1 FROM image WHERE format='PE' AND machine='x86-64'").fetchone():
             return
@@ -136,6 +143,16 @@ def check_msvc_arguments(graph):
             assert rows[i][7:] == ("constant", f"{11 * i:016x}", None), rows
         assert rows[0][7] == "frame_address", rows
         assert rows[2][7] == "global_load" and rows[2][8] is not None, rows
+        site, = db.execute("""SELECT a.site FROM argument_signature a JOIN debug_signature s
+            ON s.evidence_id=a.signature_id WHERE s.class_name LIKE '%MixedArguments'
+            AND s.parameter_count=6""").fetchone()
+        call, _ = request(graph, question="call-targets", site=site)
+        assert "argument_gap" not in call and call["argument_signatures"][0]["parameter_count"] == 6
+        assert [(a["role"], a["formal_position"], a["abi_position"]) for a in
+                call["actual_arguments"]] == [row[:3] for row in rows]
+        assert [(a["bank"], a["location_index"]) for a in call["abi_inputs"]] == db.execute("""
+            SELECT bank,location_index FROM abi_input WHERE site=? ORDER BY bank,location_index""",
+            (site,)).fetchall()
         # A static member has no object argument. An aggregate return may
         # need hidden storage; never assign the formal to RCX by default.
         assert db.execute("""
@@ -158,7 +175,17 @@ def check_thunk_order(request, graph, root):
     with closing(sqlite3.connect(index)) as db:
         sites = db.execute("SELECT site,evidence_id FROM call_site ORDER BY site LIMIT 2").fetchall()
         assert len(sites) == 2
+        # A recorded zero-formal signature must survive even with no ABI rows.
+        # At the second site a competing signature has a possible hidden result.
+        db.execute("DELETE FROM call_signature WHERE site IN (?,?)", tuple(s for s, _ in sites))
+        for key, count in (("test:zero", 0), ("test:one", 1)):
+            db.execute("""INSERT INTO debug_signature(image_id,kind,parameter_count,evidence_id)
+                          VALUES('image-1','site',?,?)""", (count, key))
+        db.execute("""INSERT INTO abi_formal(signature_id,ordinal,role,reason)
+                      VALUES('test:one',0,'possible_result','unknown_return_abi')""")
+        db.execute("INSERT INTO call_signature VALUES('image-1',?,'test:one')", (sites[1][0],))
         for i, (site, evidence) in enumerate(sites):
+            db.execute("INSERT INTO call_signature VALUES('image-1',?,'test:zero')", (site,))
             hops = [f"{0x1000000 + 10 * i + n:016x}" for n in (3, 1, 2)]
             expected[site] = hops
             db.execute("UPDATE call_site SET first_thunk=? WHERE site=?", (hops[0], site))
@@ -173,6 +200,10 @@ def check_thunk_order(request, graph, root):
         row, summary = request(output, question="call-targets", site=site)
         assert summary["query_complete"]
         assert [t["start"] for t in row["thunks"]] == hops
+        assert "argument_gap" not in row
+        competing = site == sites[1][0]
+        assert [s["parameter_count"] for s in row["argument_signatures"]] == ([1, 0] if competing else [0])
+        assert [a["role"] for a in row["actual_arguments"]] == (["possible_result"] if competing else [])
 
 
 def check_unwind_ranges(produce, functions, image, companion, root):
@@ -264,6 +295,76 @@ def check_elf_operands(produce, graph, data, root):
                                  JOIN call_destination d USING(image_id,site) WHERE a.site=?""",
                               (site,)).fetchall() == [
                                   ("address", f"{target:016x}", "open", "address_path_incomplete")]
+
+
+def check_elf_receiver(produce, root):
+    # Only api::Widget has a table. No call-site DIE supplies the type.
+    pack = struct.pack
+    text = bytes.fromhex("48 8b 07 ff 10 c3 90 90") * 5 + b"\xc3"
+    base = 0x400000
+    code, data = base + 0x100, base + 0x200
+    body = code + len(text) - 1
+    rodata = pack("<QQQQQ", 0, data + 40, 0, data, body) + b"N3api6WidgetE\0"
+    names = b"\0_ZTIN3api6WidgetE\0_ZTVN3api6WidgetE\0body\0"
+    symbols = bytes(24)
+    for name, kind, section, address, size in ((b"_ZTI", 17, 2, data, 16),
+                                                (b"_ZTV", 17, 2, data + 16, 24),
+                                                (b"body", 18, 1, body, 1)):
+        symbols += pack("<IBBHQQ", names.index(name), kind, 0, section, address, size)
+    abbrev = bytes.fromhex("""
+        01 11 01 00 00
+        02 39 01 03 08 00 00
+        03 13 00 03 08 00 00
+        04 0f 00 49 13 00 00
+        05 2e 01 03 08 11 01 12 0b 00 00
+        06 05 00 49 13 00 00
+        07 05 00 49 13 34 19 03 08 00 00 00""")
+    info = bytearray(pack("<HIBB", 4, 0, 8, 1))
+    for i, (scope, cls) in enumerate(((b"api", b"Widget"), (b"other", b"Widget"),
+                                      (b"api", b"Widget<int>"), (b"api", b"Widget"),
+                                      (b"api", b"Widget"))):
+        info += b"\x02" + scope + b"\0"
+        owner = len(info) + 4
+        info += b"\x03" + cls + b"\0\0"
+        pointer = len(info) + 4
+        info += b"\x04" + pack("<I", owner)
+        if i == 4:  # Widget** is not an incoming Widget receiver.
+            info += b"\x04" + pack("<I", pointer)
+            pointer += 5
+        info += b"\x05caller" + str(i).encode() + b"\0" + pack("<QB", code + 8*i, 6)
+        info += (b"\x07" + pack("<I", pointer) + b"this\0" if i == 3 else b"\x06" + pack("<I", pointer))
+        info += b"\0"
+    info += b"\0"
+    sections = b"\0.text\0.rodata\0.strtab\0.symtab\0.debug_info\0.debug_abbrev\0.shstrtab\0"
+    image = bytearray(0x900)
+    image[:64] = pack("<16sHHIQQQIHHHHHH", b"\x7fELF\x02\x01\x01", 2, 62, 1, body,
+                      64, 0x700, 0, 64, 56, 1, 64, 8, 7)
+    struct.pack_into("<IIQQQQQQ", image, 64, 1, 5, 0, base, base, 0x240, 0x240, 0x1000)
+    for index, (name, kind, flags, offset, content) in enumerate((
+            (b".text", 1, 6, 0x100, text), (b".rodata", 1, 2, 0x200, rodata),
+            (b".strtab", 3, 0, 0x300, names), (b".symtab", 2, 0, 0x340, symbols),
+            (b".debug_info", 1, 0, 0x400, pack("<I", len(info)) + info),
+            (b".debug_abbrev", 1, 0, 0x500, abbrev), (b".shstrtab", 3, 0, 0x600, sections)), 1):
+        image[offset:offset + len(content)] = content
+        struct.pack_into("<IIQQQQIIQQ", image, 0x700 + 64*index, sections.index(name), kind, flags,
+                         base + offset if flags else 0, offset, len(content), 3 if kind == 2 else 0,
+                         1 if kind == 2 else 0, 1, 24 if kind == 2 else 0)
+    path = root / "receiver.elf"
+    path.write_bytes(image)
+    output, _ = produce("receiver-elf", "--mode", "functions", inputs=["--image", path])
+    with database(output) as db:
+        rows = db.execute("""SELECT s.identity,d.member,v.target,a.status,a.reason FROM call_answer a
+            JOIN call_operand o USING(image_id,site)
+            LEFT JOIN virtual_source x USING(image_id,site) LEFT JOIN virtual_set s USING(set_id)
+            LEFT JOIN debug_signature d ON d.evidence_id=x.type_evidence_id
+            LEFT JOIN virtual_target v ON v.image_id=a.image_id AND v.site=a.site
+            WHERE o.slot_offset=0 ORDER BY a.site""").fetchall()
+        missing = (None, None, None, "open", "receiver_type_link_unavailable")
+        assert rows == [("N3api6WidgetE", 0, f"{body - base:016x}", "open", "receiver_set_incomplete"),
+                        ("N5other6WidgetE", 0, None, "open", "receiver_table_not_identified"),
+                        missing,
+                        ("N3api6WidgetE", 1, f"{body - base:016x}", "open", "receiver_set_incomplete"),
+                        missing], rows
 
 
 def check_oracle(output, oracle):
@@ -419,7 +520,7 @@ def run(exe, image, companion, root):
     assert graph["mode"] == "functions" and graph["plan"] != one["plan"]
     if companion:
         if image.stem == "peelf_callgraph_fixture":
-            check_msvc_arguments(functions)
+            check_msvc_arguments(functions, request)
         check_unwind_ranges(produce, functions, image, companion, root)
     for wrong in (dict(schema_version=1), dict(mode="audit"), dict(function_graph_version=2)):
         (functions / "manifest.json").write_text(json.dumps(graph | wrong), encoding="utf-8")
@@ -564,11 +665,11 @@ def run(exe, image, companion, root):
     assert request(first) == request(second)
     assert all((root / path).is_file() for path in paths.values())
     with database(first) as a, database(second) as b:
-        # Factored relations still have their original logical keys, but
         # SQLite does not report primary-key metadata for views.
         view_keys = {
             "call_candidate": "image_id,site,body_id,evidence_id",
-            "virtual_target": "image_id,site,type_evidence_id,operand_site,table_evidence_id,slot_evidence_id,body_id",
+            "virtual_target": ("image_id,site,type_evidence_id,operand_site,table_evidence_id,"
+                               "slot_evidence_id,body_id,receiver_offset"),
         }
         assert view_keys.keys() <= one["counts"].keys()
         for table in one["counts"]:
@@ -707,6 +808,7 @@ def run(exe, image, companion, root):
     # The bundled ELF has a GNU_PROPERTY_X86_FEATURE_1_AND followed by another property.
     data = base.with_suffix(".elf").read_bytes()
     check_elf_operands(produce, graph_elf, data, root)
+    check_elf_receiver(produce, root)
     feature = bytes.fromhex("020000c0 04000000 03000000 00000000")
     assert data.count(feature) == 1
     offset = data.index(feature)

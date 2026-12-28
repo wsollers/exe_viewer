@@ -343,12 +343,15 @@ TEST(IndexDwarf, KeepsInstructionAndReturnPcsDistinctAndResolvesInlineMethodType
         12, 0x48, 0, 0x7d, 1,    0x7f, 0x13, 0,    0, // return address only
         13, 0x15, 0, 0x49, 0x13, 0x27, 0x19, 0,    0, // prototype with no parameters
         14, 0x48, 0, 0x81, 1,    1,    0x49, 0x13, 0x83, 1,    0x18, 0x82, 1,    0x19, 0,
-        0,                           // typed tail
-        15, 0x0b, 1, 0,    0,    0}; // lexical block
+        0,                                       // typed tail
+        15, 0x0b, 1, 0,    0,                    // lexical block
+        16, 0x39, 1, 3,    8,    0,    0,    0}; // namespace
     Bytes info{5, 0, 1, 8, 0, 0, 0, 0, 1, 8, 0, 0, 0};
     const auto integer = die_offset(info);
     info.push_back(2);
     put_text(info, "int");
+    info.push_back(16);
+    put_text(info, "api");
     const auto widget = die_offset(info);
     info.push_back(3);
     put_text(info, "Widget");
@@ -367,7 +370,7 @@ TEST(IndexDwarf, KeepsInstructionAndReturnPcsDistinctAndResolvesInlineMethodType
     info.push_back(7);
     put(info, integer);
     put_text(info, "count");
-    info.insert(info.end(), {8, 0, 0});
+    info.insert(info.end(), {8, 0, 0, 0});
     const auto prototype = die_offset(info);
     info.push_back(13);
     put(info, integer);
@@ -438,6 +441,8 @@ TEST(IndexDwarf, KeepsInstructionAndReturnPcsDistinctAndResolvesInlineMethodType
         EXPECT_EQ(signature->return_type, "int");
         EXPECT_TRUE(signature->member);
         EXPECT_EQ(signature->class_name, "Widget");
+        EXPECT_EQ(signature->class_unique_name, "N3api6WidgetE");
+        EXPECT_TRUE(signature->implicit_receiver);
         EXPECT_EQ(signature->object_name, "self");
         EXPECT_TRUE(signature->variadic);
         EXPECT_EQ(signature->parameter_count, 1u);

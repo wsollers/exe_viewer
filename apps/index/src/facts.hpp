@@ -8,6 +8,8 @@
 #include <peelf/analysis/graphs/transfers.hpp>
 #include <peelf/symbols/index/records.hpp>
 
+#include <map>
+
 namespace peelf::index {
 
 class FactWriter final : public ImageFactSink, public ClassFactSink, public CallRecordSink {
@@ -33,6 +35,8 @@ class FactWriter final : public ImageFactSink, public ClassFactSink, public Call
     Result<void> on_slot(const VtableSlotFact&) override;
     Result<void> on_loss(const ClassFactLoss&) override;
     Result<void> on_counts(const ClassFactCounts&) override;
+    void pdb_class(const PdbClassLayout&, std::string locator);
+    std::optional<std::uint16_t> primary_slots(std::string_view name) const override;
     void function_type(const FunctionType&) override;
     void call_site(const DebugCallSite&) override;
     void compiler_relation(const CompilerRelation&) override;
@@ -42,6 +46,7 @@ class FactWriter final : public ImageFactSink, public ClassFactSink, public Call
     void protection(const IBinaryImage&, std::span<const std::uint8_t>);
     bool needs_classes() const { return member_calls_; }
     std::span<const Extent> thunk_ranges() const { return thunk_ranges_; }
+    std::span<const std::uint64_t> stub_targets() const { return stub_targets_; }
 
   private:
     Writers& writers_;
@@ -52,6 +57,8 @@ class FactWriter final : public ImageFactSink, public ClassFactSink, public Call
     bool member_calls_{};
     X64Abi abi_{X64Abi::unsupported};
     std::vector<Extent> thunk_ranges_;
+    std::vector<std::uint64_t> stub_targets_;
+    std::map<std::string, std::optional<std::uint16_t>, std::less<>> primary_slots_;
 
     template <class... Values>
     std::string write(unsigned shard, std::string locator, std::string_view sql, Values... values) {
