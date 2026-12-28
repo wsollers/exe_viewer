@@ -317,6 +317,7 @@ TEST(IndexTransfers, PeDisplacementAloneAndClobberedValuesAreNotVirtualSlots) {
                             {0x48, 0x8b, 0x02, 0xff, 0x50, 0x08},          // other object's table
                             {0x48, 0x8b, 0x01, 0x31, 0xc9, 0xff, 0x50, 8}, // receiver overwritten
                             {0x48, 0x8b, 0x01, 0xb0, 0, 0xff, 0x50, 8},    // low byte overwritten
+                            {0x48, 0x8b, 0x01, 0x67, 0xff, 0x50, 8},       // call [eax+8]
                             {0x74, 3, 0x48, 0x8b, 0x01, 0xff, 0x50, 8},    // one path skips load
                             {0x48, 0x8b, 0x01, 0xe8, 0, 0, 0, 0, 0xff, 0x50, 8}}) {
         Image image(Architecture::X86_64, bytes.size());
@@ -327,6 +328,255 @@ TEST(IndexTransfers, PeDisplacementAloneAndClobberedValuesAreNotVirtualSlots) {
         ASSERT_TRUE(c.rows.back().operand);
         EXPECT_FALSE(c.rows.back().operand->slot_offset);
     }
+}
+
+TEST(IndexTransfers, ReceiverReloadsRequireAnUnchangedAddressAndMemory) {
+    const auto scan = [](const Bytes& middle) {
+        Bytes bytes{0x48, 0x8b, 0x43, 0x10, // mov rax,[rbx+16]
+                    0x48, 0x8b, 0x38};      // mov rdi,[rax]
+        bytes.insert(bytes.end(), middle.begin(), middle.end());
+        bytes.insert(bytes.end(), {0x48, 0x8b, 0x4b, 0x10, // mov rcx,[rbx+16]
+                                   0xff, 0x57, 0x18});     // call [rdi+24]
+        Image image(Architecture::X86_64, bytes.size());
+        image.format_ = peelf::Format::PE;
+        Capture c;
+        EXPECT_TRUE(c.scan(image, bytes));
+        return c.rows.back().operand;
+    };
+    const auto good = scan({0x48, 0x89, 0xd8}); // copy, not a write to RBX
+    ASSERT_TRUE(good);
+    EXPECT_EQ(good->slot_offset, 24u);
+    EXPECT_EQ(good->vfptr_load, 0x1004u);
+    for (const Bytes& middle : std::vector<Bytes>{{0x89, 0x53, 0x14}, // partial store
+                                                  {0x88, 0x16},       // possible alias
+                                                  {0xb3, 1},          // low byte of RBX
+                                                  {0x74, 1, 0x90},    // join
+                                                  {0xff, 0xd2}}) {    // call rdx
+        const auto bad = scan(middle);
+        ASSERT_TRUE(bad);
+        EXPECT_FALSE(bad->slot_offset);
+    }
+}
+
+TEST(IndexTransfers, ReceiverUsesEffectiveAddressNotTheFrameOrFieldOffset) {
+    for (const Bytes& bytes : std::vector<Bytes>{
+             {0x48, 0x8b, 0x04, 0x24, 0x48, 0x89, 0xe1, 0xff, 0x50, 8},       // [rsp]; mov rcx,rsp
+             {0x48, 0x8b, 0x43, 0x20, 0x48, 0x8d, 0x4b, 0x20, 0xff, 0x50, 8}, // [rbx+32]
+             {0x48, 0x8b, 0x05, 0x39, 0, 0, 0, 0x48, 0x8d, 0x0d, 0x32, 0, 0, 0, 0xff, 0x50,
+              8}, // vfptr at [1040h]; lea rcx,[1040h]
+             {0x48, 0x8b, 0x44, 0x24, 0x20, 0x48, 0x8d, 0x4c, 0x24, 0x20, 0xff, 0x50,
+              8}}) { // [rsp+32]
+        Image image(Architecture::X86_64, bytes.size());
+        image.format_ = peelf::Format::PE;
+        Capture c;
+        ASSERT_TRUE(c.scan(image, bytes));
+        ASSERT_EQ(c.rows.size(), 1u);
+        ASSERT_TRUE(c.rows.front().operand);
+        EXPECT_EQ(c.rows.front().operand->slot_offset, 8u);
+        EXPECT_EQ(c.rows.front().operand->vfptr_load, 0x1000u);
+    }
+}
+
+TEST(IndexTransfers, ForwardJoinsRequireEvidenceEvenAfterAnUnsupportedFallthrough) {
+    for (const Bytes& path :
+         std::vector<Bytes>{{0x74, 3, 0x67, 0x8b, 0x01}, // je use; mov eax,[ecx]
+                            {0xe2, 2, 0x31, 0xc0}}) {    // loop use; xor eax,eax
+        Bytes bytes{0x48, 0x8d, 0x05, 0x39, 0, 0, 0};    // lea rax,A
+        bytes.insert(bytes.end(), path.begin(), path.end());
+        bytes.insert(bytes.end(), {0xff, 0xd0}); // use: call rax
+        Image image(Architecture::X86_64, bytes.size());
+        image.format_ = peelf::Format::PE;
+        Capture c;
+        ASSERT_TRUE(c.scan(image, bytes));
+        ASSERT_TRUE(c.rows.back().operand);
+        EXPECT_FALSE(c.rows.back().operand->address);
+        EXPECT_TRUE(c.pointers.empty());
+        EXPECT_TRUE(c.rows.back().inputs.empty());
+    }
+}
+
+TEST(IndexTransfers, BackedgesCannotPublishTheFirstIterationAsTheOnlyValue) {
+    const Bytes bytes{0x48, 0x8d, 0x05, 0x39, 0, 0, 0, // lea rax,A
+                      0x74, 0x09,                      // loop: je done
+                      0x48, 0x8d, 0x05, 0x40, 0, 0, 0, // lea rax,B
+                      0xeb, 0xf5,                      // jmp loop
+                      0xff, 0xd0};                     // done: call rax
+    Image image(Architecture::X86_64, bytes.size());
+    image.format_ = peelf::Format::PE;
+    Capture c;
+    ASSERT_TRUE(c.scan(image, bytes));
+    ASSERT_TRUE(c.rows.back().operand);
+    EXPECT_FALSE(c.rows.back().operand->address);
+    EXPECT_TRUE(c.pointers.empty());
+}
+
+TEST(IndexTransfers, LoopHeadersForgetPriorSpillsAndIncomingArgumentValues) {
+    const Bytes bytes{0x48, 0x89, 0x4c, 0x24, 0x20, // mov [rsp+32],rcx
+                      0x74, 0x07,                   // loop: je done
+                      0x48, 0x89, 0x54, 0x24, 0x20, // mov [rsp+32],rdx
+                      0xeb, 0xf7,                   // jmp loop
+                      0xff, 0x54, 0x24, 0x20};      // done: call [rsp+32]
+    Image image(Architecture::X86_64, bytes.size());
+    image.format_ = peelf::Format::PE;
+    Capture c;
+    ASSERT_TRUE(c.scan(image, bytes));
+    EXPECT_TRUE(c.rows.back().inputs.empty());
+    EXPECT_TRUE(c.pointers.empty());
+}
+
+TEST(IndexTransfers, NestedExtentEndInvalidatesReceiverAndAdjacentLoads) {
+    const Bytes bytes{0x90, 0x48, 0x8b, 0x01, 0xff, 0x50, 8, // inner ends before call [rax+8]
+                      0x48, 0x8b, 0x05, 1,    0,    0,    0, 0xff, 0xd0};
+    Image image(Architecture::X86_64, bytes.size());
+    image.format_ = peelf::Format::PE;
+    const std::array ranges{Extent{0x1000, 0x1010}, Extent{0x1001, 0x1004}, Extent{0x1007, 0x100e}};
+    for (auto scanner : {scan_transfers, scan_function_transfers}) {
+        Capture c;
+        ASSERT_TRUE(c.scan(image, bytes, ranges, scanner));
+        ASSERT_EQ(c.rows.size(), 2u);
+        ASSERT_TRUE(c.rows.front().operand);
+        EXPECT_FALSE(c.rows.front().operand->slot_offset);
+        EXPECT_FALSE(c.rows.front().operand->receiver_entry);
+        ASSERT_TRUE(c.rows.back().operand);
+        EXPECT_FALSE(c.rows.back().operand->storage);
+        EXPECT_FALSE(c.rows.back().loaded_slot);
+        EXPECT_TRUE(c.pointers.empty());
+        auto unknown_abi = image;
+        unknown_abi.format_ = peelf::Format::ELF;
+        Capture adjacent;
+        ASSERT_TRUE(adjacent.scan(unknown_abi, bytes, ranges, scanner));
+        ASSERT_EQ(adjacent.rows.size(), 2u);
+        EXPECT_FALSE(adjacent.rows.back().loaded_slot);
+    }
+}
+
+TEST(IndexTransfers, NonterminalRegisterJumpDoesNotEmitCallFacts) {
+    const Bytes bytes{0x48, 0x89, 0xd1, 0xff, 0xe1, 0x90}; // mov rcx,rdx; jmp rcx; nop
+    Image image(Architecture::X86_64, bytes.size());
+    image.format_ = peelf::Format::PE;
+    const std::array ranges{Extent{0x1000, 0x1006}};
+    Capture functions, audit;
+    ASSERT_TRUE(functions.functions(image, bytes, ranges));
+    EXPECT_TRUE(functions.rows.empty());
+    EXPECT_TRUE(functions.pointers.empty());
+    ASSERT_TRUE(audit.scan(image, bytes, ranges));
+    ASSERT_EQ(audit.rows.size(), 1u);
+    EXPECT_EQ(audit.rows.front().kind, "dispatch");
+    EXPECT_TRUE(audit.rows.front().inputs.empty());
+    EXPECT_TRUE(audit.pointers.empty());
+    Capture terminal;
+    ASSERT_TRUE(terminal.functions(image, bytes, std::array{Extent{0x1000, 0x1005}}));
+    ASSERT_EQ(terminal.rows.size(), 1u);
+    EXPECT_EQ(terminal.rows.front().kind, "indirect_tail_candidate");
+    EXPECT_EQ(terminal.pointers.size(), 2u);
+}
+
+const peelf::index::AbiInput* input(const Transfer& row, std::string_view bank, Address index) {
+    const auto it = std::ranges::find_if(
+        row.inputs, [&](const auto& item) { return item.bank == bank && item.index == index; });
+    return it == row.inputs.end() ? nullptr : &*it;
+}
+
+TEST(IndexTransfers, Win64InputsSeparateSpillsShadowSpaceAndIntegerAndVectorLanes) {
+    const Bytes bytes{0x48, 0x83, 0xec, 0x38,                // sub rsp,56
+                      0x48, 0x89, 0x4c, 0x24, 0x18,          // save incoming rcx in shadow space
+                      0x4c, 0x8b, 0x44, 0x24, 0x18,          // mov r8,[rsp+24]
+                      0x48, 0x89, 0x54, 0x24, 0x20,          // mov [rsp+32],rdx
+                      0xc7, 0x44, 0x24, 0x28, 5,    0, 0, 0, // mov dword [rsp+40],5
+                      0xb9, 0x25, 0,    0,    0,             // mov ecx,37
+                      0xf2, 0x0f, 0x10, 0xca,                // movsd xmm1,xmm2
+                      0xff, 0xd0, 0xff, 0xd0};               // call rax twice
+    Image image(Architecture::X86_64, bytes.size());
+    image.format_ = peelf::Format::PE;
+    Capture c;
+    ASSERT_TRUE(c.scan(image, bytes));
+    ASSERT_EQ(c.rows.size(), 2u);
+    const auto& call = c.rows[0];
+    const auto* first = input(call, "gpr", 0);
+    const auto* third = input(call, "gpr", 2);
+    const auto* fp = input(call, "xmm", 1);
+    const auto* fifth = input(call, "stack", 0);
+    const auto* sixth = input(call, "stack", 1);
+    ASSERT_TRUE(first && third && fp && fifth && sixth);
+    EXPECT_EQ(first->value, 37u);
+    EXPECT_EQ(first->width, 4u);
+    EXPECT_EQ(third->source_position, 0u);
+    EXPECT_EQ(third->spill, 0x1004u);
+    EXPECT_EQ(fp->source_bank, "xmm");
+    EXPECT_EQ(fp->source_position, 2u);
+    EXPECT_EQ(fifth->stack_offset, 32u);
+    EXPECT_EQ(fifth->source_position, 1u);
+    EXPECT_EQ(sixth->stack_offset, 40u);
+    EXPECT_EQ(sixth->value, 5u);
+    EXPECT_EQ(sixth->width, 4u);
+    EXPECT_FALSE(input(call, "stack", 2));
+    EXPECT_TRUE(c.rows[1].inputs.empty());
+}
+
+TEST(IndexTransfers, SysVStackStartsAtRspAndTailArgumentsSkipTheReturnAddress) {
+    const Bytes bytes{0x90, 0x6a, 42,   0x89, 0xf7, // push 42; mov edi,esi
+                      0xf2, 0x0f, 0x10, 0xfe,       // movsd xmm7,xmm6
+                      0xff, 0xd0,                   // call rax
+                      0x48, 0x89, 0x54, 0x24, 8,    // mov [rsp+8],rdx
+                      0xff, 0xe0};                  // jmp rax
+    Image image(Architecture::X86_64, bytes.size());
+    image.elf = peelf::ElfHeader{.type = 2};
+    const std::array ranges{Extent{0x1001, 0x100b}, Extent{0x100b, 0x1012}};
+    Capture c;
+    ASSERT_TRUE(c.functions(image, bytes, ranges));
+    ASSERT_EQ(c.rows.size(), 2u);
+    const auto* first = input(c.rows[0], "gpr", 0);
+    const auto* fp = input(c.rows[0], "xmm", 7);
+    const auto* pushed = input(c.rows[0], "stack", 0);
+    const auto* tail = input(c.rows[1], "stack", 0);
+    ASSERT_TRUE(first && fp && pushed && tail);
+    EXPECT_EQ(first->source_position, 1u);
+    EXPECT_EQ(first->width, 4u);
+    EXPECT_EQ(fp->source_bank, "xmm");
+    EXPECT_EQ(fp->source_position, 6u);
+    EXPECT_EQ(pushed->value, 42u);
+    EXPECT_EQ(pushed->stack_offset, 0u);
+    EXPECT_EQ(tail->stack_offset, 8u);
+    EXPECT_EQ(tail->source_position, 2u);
+}
+
+TEST(IndexTransfers, ArgumentAliasesAndPartialOverwritesCannotKeepOldPointers) {
+    const Bytes bytes{0x48, 0x89, 0x4c, 0x24, 0x20, // mov [rsp+32],rcx
+                      0x88, 0x54, 0x24, 0x24,       // mov [rsp+36],dl
+                      0xb1, 7,                      // mov cl,7
+                      0xb6, 7,                      // mov dh,7
+                      0xc5, 0xf5, 0xef, 0xc9,       // vpxor ymm1,ymm1,ymm1
+                      0xff, 0xd0};
+    Image image(Architecture::X86_64, bytes.size());
+    image.format_ = peelf::Format::PE;
+    Capture c;
+    ASSERT_TRUE(c.scan(image, bytes));
+    ASSERT_EQ(c.rows.size(), 1u);
+    EXPECT_FALSE(input(c.rows[0], "stack", 0));
+    const auto* low = input(c.rows[0], "gpr", 0);
+    ASSERT_TRUE(low);
+    EXPECT_EQ(low->kind, "constant");
+    EXPECT_EQ(low->value, 7u);
+    EXPECT_EQ(low->width, 1u);
+    EXPECT_FALSE(input(c.rows[0], "gpr", 1));
+    EXPECT_FALSE(input(c.rows[0], "xmm", 1));
+}
+
+TEST(IndexTransfers, ReturnOriginsAreDistinctFromIncomingArguments) {
+    const Bytes bytes{0x48, 0x8d, 0x05, 1, 0, 0, 0, 0xc3, // lea rax,[1008h]; ret
+                      0xff, 0xd0, 0xc3};                  // call rax; ret
+    Image image(Architecture::X86_64, bytes.size());
+    image.format_ = peelf::Format::PE;
+    Capture c;
+    ASSERT_TRUE(
+        c.functions(image, bytes, std::array{Extent{0x1000, 0x1008}, Extent{0x1008, 0x100b}}));
+    ASSERT_EQ(c.pointers.size(), 2u);
+    EXPECT_EQ(c.pointers[0].role, "return");
+    EXPECT_EQ(c.pointers[0].kind, "address");
+    EXPECT_EQ(c.pointers[0].value, 0x1008u);
+    EXPECT_EQ(c.pointers[1].role, "return");
+    EXPECT_EQ(c.pointers[1].kind, "return_value");
+    EXPECT_EQ(c.pointers[1].definition, 0x1008u);
 }
 
 TEST(IndexTransfers, PePointerChoicesPreserveDefinitionsNotClobberedRegisters) {
@@ -426,6 +676,14 @@ TEST(IndexTransfers, PeArrayCursorNeedsMatchingStrideBoundAndLoop) {
     EXPECT_EQ(source.last, 0x1058u);
     EXPECT_EQ(source.stride, 16u);
     EXPECT_EQ(source.backedge, 0x1019u);
+    auto copy = bytes;
+    copy.insert(copy.begin() + 14, {0x48, 0x89, 0xc3}); // invariant rbx = rax before loop
+    copy[32] = 0x53;                                    // call [rbx+8], not [rax+8]
+    Image copied_image(Architecture::X86_64, copy.size());
+    copied_image.format_ = peelf::Format::PE;
+    Capture invariant;
+    ASSERT_TRUE(invariant.scan(copied_image, copy));
+    EXPECT_TRUE(invariant.pointers.empty());
     for (auto index : {10u, 21u, 25u, 30u}) {
         auto bad = bytes;
         ++bad[index];

@@ -17,6 +17,20 @@
 #include <vector>
 
 namespace peelf::index {
+
+X64Abi x64_abi(const IBinaryImage& image) {
+    if (image.architecture() != Architecture::X86_64 || !image.is_64bit() ||
+        image.endianness() != Endianness::Little)
+        return X64Abi::unsupported;
+    if (image.format() == Format::PE)
+        return X64Abi::windows;
+    const auto* elf = image.elf_header();
+    if (image.format() == Format::ELF && elf && (elf->type == 2 || elf->type == 3) &&
+        (elf->os_abi == 0 || elf->os_abi == 3))
+        return X64Abi::sysv;
+    return X64Abi::unsupported;
+}
+
 namespace {
 
 using Address = std::uint64_t;
@@ -306,6 +320,37 @@ struct X86Load {
     x86_reg reg;
     Address va, slot;
 };
+
+// A streaming sink cannot retract a first-iteration fact when a later branch
+// returns to its definition. Keep only backward branch targets, not instructions.
+Result<std::vector<Address>> loop_headers(csh handle, cs_insn* insn, Address start,
+                                          std::span<const std::uint8_t> code) {
+    std::vector<Address> headers;
+    auto pc = start;
+    auto remaining = code.size();
+    const auto* data = code.data();
+    while (remaining) {
+        if (!cs_disasm_iter(handle, &data, &remaining, &pc, insn)) {
+            if (cs_errno(handle) != CS_ERR_OK)
+                return make_error("Capstone branch decoder failed");
+            ++data;
+            ++pc;
+            --remaining;
+            continue;
+        }
+        if (!insn->detail || !insn->size)
+            return make_error("Incomplete Capstone branch detail");
+        const auto& x = insn->detail->x86;
+        if (x.op_count != 1 || x.operands[0].type != X86_OP_IMM ||
+            !cs_insn_group(handle, insn, CS_GRP_BRANCH_RELATIVE) || insn->id == X86_INS_CALL)
+            continue;
+        const auto target = static_cast<Address>(x.operands[0].imm);
+        if (target >= start && target <= insn->address)
+            headers.push_back(target);
+    }
+    std::ranges::sort(headers);
+    return headers;
+}
 
 void x86_operand(Transfer& row, const cs_insn& insn, csh handle, Address image_base) {
     const auto& x = insn.detail->x86;
@@ -735,6 +780,10 @@ struct Scanner {
         auto row = transfer_row(flow, insn, handle, layout, base);
         if (row.kind == "unknown_jump" && row.target)
             bodies.classify_jump(row, insn.size);
+        if (arch == CS_ARCH_X86 && insn.id == X86_INS_JMP && row.kind == "dispatch" &&
+            (row.resolution == "register" || row.resolution == "memory") &&
+            bodies.is_body_end(row.site, row.site + insn.size, clean_start - base))
+            row.kind = "indirect_tail_candidate";
         if (arch == CS_ARCH_X86) {
             const auto& x = insn.detail->x86;
             if (load && insn.id == X86_INS_CALL && x.op_count == 1 &&
@@ -753,10 +802,6 @@ struct Scanner {
                     row.operand = op;
             }
         }
-        if (arch == CS_ARCH_X86 && insn.id == X86_INS_JMP && row.kind == "dispatch" &&
-            (row.resolution == "register" || row.resolution == "memory") &&
-            bodies.is_body_end(row.site, row.site + insn.size, clean_start - base))
-            row.kind = "indirect_tail_candidate";
         if (scope == Scope::functions &&
             (row.kind == "intra_body_jump" ||
              (row.kind == "dispatch" && !row.slot && !(row.operand && row.operand->slot_offset))))
@@ -789,9 +834,18 @@ struct Scanner {
         auto remaining = code.size();
         std::optional<X86Load> load;
         std::optional<X64OperandFlow> operands;
-        if (X64OperandFlow::supported(image))
+        const bool x64 = image.architecture() == Architecture::X86_64;
+        std::vector<Address> headers;
+        if (x64_abi(image) != X64Abi::unsupported) {
             operands.emplace(image, pointer);
+            auto found = loop_headers(handle.get(), insn.get(), start, code);
+            if (!found)
+                return std::unexpected(found.error());
+            headers = std::move(*found);
+        }
+        auto header = headers.begin();
         auto entries = bodies.starting_at_or_after(start - base);
+        std::set<Address> ends;
         while (remaining) {
             if (!cs_disasm_iter(handle.get(), &data, &remaining, &pc, insn.get())) {
                 if (cs_errno(handle.get()) != CS_ERR_OK)
@@ -809,18 +863,42 @@ struct Scanner {
                 clean_start = pc;
                 continue;
             }
-            if (operands) {
+            if (x64) {
                 const auto site = insn[0].address - base;
                 bool entry = false;
-                const bool crossed = !entries.empty() && entries.front().start < site;
+                const auto next = pc - base;
+                bool crossed = !entries.empty() && entries.front().start < site;
                 while (!entries.empty() && entries.front().start <= site) {
                     entry |= entries.front().start == site;
+                    if (entries.front().end < start - base + code.size())
+                        ends.insert(entries.front().end);
                     entries = entries.subspan(1);
                 }
-                const bool at_entry = insn[0].address == image.entry_point();
-                const bool process_entry = at_entry && image.format() == Format::ELF;
-                operands->begin(site, (entry || at_entry) && !process_entry,
-                                process_entry || crossed || decoded_end != insn[0].address);
+                // The section/union can outlive an inner extent. Do not carry
+                // its entry registers or an adjacent MOV past the exclusive end.
+                while (!ends.empty() && *ends.begin() <= site) {
+                    crossed = true;
+                    ends.erase(ends.begin());
+                }
+                const bool straddles = (!entries.empty() && entries.front().start < next) ||
+                                       (!ends.empty() && *ends.begin() < next);
+                if (crossed || straddles)
+                    load.reset();
+                if (operands) {
+                    const bool at_entry = insn[0].address == image.entry_point();
+                    const bool process_entry = at_entry && image.format() == Format::ELF;
+                    operands->begin(site, (entry || at_entry) && !process_entry && !straddles,
+                                    process_entry || crossed || straddles ||
+                                        decoded_end != insn[0].address);
+                    if (header != headers.end() && *header < pc) {
+                        const auto first = header;
+                        while (header != headers.end() && *header < pc)
+                            ++header;
+                        operands->loop_header(site,
+                                              *first == insn[0].address && header - first == 1);
+                        load.reset();
+                    }
+                }
             }
             if (decoded_end != insn[0].address) {
                 load.reset();

@@ -26,6 +26,8 @@ struct CallSignature {
     std::string first_pointee_unique_name{};
     std::string first_pointee_name{};
     std::string first_pointee_type_id{};
+    // Static LF_MFUNCTION records have a class but no implicit argument.
+    bool has_object{};
 };
 
 struct FunctionType {

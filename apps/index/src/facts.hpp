@@ -36,6 +36,7 @@ class FactWriter final : public ImageFactSink, public ClassFactSink, public Call
     void call_site(const DebugCallSite&) override;
     void compiler_relation(const CompilerRelation&) override;
     void thunk(const DebugThunk&) override;
+    void set_abi(X64Abi abi) { abi_ = abi; }
     void code_use(std::uint64_t site, std::uint64_t target, std::string_view kind);
     void protection(const IBinaryImage&, std::span<const std::uint8_t>);
     bool needs_classes() const { return member_calls_; }
@@ -48,14 +49,17 @@ class FactWriter final : public ImageFactSink, public ClassFactSink, public Call
     std::function<std::string(std::string, unsigned)> evidence_;
     std::function<void()> consume_;
     bool member_calls_{};
+    X64Abi abi_{X64Abi::unsupported};
     std::vector<Extent> thunk_ranges_;
 
     template <class... Values>
-    void write(unsigned shard, std::string locator, std::string_view sql, Values... values) {
+    std::string write(unsigned shard, std::string locator, std::string_view sql, Values... values) {
         consume_();
         auto ev = evidence_(std::move(locator), shard);
-        writers_.add(shard, [image = image_, sql, ev = std::move(ev), ... args = std::move(values)](
-                                Database& db) { db.run(sql, image, args..., ev); });
+        writers_.add(shard, [image = image_, sql, ev, ... args = std::move(values)](Database& db) {
+            db.run(sql, image, args..., ev);
+        });
+        return ev;
     }
     unsigned unit_shard(const std::string& unit) const;
     std::optional<std::string> instance(const std::string& function) const;

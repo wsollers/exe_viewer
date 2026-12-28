@@ -663,6 +663,7 @@ void Collector::scan(const IBinaryImage& image, std::span<const std::uint8_t> by
     std::set<Number> pending, inspected;
     const auto ev = evidence(code_ ? "recorded functions:capstone-5.0.6"
                                    : "executable sections:capstone-5.0.6");
+    const auto abi = x64_abi(image) == X64Abi::windows ? "windows_x64" : "sysv_x64";
     const auto store = [&](const Transfer& t, const std::string& witness) {
         consume();
         const auto next = t.site + t.instruction_size;
@@ -679,6 +680,8 @@ void Collector::scan(const IBinaryImage& image, std::span<const std::uint8_t> by
             }
         }
         const auto shard = static_cast<unsigned>((t.site >> 16) % out_.count());
+        for (std::size_t i = 0; i < t.inputs.size(); ++i)
+            consume();
         out_.add(shard, [=, image_id = id_](Database& db) {
             db.run("INSERT INTO transfer VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)", image_id,
                    hex(t.site), address(t.target), t.kind, t.resolution, t.mnemonic, witness,
@@ -692,6 +695,11 @@ void Collector::scan(const IBinaryImage& image, std::span<const std::uint8_t> by
                        op.slot_offset, address(op.spill), address(op.definition),
                        address(op.receiver_entry), witness);
             }
+            for (const auto& a : t.inputs)
+                db.run("INSERT INTO abi_input VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)", image_id,
+                       hex(t.site), abi, a.bank, a.index, a.stack_offset, a.kind, a.width,
+                       hex(a.definition), a.source_bank.empty() ? Text{} : Text(a.source_bank),
+                       a.source_position, address(a.value), a.displacement, address(a.spill));
         });
     };
     Number sites{};
@@ -876,6 +884,7 @@ void Collector::run() {
                method, state, debug_ev);
     });
     inventory();
+    facts_.set_abi(x64_abi(*image));
     if (out_.functions())
         code_.emplace(*image, data.bytes().size());
     provider_ = debug.kind;

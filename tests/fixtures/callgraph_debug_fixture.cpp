@@ -33,10 +33,24 @@ PEELF_NOINLINE std::int32_t second(std::int32_t value) {
     return leaf(value + 2);
 }
 
+struct MixedArguments {
+    int seed;
+
+    PEELF_NOINLINE int measure(std::uint64_t a, double weight, std::uint8_t b, int c, int d,
+                               int e) const {
+        return seed + static_cast<int>(a) + static_cast<int>(weight) + b + c + d + e;
+    }
+
+    static PEELF_NOINLINE DecompilerPacket snapshot(int count) { return {count, 1.0}; }
+};
+
 } // namespace peelf_fixture
 
 int main() {
     const std::int32_t first = peelf_fixture::first(10);
     const std::int32_t second = peelf_fixture::second(20);
-    return (first + second + g_sink) == 0 ? 1 : 0;
+    const peelf_fixture::MixedArguments values{first};
+    const int mixed = values.measure(11, 2.0, 33, 44, 55, 66);
+    const auto snapshot = peelf_fixture::MixedArguments::snapshot(mixed);
+    return (first + second + snapshot.count + g_sink) == 0 ? 1 : 0;
 }

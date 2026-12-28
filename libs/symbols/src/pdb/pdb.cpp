@@ -3156,6 +3156,7 @@ class PdbCallDecoder {
         }
         sig.return_type = name(load_u32_le(data, 0u), depth + 1u);
         if (sig.member) {
+            sig.has_object = load_u32_le(data, 8u) != 0;
             const auto owner = load_u32_le(data, 4u);
             if (owner)
                 sig.class_type_id = std::format("tpi:{}", owner);

@@ -21,6 +21,37 @@ def database(output):
     return closing(sqlite3.connect((output / "index.sqlite").resolve().as_uri() + "?mode=ro", uri=True))
 
 
+def check_msvc_arguments(graph):
+    with database(graph) as db:
+        if not db.execute("SELECT 1 FROM image WHERE format='PE' AND machine='x86-64'").fetchone():
+            return
+        rows = db.execute("""
+            SELECT a.role,a.formal_position,a.abi_position,a.bank,a.location_index,
+                   a.stack_offset,a.type_width,a.kind,a.value,a.reason
+            FROM actual_argument a JOIN debug_signature s ON s.evidence_id=a.signature_id
+            WHERE s.class_name LIKE '%MixedArguments' AND s.parameter_count=6
+            ORDER BY a.ordinal""").fetchall()
+        assert [r[:3] for r in rows] == [("object", None, 0)] + [
+            ("formal", i, i + 1) for i in range(6)], rows
+        assert [r[3:6] for r in rows] == [
+            ("gpr", 0, None), ("gpr", 1, None), ("xmm", 2, None), ("gpr", 3, None),
+            ("stack", 0, 32), ("stack", 1, 40), ("stack", 2, 48)], rows
+        assert [r[6] for r in rows] == [8, 8, 8, 1, 4, 4, 4], rows
+        for i in (1, 3, 4, 5, 6):
+            assert rows[i][7:] == ("constant", f"{11 * i:016x}", None), rows
+        assert rows[0][7] == "frame_address", rows
+        assert rows[2][7] == "global_load" and rows[2][8] is not None, rows
+        # A static member has no object argument. An aggregate return may
+        # need hidden storage; never assign the formal to RCX by default.
+        assert db.execute("""
+            SELECT a.role,a.formal_position,a.abi_position,a.kind,a.reason
+            FROM actual_argument a JOIN debug_signature s ON s.evidence_id=a.signature_id
+            WHERE s.return_type LIKE '%DecompilerPacket' AND s.parameter_count=1
+            ORDER BY a.ordinal""").fetchall() == [
+                ("possible_result", None, None, "unknown", "unknown_return_abi"),
+                ("formal", 0, None, "unknown", "unknown_return_abi")]
+
+
 def check_thunk_order(request, graph, root):
     # Exercise query ordering independently of the linker's choice of stub RVAs.
     output = root / "thunk-order"
@@ -130,6 +161,10 @@ def check_elf_operands(produce, graph, data, root):
                 continue
             assert db.execute("SELECT position,value,escape_status FROM call_argument WHERE site=?",
                               (site,)).fetchall() == [(5, f"{target:016x}", "unknown")]
+            assert db.execute("""SELECT location_index,value FROM abi_input
+                                 WHERE site=? AND bank='gpr' AND kind='address'""",
+                              (site,)).fetchall() == [(5, f"{target:016x}")]
+            assert not db.execute("SELECT 1 FROM actual_argument WHERE site=?", (site,)).fetchone()
             assert db.execute("""SELECT d.kind,d.target,a.status,a.reason FROM call_answer a
                                  JOIN call_destination d USING(image_id,site) WHERE a.site=?""",
                               (site,)).fetchall() == [
@@ -287,6 +322,8 @@ def run(exe, image, companion, root):
     functions, graph = produce("functions", "--mode", "functions")
     assert graph["mode"] == "functions" and graph["plan"] != one["plan"]
     if companion:
+        if image.stem == "peelf_callgraph_fixture":
+            check_msvc_arguments(functions)
         check_unwind_ranges(produce, functions, image, companion, root)
     for wrong in (dict(schema_version=1), dict(mode="audit"), dict(function_graph_version=2)):
         (functions / "manifest.json").write_text(json.dumps(graph | wrong), encoding="utf-8")
@@ -558,6 +595,13 @@ def run(exe, image, companion, root):
                            inputs=["--image", base.with_suffix(".elf"), "--debug", base.with_suffix(".debug")])
     check_thunk_order(request, graph_elf, root)
     with database(graph_elf) as db:
+        values = db.execute("""
+            SELECT kind,value,reason FROM actual_argument
+            WHERE signature_basis='callee' AND abi='sysv_x64' AND role='formal'
+              AND formal_position=0 AND abi_position=0 AND bank='gpr' AND location_index=0
+              AND type_name='int32_t' ORDER BY site""").fetchall()
+        assert values == [("unknown", None, "missing_reaching_value")] * 2 + [
+            ("constant", f"{n:016x}", None) for n in (10, 20)], values
         assert not db.execute("SELECT 1 FROM line_span").fetchone()
         assert db.execute("SELECT 1 FROM function_range WHERE file_start IS NOT NULL").fetchone()
         assert db.execute("SELECT DISTINCT cfg_declared,cet_compat,guard_membership FROM function_protection"
