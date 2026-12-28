@@ -48,6 +48,7 @@ struct ObjectLine {
     std::uint32_t symbol, length, delta, line;
     std::uint16_t column;
     std::size_t procedure, record;
+    bool local;
 };
 
 // Only paired AMD64 SECREL/SECTION relocations identify a specific pre-link
@@ -125,7 +126,11 @@ std::vector<ObjectLine> contributions(Bytes file) {
         if (dword(bytes, 4) != 0xf1)
             continue;
         const auto records = part(bytes, 12, dword(bytes, 8));
-        if (records.size() < 40 || (word(records, 2) != 0x1147 && word(records, 2) != 0x1110))
+        if (records.size() < 40)
+            continue;
+        const auto kind = word(records, 2);
+        const bool local = kind == 0x1146 || kind == 0x110f; // S_LPROC32_ID or S_LPROC32
+        if (!local && kind != 0x1147 && kind != 0x1110)
             continue;
         const auto proc = part(records, 0, 2u + word(records, 0));
         const auto name = terminated(proc, 39);
@@ -135,8 +140,8 @@ std::vector<ObjectLine> contributions(Bytes file) {
             continue;
         const auto sym = symbols.subspan(18ULL * *index, 18);
         const auto number = word(sym, 12);
-        if (sym[16] != 2 || word(sym, 14) != 0x20 || !number || number > section_count ||
-            dword(sym, 8))
+        if (sym[16] != (local ? 3 : 2) || word(sym, 14) != 0x20 || !number ||
+            number > section_count || dword(sym, 8))
             continue;
         const auto code = sections.subspan(40u * (number - 1u), 40);
         if (!(dword(code, 36) & 0x20) || !dword(code, 20) || size > dword(code, 16))
@@ -167,10 +172,11 @@ std::vector<ObjectLine> contributions(Bytes file) {
                     const auto line = dword(rows, j + 4) & 0x00ffffffu;
                     const auto column =
                         word(lines, 6) ? word(rows, 12 + 8ULL * n + (j - 12) / 2) : std::uint16_t{};
-                    if (delta < size && line)
+                    if (delta < size && !path.empty() && line && line != 0xfeefee &&
+                        line != 0xf00f00)
                         result.push_back({name, linkage, path, digest->second, *index, size, delta,
                                           line, column, section.offset + 12,
-                                          section.offset + pos + 8 + block + j});
+                                          section.offset + pos + 8 + block + j, local});
                 }
             }
             block += rows.size();
@@ -194,11 +200,18 @@ void record_prelink(Database& db, const Input& input, std::string_view key, cons
     Statement present(db.get(), R"sql(
         SELECT 1 FROM name n JOIN definition d ON d.id=n.definition_id JOIN unit u ON u.id=d.unit_id
         WHERE n.spelling IN (?1,?2) AND u.image_id=?3
+          AND NOT (d.compiler_id=?2 AND d.source_id IS ?4 AND d.line=?5
+                   AND (d.col IS NULL OR ?6=0 OR d.col=?6) AND n.spelling=?1
+                   AND EXISTS(SELECT 1 FROM evidence e WHERE e.id=d.evidence_id AND e.format='manifest')
+                   AND NOT EXISTS(SELECT 1 FROM build_decision b WHERE b.definition_id=d.id))
           AND NOT EXISTS(SELECT 1 FROM object_procedure p WHERE p.definition_id=d.id) LIMIT 1
     )sql");
     present.bind(1, row.name);
     present.bind(2, row.linkage);
     present.bind(3, input.id);
+    present.bind(4, anchor.source);
+    present.bind(5, row.line);
+    present.bind(6, row.column);
     if (present.next())
         return;
     const auto id = std::format("{}:procedure:{}", key, row.symbol);
@@ -213,7 +226,7 @@ void record_prelink(Database& db, const Input& input, std::string_view key, cons
            row.line, row.column, row.linkage, id);
     db.run("INSERT INTO name VALUES(?,'original',?),(?,'linkage',?)", id, row.name, id,
            row.linkage);
-    db.run("INSERT INTO object_procedure VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", id, key,
+    db.run("INSERT INTO object_procedure VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,NULL)", id, key,
            row.symbol, hex(row.procedure), hex(row.record), row.length, anchor.symbol,
            hex(anchor.offset), anchor.line, anchor.instance, anchor.linkage, anchor.line_number,
            row.digest, row.path, row.line, row.name);
@@ -222,23 +235,31 @@ void record_prelink(Database& db, const Input& input, std::string_view key, cons
 std::size_t match_lines(Database& db, const Input& input, const PinnedInput& object,
                         std::string_view key, const std::vector<ObjectLine>& lines) {
     Statement matches(db.get(), R"sql(
-        SELECT i.id,i.start,i.end,l.id,l.start,u.object,a.attribution,u.id,s.id,s.path
+        SELECT i.id,i.start,i.end,l.id,l.start,u.object,a.attribution,u.id,s.id,
+               CASE WHEN ?6 THEN (
+                 SELECT min(m.line) FROM map_function m JOIN link_map x USING(image_id)
+                 WHERE m.image_id=u.image_id AND x.status='matched' AND m.is_static
+                   AND m.spelling=?5 AND m.object=?7
+                 HAVING count(*)=1 AND min(m.entry)=i.start
+               ) END AS map_line
         FROM name n JOIN definition d ON d.id=n.definition_id JOIN unit u ON u.id=d.unit_id
         JOIN instance i ON i.definition_id=d.id JOIN line_instance a ON a.instance_id=i.id
         JOIN line_span l ON l.id=a.line_id JOIN source s ON s.id=l.source_id AND s.unit_id=u.id
         WHERE n.kind='original' AND n.spelling=?1 AND i.kind='standalone' AND u.image_id=?2
-          AND s.digest=?3 AND l.line=?4 AND a.attribution IN ('exact','ambiguous')
+          AND s.digest=?3 AND s.path=?8 AND s.compilation<>'excluded'
+          AND l.line=?4 AND coalesce(l.col,0)=?9 AND a.attribution IN ('exact','ambiguous')
           AND NOT EXISTS(SELECT 1 FROM gap g WHERE g.image_id=u.image_id AND g.scope=u.id
                          AND g.family='lines' AND g.code='object_unit_conflict')
-          AND EXISTS(SELECT 1 FROM entry_alias p WHERE p.image_id=u.image_id AND p.entry=i.start
-                     AND p.body_id=i.body_id AND p.spelling=?5)
+          AND (?6 OR EXISTS(SELECT 1 FROM entry_alias p WHERE p.image_id=u.image_id AND p.entry=i.start
+                            AND p.body_id=i.body_id AND p.spelling=?5))
     )sql");
     const auto filename = utf8(object.path.filename());
-    std::map<std::string, Anchor> anchors;
+    using Source = std::pair<std::string_view, std::string_view>;
+    std::map<Source, Anchor> anchors;
     std::map<std::uint32_t, const ObjectLine*> entries;
     std::size_t count{};
     for (const auto& row : lines) {
-        if (!row.delta) {
+        if (!row.local && !row.delta) {
             auto [it, unique] = entries.emplace(row.symbol, &row);
             if (!unique)
                 it->second = nullptr;
@@ -248,11 +269,15 @@ std::size_t match_lines(Database& db, const Input& input, const PinnedInput& obj
         matches.bind(3, row.digest);
         matches.bind(4, row.line);
         matches.bind(5, row.linkage);
+        matches.bind(6, row.local);
+        matches.bind(7, filename);
+        matches.bind(8, row.path);
+        matches.bind(9, row.column);
         Anchor match{};
+        std::optional<std::int64_t> map_line;
         bool exact{};
         while (matches.next()) {
-            if (basename(matches.text(5)) != filename ||
-                (!row.path.empty() && row.path != matches.text(9)))
+            if (basename(matches.text(5)) != filename || (row.local && matches.text(9).empty()))
                 continue;
             const auto start = matches.text(1);
             std::uint64_t address{};
@@ -276,25 +301,25 @@ std::size_t match_lines(Database& db, const Input& input, const PinnedInput& obj
                      row.line,
                      row.procedure};
             exact = matches.text(6) == "exact";
+            if (row.local)
+                map_line = sqlite3_column_int64(matches.get(), 9);
         }
         if (sqlite3_reset(matches.get()) != SQLITE_OK)
             throw std::runtime_error(sqlite3_errmsg(db.get()));
-        if (match.instance.empty())
+        if (match.instance.empty() || (exact && row.delta))
             continue;
-        if (exact) {
-            if (!row.delta) {
-                auto [it, inserted] = anchors.emplace(row.digest, match);
-                if (!inserted && it->second.source != match.source)
-                    it->second.source.clear();
-            }
-            continue;
+        if (exact && !row.local) {
+            auto [it, inserted] = anchors.emplace(Source{row.path, row.digest}, match);
+            if (!inserted && it->second.source != match.source)
+                it->second.source.clear();
         }
-        db.run("INSERT INTO object_line VALUES(?,?,?,?,?,?,?) ON CONFLICT DO NOTHING", match.line,
-               match.instance, key, row.linkage, row.symbol, hex(row.procedure), hex(row.record));
+        db.run("INSERT INTO object_line VALUES(?,?,?,?,?,?,?,?) ON CONFLICT DO NOTHING", match.line,
+               match.instance, key, row.linkage, row.symbol, hex(row.procedure), hex(row.record),
+               map_line);
         ++count;
     }
     for (const auto& [symbol, row] : entries) {
-        if (!row || row->path.empty())
+        if (!row)
             continue;
         // Members may survive under another ABI name (e.g. deleting destructors).
         // Only ordinary global functions have an unambiguous identity here.
@@ -304,7 +329,7 @@ std::size_t match_lines(Database& db, const Input& input, const PinnedInput& obj
             (row->linkage != row->name &&
              !row->linkage.starts_with(std::format("?{}@@Y", row->name))))
             continue;
-        const auto anchor = anchors.find(row->digest);
+        const auto anchor = anchors.find({row->path, row->digest});
         if (anchor != anchors.end() && !anchor->second.source.empty() &&
             anchor->second.symbol != symbol)
             record_prelink(db, input, key, *row, anchor->second);
@@ -364,6 +389,14 @@ void associate_object_lines(Database& db, const Plan& plan) {
     if (!any)
         return;
     db.exec(R"sql(
+        DELETE FROM object_line WHERE map_line IS NOT NULL AND object_id IN (
+            SELECT o.evidence_id FROM (SELECT DISTINCT object_id FROM object_line WHERE map_line IS NOT NULL) a
+            CROSS JOIN object_input o ON o.evidence_id=a.object_id WHERE
+                (SELECT count(*) FROM object_input x WHERE x.image_id=o.image_id
+                 AND x.name=o.name COLLATE NOCASE)<>1 OR
+                (SELECT count(*) FROM unit u WHERE u.image_id=o.image_id
+                 AND (u.object=o.name COLLATE NOCASE OR substr(replace(u.object,char(92),'/'),
+                      -length(o.name)-1)='/'||o.name COLLATE NOCASE))<>1);
         DELETE FROM object_line WHERE line_id IN (
             SELECT line_id FROM object_line GROUP BY line_id HAVING count(*)>1);
         DELETE FROM line_instance AS a WHERE a.attribution='ambiguous' AND EXISTS (

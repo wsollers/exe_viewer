@@ -11,6 +11,8 @@ import subprocess
 import sys
 import tempfile
 
+from index_source_identity import check_source_identity
+
 
 def digest(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
@@ -293,6 +295,7 @@ extern "C" int main() { return folded_inline(first(3)) + second(4); }
 def check_pages(exe, work):
     check_linked_calls(exe, work)
     check_folded_lines(exe, work)
+    check_source_identity(exe, work)
     # Two unrelated, internal types have the same display spelling, not the same identity.
     for unit, count in (("left", 2), ("right", 4)):
         src = ("namespace { struct Duplicate { int data[" + str(count) + "]; }; }\n"

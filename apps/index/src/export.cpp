@@ -482,7 +482,6 @@ int export_index(const Options& opts) {
         db.exec(schema.substr(queries, function_indexes - queries));
         if (opts.functions)
             db.exec(schema.substr(function_indexes));
-        associate_object_lines(db, plan);
         resolve_calls(db, plan);
         if (!opts.functions)
             db.exec(R"sql(
