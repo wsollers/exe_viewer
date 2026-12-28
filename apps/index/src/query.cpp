@@ -290,6 +290,8 @@ GROUP BY image_id,scope,family,code,needed ORDER BY image_id,scope,family,code,n
 )sql";
 
 std::string_view needed_evidence(std::string_view entity, const Fields& fields) {
+    if (entity == "unresolved_site")
+        return "A recorded unresolved or unresolved_thunk site in this functions image";
     if (entity == "value_flow")
         return "Matching x64 PDB procedure with an unambiguous recorded variable";
     if (entity == "symbol_detail")
@@ -795,6 +797,7 @@ Plan function_plan(const Fields& fields, bool walk) {
 Plan symbol_plan(const Fields& fields) {
     const bool types = text(fields, "question") == "type-detail";
     const bool flow = text(fields, "question") == "value-flow";
+    const bool census = text(fields, "question") == "unresolved-sites";
     if (text(fields, "scope") == "build")
         throw std::invalid_argument("PDB queries require one image scope");
     if (flow && text(fields, "local").empty())
@@ -811,8 +814,12 @@ Plan symbol_plan(const Fields& fields) {
             continue;
         if (!value.as_string() || value.as_string()->empty())
             throw std::invalid_argument("Expected a nonempty string: " + key);
-        if (key == "request" || key == "scope" || key == "question" || (!types && key == "local") ||
-            key == "continuation" || (key == "gap_detail" && *value.as_string() == "grouped"))
+        if (key == "request" || key == "scope" || key == "question" || key == "continuation" ||
+            (key == "gap_detail" && *value.as_string() == "grouped"))
+            continue;
+        if (census)
+            throw std::invalid_argument("Unsupported unresolved-sites field: " + key);
+        if (!types && key == "local")
             continue;
         if (!flow && key == (types ? "site" : "rva")) {
             const auto& pc = *value.as_string();
@@ -840,6 +847,14 @@ Plan symbol_plan(const Fields& fields) {
         else
             throw std::invalid_argument("Unsupported PDB query field: " + key);
     }
+    if (census)
+        return {R"sql(
+            SELECT c.image_id,c.site,c.resolution,c.transfer_kind,c.evidence_id,c.caller_body_id,
+                   t.resolution AS operand
+            FROM call c CROSS JOIN transfer t USING(image_id,site)
+            WHERE c.image_id=:scope AND c.resolution IN ('unresolved','unresolved_thunk')
+        )sql",
+                "unresolved_site", " ORDER BY c.site"};
     if (types) {
         if (fields.contains("name") == fields.contains("type_id"))
             throw std::invalid_argument("Expected exactly one of name or type_id");
@@ -1025,11 +1040,12 @@ Plan plan(sqlite3* db, const Fields& fields, bool functions) {
     if (text(fields, "request").empty() || question.empty() || text(fields, "scope").empty()) {
         throw std::invalid_argument("Expected nonempty request, question and scope strings");
     }
-    if (question == "lookup-function" || question == "walk-functions" ||
-        question == "symbol-detail" || question == "value-flow" || question == "type-detail") {
+    const bool pdb_query = question == "symbol-detail" || question == "value-flow" ||
+                           question == "type-detail" || question == "unresolved-sites";
+    if (question == "lookup-function" || question == "walk-functions" || pdb_query) {
         if (!functions)
             throw std::invalid_argument("This question requires a functions index");
-        if (question == "symbol-detail" || question == "value-flow" || question == "type-detail")
+        if (pdb_query)
             return symbol_plan(fields);
         return function_plan(fields, question == "walk-functions");
     }
@@ -1233,6 +1249,7 @@ void run(sqlite3* db, bool functions, QueryInputs& inputs, const Fields& fields,
         const bool symbols = selection.entity == "symbol_detail";
         const bool flow = selection.entity == "value_flow";
         const bool types = selection.entity == "type_detail";
+        const bool census = selection.entity == "unresolved_site";
         auto sql = selection.sql;
         sql += selection.order;
         const auto offset = resume(fields, digest);
@@ -1251,13 +1268,16 @@ void run(sqlite3* db, bool functions, QueryInputs& inputs, const Fields& fields,
         std::optional<CallDetails> call_details;
         std::optional<FunctionWalk> walk;
         std::optional<Statement> incoming, outgoing;
-        if (symbols || flow || types) {
+        if (symbols || flow || types || census) {
             const auto scope = text(fields, "scope");
             if (!inputs.symbols || inputs.symbols->scope != scope) {
                 inputs.types.reset();
                 inputs.symbols = match_pdb(db, scope, inputs.options);
             }
-            if (types && !inputs.types) {
+            if (census && (inputs.symbols->image->architecture() != Architecture::X86_64 ||
+                           !inputs.symbols->image->is_64bit()))
+                throw std::invalid_argument("unresolved-sites requires a Windows x64 PE");
+            if ((types || census) && !inputs.types) {
                 auto reader = PdbTypeReader::open(inputs.symbols->debug.bytes());
                 if (!reader)
                     throw std::invalid_argument(reader.error().message);
@@ -1294,7 +1314,21 @@ void run(sqlite3* db, bool functions, QueryInputs& inputs, const Fields& fields,
             const auto& rows = walk ? walk->row() : selection_rows;
             rows.append_fields(result);
             std::string_view current;
-            if (types) {
+            if (census) {
+                const auto site = rows.value("site");
+                const auto body = rows.is_null("caller_body_id") ? std::string_view{}
+                                                                 : rows.value("caller_body_id");
+                result += R"(,"runtime_proof":false,"exhaustive":false,"depth":4)";
+                append_operand_flow(result, db, *inputs.symbols, body, site,
+                                    rows.value("transfer_kind"));
+                result +=
+                    R"(,"dispatch":)" + type_dispatch(db, *inputs.symbols, *inputs.types, site);
+                // Evidence in a specific context never promotes the base graph's status.
+                current = "unknown";
+                put(result, "status", current);
+                if (!valid_utf8(result))
+                    throw std::invalid_argument("Invalid UTF-8 in unresolved site evidence");
+            } else if (types) {
                 const auto page = append_type_detail(result, db, *inputs.symbols, *inputs.types,
                                                      text(fields, "name"), text(fields, "type_id"),
                                                      text(fields, "site"), offset, limit);

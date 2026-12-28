@@ -29,6 +29,7 @@ def check(exe, root, work):
     graph = work / "graph"
     capabilities = json.loads(subprocess.check_output([exe, "--capabilities"]))
     assert capabilities["value-flow"]["version"] == 1 and not capabilities["symbol-detail"]["value_flow"]
+    assert capabilities["unresolved-sites"]["resolutions"] == ["unresolved", "unresolved_thunk"]
     assert b"value-flow" in subprocess.check_output([exe, "--help"])
     rc = subprocess.call([exe, "export", "--mode", "functions", "--output", graph, *pair])
     assert rc in (0, 3)
@@ -78,6 +79,14 @@ def check(exe, root, work):
         return mapped
 
     pointers = paths(landing)
+    census = dict(question="unresolved-sites")
+    operand = query(census)
+    assert operand["site"] == site and operand["local"] == "saved"
+    assert operand["paths"] == landing["paths"] and operand["dispatch"]["status"] == "unknown"
+    assert operand["resolution"] == "unresolved" and operand["status"] == "unknown"
+    query(dict(census, local="saved"), error=True)
+    query(dict(census, scope="build"), error=True)
+    query(census, [], error=True)
     integers = paths(query(dict(name="flow_forward", local="value")))
     assert paths(query(dict(name="flow_forward", local="action"))) == pointers
     assert paths(query(dict(instance_id=ordinary["instance_id"], local="saved"))) == pointers
@@ -121,6 +130,7 @@ def check(exe, root, work):
         wrong = pair.copy()
         wrong[index] = changed
         query(saved, wrong, error=True)
+        query(census, wrong, error=True)
     assert query(dict(saved, question="symbol-detail")) == ordinary and snapshot() == before
     print("x64: unresolved site, 3 fixed contexts / 2 targets, 1 runtime input, 4 integer paths")
 

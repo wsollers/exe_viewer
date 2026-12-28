@@ -87,6 +87,17 @@ class Trace {
         return paths_.size() > 1 && gaps_.size() == 1 ? "matched" : "unknown";
     }
 
+    void operand(std::string& json, std::string_view body, std::string_view site,
+                 std::string_view kind) {
+        if (kind != "indirect_call")
+            gap(body, "Only indirect CALL operands are modeled", site);
+        else if (body.empty())
+            gap(body, "Unique caller body required", site);
+        else if (const auto* proc = load(body, site))
+            select(json, *proc, {});
+        json += R"(,"paths":)" + paths_ + R"(],"flow_gaps":)" + gaps_ + "]";
+    }
+
   private:
     sqlite3* db_;
     const MatchedPdb& pair_;
@@ -111,7 +122,7 @@ class Trace {
         return false;
     }
 
-    const Procedure* load(std::string_view body) {
+    const Procedure* load(std::string_view body, std::string_view required_site = {}) {
         if (const auto it = procedures_.find(body); it != procedures_.end())
             return &it->second;
         if (!budget())
@@ -166,6 +177,8 @@ class Trace {
         auto call = x64_call_prefix(bytes, proc.start, widths);
         if (!call)
             return fail(call.error().message);
+        if (!required_site.empty() && (call->direct || hex(call->site) != required_site))
+            return fail("Selected site is not the first call in this procedure");
         proc.call = std::move(*call);
         Statement site(db_, R"sql(
            SELECT c.evidence_id,t.kind,t.target,t.next_pc,c.caller_body_id,c.first_thunk
@@ -217,10 +230,45 @@ class Trace {
     }
 
     void select(std::string& json, const Procedure& proc, std::string_view local) {
+        const bool operand_only = local.empty();
+        const auto& steps = proc.call.operand.steps;
+        if (operand_only && !std::ranges::any_of(steps, [](const CopyStep& step) {
+                return step.operation == "reload" && step.entry_rsp_offset;
+            })) {
+            gap(proc.body, "No frame reload reaches the indirect operand", hex(proc.call.site));
+            return;
+        }
         auto records = procedure_variables(pair_, proc.locator, {proc.start, proc.end}, local);
         if (!records) {
             gap(proc.body, records.error().message);
             return;
+        }
+        if (operand_only) {
+            // Start at the actual operand and walk its evidenced copies backwards. A
+            // compiler spill may have no name. Never select by type or proximity in code.
+            for (const auto& step : std::views::reverse(steps)) {
+                if (step.operation != "reload" || !step.entry_rsp_offset)
+                    continue;
+                for (const auto& v : records->variables) {
+                    if (v.record_kind != 0x1111 || v.locations.size() != 1 ||
+                        v.locations[0].register_id != 335 || !v.locations[0].displacement ||
+                        *v.locations[0].displacement !=
+                            *step.entry_rsp_offset + static_cast<std::int64_t>(proc.call.frame))
+                        continue;
+                    if (!local.empty()) {
+                        gap(proc.body, "Competing declarations at the operand home");
+                        return;
+                    }
+                    local = v.name;
+                }
+                if (!local.empty())
+                    break;
+            }
+            if (local.empty()) {
+                gap(proc.body, "Named PDB home on the operand reload path");
+                return;
+            }
+            json += R"(,"local":)" + quote(local);
         }
         const VariableRecord* found = nullptr;
         for (const auto& v : records->variables) {
@@ -234,9 +282,9 @@ class Trace {
         }
         if (!found || records->scopes.empty() || found->scope != records->scopes.front().offset ||
             !width(found->type_name) || found->pointer != found->type_name.ends_with('*') ||
-            records->rsp_frame != proc.call.frame || found->record_kind != 0x1111 ||
-            found->locations.size() != 1 || found->locations.front().register_id != 335 ||
-            !found->locations.front().displacement) {
+            (operand_only && found->pointer != true) || records->rsp_frame != proc.call.frame ||
+            found->record_kind != 0x1111 || found->locations.size() != 1 ||
+            found->locations.front().register_id != 335 || !found->locations.front().displacement) {
             gap(proc.body,
                 "Unique typed procedure-scope S_REGREL32 home and fixed S_FRAMEPROC RSP");
             return;
@@ -279,9 +327,10 @@ class Trace {
         };
         if (!proc.call.direct)
             start(proc.call.operand, {});
-        for (unsigned i = 0; i < proc.outgoing.size(); ++i)
-            if (proc.outgoing[i] == type_)
-                start(proc.call.arguments[i], i);
+        if (!operand_only)
+            for (unsigned i = 0; i < proc.outgoing.size(); ++i)
+                if (proc.outgoing[i] == type_)
+                    start(proc.call.arguments[i], i);
         if (!seen)
             gap(proc.body,
                 proc.argument_evidence.empty()
@@ -453,5 +502,10 @@ std::string_view append_value_flow(std::string& json, sqlite3* db, const Matched
                                    std::string_view instance, std::string_view local,
                                    unsigned depth) {
     return Trace(db, pair, depth).run(json, instance, local);
+}
+
+void append_operand_flow(std::string& json, sqlite3* db, const MatchedPdb& pair,
+                         std::string_view body, std::string_view site, std::string_view kind) {
+    Trace(db, pair, 4).operand(json, body, site, kind);
 }
 } // namespace peelf::index

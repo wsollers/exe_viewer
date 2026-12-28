@@ -315,7 +315,7 @@ std::string type_tables(sqlite3* db, const MatchedPdb& pair, const PdbTypeReader
 }
 
 std::string type_dispatch(sqlite3* db, const MatchedPdb& pair, const PdbTypeReader& reader,
-                          const TypeDefinition& declared, std::string_view site) {
+                          std::string_view site, const TypeDefinition* selected) {
     std::string result = R"({"site":)" + quote(site) + R"(,"runtime_proof":false)";
     const auto unknown = [&](std::string_view reason) {
         return result + R"(,"status":"unknown","needed":)" + quote(reason) + "}";
@@ -328,9 +328,13 @@ std::string type_dispatch(sqlite3* db, const MatchedPdb& pair, const PdbTypeRead
         WHERE c.image_id=? AND c.site=? AND c.transfer_kind='indirect_call' AND t.member LIMIT 2)sql");
     row.bind(1, pair.scope);
     row.bind(2, site);
-    if (!row.next() || row.text(0).empty() || row.text(3) != declared.name ||
-        declared.unique_name.empty())
-        return unknown("Exact indirect call site with this PDB receiver type and a single owner");
+    if (!row.next() || row.text(3).empty())
+        return unknown("Exact indirect call site with a PDB member signature and receiver type");
+    if (row.text(0).empty())
+        return unknown("Single owner for the member call site");
+    const std::string receiver(row.text(3));
+    if (selected && (receiver != selected->name || selected->unique_name.empty()))
+        return unknown("Matching PDB receiver type and decorated identity");
     result += std::format(R"(,"caller_body_id":{},"site_evidence":{},"signature_evidence":{})",
                           text(row.text(0)), text(row.text(1)), text(row.text(2)));
     const std::string signature(row.text(5));
@@ -340,6 +344,16 @@ std::string type_dispatch(sqlite3* db, const MatchedPdb& pair, const PdbTypeRead
     auto paths = receiver_dispatch(caller->bytes, caller->entry, address_value(site));
     if (!paths)
         return unknown(paths.error().message);
+    // In a census, reject unsupported code before doing any TPI name search.
+    TypeDetails facts;
+    if (!selected) {
+        facts = reader.find(receiver, false);
+        if (!facts.search_complete || facts.definitions.size() != 1 || !facts.losses.empty() ||
+            facts.definitions.front().unique_name.empty())
+            return unknown("Unique complete declared receiver layout and decorated identity");
+        selected = &facts.definitions.front();
+    }
+    const auto& declared = *selected;
     auto records = procedure_variables(pair, caller->locator, {caller->entry, caller->end}, {});
     if (!records || !records->rsp_frame || records->scopes.empty() ||
         std::ranges::any_of(records->losses,

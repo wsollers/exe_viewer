@@ -21,6 +21,8 @@ Result<VariableRecords> procedure_variables(const MatchedPdb&, std::string_view 
 std::string_view append_value_flow(std::string&, sqlite3*, const MatchedPdb&,
                                    std::string_view instance, std::string_view local,
                                    unsigned depth);
+void append_operand_flow(std::string&, sqlite3*, const MatchedPdb&, std::string_view body,
+                         std::string_view site, std::string_view transfer_kind);
 std::string_view append_symbol_detail(std::string&, sqlite3*, const MatchedPdb&,
                                       std::string_view instance, std::string_view local,
                                       std::string_view rva);

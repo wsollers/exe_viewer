@@ -22,6 +22,7 @@ the stated inputs. **Unverified** means code exists but that acceptance case has
 | Whole-image calls, jumps and optimized tails | Verified on 11 x64 instruction witnesses | Unverified | Capstone 5.0.6; [architecture matrix](transfers.md) |
 | [Function graph](#symbol-first-function-graph) | Checked x64 PE boundaries, arguments, cycles, aliases, two-way traversal, CFG and CET; split x64 ELF ranges and GNU properties | Unverified | Recorded extents and selected target evidence only; no general value recovery |
 | [On-demand types and dispatch](#type-detail-and-virtual-dispatch-opt-in) | Checked MSVC x64 layouts and two spilled virtual calls against DIA, map, listing and image | Unverified | Exact PE/PDB only; not a runtime receiver observation |
+| [Unresolved sites](#unresolved-sites-opt-in) | Verified ordered site keys, pagination and both models on MSVC x64 witnesses | Unverified | No candidate-only sites, no graph mutation |
 | SQLite publication, sharding, JSONL query | Verified on small inputs; large first-checkpoint 1/1 and 8/4 records and queries agreed | Unverified | Independent K/N jobs verified on small fixtures only |
 | Independent observations and two-build comparison | Verified fixture counters (including scoped loss, zero and shared body) and companion substitution | Unverified | [Body counters and digest comparisons](observations.md); no source-level execution inference from a body probe |
 | Automatic DWO/DWP discovery, DIA fallback, indirect-target proofs | Unsupported | Unsupported | Missing evidence stays unknown |
@@ -416,6 +417,34 @@ and 64 definitions. A page allows 4,096 source/layout lookups and rows,
 64 tables and up to 16 public records (64 KiB) per point. Dispatch allows
 128 instructions per procedure, at most two constructed objects and 64 KiB
 of stack or offsets. Paging does not bypass a search or evidence limit.
+
+### Unresolved sites (opt-in)
+
+`unresolved-sites` version 1 streams one result per `(image_id, site)` with
+`resolution` equal to `unresolved` or `unresolved_thunk`, in RVA order.
+Use an existing schema 2 **functions** index and the exact x64 PE/PDB pair.
+The [example](examples/unresolved-sites.jsonl) works with either compiler
+witness above; replace `image-1` with the recorded image ID as needed.
+
+```powershell
+Get-Content docs\index\examples\unresolved-sites.jsonl | peelf-index query --output type-graph --image $image --debug $pdb
+```
+
+Omit `limit` for a single pass. Otherwise replay the request with the
+summary's `continuation` until `query_complete` is true. The batch validates
+and maps the pair once. It does not use existing candidate lists as an
+oracle. Count sites, not paths, and report `candidates` separately.
+
+`paths` and `flow_gaps` describe the value-flow model at depth 4, starting
+from a named PDB home on the actual indirect operand's reload chain. An
+address fixed for one incoming path is not a unique target for the site.
+`dispatch` applies the local receiver model above, searching for its
+declared type only after the instructions qualify. Check `dispatch.status`,
+the alternatives and `needed` before following a body. Both models report
+their own limits; their failure counts overlap. Direct calls, thunks and
+tail transfers outside these models still have rows. The top-level `status`
+stays `unknown` even with conditional evidence: neither the sealed graph
+nor runtime behavior has been changed or verified.
 
 ## Call evidence and read-only queries
 

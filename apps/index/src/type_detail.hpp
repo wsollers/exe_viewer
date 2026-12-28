@@ -17,6 +17,6 @@ TypePage append_type_detail(std::string& json, sqlite3*, const MatchedPdb&, cons
 
 std::string type_tables(sqlite3*, const MatchedPdb&, const PdbTypeReader&, const TypeDefinition&,
                         std::size_t& remaining, std::size_t& table_budget);
-std::string type_dispatch(sqlite3*, const MatchedPdb&, const PdbTypeReader&, const TypeDefinition&,
-                          std::string_view site);
+std::string type_dispatch(sqlite3*, const MatchedPdb&, const PdbTypeReader&, std::string_view site,
+                          const TypeDefinition* selected = nullptr);
 } // namespace peelf::index

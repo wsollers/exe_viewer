@@ -83,7 +83,7 @@ def check(exe, root, work):
                     results.append(None)
                 else:
                     assert row["query_complete"], row
-                    if row["question"] == "lookup-function":
+                    if row["question"] in ("lookup-function", "unresolved-sites"):
                         results.append(rows)
                     else:
                         item, = rows
@@ -94,6 +94,8 @@ def check(exe, root, work):
 
     before = snapshot()
     with closing(sqlite3.connect((graph / "index.sqlite").resolve().as_uri() + "?mode=ro", uri=True)) as db:
+        cohort = db.execute("SELECT site,resolution FROM call_site WHERE resolution IN "
+                            "('unresolved','unresolved_thunk') ORDER BY site").fetchall()
         for dispatch in expected["dispatch"]:
             assert dispatch["form"] == "indirect"
             site = rva(dispatch["rva"])
@@ -177,8 +179,24 @@ def check(exe, root, work):
     asks = [dict(name="Primary", site=rva(d["rva"])) for d in expected["dispatch"]]
     answers = batch(asks)
     assert answers == batch(asks)
+    census = dict(question="unresolved-sites")
+    rows, = batch([census])
+    assert [(r["site"], r["resolution"]) for r in rows] == cohort
+    assert all(r["flow_gaps"] and not r["paths"] and not r["runtime_proof"] for r in rows)
+    by_site = {r["site"]: r["dispatch"] for r in rows}
+    assert len(by_site) == len(cohort) > 1
+    page = dict(census, request="page", scope="image-1", gap_detail="grouped", limit=1)
+    for i, expected_row in enumerate(rows):
+        raw = subprocess.check_output([exe, "query", "--output", graph, *pair],
+                                      input=json.dumps(page).encode() + b"\n", timeout=45)
+        item, summary = map(json.loads, raw.splitlines())
+        assert item == dict(expected_row, request="page")
+        assert summary["query_complete"] == (i == len(rows) - 1)
+        if not summary["query_complete"]:
+            page["continuation"] = summary["continuation"]
     for row, oracle in zip(answers, expected["dispatch"], strict=True):
         dispatch = row["dispatch"]
+        assert by_site[rva(oracle["rva"])] == dispatch
         assert not dispatch["runtime_proof"] and dispatch["site"] == rva(oracle["rva"])
         assert dispatch["declared_method"] == "transform"
         fixed = len(oracle["targets"]) == 1
