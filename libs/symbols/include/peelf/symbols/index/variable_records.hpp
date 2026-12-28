@@ -64,11 +64,25 @@ struct VariableLoss {
     std::string code, needed;
 };
 
+struct ProcedureFrame {
+    std::uint32_t offset{}, bytes{}, saved_register_bytes{}, flags{};
+};
+
+struct FrameCookie {
+    std::uint32_t offset{};
+    std::int32_t displacement{};
+    std::uint16_t register_id{};
+    std::uint8_t kind{}, flags{};
+};
+
 struct VariableRecords {
     std::vector<VariableScope> scopes;
     std::vector<VariableRecord> variables;
     std::vector<VariableLoss> losses;
     std::optional<std::uint32_t> rsp_frame;
+    // Physical procedure records, not properties of each inlinee or variable.
+    std::vector<ProcedureFrame> procedure_frames;
+    std::vector<FrameCookie> frame_cookies;
 };
 
 inline constexpr std::size_t max_procedure_bytes = 8u << 20;

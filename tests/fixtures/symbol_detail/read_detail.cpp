@@ -63,18 +63,24 @@ static void reportData(IDiaSymbol* data, const wchar_t* function, const char* sc
     std::printf("data %ls %s %ls %lu %s %lu %lu", function, scope, name, kind, describe(data),
                 location, reg);
     SysFreeString(name);
+    DWORD count{}, start{};
+    const auto ranges = data->get_countLiveRanges(&count);
     if (location == LocIsRegRel) {
         LONG offset{};
         check(data->get_offset(&offset));
-        std::printf(" %ld - - -\n", offset);
+        std::printf(" %ld", offset);
+        if (ranges == S_FALSE || (ranges == S_OK && !count)) {
+            std::printf(" - - -\n");
+            return;
+        }
     } else {
-        DWORD count{}, start{};
-        ULONGLONG length{};
-        check(data->get_countLiveRanges(&count));
-        check(data->get_liveRangeStartRelativeVirtualAddress(&start));
-        check(data->get_liveRangeLength(&length));
-        std::printf(" - %lu %llu %lu\n", start, length, count);
+        std::printf(" -");
     }
+    ULONGLONG length{};
+    check(ranges);
+    check(data->get_liveRangeStartRelativeVirtualAddress(&start));
+    check(data->get_liveRangeLength(&length));
+    std::printf(" %lu %llu %lu\n", start, length, count);
 }
 
 static void reportScope(IDiaSymbol* owner, const wchar_t* function, bool block) {
@@ -85,6 +91,14 @@ static void reportScope(IDiaSymbol* owner, const wchar_t* function, bool block) 
     check(owner->get_length(&length));
     const char* scope = block ? "block" : "function";
     std::printf("%s %ls %lu %llu\n", scope, function, start, length);
+    if (!block) {
+        BOOL checks{};
+        DWORD local{}, parameter{};
+        check(owner->get_hasSecurityChecks(&checks));
+        check(owner->get_localBasePointerRegisterId(&local));
+        check(owner->get_paramBasePointerRegisterId(&parameter));
+        std::printf("frame %ls %d %lu %lu\n", function, checks, local, parameter);
+    }
     if (std::wcscmp(function, L"main") == 0) {
         return;
     }
@@ -113,7 +127,7 @@ static void reportScope(IDiaSymbol* owner, const wchar_t* function, bool block) 
 }
 
 int wmain(int argc, wchar_t** argv) {
-    if (argc != 8) {
+    if (argc != 9) {
         return 2;
     }
     GUID guid{};

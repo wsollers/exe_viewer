@@ -6,6 +6,17 @@ struct MessageHeader {
 
 static volatile unsigned observed;
 
+static __declspec(noinline) void store_byte(unsigned char* bytes, unsigned index) {
+    bytes[index & 31u] = static_cast<unsigned char>(index);
+}
+
+// Keep an addressable array in a separate frame outside the call-chain witness.
+extern "C" __declspec(noinline) unsigned record_frame(unsigned index) {
+    unsigned char bytes[32];
+    store_byte(bytes, index);
+    return bytes[index & 31u];
+}
+
 extern "C" __declspec(noinline) unsigned read_kind(MessageHeader* header) {
     [[maybe_unused]] unsigned unused_code = header->sequence + 97;
     unsigned tag = header->kind + 23;

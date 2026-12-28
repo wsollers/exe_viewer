@@ -72,6 +72,40 @@ bool has_loss(const idx::VariableRecords& result, std::uint32_t offset, std::str
     });
 }
 
+TEST(IndexVariableRecords, KeepsPhysicalFrameRecordsDistinctFromMalformedAndNestedSymbols) {
+    Packet p;
+    auto frame = words({80, 0, 0, 8, 0});
+    frame.u16(0);
+    frame.u32(0x14100);
+    const auto first = p.add(0x1012, frame);
+    const auto cookie = p.add(0x113a, words({0xfffffff0, 0x0102014e}));
+    const auto block = p.block();
+    const auto nested = p.add(0x113a, words({8, 0x0001014f}));
+    p.close(block);
+    const auto truncated = p.add(0x113a, words({4}));
+    const auto second = p.add(0x1012, frame);
+    const auto partial = p.add(0x1012, words({64}));
+    p.close();
+
+    const auto result = idx::read_variable_records(p.bytes, base, map_code);
+    ASSERT_TRUE(result);
+    EXPECT_FALSE(result->rsp_frame);
+    ASSERT_EQ(result->procedure_frames.size(), 2u);
+    EXPECT_EQ(result->procedure_frames[0].offset, first);
+    EXPECT_EQ(result->procedure_frames[1].offset, second);
+    EXPECT_EQ(result->procedure_frames[0].saved_register_bytes, 8u);
+    ASSERT_EQ(result->frame_cookies.size(), 1u);
+    const auto& location = result->frame_cookies.front();
+    EXPECT_EQ(location.offset, cookie);
+    EXPECT_EQ(location.displacement, -16);
+    EXPECT_EQ(location.register_id, 334);
+    EXPECT_EQ(location.kind, 2);
+    EXPECT_EQ(location.flags, 1);
+    EXPECT_TRUE(has_loss(*result, nested, "misplaced-cookie", {}, block));
+    EXPECT_TRUE(has_loss(*result, truncated, "malformed-cookie"));
+    EXPECT_TRUE(has_loss(*result, partial, "malformed-frame"));
+}
+
 TEST(IndexVariableRecords, PreservesRegisterAndFrameHomesAndSubtractsExplicitHoles) {
     Packet p;
     const auto param = p.local("x", 0x41); // fIsParam | fIsAlias, not fIsOptimizedOut
