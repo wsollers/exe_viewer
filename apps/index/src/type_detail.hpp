@@ -15,12 +15,12 @@ struct TypePage {
     std::optional<std::int64_t> next;
 };
 
-TypePage append_type_detail(std::string& json, sqlite3*, const MatchedPdb&, const PdbTypeReader&,
-                            std::string_view name, std::string_view type, std::string_view site,
-                            std::int64_t offset, std::int64_t limit);
+TypePage append_type_detail(std::string& json, sqlite3*, CodeProvenance&, const MatchedPdb&,
+                            const PdbTypeReader&, std::string_view name, std::string_view type,
+                            std::string_view site, std::int64_t offset, std::int64_t limit);
 
 std::string type_tables(sqlite3*, const MatchedPdb&, const PdbTypeReader&, const TypeDefinition&,
                         std::size_t& remaining, std::size_t& table_budget);
-std::string type_dispatch(sqlite3*, const MatchedPdb&, const PdbTypeReader&, std::string_view site,
-                          const TypeDefinition* selected = nullptr);
+std::string type_dispatch(sqlite3*, CodeProvenance&, const MatchedPdb&, const PdbTypeReader&,
+                          std::string_view site, const TypeDefinition* selected = nullptr);
 } // namespace peelf::index

@@ -115,6 +115,11 @@ bool Statement::next() {
     return false;
 }
 
+void Statement::restart(std::string_view key) {
+    check(sqlite3_reset(get()), sqlite3_db_handle(get()));
+    bind(1, key);
+}
+
 std::string_view Statement::text(int column) const {
     auto* value = sqlite3_column_text(get(), column);
     if (!value)

@@ -1239,6 +1239,20 @@ peelf-index export --mode functions --image "$sample.exe" --debug "$sample.pdb" 
 
 Use an edge's `image_id` and `site` in `call-targets` to see all its siblings. Follow `target_body_id` with another walk using `body_id` in place of `name`. `proof_status` and `proof_reason` describe the strict site answer, not which branch ran. See [runtime choices](index/README.md#runtime-choices) for limits and older indexes.
 
+**Find code boundaries.** Set `code_owner` on each known image in the build manifest, for example `"application"` for your EXE and `"third_party"` for a supplier DLL. Use [contribution rules](index/README.md#code-ownership-and-physical-calls) for mixed images. Unidentified code stays `unknown`. A statically linked CRT function can be `microsoft_runtime` inside a `pe_exe`.
+
+```powershell
+@'
+{"request":"fn","scope":"image-1","question":"lookup-function","name":"apply"}
+{"request":"site","scope":"image-1","question":"call-targets","site":"0000000000001131"}
+{"request":"data","scope":"image-1","question":"lookup-variable","name":"sink"}
+'@ | peelf-index query --output out\guide-graph
+```
+
+Compare `caller_code_provenance` with each `destinations[].code_provenance`. Read `dispatch_kind` alongside `raw_dispatch`: a direct instruction can enter an import thunk. `source_location` identifies the instruction; each `destination_location` identifies a body in **its own** module. Even in a callers walk these are not reversed. An unbound `requested_import` can hint at `windows_os` but has no physical provider. This does not show an observed OS transition.
+
+For a parameter, send `{"request":"arg","scope":"image-1","question":"symbol-detail","name":"apply","local":"function"}` with the original `--image` and `--debug` pair. A variable's `code_provenance` describes the declaration, not where its value or pointee came from. Passing a callback is not calling it. Re-export to a fresh directory for the new data, ownership and location evidence.
+
 **Check a saved virtual call.** On Windows x64, `receiver_paths` can show a `slot_load` and a later `spill` even when an argument call intervened or the receiver was reloaded from a global or field. The saved target supports candidates, not proof that the object stayed unchanged. MSVC functions exports also use alternate PDB publics and module data symbols for local classes, anonymous namespaces and lambda-based implementations.
 
 `receiver_table_missing:true` on a site or graph edge warns that an applicable x64 PE virtual table was independently identified but omitted. It does not supply another target. False does not guarantee completeness, especially without RTTI or relocations. Older indexes omit this field. **Re-export to a fresh directory** for the new evidence, warnings and argument paths.

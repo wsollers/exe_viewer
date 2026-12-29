@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: BSD-2-Clause
+#include "call_description.hpp"
 #include "export.hpp"
 #include "symbol_detail.hpp"
 
@@ -62,8 +63,8 @@ void append(std::string& array, std::string item) {
 
 class Trace {
   public:
-    Trace(sqlite3* db, const MatchedPdb& pair, unsigned depth)
-        : db_(db), pair_(pair), depth_(depth) {}
+    Trace(sqlite3* db, CodeProvenance& owners, const MatchedPdb& pair, unsigned depth)
+        : db_(db), pair_(pair), depth_(depth), owners_(owners), locations_(db) {}
 
     std::string_view run(std::string& json, std::string_view instance, std::string_view local) {
         json +=
@@ -102,6 +103,8 @@ class Trace {
     sqlite3* db_;
     const MatchedPdb& pair_;
     unsigned depth_;
+    CodeProvenance& owners_;
+    ImageLocations locations_;
     std::map<std::string, Procedure, std::less<>> procedures_;
     std::string paths_ = "[", gaps_ = "[", type_;
     unsigned work_{};
@@ -312,6 +315,7 @@ class Trace {
         type_ = found->type_name;
         json += std::format(R"(,"record":{},"type_name":{},"entry_rsp_offset":{})", found->offset,
                             quote(type_), offset);
+        json += R"(,"declaration_code_provenance":)" + owners_.scope(proc.instance).json();
         const auto selected = [&](const ArgumentValue& v) {
             return v.width == width(type_) &&
                    std::ranges::any_of(v.steps, [&](const CopyStep& step) {
@@ -491,21 +495,33 @@ class Trace {
                                    quote(hex(step.site)), quote(step.operation),
                                    step.entry_rsp_offset ? std::to_string(*step.entry_rsp_offset)
                                                          : "null"));
-            append(row, item + "]}");
+            const auto callee = proc.call.direct ? target(*proc.call.direct) : body;
+            const auto entry = proc.call.direct.value_or(source.value);
+            item += R"(],"caller_code_provenance":)" +
+                    owners_.caller(pair_.scope, hex(proc.call.site), proc.body).json() +
+                    R"(,"source_location":)" +
+                    locations_.location(pair_.scope, hex(proc.call.site)) + R"(,"dispatch_kind":)" +
+                    quote(proc.call.direct ? "direct" : "pointer") +
+                    R"(,"callee_code_provenance":)" + owners_.body(callee).json() +
+                    R"(,"image_relation":)" + quote(callee.empty() ? "unknown" : "same_image") +
+                    R"(,"destination_location":)" +
+                    (callee.empty() ? "null" : locations_.location(pair_.scope, hex(entry)));
+            append(row, item + "}");
         }
         append(paths_, row + "]}");
     }
 };
 } // namespace
 
-std::string_view append_value_flow(std::string& json, sqlite3* db, const MatchedPdb& pair,
-                                   std::string_view instance, std::string_view local,
-                                   unsigned depth) {
-    return Trace(db, pair, depth).run(json, instance, local);
+std::string_view append_value_flow(std::string& json, sqlite3* db, CodeProvenance& owners,
+                                   const MatchedPdb& pair, std::string_view instance,
+                                   std::string_view local, unsigned depth) {
+    return Trace(db, owners, pair, depth).run(json, instance, local);
 }
 
-void append_operand_flow(std::string& json, sqlite3* db, const MatchedPdb& pair,
-                         std::string_view body, std::string_view site, std::string_view kind) {
-    Trace(db, pair, 4).operand(json, body, site, kind);
+void append_operand_flow(std::string& json, sqlite3* db, CodeProvenance& owners,
+                         const MatchedPdb& pair, std::string_view body, std::string_view site,
+                         std::string_view kind) {
+    Trace(db, owners, pair, 4).operand(json, body, site, kind);
 }
 } // namespace peelf::index

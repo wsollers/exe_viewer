@@ -4481,14 +4481,18 @@ class PdbSymbolVisitor {
         return result;
     }
 
-    void emit(index::Function& fn, std::string locator, index::Counts& counts) const {
-        fn.locator = std::move(locator);
+    void compiland(auto& fn) const {
         fn.unit = scope_.unit;
         fn.object = module_.name;
         if (has_archive_library_extension(module_.object))
             fn.library = module_.object;
         else if (fn.object.empty())
             fn.object = module_.object;
+    }
+
+    void emit(index::Function& fn, std::string locator, index::Counts& counts) const {
+        fn.locator = std::move(locator);
+        compiland(fn);
         scope_.sink.function(fn);
         ++counts.emitted;
     }
@@ -4638,29 +4642,55 @@ class PdbSymbolVisitor {
         emit(fn, scope_.at(off), fragments_);
     }
 
-    void data_symbol(std::uint32_t off, Bytes data, index::Counts& framing) const {
+    void data_symbol(std::uint32_t off, std::uint16_t kind, Bytes data,
+                     index::Counts& framing) const {
         // DATA32 has the same address fields as PUB32, but starts with a
         // type index, not flags. Its display name is not a class identity.
         std::size_t pos = 10u;
         auto name = read_cstr(data, pos);
         if (!name) {
-            malformed(framing, off, "invalid-data-name");
+            if (c13_ && scope_.sink.wants_vtable_points())
+                malformed(framing, off, "invalid-data-name");
+            else
+                scope_.gap("data_variable", off, "invalid-data-name", "Terminated DATA32 name");
             return;
         }
-        if (!name->ends_with("::`vftable'"))
+        const bool table = name->ends_with("::`vftable'");
+        if (table ? !c13_ || !scope_.sink.wants_vtable_points()
+                  : !scope_.sink.wants_data_variables() || name->empty())
             return;
-        if (addresses_.omap) {
-            ++framing.unsupported;
-            scope_.gap(framing.family, off, "omap-unmapped", "Range-aware OMAP translation");
-            return;
+        const auto rva = addresses_.omap
+                             ? std::nullopt
+                             : addresses_.range(load_u16_le(data, 8u), load_u32_le(data, 4u), 0u);
+        if (table) {
+            if (addresses_.omap) {
+                ++framing.unsupported;
+                scope_.gap(framing.family, off, "omap-unmapped", "Range-aware OMAP translation");
+                return;
+            }
+            if (!rva) {
+                malformed(framing, off, "invalid-symbol-rva");
+                return;
+            }
+            scope_.sink.vtable_point(*rva, std::move(*name), scope_.at(off));
+            ++framing.emitted;
+        } else {
+            // A declaration can survive without an address. Its availability
+            // must not affect the existing symbol/receiver completeness gates.
+            index::PdbData variable;
+            compiland(variable);
+            variable.name = std::move(*name);
+            variable.locator = scope_.at(off);
+            variable.rva = rva;
+            variable.type = load_u32_le(data, 0u);
+            variable.global = kind == kSGData32;
+            if (!owners_.empty()) {
+                variable.procedure = scope_.at(owners_.front().record);
+                if (off >= unresolved_inline_end_)
+                    variable.scope = scope_.at(owners_.back().record);
+            }
+            scope_.sink.data_variable(variable);
         }
-        const auto rva = addresses_.range(load_u16_le(data, 8u), load_u32_le(data, 4u), 0u);
-        if (!rva) {
-            malformed(framing, off, "invalid-symbol-rva");
-            return;
-        }
-        scope_.sink.vtable_point(*rva, std::move(*name), scope_.at(off));
-        ++framing.emitted;
     }
 
     void symbol(std::uint32_t off, std::uint32_t next, std::uint16_t kind, Bytes data) {
@@ -4805,9 +4835,10 @@ class PdbSymbolVisitor {
             if (kind == kSPub32 || procedure(kind)) {
                 symbol(off, cursor, kind,
                        msf_.window(module_.stream, off + 4u, length - 2u, scratch));
-            } else if ((kind == kSLData32 || kind == kSGData32) && c13_ &&
-                       scope_.sink.wants_vtable_points()) {
-                data_symbol(off, msf_.window(module_.stream, off + 4u, length - 2u, scratch),
+            } else if ((kind == kSLData32 || kind == kSGData32) &&
+                       ((c13_ && scope_.sink.wants_vtable_points()) ||
+                        scope_.sink.wants_data_variables())) {
+                data_symbol(off, kind, msf_.window(module_.stream, off + 4u, length - 2u, scratch),
                             framing);
             } else if (kind == kSInlineSite || kind == kSInlineSite2) {
                 site(off, cursor, kind,
