@@ -216,6 +216,7 @@ void limit_receivers(Database& db) {
         CROSS JOIN virtual_set g ON g.image_id=t.image_id AND g.identity=t.identity AND g.byte_offset=t.offset
         WHERE t.enclosing IS NOT NULL AND substr(t.enclosing,5)<>substr(t.identity,5);
         CREATE TEMP TABLE receiver_kept(set_id INTEGER, source INTEGER);
+        CREATE TEMP TABLE absent_kept(set_id INTEGER, source INTEGER);
         CREATE INDEX temp.receiver_sets ON receiver_table(set_id);
     )sql");
     Statement pairs(db.get(), "SELECT DISTINCT set_id,image_id,identity,byte_offset,enclosing "
@@ -225,8 +226,12 @@ void limit_receivers(Database& db) {
     Statement rows(db.get(),
                    "SELECT rowid,image_id,class_rva,subobject FROM temp.receiver_table "
                    "WHERE set_id=?1 ORDER BY image_id,class_rva,subobject,address_point,table_id");
+    Statement missing(db.get(),
+                      "SELECT rowid,image_id,class_rva,subobject FROM temp.receiver_absent "
+                      "WHERE set_id=?1 ORDER BY rowid");
     Layouts layouts(db.get());
-    std::vector<Table> tables;
+    // Classes without a table do not narrow a set. They only follow the same rule.
+    std::vector<Table> tables, absent;
     std::string loaded;
     while (pairs.next()) {
         const std::string set(pairs.text(0)), image(pairs.text(1)), enclosing(pairs.text(4));
@@ -250,12 +255,14 @@ void limit_receivers(Database& db) {
             continue;
         if (loaded != set) {
             loaded = set;
-            tables.clear();
-            sqlite3_reset(rows.get());
-            rows.bind(1, set);
-            while (rows.next())
-                tables.push_back({*number(rows, 0), *number(rows, 3), std::string(rows.text(1)),
-                                  std::string(rows.text(2))});
+            for (auto [query, out] : {std::pair{&rows, &tables}, std::pair{&missing, &absent}}) {
+                out->clear();
+                sqlite3_reset(query->get());
+                query->bind(1, set);
+                while (query->next())
+                    out->push_back({*number(*query, 0), *number(*query, 3),
+                                    std::string(query->text(1)), std::string(query->text(2))});
+            }
         }
         std::vector<std::int64_t> kept;
         for (const auto& table : tables)
@@ -270,12 +277,20 @@ void limit_receivers(Database& db) {
         const auto limited = sqlite3_last_insert_rowid(db.get());
         for (const auto row : kept)
             db.run("INSERT INTO temp.receiver_kept VALUES(?,?)", Offset(limited), Offset(row));
+        for (const auto& table : absent)
+            if (possible(layouts, table, name, *own))
+                db.run("INSERT INTO temp.absent_kept VALUES(?,?)", Offset(limited),
+                       Offset(table.row));
     }
     db.exec(R"sql(
         INSERT INTO temp.receiver_table
         SELECT k.set_id,t.image_id,t.class_rva,t.subobject,t.address_point,t.table_id,t.offset
         FROM temp.receiver_kept k CROSS JOIN temp.receiver_table t ON t.rowid=k.source;
         DROP TABLE temp.receiver_kept;
+        INSERT INTO temp.receiver_absent
+        SELECT k.set_id,a.raw_name,a.image_id,a.class_rva,a.subobject,a.address_point
+        FROM temp.absent_kept k CROSS JOIN temp.receiver_absent a ON a.rowid=k.source;
+        DROP TABLE temp.absent_kept;
     )sql");
 }
 } // namespace peelf::index

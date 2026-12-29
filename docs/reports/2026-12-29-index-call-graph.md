@@ -96,6 +96,18 @@ reached. `symbol-detail` had the same fault for its incoming calls. An index
 from an earlier version can store `pointer_path_limit` without naming it in its
 own list of caller losses. Caller queries now show it there as well.
 
+A virtual call then still hid some of its alternatives. A class whose function
+has no recorded body, or whose table is in a DLL that was not supplied, left no
+trace, so the one known body looked like the only destination. A separate commit
+now accounts for each selected table as a body, an import, the pure-call trap or
+an unresolved slot with its reason, and names admitted classes without a table.
+In the new fixture, three calls out of nine change their main answer: two lose a
+destination that was not the only one, and one gains the import behind an
+adjusting thunk. No body is added, and the known ones stay. In the self-index,
+68 sites now name a class without a table. No slot was unresolved, and all
+answers and pairs are the same. Large private builds were not measured. The
+ELF trap was tested on a synthetic file.
+
 Correcting the switch check opened two more functions in an optimized image.
 None of its 63,351 answers and 36,384 targets changed. The self-index
 kept all 1,367 pairs and the same runtime choices.

@@ -347,20 +347,23 @@ def check_elf_operands(produce, graph, data, root):
                                   ("address", f"{target:016x}", "open", "address_path_incomplete")]
 
 
-def check_elf_receiver(produce, root):
+def check_elf_receiver(request, produce, root, trap=False):
     # Only api::Widget has a table. No call-site DIE supplies the type.
     pack = struct.pack
     text = bytes.fromhex("48 8b 07 ff 10 c3 90 90") * 5 + b"\xc3"
     base = 0x400000
     code, data = base + 0x100, base + 0x200
     body = code + len(text) - 1
-    rodata = pack("<QQQQQ", 0, data + 40, 0, data, body) + b"N3api6WidgetE\0"
-    names = b"\0_ZTIN3api6WidgetE\0_ZTVN3api6WidgetE\0body\0"
+    rodata = pack("<QQQQQ", 0, data + 40, 0, data, 0 if trap else body) + b"N3api6WidgetE\0"
+    names = b"\0_ZTIN3api6WidgetE\0_ZTVN3api6WidgetE\0body\0__cxa_pure_virtual\0"
     symbols = bytes(24)
     for name, kind, section, address, size in ((b"_ZTI", 17, 2, data, 16),
                                                 (b"_ZTV", 17, 2, data + 16, 24),
                                                 (b"body", 18, 1, body, 1)):
         symbols += pack("<IBBHQQ", names.index(name), kind, 0, section, address, size)
+    symbols += pack("<IBBHQQ", names.index(b"__cxa"), 18, 0, 0, 0, 0)
+    # The loader fills the slot of a pure virtual function through a relocation.
+    fixup = pack("<QQq", data + 32, 4 << 32 | 1, 0) if trap else b""
     abbrev = bytes.fromhex("""
         01 11 01 00 00
         02 39 01 03 08 00 00
@@ -385,23 +388,32 @@ def check_elf_receiver(produce, root):
         info += (b"\x07" + pack("<I", pointer) + b"this\0" if i == 3 else b"\x06" + pack("<I", pointer))
         info += b"\0"
     info += b"\0"
-    sections = b"\0.text\0.rodata\0.strtab\0.symtab\0.debug_info\0.debug_abbrev\0.shstrtab\0"
-    image = bytearray(0x900)
+    sections = b"\0.text\0.rodata\0.strtab\0.symtab\0.debug_info\0.debug_abbrev\0.shstrtab\0.rela.rodata\0"
+    image = bytearray(0x940)
     image[:64] = pack("<16sHHIQQQIHHHHHH", b"\x7fELF\x02\x01\x01", 2, 62, 1, body,
-                      64, 0x700, 0, 64, 56, 1, 64, 8, 7)
+                      64, 0x700, 0, 64, 56, 1, 64, 9, 7)
     struct.pack_into("<IIQQQQQQ", image, 64, 1, 5, 0, base, base, 0x240, 0x240, 0x1000)
     for index, (name, kind, flags, offset, content) in enumerate((
             (b".text", 1, 6, 0x100, text), (b".rodata", 1, 2, 0x200, rodata),
             (b".strtab", 3, 0, 0x300, names), (b".symtab", 2, 0, 0x340, symbols),
             (b".debug_info", 1, 0, 0x400, pack("<I", len(info)) + info),
-            (b".debug_abbrev", 1, 0, 0x500, abbrev), (b".shstrtab", 3, 0, 0x600, sections)), 1):
+            (b".debug_abbrev", 1, 0, 0x500, abbrev), (b".shstrtab", 3, 0, 0x600, sections),
+            (b".rela.rodata", 4, 2, 0x5C0, fixup)), 1):
         image[offset:offset + len(content)] = content
         struct.pack_into("<IIQQQQIIQQ", image, 0x700 + 64*index, sections.index(name), kind, flags,
-                         base + offset if flags else 0, offset, len(content), 3 if kind == 2 else 0,
-                         1 if kind == 2 else 0, 1, 24 if kind == 2 else 0)
-    path = root / "receiver.elf"
+                         base + offset if flags else 0, offset, len(content), {2: 3, 4: 4}.get(kind, 0),
+                         {2: 1, 4: 2}.get(kind, 0), 1, 24 if kind in (2, 4) else 0)
+    path = root / ("trap.elf" if trap else "receiver.elf")
     path.write_bytes(image)
-    output, _ = produce("receiver-elf", "--mode", "functions", inputs=["--image", path])
+    output, _ = produce(path.stem + "-elf", "--mode", "functions", inputs=["--image", path])
+    if trap:
+        # The slot is accounted for as the runtime's trap. It is neither a destination nor an open slot.
+        with database(output) as db:
+            sites = [s for s, in db.execute("SELECT site FROM virtual_source ORDER BY site")]
+        rows = [request(output, question="call-targets", site=site)[0] for site in sites]
+        assert [r["pure_virtual_slot"] for r in rows] == [True, False, True], rows
+        assert not any(r["targets"] or r["external_targets"] or r["unresolved_slot_count"] for r in rows), rows
+        return
     with database(output) as db:
         rows = db.execute("""SELECT s.identity,d.member,v.target,a.status,a.reason FROM call_answer a
             JOIN call_operand o USING(image_id,site)
@@ -918,7 +930,8 @@ def run(exe, image, companion, root):
     # The bundled ELF has a GNU_PROPERTY_X86_FEATURE_1_AND followed by another property.
     data = base.with_suffix(".elf").read_bytes()
     check_elf_operands(produce, graph_elf, data, root)
-    check_elf_receiver(produce, root)
+    for trap in (False, True):
+        check_elf_receiver(request, produce, root, trap)
     feature = bytes.fromhex("020000c0 04000000 03000000 00000000")
     assert data.count(feature) == 1
     offset = data.index(feature)

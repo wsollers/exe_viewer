@@ -69,7 +69,7 @@ TYPE_ORACLE = ("tests/fixtures/type_detail/README.md", "tests/fixtures/type_deta
                "tests/integration/index_type_detail.py", "tests/integration/index_source_identity.py",
                "tests/integration/index_spills.py", "tests/integration/index_control_flow.py",
                "tests/integration/index_pointer_paths.py", "tests/integration/index_providers.py",
-               "tests/integration/index_receiver_limits.py")
+               "tests/integration/index_missing_targets.py", "tests/integration/index_receiver_limits.py")
 # The x64 oracle records register-indirect witnesses. The scanner reports
 # addressing evidence, not a proof that a jump implements a tail call.
 WITNESSES = {

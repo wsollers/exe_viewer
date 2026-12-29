@@ -355,9 +355,10 @@ Read a call in source-to-destination order, including reverse walks and pages:
 
 The top-level fields summarize the whole site. `destination_location` is null
 when alternatives disagree, and also when one of them is an import without a
-body. `image_relation` is then `unknown` and the summary
+body or a virtual slot that [has no known destination](#virtual-alternatives-without-a-body).
+`image_relation` is then `unknown` and the summary
 `callee_code_provenance` does not name the owner of the one known body. Without
-such an import, `image_relation` is `same_image`, `cross_image`, `mixed` or
+such an alternative, `image_relation` is `same_image`, `cross_image`, `mixed` or
 `unknown`. Each entry in `destinations[]`, graph edge and path keeps its own
 location, relation and owner. The summary does not count unknown arms: read
 `proof_status` for those. The summary is not a choice between candidates. These annotations
@@ -694,7 +695,8 @@ displacement, table, slot, and the image, address and body of the target
 (`target_image_id`, `target`, `body_id`). The two images differ when the slot
 jumps through an import that another module supplies. `class_rva` and
 `address_point` belong to the table's image. `virtual_import` keeps the slot,
-its `stub` and the import, also without a provider. `virtual_source` binds the site, operand and signature evidence
+its `stub` and the import, also without a provider. `virtual_unresolved` holds
+the slots and classes that gave neither. `virtual_source` binds the site, operand and signature evidence
 to a set. A set may be empty; it is not a proof. Its `set_id` is local to this
 publication. Never use the raw options as a site's answers: constructor stores
 can restrict them, and different signatures can reach the same slot.
@@ -1060,7 +1062,10 @@ For MSVC virtual calls, keep three questions separate:
 
 An unresolved site with `reason:"receiver_table_not_recorded"` has a known class,
 but no listed image has a table for it or for a recorded subclass. Add the image
-that defines the class. This is separate from the warning below.
+that defines the class. This is separate from the warning below. With
+`reason:"receiver_slot_not_resolved"` there is a table, but none of its possible
+slots leads to a known destination. Read
+[`unresolved_receivers`](#virtual-alternatives-without-a-body).
 
 On a fresh export, site and graph edge rows include `receiver_table_missing`.
 True means the selected x64 PE table inventory omitted a relocated, self-identifying
@@ -1192,7 +1197,7 @@ or not its module is in the manifest. On each site and graph edge:
 | `external_target_count` | Distinct imported functions **without** a body. Bound ones are already in `targets`. Do not add the row count of `external_targets`. |
 | `external_boundary` | At least one known path leaves the image through an import. |
 | `external_import_id` | On an edge, the import it stands for. `target_body_id` is null; no body or RVA is invented. |
-| `pure_virtual_slot` | An abstract class's table holds the imported pure-call trap (`_purecall`). It is not a target or a runtime choice. A statically linked trap is still an ordinary body. |
+| `pure_virtual_slot` | An abstract class's table holds the pure-call trap: an imported `_purecall`, the ELF symbol `__cxa_pure_virtual`, or a public `_purecall` without a recorded body. It is not a target, a runtime choice or an unresolved slot. A statically linked trap with a body is still an ordinary body. |
 
 `unresolved-sites` rows also count `external_targets`. A site with only
 unbound imports keeps `resolution:"unresolved"` and `status:"open"`, with
@@ -1234,6 +1239,55 @@ other table is known.
 
 Not covered: ELF, where an import names no library; `GetProcAddress` results that
 are stored before they are called; and functions looked up by ordinal at run time.
+
+### Virtual alternatives without a body
+
+A virtual call can reach a class whose function the index does not know. The call
+still lists the bodies it knows, and says what is missing. Every table that the
+receiver type admits, after any [narrowing](#narrowing-by-the-calling-class), is
+one of four things: a body in `targets`, an import in `external_targets`, a
+`pure_virtual_slot`, or a row in `unresolved_receivers`.
+
+| Field | Meaning |
+|---|---|
+| `unresolved_slot_count` | Distinct slots of recorded tables without a known destination. |
+| `unrecorded_class_count` | Distinct classes the receiver type admits, but without a table here. |
+| `unresolved_receivers` | One row per slot or class, in `call-targets` and other site results. Graph edges and paths carry only the two counts. |
+
+`reason` says what is missing. Each row has the class name, the subobject and,
+where they are known, the table, the slot, the address it holds and the public
+names of that address (`target_names`).
+
+| `reason` | What is known |
+|---|---|
+| `target_body_not_identified` | The slot holds an address, but no recorded function starts there. A function without debug and unwind data is an example. |
+| `ambiguous_import` | Several import records claim the slot of the stub. There is one row per record, and none is chosen. |
+| `thunk_conflict`, `thunk_target_not_identified` | The slot leads to a thunk whose destination is contradictory or unknown. |
+| `slot_not_recorded`, `slot_target_not_recorded` | The table has no record at this offset, or the slot has no address. |
+| `table_not_decoded` | The class has a table at `address_point`, but its slots could not be read. `receiver_table_missing` warns about the same table. |
+| `class_table_not_recorded` | No listed image has a table for the class (PE only). |
+
+**A class without a table is not a proven target.** It can be abstract, so that
+no object of it exists. If it takes its constructor, destructor or table from a
+module you did not supply, `library` and `import_name` name that module. Supply it
+to continue. An abstract class can have such an import too.
+
+These rows never add a target, set `runtime_choice` or close an answer. They
+withhold the top-level `destination_location`, unless all of them are
+`class_table_not_recorded` without such an import. For example, a call through `Base*`
+where only the slot of `Quiet` is unresolved:
+
+```json
+{"targets":[{"spelling":"Base::f"}],"runtime_choice":false,"destination_location":null,"unresolved_slot_count":1,"unrecorded_class_count":0,"unresolved_receivers":[{"reason":"target_body_not_identified","class_name":".?AUQuiet@@","target_names":["?f@Quiet@@UEAAHH@Z"]}]}
+```
+
+An adjusting thunk that ends in a jump through an import slot is followed to the
+import, if its debug record and the decoded jump agree.
+
+Not covered: ELF classes without a table, and classes reached through a virtual
+base whose displacement is unknown. Older indexes omit all three fields.
+[`index_missing_targets.py`](../../tests/integration/index_missing_targets.py)
+shows unknown bodies, ambiguous imports and missing classes.
 
 ### Entry points and address uses
 

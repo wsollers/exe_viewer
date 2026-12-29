@@ -99,7 +99,8 @@ constexpr std::array tables{"build",
                             "virtual_source",
                             "virtual_option",
                             "virtual_import",
-                            "external_candidate"};
+                            "external_candidate",
+                            "virtual_unresolved"};
 
 fs::path relative_to(const fs::path& file, const std::string& path) {
     if (path.empty())
