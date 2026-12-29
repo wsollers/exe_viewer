@@ -36,11 +36,12 @@ struct CodeLoop {
     };
     std::uint64_t header{}, end{};
     std::uint16_t registers{};
-    bool unique{};  // One edge returns to the header.
-    bool opaque{};  // The stack pointer moves, or a bound was reached.
-    bool aliased{}; // A store that no frame offset bounds, or too many effects.
-    bool exposes{}; // The stack pointer is copied or its address is formed.
-    bool escapes{}; // The same, at no single known offset.
+    std::uint16_t spans{}; // Registers that place a store at no known offset.
+    bool unique{};         // One edge returns to the header.
+    bool opaque{};         // The stack pointer moves, or a bound was reached.
+    bool aliased{};        // A store that no frame offset bounds, or too many effects.
+    bool exposes{};        // The stack pointer is copied or its address is formed.
+    bool escapes{};        // The same, at no single known offset.
     std::vector<Store> stores;
     std::vector<Store> frames; // Addresses formed from a register plus an offset.
     std::vector<Call> calls;
@@ -57,6 +58,138 @@ struct HandlerExposure {
     std::uint64_t handler{};
     std::int64_t offset{};
 };
+
+// How many bytes an instruction may write through a memory operand. Zero means no
+// known extent. Capstone labels many stores as reads, among them movups, fstp, rol
+// and cmpxchg, so a first operand counts as written unless the instruction reads it.
+[[nodiscard]] inline std::optional<unsigned> x64_written(const cs_insn& insn, unsigned operand) {
+    const auto& x = insn.detail->x86;
+    const auto& op = x.operands[operand];
+    if (op.type != X86_OP_MEM)
+        return {};
+    if (!(op.access & CS_AC_WRITE)) {
+        if (operand)
+            return {};
+        switch (insn.id) {
+        case X86_INS_BT:
+        case X86_INS_CALL:
+        case X86_INS_CLDEMOTE:
+        case X86_INS_CLFLUSH:
+        case X86_INS_CLFLUSHOPT:
+        case X86_INS_CLWB:
+        case X86_INS_CMP:
+        case X86_INS_CMPSB:
+        case X86_INS_CMPSD:
+        case X86_INS_CMPSQ:
+        case X86_INS_CMPSW:
+        case X86_INS_DIV:
+        case X86_INS_FADD:
+        case X86_INS_FBLD:
+        case X86_INS_FCOM:
+        case X86_INS_FCOMP:
+        case X86_INS_FDIV:
+        case X86_INS_FDIVR:
+        case X86_INS_FIADD:
+        case X86_INS_FICOM:
+        case X86_INS_FICOMP:
+        case X86_INS_FIDIV:
+        case X86_INS_FIDIVR:
+        case X86_INS_FILD:
+        case X86_INS_FIMUL:
+        case X86_INS_FISUB:
+        case X86_INS_FISUBR:
+        case X86_INS_FLD:
+        case X86_INS_FLDCW:
+        case X86_INS_FLDENV:
+        case X86_INS_FMUL:
+        case X86_INS_FRSTOR:
+        case X86_INS_FSUB:
+        case X86_INS_FSUBR:
+        case X86_INS_FXRSTOR:
+        case X86_INS_FXRSTOR64:
+        case X86_INS_IDIV:
+        case X86_INS_IMUL:
+        case X86_INS_JMP:
+        case X86_INS_LCALL:
+        case X86_INS_LDMXCSR:
+        case X86_INS_LJMP:
+        case X86_INS_MUL:
+        case X86_INS_NOP:
+        case X86_INS_PREFETCH:
+        case X86_INS_PREFETCHNTA:
+        case X86_INS_PREFETCHT0:
+        case X86_INS_PREFETCHT1:
+        case X86_INS_PREFETCHT2:
+        case X86_INS_PREFETCHW:
+        case X86_INS_PREFETCHWT1:
+        case X86_INS_PTWRITE:
+        case X86_INS_PUSH:
+        case X86_INS_TEST:
+        case X86_INS_VLDMXCSR:
+        case X86_INS_XRSTOR:
+        case X86_INS_XRSTOR64:
+            return {};
+        default:
+            break;
+        }
+    }
+    switch (insn.id) {
+    case X86_INS_BTC:
+    case X86_INS_BTR:
+    case X86_INS_BTS: // A bit number in a register can select another word.
+        return x.operands[1].type == X86_OP_REG ? 0u : unsigned{op.size};
+    case X86_INS_FNSAVE:
+    case X86_INS_FXSAVE:
+    case X86_INS_FXSAVE64:
+    case X86_INS_XSAVE:
+    case X86_INS_XSAVE64:
+    case X86_INS_XSAVEC:
+    case X86_INS_XSAVEC64:
+    case X86_INS_XSAVEOPT:
+    case X86_INS_XSAVEOPT64:
+    case X86_INS_XSAVES:
+    case X86_INS_XSAVES64: // Capstone gives these the size of one word.
+        return 0u;
+    default:
+        return unsigned{op.size};
+    }
+}
+
+// Stores whose address is not a memory operand.
+[[nodiscard]] inline bool x64_hidden_store(const cs_insn& insn) {
+    return insn.id == X86_INS_MASKMOVDQU || insn.id == X86_INS_VMASKMOVDQU ||
+           insn.id == X86_INS_MASKMOVQ || insn.id == X86_INS_CLZERO || insn.id == X86_INS_MOVDIR64B;
+}
+
+// Capstone does not list RAX among the registers these write.
+[[nodiscard]] inline bool x64_hidden_rax(const cs_insn& insn) {
+    return insn.id == X86_INS_CMPXCHG || insn.id == X86_INS_XLATB;
+}
+
+// One instruction that writes a counted run of memory.
+[[nodiscard]] inline bool x64_repeated_store(const cs_insn& insn) {
+    const auto& x = insn.detail->x86;
+    switch (insn.id) {
+    case X86_INS_STOSB:
+    case X86_INS_STOSW:
+    case X86_INS_STOSD:
+    case X86_INS_STOSQ:
+    case X86_INS_INSB:
+    case X86_INS_INSW:
+    case X86_INS_INSD:
+    case X86_INS_MOVSB:
+    case X86_INS_MOVSW:
+    case X86_INS_MOVSQ:
+        break;
+    case X86_INS_MOVSD: // Also a vector move.
+        if (x.op_count == 2 && x.operands[0].type == X86_OP_MEM && x.operands[1].type == X86_OP_MEM)
+            break;
+        return false;
+    default:
+        return false;
+    }
+    return x.prefix[0] == X86_PREFIX_REP || x.prefix[0] == X86_PREFIX_REPNE;
+}
 
 // Control flow that a linear decode cannot know when it reaches an instruction:
 // loops, switch targets, and labels with predecessors outside the visible edges.
@@ -75,7 +208,7 @@ class CodePaths {
     };
     struct Effect {
         Rva site{};
-        std::uint16_t registers{};
+        std::uint16_t registers{}, spans{};
         bool stack{}, exposes{}, escapes{}, aliased{}, stores{}, forms{}, call{};
         CodeLoop::Store store;
         std::optional<Rva> target;
@@ -89,18 +222,37 @@ class CodePaths {
         Rva count{}, guard{};
         std::int64_t offset{};
         unsigned width{};
+        // The value is the zero or sign extension of this many low bytes, which
+        // are the ones it shares with every other cell of the same token.
+        unsigned low{8};
+        unsigned stored{8}; // Bytes of a stack word that hold it.
+        // The first copy of the value, and the instruction from which this copy
+        // is the bounded value only on straight-line code.
+        Rva shared{}, since{~Rva{}};
+        Rva formed{}; // The LEA of a base, and the register it was formed in.
+        int place{-1};
         bool known{}, sign{};
         Extent narrow{}; // Byte or word table that chose the entry.
     };
     struct Limit {
         Rva max{}, site{};
-        Extent table{}; // Byte or word table the value came from.
-        Rva base{};     // Token of the base of that table, if it is not known.
+        unsigned width{}; // Low bytes of the value that the bound covers.
+        Extent table{};   // Byte or word table the value came from.
+        Rva base{};       // Token of the base of that table, if it is not known.
     };
+    // A register, or a word of the frame.
+    using Place = std::pair<int, std::int64_t>;
     struct Switch {
         Rva site{}, guard{};
+        Rva formed{}; // The base of its table, as in a cell.
+        int place{-1};
         std::vector<Rva> targets;
         bool resolved{};
+        std::vector<Extent> carried{}; // Code that the base passes through.
+    };
+    struct Base {
+        Rva site{}, rva{};
+        int place{-1};
     };
     static constexpr std::string_view unresolved = "unresolved_switch";
 
@@ -134,6 +286,9 @@ class CodePaths {
             else
                 overflow_ = true;
         }
+        if (insn.id == X86_INS_JMP || insn.id == X86_INS_RET || insn.id == X86_INS_INT3 ||
+            insn.id == X86_INS_UD2)
+            stops_.push_back(site);
         track(insn, site, effect);
     }
 
@@ -148,8 +303,12 @@ class CodePaths {
         std::ranges::sort(regions_, {}, key);
         regions_.erase(std::ranges::unique(regions_, {}, key).begin(), regions_.end());
         for (const auto& s : switches_)
-            // A path that enters between the bound and the jump has no bound.
-            if (s.resolved && labelled(s.guard + 1, s.site + 1)) {
+            // A path that enters between the bound and the jump has no bound, and
+            // one that enters where the base is carried may have another base.
+            if (s.resolved && (labelled(s.guard + 1, s.site + 1) ||
+                               std::ranges::any_of(s.carried, [&](const Extent& e) {
+                                   return labelled(e.start, e.end);
+                               }))) {
                 const auto extent = run(s.site);
                 open_.push_back({extent.start, extent.end, unresolved});
             }
@@ -271,14 +430,19 @@ class CodePaths {
     Rva start_{}, end_{}, pending_{}, token_{};
     std::vector<Edge> edges_;
     std::vector<Effect> effects_;
+    std::vector<Rva> stops_;     // Instructions that do not continue to the next one.
+    std::vector<Base> bases_;    // Known addresses formed in a register.
     std::vector<Extent> tables_; // Read as data, although a linear decode reaches them.
     std::size_t first_switch_{};
     std::array<Cell, 16> cells_{};
-    std::map<std::pair<int, std::int64_t>, Cell> homes_;
+    std::map<Place, Cell> homes_;
     std::map<Rva, Limit> limits_;
     struct {
         Rva token{}, max{}, site{};
+        unsigned width{};
+        std::optional<Place> place;
     } compare_;
+    static constexpr int register_place = 16;
 
     [[nodiscard]] static int gpr(unsigned reg) { return viewer::cfg_norm_x86_gpr(reg); }
 
@@ -350,14 +514,19 @@ class CodePaths {
         }
         for (unsigned i = 0; i < detail.regs_write_count; ++i)
             write(detail.regs_write[i]);
+        if (x64_hidden_rax(insn))
+            write(X86_REG_RAX);
+        if (x64_hidden_store(insn)) {
+            out.aliased = true;
+            out.spans = 0xffff;
+        }
         const bool reads = insn.id == X86_INS_CMP || insn.id == X86_INS_TEST ||
                            insn.id == X86_INS_PUSH || insn.id == X86_INS_NOP ||
                            insn.id == X86_INS_JMP;
         for (unsigned i = 0; i < x.op_count; ++i) {
             const auto& op = x.operands[i];
-            const bool written = (op.access & CS_AC_WRITE) || (!op.access && !i && !reads);
             if (op.type == X86_OP_REG) {
-                if (written)
+                if ((op.access & CS_AC_WRITE) || (!op.access && !i && !reads))
                     write(op.reg);
                 else if (gpr(op.reg) == 4)
                     out.exposes = out.escapes = true;
@@ -377,19 +546,28 @@ class CodePaths {
                 }
                 continue;
             }
-            if (!written || op.mem.base == X86_REG_RIP)
+            const auto size = x64_written(insn, i);
+            if (!size || op.mem.base == X86_REG_RIP)
                 continue;
-            const int base = gpr(op.mem.base);
-            if (base < 0 || op.mem.index || op.mem.segment || x.addr_size != 8 || out.stores)
+            const int base = gpr(op.mem.base), index = gpr(op.mem.index);
+            const bool spans = op.mem.index || !*size || x64_repeated_store(insn);
+            if (spans) {
+                if (base >= 0)
+                    out.spans |= static_cast<std::uint16_t>(1u << base);
+                if (index >= 0)
+                    out.spans |= static_cast<std::uint16_t>(1u << index);
+            }
+            if (base < 0 || spans || op.mem.segment || x.addr_size != 8 || out.stores)
                 out.aliased = true;
             else {
                 out.stores = true;
-                out.store = {base, op.mem.disp, op.size ? op.size : 64u};
+                out.store = {base, op.mem.disp, *size};
             }
         }
         out.stack = (out.registers & (1u << 4)) != 0 || insn.id == X86_INS_PUSH ||
-                    insn.id == X86_INS_POP || insn.id == X86_INS_LEAVE ||
-                    insn.id == X86_INS_SYSCALL || insn.id == X86_INS_SYSENTER;
+                    insn.id == X86_INS_POP || insn.id == X86_INS_ENTER ||
+                    insn.id == X86_INS_LEAVE || insn.id == X86_INS_SYSCALL ||
+                    insn.id == X86_INS_SYSENTER;
         return out;
     }
 
@@ -402,6 +580,8 @@ class CodePaths {
         first_switch_ = switches_.size();
         edges_.clear();
         effects_.clear();
+        stops_.clear();
+        bases_.clear();
         tables_.clear();
         forget();
         if (handler(site) && !sysv_) {
@@ -418,16 +598,18 @@ class CodePaths {
         const bool opaque = hints_.opaque.contains(start_);
         bool open = opaque;
         const auto inside = [&](Rva r) { return r >= start_ && r < end_; };
-        const auto data = [&](const auto& item) {
-            const auto it = std::ranges::upper_bound(tables_, item.site, {}, &Extent::start);
-            return it != tables_.begin() && item.site < std::prev(it)->end;
+        const auto listed = [&](Rva site) {
+            const auto it = std::ranges::upper_bound(tables_, site, {}, &Extent::start);
+            return it != tables_.begin() && site < std::prev(it)->end;
         };
+        const auto data = [&](const auto& item) { return listed(item.site); };
         if (!tables_.empty()) {
             std::ranges::sort(tables_, {}, &Extent::start);
             for (std::size_t i = 1; i < tables_.size(); ++i)
                 tables_[i].end = std::max(tables_[i].end, tables_[i - 1].end);
             std::erase_if(edges_, data);
             std::erase_if(effects_, data);
+            std::erase_if(stops_, listed);
             switches_.erase(
                 std::remove_if(switches_.begin() + static_cast<std::ptrdiff_t>(first_switch_),
                                switches_.end(), data),
@@ -445,6 +627,13 @@ class CodePaths {
             if (switches_[i].resolved)
                 for (const auto target : switches_[i].targets)
                     edges_.push_back({switches_[i].site, target});
+        std::ranges::sort(edges_, {}, &Edge::target);
+        std::size_t work = 0;
+        for (auto i = first_switch_; i < switches_.size(); ++i)
+            if (auto& s = switches_[i]; s.resolved && !same_base(s, work)) {
+                s.resolved = false;
+                open = true;
+            }
         std::map<Rva, std::pair<Rva, unsigned>> headers;
         for (const auto& e : edges_) {
             if (!inside(e.target)) {
@@ -461,7 +650,7 @@ class CodePaths {
             open_.push_back({start_, end_, opaque ? "exception_handler" : unresolved});
         if (headers.empty())
             return;
-        std::size_t work = 0;
+        work = 0;
         for (auto it = headers.begin(); it != headers.end(); ++it) {
             CodeLoop loop;
             loop.header = it->first;
@@ -483,6 +672,57 @@ class CodePaths {
             looping_.push_back(extent);
     }
 
+    // Compilers form the base of a table before the loop that contains the switch,
+    // or once on each path to it. It holds if, on every path back from the switch,
+    // the last write of its register forms the same address.
+    [[nodiscard]] bool same_base(Switch& s, std::size_t& work) const {
+        const auto formed = std::ranges::lower_bound(bases_, s.formed, {}, &Base::site);
+        if (const auto edge = std::ranges::upper_bound(edges_, s.formed, {}, &Edge::target);
+            edge == edges_.end() || edge->target > s.site) {
+            s.carried.push_back({s.formed + 1, s.site + 1});
+            return true;
+        }
+        if (overflow_ || s.place < 0 || formed == bases_.end() || formed->site != s.formed)
+            return false;
+        // The code between the first use of the base and the jump has no edges
+        // and does not write it, except to add the entry it selected.
+        std::vector<Rva> open{std::max(s.guard, s.formed) + 1};
+        std::set<Rva> seen{open.front()};
+        while (!open.empty()) {
+            const auto from = open.back();
+            open.pop_back();
+            const auto stop = std::ranges::lower_bound(stops_, from);
+            const Rva first = stop == stops_.begin() ? start_ : *std::prev(stop) + 1;
+            auto writer = std::ranges::lower_bound(effects_, from, {}, &Effect::site);
+            Rva begin = first;
+            bool written = false;
+            while (writer != effects_.begin() && (--writer)->site >= first) {
+                if (++work > max_work)
+                    return false;
+                if (((writer->registers >> s.place) & 1u) == 0)
+                    continue;
+                const auto base = std::ranges::lower_bound(bases_, writer->site, {}, &Base::site);
+                if (base == bases_.end() || base->site != writer->site || base->place != s.place ||
+                    base->rva != formed->rva)
+                    return false;
+                begin = writer->site + 1;
+                written = true;
+                break;
+            }
+            if (!written && stop == stops_.begin())
+                return false;
+            s.carried.push_back({begin, from + 1});
+            for (auto edge = std::ranges::upper_bound(edges_, from, {}, &Edge::target);
+                 edge != edges_.begin() && (--edge)->target >= begin;) {
+                if (++work > max_work)
+                    return false;
+                if (seen.insert(edge->site).second)
+                    open.push_back(edge->site);
+            }
+        }
+        return true;
+    }
+
     void summarize(CodeLoop& loop, std::size_t& work) const {
         std::set<std::tuple<int, std::int64_t, unsigned>> stored, formed;
         const auto fresh_row = [](auto& seen, const CodeLoop::Store& s) {
@@ -495,6 +735,7 @@ class CodePaths {
                 return;
             }
             loop.registers |= it->registers;
+            loop.spans |= it->spans;
             loop.opaque |= it->stack;
             loop.exposes |= it->exposes;
             loop.escapes |= it->escapes;
@@ -520,11 +761,36 @@ class CodePaths {
         }
     }
 
-    Cell fresh(Kind kind = Kind::value) {
+    Cell fresh(Kind kind = Kind::value, unsigned low = 8) {
         Cell c;
         c.kind = kind;
         c.token = ++token_;
+        c.low = low;
         return c;
+    }
+    // The part of a value that a move of these many bytes leaves in a register.
+    // A narrower destination keeps bytes of the value it had.
+    Cell moved(Cell& from, unsigned bytes, unsigned destination, Rva site) {
+        if (destination < 4)
+            return fresh();
+        if (bytes > from.stored || (bytes < 8 && from.kind != Kind::value))
+            return fresh(Kind::value, bytes);
+        if (!from.shared)
+            from.shared = site;
+        auto c = from;
+        c.low = std::min(c.low, bytes);
+        c.stored = 8;
+        return c;
+    }
+    [[nodiscard]] static bool high_byte(x86_reg r) {
+        return r == X86_REG_AH || r == X86_REG_BH || r == X86_REG_CH || r == X86_REG_DH;
+    }
+    // A value whose low bytes are bounded is a bounded index only if nothing
+    // else in the register can differ from their extension.
+    [[nodiscard]] std::map<Rva, Limit>::const_iterator bound(int index) {
+        const auto& c = cell(index);
+        const auto it = limits_.find(c.token);
+        return it != limits_.end() && c.low <= it->second.width ? it : limits_.end();
     }
     void forget() {
         cells_.fill({});
@@ -538,8 +804,21 @@ class CodePaths {
             c = fresh();
         return c;
     }
-    [[nodiscard]] static bool frame(const cs_x86_op& op) {
-        return op.type == X86_OP_MEM && !op.mem.index && !op.mem.segment &&
+    // The compared place holds the bounded value from here on. Any other copy
+    // does so only if no edge separates it from the first one.
+    void limit(Rva max) {
+        limits_[compare_.token] = {max, compare_.site, compare_.width, {}, 0};
+        const auto since = [&](const Place& place, Cell& c) {
+            if (c.token == compare_.token)
+                c.since = compare_.place == place ? ~Rva{} : c.shared;
+        };
+        for (int i = 0; i < 16; ++i)
+            since({register_place + i, 0}, cells_[static_cast<unsigned>(i)]);
+        for (auto& [place, c] : homes_)
+            since(place, c);
+    }
+    [[nodiscard]] static bool frame(const cs_x86& x, const cs_x86_op& op) {
+        return x.addr_size == 8 && op.type == X86_OP_MEM && !op.mem.index && !op.mem.segment &&
                (op.mem.base == X86_REG_RSP || op.mem.base == X86_REG_RBP);
     }
     Cell& home(const cs_x86_op& op) {
@@ -566,24 +845,25 @@ class CodePaths {
     // an MSVC table is the image itself. An unseen base is accepted as such
     // only if the same register is later added and every entry is code. Until a
     // jump confirms that, no byte of the table is taken for data.
-    std::optional<Cell> lookup(const cs_x86_op& op) {
+    std::optional<Cell> lookup(const cs_x86& x, const cs_x86_op& op) {
         const auto& mem = op.mem;
         const auto scale = static_cast<unsigned>(mem.scale);
-        if (mem.segment || !mem.index || op.size != scale)
+        if (x.addr_size != 8 || mem.segment || !mem.index || op.size != scale)
             return {};
         int index = gpr(mem.index), base = gpr(mem.base);
         if (index < 0)
             return {};
-        auto limit = limits_.find(cell(index).token);
+        auto limit = bound(index);
         if (limit == limits_.end() && scale == 1 && base >= 0) {
             std::swap(index, base);
-            limit = limits_.find(cell(index).token);
+            limit = bound(index);
         }
-        if (limit == limits_.end() || limit->second.max >= max_entries)
+        if (limit == limits_.end() || limit->second.max >= max_entries ||
+            (base >= 0 && cell(base).low != 8))
             return {};
         Cell out = fresh(Kind::entry);
         out.count = limit->second.max + 1;
-        out.guard = limit->second.site;
+        out.guard = std::min(limit->second.site, cell(index).since);
         out.width = scale;
         Rva start = 0;
         if (base >= 0) {
@@ -591,6 +871,8 @@ class CodePaths {
             out.known = b.kind == Kind::base;
             out.origin = b.token;
             start = out.known ? b.rva : 0;
+            out.formed = b.formed;
+            out.place = b.place == base ? base : -1;
         } else if (mem.base != X86_REG_INVALID) {
             return {};
         } else {
@@ -617,8 +899,11 @@ class CodePaths {
             for (std::size_t i = 0; i < data.size(); i += scale)
                 max = std::max<Rva>(max, scale == 1 ? data[i] : detail::rd16(data, i, false));
             auto selected = fresh();
-            limits_[selected.token] = {
-                max, out.guard, {out.rva, out.rva + data.size()}, out.known ? 0 : out.origin};
+            limits_[selected.token] = {max,
+                                       out.guard,
+                                       scale,
+                                       {out.rva, out.rva + data.size()},
+                                       out.known ? 0 : out.origin};
             return selected;
         }
         return out;
@@ -657,21 +942,26 @@ class CodePaths {
     void indirect(const cs_insn& insn, Rva site) {
         const auto& x = insn.detail->x86;
         const auto& op = x.operands[0];
-        Switch out{site, site, {}, false};
+        Switch out{site, site, site, -1, {}, false, {}};
         bool indexed = false;
+        const auto read = [&](const Cell& c, Rva relative) {
+            out.targets = entries(c, relative);
+            out.guard = c.guard;
+            if (c.formed) {
+                out.formed = c.formed;
+                out.place = c.place;
+            }
+        };
         if (op.type == X86_OP_REG && gpr(op.reg) >= 0) {
             const auto& c = cell(gpr(op.reg));
             if (c.kind == Kind::target || (c.kind == Kind::entry && c.width == 8)) {
                 indexed = true;
-                out.targets = entries(c, c.kind == Kind::target ? c.origin : 0);
-                out.guard = c.guard;
+                read(c, c.kind == Kind::target ? c.origin : 0);
             }
         } else if (op.type == X86_OP_MEM && op.mem.index) {
             indexed = true;
-            if (const auto c = lookup(op); c && c->width == 8) {
-                out.targets = entries(*c, 0);
-                out.guard = c->guard;
-            }
+            if (const auto c = lookup(x, op); c && c->width == 8)
+                read(*c, 0);
         }
         out.resolved = !out.targets.empty();
         if (!out.resolved && !indexed && leaves(insn))
@@ -729,32 +1019,55 @@ class CodePaths {
             limits_.clear();
             compare_ = {};
             homes_.clear();
+            // Other code reaches the next instruction. A base is checked later.
+            for (auto& c : cells_)
+                if (c.kind == Kind::value)
+                    c = {};
             return;
         }
         if (insn.id == X86_INS_JA || insn.id == X86_INS_JAE) {
             const bool equal = insn.id == X86_INS_JA;
             if (compare_.token && (equal || compare_.max))
-                limits_[compare_.token] = {compare_.max - (equal ? 0 : 1), compare_.site, {}, 0};
+                limit(compare_.max - (equal ? 0 : 1));
             return;
         }
+        if (effect.registers & (1u << 5))
+            std::erase_if(homes_, [](const auto& h) { return h.first.first == 5; });
+        if (compare_.place &&
+            (compare_.place->first < register_place
+                 ? effect.stores || effect.aliased
+                 : ((effect.registers >> (compare_.place->first - register_place)) & 1u) != 0))
+            compare_.place.reset();
         const int to = dst.type == X86_OP_REG && x.op_count ? gpr(dst.reg) : -1;
         if (x.op_count == 2) {
             const auto& src = x.operands[1];
             if (insn.id == X86_INS_CMP) {
                 compare_ = {};
-                if (src.type == X86_OP_IMM && src.imm >= 0 &&
-                    ((dst.type == X86_OP_REG && gpr(dst.reg) >= 0) || frame(dst)))
-                    compare_ = {frame(dst) ? home(dst).token : cell(gpr(dst.reg)).token,
-                                static_cast<Rva>(src.imm), site};
+                const bool word = frame(x, dst);
+                if (src.type != X86_OP_IMM || src.imm < 0 ||
+                    (!word && (dst.type != X86_OP_REG || gpr(dst.reg) < 0 || high_byte(dst.reg))))
+                    return;
+                if (const auto& c = word ? home(dst) : cell(gpr(dst.reg)); dst.size <= c.stored)
+                    compare_ = {c.token, static_cast<Rva>(src.imm), site,
+                                std::min<unsigned>(c.low, dst.size),
+                                word ? Place{gpr(dst.mem.base), dst.mem.disp}
+                                     : Place{register_place + gpr(dst.reg), 0}};
                 return;
             }
             const bool copy =
                 insn.id == X86_INS_MOV || insn.id == X86_INS_MOVSXD || insn.id == X86_INS_MOVZX;
             if (copy && dst.type == X86_OP_MEM && effect.stores) {
-                const auto value =
-                    src.type == X86_OP_REG && gpr(src.reg) >= 0 ? cell(gpr(src.reg)) : fresh();
+                auto value = fresh();
+                if (src.type == X86_OP_REG && gpr(src.reg) >= 0 && !high_byte(src.reg))
+                    if (auto& from = cell(gpr(src.reg));
+                        dst.size == 8 || from.kind == Kind::value) {
+                        if (!from.shared)
+                            from.shared = site;
+                        value = from;
+                    }
+                value.stored = dst.size;
                 handler_store(value, dst);
-                if (frame(dst)) {
+                if (frame(x, dst)) {
                     erase(effect.store);
                     homes_[{effect.store.base, dst.mem.disp}] = value;
                     return;
@@ -762,28 +1075,36 @@ class CodePaths {
             }
             if (copy && to >= 0 && to != 4) {
                 if (src.type == X86_OP_REG && gpr(src.reg) >= 0 && gpr(src.reg) != 4) {
-                    set(to, cell(gpr(src.reg)));
+                    set(to, high_byte(src.reg) || high_byte(dst.reg)
+                                ? fresh()
+                                : moved(cell(gpr(src.reg)), src.size, dst.size, site));
                     return;
                 }
-                if (frame(src)) {
-                    set(to, home(src));
+                if (frame(x, src)) {
+                    set(to,
+                        high_byte(dst.reg) ? fresh() : moved(home(src), src.size, dst.size, site));
                     return;
                 }
                 if (src.type == X86_OP_MEM && src.mem.index) {
-                    auto value = lookup(src);
-                    if (value)
-                        value->sign = insn.id == X86_INS_MOVSXD;
-                    set(to, value ? *value : fresh());
+                    auto value = high_byte(dst.reg) ? std::nullopt : lookup(x, src);
+                    if (!value)
+                        value = fresh();
+                    value->low = dst.size < 4 ? 8 : src.size;
+                    value->sign = insn.id == X86_INS_MOVSXD && dst.size == 8;
+                    set(to, *value);
                     return;
                 }
             }
             if (insn.id == X86_INS_LEA && to >= 0 && to != 4) {
-                Cell value = fresh();
+                Cell value = fresh(Kind::value, dst.size == 4 ? 4 : 8);
                 const auto from = gpr(src.mem.base);
-                if (const auto rva = address(insn, src.mem)) {
+                if (dst.size != 8 || x.addr_size != 8) {
+                } else if (const auto rva = address(insn, src.mem)) {
                     value.kind = Kind::base;
                     value.rva = *rva;
-                    value.origin = site;
+                    value.origin = value.formed = site;
+                    value.place = to;
+                    bases_.push_back({site, *rva, to});
                 } else if (from >= 0 && !src.mem.index && cell(from).kind == Kind::frame) {
                     value.kind = Kind::frame;
                     value.offset = cell(from).offset + src.mem.disp;
@@ -792,17 +1113,20 @@ class CodePaths {
                 return;
             }
             if (insn.id == X86_INS_AND && to >= 0 && to != 4 && src.type == X86_OP_IMM &&
-                src.imm >= 0 && std::cmp_less(src.imm, max_entries)) {
-                set(to, fresh());
-                limits_[cell(to).token] = {static_cast<Rva>(src.imm), site, {}, 0};
+                src.imm >= 0 && std::cmp_less(src.imm, max_entries) && !high_byte(dst.reg)) {
+                compare_ = {};
+                set(to, fresh(Kind::value, dst.size < 4 ? 8 : src.imm < 0x100 ? 1 : 2));
+                limits_[cell(to).token] = {static_cast<Rva>(src.imm), site, dst.size, {}, 0};
                 return;
             }
-            if (insn.id == X86_INS_ADD && to >= 0 && to != 4 && src.type == X86_OP_REG &&
-                gpr(src.reg) >= 0) {
+            if (insn.id == X86_INS_ADD && to >= 0 && to != 4 && dst.size == 8 &&
+                src.type == X86_OP_REG && gpr(src.reg) >= 0) {
                 auto a = cell(to), b = cell(gpr(src.reg));
                 if (b.kind == Kind::entry)
                     std::swap(a, b);
-                if (a.kind == Kind::entry && a.width == 4 && a.origin == b.token) {
+                if (a.kind == Kind::entry && a.width == 4 && a.origin == b.token && b.low == 8) {
+                    compare_ = {};
+                    a.low = 8;
                     a.kind = Kind::target;
                     a.origin = a.known ? b.rva : 0;
                     a.token = ++token_;
@@ -811,11 +1135,20 @@ class CodePaths {
                 }
             }
         }
-        if (insn.id == X86_INS_CDQE)
+        if (insn.id == X86_INS_CDQE) {
+            auto& c = cell(0);
+            if (c.kind == Kind::entry && c.width == 4)
+                c.sign = true;
+            else
+                c = moved(c, 4, 8, site);
             return;
+        }
         for (unsigned i = 0; i < 16; ++i)
             if (effect.registers & (1u << i))
                 cells_[i] = {};
+        if (to >= 0 && to != 4 && (effect.registers & (1u << to)))
+            if (const auto low = extended(insn); low < 8)
+                cells_[static_cast<unsigned>(to)] = fresh(Kind::value, low);
         if (effect.stack || effect.aliased)
             homes_.clear();
         else if (effect.stores)
@@ -824,6 +1157,46 @@ class CodePaths {
             for (unsigned i = 0; i < insn.detail->regs_write_count; ++i)
                 if (insn.detail->regs_write[i] == X86_REG_EFLAGS)
                     compare_ = {};
+    }
+
+    // The low bytes whose extension an instruction leaves in its destination.
+    // A 32-bit result clears the upper half of the register.
+    [[nodiscard]] static unsigned extended(const cs_insn& insn) {
+        const auto& x = insn.detail->x86;
+        const auto& src = x.operands[x.op_count - 1];
+        if (x.operands[0].size < 4)
+            return 8;
+        switch (insn.id) {
+        case X86_INS_MOVZX:
+        case X86_INS_MOVSXD:
+            return src.size;
+        case X86_INS_SHR: { // Fewer bits remain, and zeros replace the others.
+            const unsigned bits = x.operands[0].size * 8u;
+            if (src.type != X86_OP_IMM)
+                return 8;
+            return (bits - (static_cast<unsigned>(src.imm) & (bits - 1)) + 7) / 8;
+        }
+        case X86_INS_SHL:
+        case X86_INS_SAR:
+            if (src.type != X86_OP_IMM)
+                return 8;
+            [[fallthrough]];
+        case X86_INS_MOV:
+        case X86_INS_MOVSX:
+        case X86_INS_ADD:
+        case X86_INS_SUB:
+        case X86_INS_AND:
+        case X86_INS_OR:
+        case X86_INS_XOR:
+        case X86_INS_INC:
+        case X86_INS_DEC:
+        case X86_INS_NEG:
+        case X86_INS_NOT:
+        case X86_INS_IMUL:
+            return x.operands[0].size;
+        default:
+            return 8;
+        }
     }
 
     void set(int to, Cell value) {

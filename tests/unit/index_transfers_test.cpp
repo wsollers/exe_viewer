@@ -1274,18 +1274,19 @@ TEST(IndexTransfers, SharedHandlerDataIsBoundedByTheSizeOfTheImage) {
 
 TEST(IndexTransfers, SwitchCasesJoinTheCodeTheyFallInto) {
     Bytes bytes{0x83, 0xf9, 1,                   // cmp ecx,1
-                0x77, 0x21,                      // ja end
-                0x4c, 0x8d, 0x05, 0x74, 0, 0, 0, // lea r8,[1080h]
-                0x48, 0x8d, 0x15, 0x25, 0, 0, 0, // lea rdx,[table]
+                0x77, 0x24,                      // ja end
+                0x48, 0x63, 0xc9,                // movsxd rcx,ecx
+                0x4c, 0x8d, 0x05, 0x71, 0, 0, 0, // lea r8,[1080h]
+                0x48, 0x8d, 0x15, 0x22, 0, 0, 0, // lea rdx,[table]
                 0x48, 0x63, 0x04, 0x8a,          // movsxd rax,[rdx+rcx*4]
                 0x48, 0x01, 0xd0,                // add rax,rdx
                 0xff, 0xe0,                      // jmp rax
-                0x4c, 0x8d, 0x05, 0x6d, 0, 0, 0, // case 0: lea r8,[1090h]
+                0x4c, 0x8d, 0x05, 0x6a, 0, 0, 0, // case 0: lea r8,[1090h]
                 0x41, 0xff, 0xd0,                // case 1: call r8
                 0xc3};                           // end: ret
     bytes.resize(0x38, 0xcc);
-    bytes.insert(bytes.end(), {0xe4, 0xff, 0xff, 0xff, 0xeb, 0xff, 0xff, 0xff});
-    const std::array body{Extent{0x1000, 0x1027}};
+    bytes.insert(bytes.end(), {0xe7, 0xff, 0xff, 0xff, 0xee, 0xff, 0xff, 0xff});
+    const std::array body{Extent{0x1000, 0x102a}};
     const auto image = pe(bytes);
     Capture c;
     const auto stats = c.scan(image, bytes, body);
@@ -1300,6 +1301,282 @@ TEST(IndexTransfers, SwitchCasesJoinTheCodeTheyFallInto) {
     ASSERT_TRUE(open);
     EXPECT_EQ(open->open.size(), 1u);
     EXPECT_EQ(choices(unbounded), (std::vector<std::optional<Address>>{{}, 0x1090}));
+}
+
+void append(Bytes& bytes, std::initializer_list<std::uint8_t> more) {
+    bytes.insert(bytes.end(), more);
+}
+
+// The 32-bit field at this offset holds the distance from one offset to another.
+void distance(Bytes& bytes, std::size_t field, std::size_t from, std::size_t to) {
+    const auto delta = static_cast<std::uint32_t>(to - from);
+    for (unsigned i = 0; i < 4; ++i)
+        bytes[field + i] = static_cast<std::uint8_t>(delta >> (8 * i));
+}
+
+TEST(IndexTransfers, SwitchBoundCoversTheWholeIndexAndTheSameValue) {
+    struct Case {
+        const char* name;
+        Bytes before;
+        bool jump;
+        Bytes after;
+        bool resolved;
+    };
+    const Case cases[]{
+        {"cmp rcx,1; ja", {0x48, 0x83, 0xf9, 1}, true, {}, true},
+        {"cmp ecx,1; ja; mov ecx,ecx", {0x83, 0xf9, 1}, true, {0x89, 0xc9}, true},
+        {"cmp cl,1; ja; movzx ecx,cl", {0x80, 0xf9, 1}, true, {0x0f, 0xb6, 0xc9}, true},
+        {"and ecx,1", {0x83, 0xe1, 1}, false, {}, true},
+        {"and cl,1; movzx ecx,cl", {0x80, 0xe1, 1}, false, {0x0f, 0xb6, 0xc9}, true},
+        {"movzx ecx,cl; cmp ecx,1; ja", {0x0f, 0xb6, 0xc9, 0x83, 0xf9, 1}, true, {}, true},
+        {"mov ecx,edx; cmp edx,1; ja", {0x89, 0xd1, 0x83, 0xfa, 1}, true, {}, true},
+        {"mov [rsp+8],ecx; cmp dword [rsp+8],1; ja; movsxd rcx,[rsp+8]",
+         {0x89, 0x4c, 0x24, 8, 0x83, 0x7c, 0x24, 8, 1},
+         true,
+         {0x48, 0x63, 0x4c, 0x24, 8},
+         true},
+        {"shr rcx,62; cmp cl,1; ja", {0x48, 0xc1, 0xe9, 62, 0x80, 0xf9, 1}, true, {}, true},
+        {"shr rcx,55; cmp cl,1; ja", {0x48, 0xc1, 0xe9, 55, 0x80, 0xf9, 1}, true, {}, false},
+        {"and cl,1", {0x80, 0xe1, 1}, false, {}, false},
+        {"and cx,1", {0x66, 0x83, 0xe1, 1}, false, {}, false},
+        {"cmp ecx,1; ja", {0x83, 0xf9, 1}, true, {}, false},
+        {"cmp cl,1; ja", {0x80, 0xf9, 1}, true, {}, false},
+        {"cmp cl,1; ja; mov ecx,ecx", {0x80, 0xf9, 1}, true, {0x89, 0xc9}, false},
+        {"cmp ch,1; ja; movzx ecx,cl", {0x80, 0xfd, 1}, true, {0x0f, 0xb6, 0xc9}, false},
+        {"cmp ecx,1; and edx,3; ja", {0x83, 0xf9, 1, 0x83, 0xe2, 3}, true, {0x89, 0xc9}, false},
+        {"cmp ecx,1; add r9,r10; ja", {0x83, 0xf9, 1, 0x4d, 0x01, 0xd1}, true, {0x89, 0xc9}, false},
+        {"cmp ecx,1; mov cl,dl; ja", {0x83, 0xf9, 1, 0x88, 0xd1}, true, {0x89, 0xc9}, false},
+        {"mov [rsp+8],cl; cmp dword [rsp+8],1; ja; movsxd rcx,[rsp+8]",
+         {0x88, 0x4c, 0x24, 8, 0x83, 0x7c, 0x24, 8, 1},
+         true,
+         {0x48, 0x63, 0x4c, 0x24, 8},
+         false},
+        // R9 equals ECX only on the path that falls through.
+        {"mov r9d,edx; test edx,edx; je bound; mov r9d,ecx; bound: cmp ecx,1; ja; mov ecx,r9d",
+         {0x41, 0x89, 0xd1, 0x85, 0xd2, 0x74, 3, 0x41, 0x89, 0xc9, 0x83, 0xf9, 1},
+         true,
+         {0x44, 0x89, 0xc9},
+         false},
+    };
+    for (const auto& c : cases) {
+        Bytes bytes = c.before;
+        if (c.jump)
+            append(bytes, {0x77, 0});
+        const auto jump = bytes.size();
+        bytes.insert(bytes.end(), c.after.begin(), c.after.end());
+        const auto start = bytes.size();
+        append(bytes, {0x4c, 0x8d, 0x05, 0,    0,   0, 0, // lea r8,[1080h]
+                       0x48, 0x8d, 0x15, 0,    0,   0, 0, // lea rdx,[table]
+                       0x48, 0x63, 0x04, 0x8a,            // movsxd rax,[rdx+rcx*4]
+                       0x48, 0x01, 0xd0, 0xff, 0xe0});    // add rax,rdx; jmp rax
+        const auto first = bytes.size();
+        append(bytes, {0x4c, 0x8d, 0x05, 0, 0, 0, 0}); // case 0: lea r8,[1090h]
+        const auto second = bytes.size();
+        append(bytes, {0x41, 0xff, 0xd0}); // case 1: call r8
+        const auto end = bytes.size();
+        append(bytes, {0xc3});
+        if (c.jump)
+            bytes[jump - 1] = static_cast<std::uint8_t>(end - jump);
+        ASSERT_LT(end, 0x60u);
+        bytes.resize(0x68, 0xcc);
+        distance(bytes, start + 3, start + 7, 0x80);
+        distance(bytes, start + 10, start + 14, 0x60);
+        distance(bytes, first + 3, first + 7, 0x90);
+        distance(bytes, 0x60, 0x60, first);
+        distance(bytes, 0x64, 0x60, second);
+        const auto image = pe(bytes);
+        const std::array body{Extent{0x1000, 0x1000 + end + 1}};
+        Capture out;
+        const auto stats = out.scan(image, bytes, body);
+        ASSERT_TRUE(stats) << c.name;
+        EXPECT_EQ(stats->open.empty(), c.resolved) << c.name;
+        const std::optional<Address> other =
+            c.resolved ? std::optional<Address>{0x1080} : std::nullopt;
+        EXPECT_EQ(choices(out), (std::vector<std::optional<Address>>{other, 0x1090})) << c.name;
+    }
+}
+
+TEST(IndexTransfers, SwitchInALoopNeedsAnUnchangedTableBase) {
+    for (const bool kept : {true, false}) {
+        // RBX survives the call in the loop. RDX does not.
+        Bytes bytes{0x48,
+                    0x8d,
+                    std::uint8_t(kept ? 0x1d : 0x15),
+                    0x59,
+                    0,
+                    0,
+                    0, // lea base,[table]
+                    0x83,
+                    0xfe,
+                    1, // loop: cmp esi,1
+                    0x77,
+                    0x18, // ja end
+                    0x89,
+                    0xf1, // mov ecx,esi
+                    0x48,
+                    0x63,
+                    0x04,
+                    std::uint8_t(kept ? 0x8b : 0x8a), // movsxd rax,[base+rcx*4]
+                    0x48,
+                    0x01,
+                    std::uint8_t(kept ? 0xd8 : 0xd0), // add rax,base
+                    0xff,
+                    0xe0, // jmp rax
+                    0xff,
+                    0xce, // case 0: dec esi
+                    0xe8,
+                    0x24,
+                    0,
+                    0,
+                    0, // case 1: call 1040h
+                    0xff,
+                    0xc7, // inc edi
+                    0xeb,
+                    0xe3,  // jmp loop
+                    0xc3}; // end: ret
+        bytes.resize(0x60, 0xcc);
+        append(bytes, {0xb7, 0xff, 0xff, 0xff, 0xb9, 0xff, 0xff, 0xff});
+        const std::array body{Extent{0x1000, 0x1025}};
+        const auto image = pe(bytes);
+        Capture c;
+        const auto stats = c.scan(image, bytes, body);
+        ASSERT_TRUE(stats);
+        EXPECT_EQ(stats->open.empty(), kept);
+    }
+}
+
+TEST(IndexTransfers, SwitchBaseIsTheSameOnEveryPath) {
+    const auto open = [](std::size_t first, Bytes between, std::size_t second) {
+        Bytes bytes{0x48, 0x8d, 0x15, 0, 0, 0, 0, // lea rdx,[first]
+                    0x45, 0x85, 0xc9};            // test r9d,r9d
+        distance(bytes, 3, 7, first);
+        bytes.insert(bytes.end(), between.begin(), between.end());
+        append(bytes, {0x74, 7, 0x48, 0x8d, 0x15, 0, 0, 0, 0}); // je bound; lea rdx,[second]
+        distance(bytes, bytes.size() - 4, bytes.size(), second);
+        append(bytes, {0x83, 0xe1, 1,                  // bound: and ecx,1
+                       0x48, 0x63, 0x04, 0x8a,         // movsxd rax,[rdx+rcx*4]
+                       0x48, 0x01, 0xd0, 0xff, 0xe0}); // add rax,rdx; jmp rax
+        const auto target = bytes.size();
+        append(bytes, {0xff, 0xc6, 0xc3}); // case 0: inc esi; case 1: ret
+        const std::array body{Extent{0x1000, 0x1000 + bytes.size()}};
+        bytes.resize(0x70, 0xcc);
+        distance(bytes, 0x60, 0x60, target);
+        distance(bytes, 0x64, 0x60, target + 2);
+        const auto image = pe(bytes);
+        Capture c;
+        const auto stats = c.scan(image, bytes, body);
+        return !stats || !stats->open.empty();
+    };
+    EXPECT_FALSE(open(0x60, {}, 0x60));
+    EXPECT_TRUE(open(0x68, {}, 0x60));                 // another table
+    EXPECT_TRUE(open(0x60, {0x4c, 0x89, 0xc2}, 0x60)); // mov rdx,r8
+    EXPECT_TRUE(open(0x60, {0xff, 0xc2}, 0x60));       // inc edx
+}
+
+TEST(IndexTransfers, SwitchKeepsNoWidthFromCodeThatDoesNotReachIt) {
+    // The image base is in R8. The code before the return leaves another value.
+    Bytes bytes{0x4c, 0x8d, 0x05, 0xf9, 0xef, 0xff, 0xff,    // lea r8,[image base]
+                0x45, 0x85, 0xc9, 0x74, 7,                   // test r9d,r9d; je bound
+                0x41, 0xb8, 8,    0,    0,    0,    0xc3,    // mov r8d,8; ret
+                0x83, 0xe1, 1,                               // bound: and ecx,1
+                0x41, 0x8b, 0x84, 0x88, 0x60, 0x10, 0,    0, // mov eax,[r8+rcx*4+1060h]
+                0x4c, 0x01, 0xc0, 0xff, 0xe0,                // add rax,r8; jmp rax
+                0xff, 0xc6, 0xc3};                           // case 0: inc esi; case 1: ret
+    const std::array body{Extent{0x1000, 0x1000 + bytes.size()}};
+    bytes.resize(0x60, 0xcc);
+    append(bytes, {0x23, 0x10, 0, 0, 0x25, 0x10, 0, 0});
+    const auto image = pe(bytes);
+    Capture c;
+    const auto stats = c.scan(image, bytes, body);
+    ASSERT_TRUE(stats);
+    EXPECT_TRUE(stats->open.empty());
+}
+
+TEST(IndexTransfers, IndexedFrameStoreCanChangeAnySavedWord) {
+    // RDX can be zero, so each of these can replace [rsp+32] or a part of it.
+    const std::vector<std::pair<const char*, Bytes>> stores{
+        {"mov [rsp+rdx*8+32],r8", {0x4c, 0x89, 0x44, 0xd4, 0x20}},
+        {"mov [rsp+rdx*4+32],r8d", {0x44, 0x89, 0x44, 0x94, 0x20}},
+        {"mov [rsp+rdx+32],r8b", {0x44, 0x88, 0x44, 0x14, 0x20}},
+        {"mov [rsp+rdx*8+8],r8", {0x4c, 0x89, 0x44, 0xd4, 0x08}},
+        {"xchg [rsp+rdx*8+32],r8", {0x4c, 0x87, 0x44, 0xd4, 0x20}},
+        {"movups [rsp+rdx*8+32],xmm0", {0x0f, 0x11, 0x44, 0xd4, 0x20}},
+        {"fxsave [rsp+16]", {0x0f, 0xae, 0x44, 0x24, 0x10}},
+    };
+    const auto scan = [](const Bytes& store, bool loop) {
+        Bytes bytes{0x48, 0x83, 0xec, 0x38,              // sub rsp,56
+                    0x4c, 0x8d, 0x05, 0x75, 0,    0, 0,  // lea r8,[1080h]
+                    0x4c, 0x89, 0x44, 0x24, 0x20,        // mov [rsp+32],r8
+                    0x4c, 0x8d, 0x05, 0x79, 0,    0, 0}; // lea r8,[1090h]
+        bytes.insert(bytes.end(), store.begin(), store.end());
+        if (loop)
+            append(bytes, {0xff, 0xce, 0x75, std::uint8_t(0xfc - store.size())}); // dec esi; jne
+        append(bytes, {0xff, 0x54, 0x24, 0x20,                                    // call [rsp+32]
+                       0x48, 0x83, 0xc4, 0x38, 0xc3});                            // add rsp,56; ret
+        const std::array body{Extent{0x1000, 0x1000 + bytes.size()}};
+        const auto image = pe(bytes);
+        Capture c;
+        EXPECT_TRUE(c.scan(image, bytes, body));
+        return c;
+    };
+    const auto called = [](const Capture& c) {
+        const auto row =
+            std::ranges::find(c.rows, std::string_view{"indirect_call"}, &Transfer::kind);
+        return row == c.rows.end() || !row->operand ? std::nullopt : row->operand->address;
+    };
+    for (const auto& [name, store] : stores)
+        for (const bool loop : {false, true}) {
+            const auto c = scan(store, loop);
+            EXPECT_FALSE(called(c)) << name << loop;
+            EXPECT_EQ(choices(c), (std::vector<std::optional<Address>>{{}, 0x1080}))
+                << name << loop;
+        }
+    // The decoder reports each of these stores as a read.
+    const std::vector<std::pair<const char*, Bytes>> direct{
+        {"movups [rsp+24],xmm0", {0x0f, 0x11, 0x44, 0x24, 0x18}},
+        {"rol qword [rsp+32],1", {0x48, 0xd1, 0x44, 0x24, 0x20}},
+        {"sete [rsp+34]", {0x0f, 0x94, 0x44, 0x24, 0x22}},
+        {"fstp qword [rsp+32]", {0xdd, 0x5c, 0x24, 0x20}},
+        {"cmpxchg [rsp+32],r8", {0x4c, 0x0f, 0xb1, 0x44, 0x24, 0x20}},
+    };
+    for (const auto& [name, store] : direct)
+        for (const bool loop : {false, true})
+            EXPECT_FALSE(called(scan(store, loop))) << name << loop;
+    // Reads, and stores beside the word, change nothing.
+    const std::vector<std::pair<const char*, Bytes>> harmless{
+        {"cmp [rsp+rdx*8+32],r8", {0x4c, 0x39, 0x44, 0xd4, 0x20}},
+        {"bt [rsp+32],3", {0x48, 0x0f, 0xba, 0x64, 0x24, 0x20, 3}},
+        {"movups [rsp+16],xmm0", {0x0f, 0x11, 0x44, 0x24, 0x10}},
+        {"movups [rsp+40],xmm0", {0x0f, 0x11, 0x44, 0x24, 0x28}},
+    };
+    for (const auto& [name, store] : harmless)
+        for (const bool loop : {false, true})
+            EXPECT_EQ(called(scan(store, loop)), 0x1080u) << name << loop;
+    // No address of the frame was formed, so another pointer cannot reach it.
+    EXPECT_EQ(called(scan({0x4c, 0x89, 0x44, 0xd1, 0x20}, false)), 0x1080u); // [rcx+rdx*8+32]
+}
+
+TEST(IndexTransfers, CompareExchangeReplacesTheAccumulator) {
+    const auto called = [](std::uint8_t destination) {
+        Bytes bytes{0x48,        0x8d,
+                    destination, 0x39,
+                    0,           0,
+                    0, // lea rax or rbx,[1040h]
+                    0xf0,        0x48,
+                    0x0f,        0xb1,
+                    0x11, // lock cmpxchg [rcx],rdx
+                    0xff,        std::uint8_t(destination == 0x05 ? 0xd0 : 0xd3),
+                    0xc3}; // call it; ret
+        const auto image = pe(bytes);
+        const std::array body{Extent{0x1000, 0x100f}};
+        Capture c;
+        EXPECT_TRUE(c.scan(image, bytes, body));
+        const auto row =
+            std::ranges::find(c.rows, std::string_view{"indirect_call"}, &Transfer::kind);
+        return row != c.rows.end() && row->operand && row->operand->address;
+    };
+    EXPECT_FALSE(called(0x05));
+    EXPECT_TRUE(called(0x1d));
 }
 
 TEST(IndexTransfers, LoopHeaderJoinsTheValueFromItsBackedge) {
@@ -1518,6 +1795,29 @@ TEST(IndexTransfers, PeSpilledCursorRequiresTheBackedgeToItsOwnIncrement) {
     ASSERT_EQ(other.pointers.size(), 2u);
     for (const auto& f : other.pointers)
         EXPECT_EQ(f.kind, "frame");
+    // So does any other write to the cursor, even one after an early backedge.
+    const auto written = [&](std::initializer_list<std::uint8_t> store, bool early) {
+        Bytes more(bytes.begin(), bytes.begin() + 59);
+        more[3] = 0x79; // lea rax,[1080h]
+        if (early)
+            append(more, {0x75, 0x02, 0xeb, 0xd8}); // jne later; jmp step
+        more.insert(more.end(), store);
+        append(more, {0xeb, std::uint8_t((early ? 0xd6 : 0xda) - store.size()), 0xc3});
+        more[48] = static_cast<std::uint8_t>(more.size() - 1 - 49);
+        Image wider(Architecture::X86_64, more.size());
+        wider.format_ = peelf::Format::PE;
+        const std::array body{Extent{0x1000, 0x1000 + more.size()}};
+        Capture out;
+        EXPECT_TRUE(out.scan(wider, more, body));
+        return std::ranges::count(out.pointers, std::string_view{"table"},
+                                  &peelf::index::PointerFact::kind);
+    };
+    for (const bool early : {false, true}) {
+        EXPECT_EQ(written({0x48, 0x89, 0x4c, 0x24, 0x20}, early), 0); // mov [rsp+32],rcx
+        EXPECT_EQ(written({0x48, 0x89, 0x4c, 0xd4, 0x08}, early), 0); // mov [rsp+rdx*8+8],rcx
+        EXPECT_EQ(written({0x48, 0x89, 0x4c, 0x24, 0x30}, early), 1); // mov [rsp+48],rcx
+        EXPECT_EQ(written({0x48, 0x89, 0x4c, 0xd3, 0x20}, early), 1); // mov [rbx+rdx*8+32],rcx
+    }
     // The callee can reach the cursor once its address is in a register.
     bad = bytes;
     bad.insert(bad.begin(), {0x48, 0x8d, 0x4c, 0x24, 0x20}); // lea rcx,[rsp+32]

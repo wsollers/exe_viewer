@@ -201,8 +201,8 @@ class Reader {
         return in && primary(*in) == function;
     }
 
-    void lose(Rva function, Rva metadata, std::string_view reason) {
-        out_.losses.push_back({function, metadata, reason});
+    void lose(Rva function, Rva metadata, std::string_view reason, bool handled = true) {
+        out_.losses.push_back({function, metadata, reason, handled});
         out_.hints.opaque.insert(function);
     }
 
@@ -259,7 +259,7 @@ class Reader {
             if (!(record & 1)) {
                 info = unwind(record);
                 if (!info.valid)
-                    return lose(start, record, "unsupported_unwind_data");
+                    return lose(start, record, "unsupported_unwind_data", false);
                 if (!(info.flags & 4))
                     break;
                 link = info.data;
@@ -269,7 +269,7 @@ class Reader {
             c.u32();
             record = c.u32();
             if (!c.ok || depth == 32 || !ranges_.contains(parent))
-                return lose(start, link, "invalid_chained_unwind");
+                return lose(start, link, "invalid_chained_unwind", false);
         }
         if (parent != start) {
             out_.hints.fragments.emplace(start, parent);

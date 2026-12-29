@@ -42,6 +42,8 @@ std::string destination_query(sqlite3* db, CallDescription::Selection selection)
                                       ?4 AS evidence_id,?5 AS target,'virtual_slot' AS kind))sql"
                         : current ? "call_destination"
                                   : "call_target";
+    // The witness can be in another image than the body: a table slot that jumps
+    // through an import, or a store that hands a function to a different module.
     const bool files = Statement(db, "SELECT 1 FROM pragma_table_info('body_range') "
                                      "WHERE name='file_start'")
                            .next();
@@ -51,18 +53,17 @@ std::string destination_query(sqlite3* db, CallDescription::Selection selection)
         LEFT JOIN body_range r ON r.body_id=b.id {}
         {}
         WHERE d.image_id=?1 AND d.site=?2 {}
-        ORDER BY 1,2,3,4,5,6,7,8,9,10)sql",
+        ORDER BY 1,2,3,4,5,6,7,8,9,12)sql",
                        current ? "d.target" : "r.start", files ? "r.file_start" : "NULL",
-                       current ? "x.target,coalesce(v.target,a.target),coalesce(v.slot,a.site)"
-                               : "NULL,NULL,NULL",
+                       current ? "x.target,coalesce(v.target,a.target),coalesce(v.slot,a.site),"
+                                 "x.image_id,coalesce(v.image_id,a.image_id)"
+                               : "NULL,NULL,NULL,NULL,NULL",
                        source, current ? "AND r.start=d.target" : R"sql(AND r.start=(
             SELECT min(start) FROM body_range WHERE body_id=b.id HAVING count(DISTINCT start)=1))sql",
                        current ? R"sql(
           LEFT JOIN root x ON d.kind IN ('import','dynamic_lookup') AND x.evidence_id=d.evidence_id
-                           AND x.image_id=b.image_id
           LEFT JOIN slot_record v ON d.kind='virtual_slot' AND v.evidence_id=d.evidence_id
-                                  AND v.image_id=b.image_id
-          LEFT JOIN address_use a ON a.evidence_id=d.evidence_id AND a.image_id=b.image_id
+          LEFT JOIN address_use a ON a.evidence_id=d.evidence_id
                                   AND a.kind IN ('data_slot','relocation'))sql"
                                : "",
                        selection == pointer_path ? "AND d.body_id=?3 AND d.evidence_id=?4"
@@ -101,7 +102,8 @@ CallDescription::CallDescription(sqlite3* db, CodeProvenance& owners, Selection 
         externals_.emplace(db,
                            std::format(R"sql(
             SELECT DISTINCT CASE WHEN x.kind='virtual_slot' THEN 'virtual' ELSE 'pointer' END,
-                   s.image_id,s.slot,s.library,s.name,s.ordinal,i.format
+                   s.image_id,s.slot,s.library,s.name,s.ordinal,i.format,
+                   EXISTS(SELECT 1 FROM import_body b WHERE b.import_id=x.import_id)
             FROM external_target x JOIN import_slot s ON s.evidence_id=x.import_id
             JOIN image i ON i.id=s.image_id
             WHERE x.image_id=?1 AND x.site=?2 {} ORDER BY 1,2,3)sql",
@@ -196,6 +198,7 @@ void CallDescription::append(std::string& json, std::string_view image, std::str
         const auto endpoint =
             location(module, destinations_.text(2), destinations_.text(4), destinations_.text(5));
         const auto method = mechanism(evidence);
+        const auto exporter = destinations_.text(9), holder = destinations_.text(10);
         const auto crossing = module == image ? "same_image" : "cross_image";
         binding |= evidence == "import";
         if (!target) {
@@ -216,9 +219,9 @@ void CallDescription::append(std::string& json, std::string_view image, std::str
         json += std::format(
             R"({{"body_id":{},"evidence_kind":{},"evidence_id":{},"dispatch_kind":{},"image_relation":{},)"
             R"("destination_location":{},"export_location":{},"slot_target_location":{},"slot_location":{},"code_provenance":{}}})",
-            quote(body), quote(evidence), quote(destinations_.text(9)), quote(method),
-            quote(crossing), endpoint, location(module, destinations_.text(6)),
-            location(module, destinations_.text(7)), location(module, destinations_.text(8)),
+            quote(body), quote(evidence), quote(destinations_.text(11)), quote(method),
+            quote(crossing), endpoint, location(exporter, destinations_.text(6)),
+            location(holder, destinations_.text(7)), location(holder, destinations_.text(8)),
             owner.json());
     }
     json += R"(],"requested_import":)";
@@ -244,6 +247,14 @@ void CallDescription::append(std::string& json, std::string_view image, std::str
             row.bind(3, external);
         while (row.next()) {
             const std::string_view method = row.text(0) == "virtual" ? "virtual" : "pointer";
+            // An import without a body is an alternative too. The summary must
+            // not present the bodies beside it as the only destinations.
+            if (selection_ == Selection::site && row.text(7) == "0") {
+                destination = "null";
+                relation = "unknown";
+                if (target)
+                    target->combine({});
+            }
             if (!external.empty() && !requested) {
                 request(row, 3, row.text(1), row.text(2), "unbound", row.text(6) == "PE");
                 requested = true;

@@ -28,13 +28,14 @@ struct ExceptionEdge {
 struct ExceptionLoss {
     std::uint64_t function{}, metadata{};
     std::string_view reason;
+    bool handled{true}; // False if the unwind data cannot tell whether there is a handler.
 };
 
 struct ExceptionFlow {
     ControlHints hints;
     std::vector<ExceptionEdge> edges;
-    // A function here has a handler that can resume or write its frame, but
-    // whose metadata is not one of the supported formats.
+    // A function here may have a handler that can resume or write its frame,
+    // but its metadata is not in one of the supported formats.
     std::vector<ExceptionLoss> losses;
     std::uint64_t functions{}; // Runtime functions with a language handler.
 };

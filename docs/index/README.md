@@ -337,6 +337,9 @@ Read a call in source-to-destination order, including reverse walks and pages:
    `evidence_kind`. It keeps the final `destination_location`, any raw export
    or table slot and its target, dispatch and owner. Locations include
    `image_id`, `module`, `image_kind`, `rva`, `file_offset` and `section`.
+   They can name different images. If a table slot in an EXE jumps through an
+   import, `slot_location` and `slot_target_location` are in the EXE and
+   `destination_location` is in the DLL.
    Addresses are hex16 byte offsets; compare RVAs only within the same image.
    Section and file mapping require unambiguous section evidence and file
    offsets require backed bytes. PE characteristics distinguish `pe_exe` and
@@ -344,9 +347,14 @@ Read a call in source-to-destination order, including reverse walks and pages:
    `elf_shared_object` (SONAME without interpreter) or `elf_dynamic` for
    unclassified ET_DYN. Unsupported kinds are `unknown`.
 
-The top-level destination is null when alternatives disagree. `image_relation`
-can be `same_image`, `cross_image`, `mixed` or `unknown`. The summary
-`callee_code_provenance` is not a choice between candidates. These annotations
+The top-level fields summarize the whole site. `destination_location` is null
+when alternatives disagree, and also when one of them is an import without a
+body. `image_relation` is then `unknown` and the summary
+`callee_code_provenance` does not name the owner of the one known body. Without
+such an import, `image_relation` is `same_image`, `cross_image`, `mixed` or
+`unknown`. Each entry in `destinations[]`, graph edge and path keeps its own
+location, relation and owner. The summary does not count unknown arms: read
+`proof_status` for those. The summary is not a choice between candidates. These annotations
 do not prune arguments, callbacks or unknown arms, change traversal, or close
 any proof. Registration is not invocation; no result observes entry into the OS.
 
@@ -675,8 +683,12 @@ from the site type, not an incoming `receiver_entry` binding or an exact edge.
 
 Schema 3 stores equivalent layout searches once. `virtual_set` keys a search by
 **calling image, decorated identity and slot byte offset**. `virtual_option`
-retains provider image, concrete class, subobject displacement, table, slot,
-target and body. `virtual_source` binds the site, operand and signature evidence
+retains the table's image (`table_image_id`), concrete class, subobject
+displacement, table, slot, and the image, address and body of the target
+(`target_image_id`, `target`, `body_id`). The two images differ when the slot
+jumps through an import that another module supplies. `class_rva` and
+`address_point` belong to the table's image. `virtual_import` keeps the slot,
+its `stub` and the import, also without a provider. `virtual_source` binds the site, operand and signature evidence
 to a set. A set may be empty; it is not a proof. Its `set_id` is local to this
 publication. Never use the raw options as a site's answers: constructor stores
 can restrict them, and different signatures can reach the same slot.
@@ -776,6 +788,14 @@ selection, **not** just that the proof is open. `choices[].choice_basis` explain
 - `caller_input`: different recorded sites or selected addresses at one site supplying different destinations to the same incoming parameter. Follow `argument_image_id`, `argument_site` and `argument_id` back to `argument_registers` at the supplying call. Compare RVAs within each image, not across clients. Competing writes to shared storage alone cannot establish a last writer or a runtime split.
 - `receiver_slot`: different tables and destinations for **one** signature and operand. `receiver_paths` preserves `type_evidence_id`, `type_instance_id`, load sites, displacement, table, slot, provider, target and available selector/constructor stores. Different folded owners alone, or multiple offsets reaching one body, are not choices.
 
+Two listed modules with the same name are alternative providers, not a choice:
+the loader takes one, whichever branch or object the program uses. If two
+tables, cells or callers lead to the same import, its candidate bodies in both
+copies leave `runtime_choice:false` and `provider_status:"ambiguous"`. A local
+body next to that import, two different imports, or modules with different names
+can still be a choice. An imported function stored in an object by a caller has
+no link back to that caller, so `caller_input` does not count it.
+
 `choices[].unknown_arms` counts recorded unbound selection witnesses or missing
 table cells, not all possible executions. It is null without a denominator.
 `pointer_paths` retains `source_id`, origin, write and argument witnesses,
@@ -869,10 +889,15 @@ both functions and stays open; before, it reported `f0` or `f1` as exact.
 The coverage family `exception_flow` counts runtime functions with a language
 handler. Its gaps are `unsupported_unwind_data`, `invalid_chained_unwind`,
 `truncated_handler_data`, `unsupported_handler_data`, `ambiguous_handler_owner`
-and `handler_data_limit`.
+and `handler_data_limit`. The first two mean that the unwind data itself cannot
+be read, so it is not known whether the function has a handler. They are listed
+even if no function has a known handler. `expected` is then null and the family
+is not complete.
 
 Limits:
 
+- A switch table is read only if the bound covers every part of the index that can vary. A check of `cl` does not bound `rcx`, unless the rest of `rcx` is known to be the extension of `cl`. The compared flags must still be the ones the branch reads, and every path to the jump must use the same table base. Otherwise the jump is an `unresolved_switch`. That includes a bound that also needs an earlier sign check, or an index extended separately on several paths.
+- A write to the stack through an index register can change any word of the frame. What a word held stays listed as a possible target, never as an exact one.
 - A join keeps at most 16 alternatives, then adds an unknown arm. A function keeps at most 4,096 joins with state, 256 stack words at each and 64 protected ranges. Past a limit the value becomes unknown, not exact.
 - Values that a handler can observe are joined at the point where it resumes. Which protected instruction threw is not modeled.
 - FH3 data can be shared by many functions. The number of transfers read from it is limited by the size of the file. Past that limit the function gets the gap `handler_data_limit` and an `exception_handler` interval.
@@ -1128,7 +1153,9 @@ is not itself a call to the callback. `callback-invocations` selects by
 invocation `site` or by `registration_site`, never both. The scope applies to
 the selected end; the other end can be in another image. The ordered rows of
 `callback_invocation` are candidate links, not proof of a last writer or an
-observed invocation. `virtual-paths` pages the ordered layout witnesses at a
+observed invocation. `write_image_id` names the image of `write_site`, which
+can differ from the image of the call. `basis` is `prior_store` only if the
+write is earlier in the same function of the same image. `virtual-paths` pages the ordered layout witnesses at a
 site. Both queries include build-wide gaps because providers can be missing.
 
 `function_state` is scoped to a recorded definition and its physical bodies.
@@ -1184,7 +1211,8 @@ side-by-side redirection and hooks are not modeled. `export_forward` stores each
 forwarder and `export_binding` the result of following it, over at most 32
 forwarders in listed modules. A longer chain, a cycle or a missing module reaches
 no body: `forwarder_not_resolved`. If two listed modules share a name, both are
-followed and neither is verified.
+followed and neither is verified. Their bodies are possible targets, but not a
+[runtime choice](#runtime-choices).
 
 Values cross too, in both directions. In
 [`index_providers.py`](../../tests/integration/index_providers.py) the EXE passes
