@@ -586,10 +586,27 @@ TEST(IndexTransfers, SavedVirtualSlotIsNotAReceiverBindingOrAnOutgoingArgument) 
     ASSERT_NE(input(kept, "gpr", 0), nullptr);
     EXPECT_EQ(input(kept, "gpr", 0)->kind, "stack_load");
     EXPECT_FALSE(input(kept, "stack", 1));
-    for (const auto& lost : {scan(24, fixed, {}, {}),    // shadow space
-                             scan(32, fixed, {}, {}),    // writable fifth parameter
-                             scan(40, {72, {}}, {}, {}), // unknown outgoing extent
-                             scan(40, {64, 32}, {}, {}), // incompatible allocation
+    const Bytes local_address{0x48, 0x8d, 0x4c, 0x24, 0x28}; // lea rcx,[rsp+40]
+    const Win64CallBounds member{72, 40, false, true};
+    const auto dispatch = scan(48, member, local_address, {});
+    ASSERT_TRUE(dispatch.operand);
+    EXPECT_EQ(dispatch.operand->slot_offset, 8u);
+    EXPECT_FALSE(dispatch.operand->receiver_entry);
+    const Bytes receiver_address{0x48, 0x8d, 0x4c, 0x24, 0x38};
+    const auto rewritten = scan(40, member, receiver_address, {});
+    ASSERT_TRUE(rewritten.operand);
+    EXPECT_EQ(rewritten.operand->slot_offset, 8u);
+    EXPECT_FALSE(rewritten.operand->receiver_entry);
+    ASSERT_NE(input(rewritten, "gpr", 0), nullptr);
+    EXPECT_EQ(input(rewritten, "gpr", 0)->kind, "stack_load");
+    for (const auto& lost : {scan(24, fixed, {}, {}),             // shadow space
+                             scan(32, fixed, {}, {}),             // writable fifth parameter
+                             scan(40, {72, {}}, {}, {}),          // unknown outgoing extent
+                             scan(40, {64, 32}, {}, {}),          // incompatible allocation
+                             scan(48, fixed, local_address, {}),  // escaped aggregate field at +8
+                             scan(40, member, local_address, {}), // direct escape even with a type
+                             scan(40, fixed, receiver_address, {}), // exposed receiver home
+                             scan(48, {{}, 40, false, true}, local_address, {}), // unverified frame
                              scan(40, fixed, {0x48, 0x8d, 0x4c, 0x24, 0x2c}, {}), // interior escape
                              scan(40, fixed, {0x48, 0x8d, 0x0c, 0xc4}, {}),       // indexed escape
                              scan(40, fixed, {0x48, 0x8d, 0x44, 0x24, 0x40, 0x48, 0x8d, 0x0c, 0x03},
@@ -603,6 +620,33 @@ TEST(IndexTransfers, SavedVirtualSlotIsNotAReceiverBindingOrAnOutgoingArgument) 
                              scan(40, fixed, {}, {0x75, 0xf7})}) {          // loop
         ASSERT_TRUE(lost.operand);
         EXPECT_FALSE(lost.operand->slot_offset);
+    }
+}
+
+TEST(IndexTransfers, WritableGlobalReloadCannotBindTheSavedReceiver) {
+    const Bytes bytes{0x48, 0x83, 0xec, 0x38,                   // sub rsp,56
+                      0x48, 0x8b, 0x05, 0x75, 0,    0,    0,    // receiver at 1080h
+                      0x48, 0x8b, 0,    0x48, 0x8b, 0x40, 8,    // vfptr, slot 1
+                      0x48, 0x89, 0x44, 0x24, 0x28, 0xff, 0xd2, // save target, call rdx
+                      0x48, 0x8b, 0x0d, 0x60, 0,    0,    0,    // reload from 1080h
+                      0xff, 0x54, 0x24, 0x28};
+    Image image(Architecture::X86_64, bytes.size());
+    image.format_ = peelf::Format::PE;
+    for (bool typed : {false, true}) {
+        Capture c;
+        ASSERT_TRUE(c.scan(image, bytes, {}, scan_transfers,
+                           [&](Address, Address site, std::optional<Address>) {
+                               return Win64CallBounds{56, 32, false, typed && site == 0x1020};
+                           }));
+        const auto& call = c.rows.back();
+        ASSERT_TRUE(call.operand);
+        EXPECT_EQ(call.operand->slot_offset.has_value(), typed);
+        EXPECT_FALSE(call.operand->receiver_entry);
+        EXPECT_FALSE(call.operand->address);
+        const auto* reload = input(call, "gpr", 0);
+        ASSERT_NE(reload, nullptr);
+        EXPECT_EQ(reload->kind, "global_load");
+        EXPECT_EQ(reload->definition, 0x1019u);
     }
 }
 

@@ -69,7 +69,11 @@ class FactWriter final : public ImageFactSink, public ClassFactSink, public Call
         std::optional<Win64Frame> frame;
     };
     std::unordered_map<std::uint64_t, Procedure> procedures_;
-    std::unordered_map<std::uint64_t, std::optional<std::uint32_t>> site_bounds_;
+    struct SiteBounds {
+        std::optional<std::uint32_t> outgoing;
+        bool implicit_member_call{};
+    };
+    std::unordered_map<std::uint64_t, SiteBounds> site_bounds_;
     std::unordered_map<std::uint64_t, std::optional<std::uint64_t>> incremental_;
     std::vector<Extent> thunk_ranges_;
     std::vector<std::uint64_t> stub_targets_;

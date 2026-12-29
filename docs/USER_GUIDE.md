@@ -1239,7 +1239,7 @@ peelf-index export --mode functions --image "$sample.exe" --debug "$sample.pdb" 
 
 Use an edge's `image_id` and `site` in `call-targets` to see all its siblings. Follow `target_body_id` with another walk using `body_id` in place of `name`. `proof_status` and `proof_reason` describe the strict site answer, not which branch ran. See [runtime choices](index/README.md#runtime-choices) for limits and older indexes.
 
-**Check a saved virtual call.** On Windows x64, `receiver_paths` can show a `slot_load` and a later `spill` even when an argument call intervened or the receiver was reloaded from a global or field. The saved target supports candidates, not proof that the object stayed unchanged. MSVC functions exports also use alternate PDB publics and module data symbols for local classes, anonymous namespaces and lambda-based implementations.
+**Check a saved virtual call.** On Windows x64, `receiver_paths` can show a `slot_load` and a later `spill` even when an argument call intervened or the receiver was reloaded from a global or field. The saved target supports candidates, not proof that the object stayed unchanged. Passing the address of a local struct can invalidate a saved function pointer inside it. MSVC functions exports also use alternate PDB publics and module data symbols for local classes, anonymous namespaces and lambda-based implementations.
 
 `receiver_table_missing:true` on a site or graph edge warns that an applicable x64 PE virtual table was independently identified but omitted. It does not supply another target. False does not guarantee completeness, especially without RTTI or relocations. Older indexes omit this field. **Re-export to a fresh directory** for the new evidence, warnings and argument paths.
 

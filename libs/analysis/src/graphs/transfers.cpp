@@ -798,7 +798,7 @@ struct Scanner {
             if (operands && x.op_count == 1 &&
                 (flow.kind == "indirect_call" || flow.kind == "dispatch" ||
                  flow.kind == "direct_call" || row.kind == "tail_candidate")) {
-                auto op = operands->operand(insn, row);
+                auto op = operands->operand(insn, row, bounds);
                 if (flow.kind == "indirect_call" || flow.kind == "dispatch" || op.receiver_entry)
                     row.operand = op;
             }

@@ -83,8 +83,12 @@ class X64OperandFlow {
     // A saved target can outlive the receiver read. These are source locations,
     // not permission to reuse a memory value or bind an incoming parameter.
     std::map<Offset, Value> saved_slots_;
-    std::map<Offset, Rva> receiver_homes_;
-    std::map<Rva, Rva> receiver_globals_;
+    struct ReceiverHome {
+        Rva origin;
+        bool private_word;
+    };
+    std::map<Offset, ReceiverHome> receiver_homes_;
+    std::map<Rva, Rva> global_origins_;
     std::set<Offset> exposed_;
     std::optional<Rva> procedure_;
     Rva allocation_{}, probe_size_{}, probe_return_{}, last_call_{};
@@ -134,7 +138,7 @@ class X64OperandFlow {
         homes_.clear();
         saved_slots_.clear();
         receiver_homes_.clear();
-        receiver_globals_.clear();
+        global_origins_.clear();
         addresses_.clear();
         reads_.clear();
         globals_.clear();
@@ -685,11 +689,43 @@ class X64OperandFlow {
         return frame_escaped_ || (it != exposed_.end() && *it < relative + bytes);
     }
 
+    bool saved_dispatch(const Value& v, const Value& target, const Value& receiver, Rva site,
+                        const CallBounds& bounds) const {
+        const auto relative = v.offset - regs_[4].offset;
+        if (exposed(relative, 8) || receiver.width != 8)
+            return false;
+        // A lower address can expose an entire aggregate, including a pointer
+        // field at this offset. A mutable receiver reload likewise identifies
+        // a location only. Neither establishes dispatch without a site type.
+        bool needs_type = !exposed_.empty() && *exposed_.begin() <= relative;
+        if (target.receiver != receiver.token) {
+            if (receiver.source == Source::stack_load) {
+                const auto home = receiver_homes_.find(receiver.offset);
+                if (home == receiver_homes_.end() || home->second.origin != target.receiver)
+                    return false;
+                needs_type |= !home->second.private_word;
+            } else if (receiver.source == Source::storage) {
+                const auto global = global_origins_.find(receiver.address);
+                if (global == global_origins_.end() || global->second != target.receiver)
+                    return false;
+                needs_type = true;
+            } else {
+                return false;
+            }
+        }
+        if (!needs_type)
+            return true;
+        if (v.definition != site || v.spill || !procedure_ || !bounds)
+            return false;
+        const auto call = bounds(*procedure_, site, {});
+        return call.frame_bytes == allocation_ && call.implicit_member_call;
+    }
+
     void store(const cs_x86_op& to, Value value, Rva site) {
         const auto p = reg(to.mem.base);
         if (p.source != Source::frame || to.mem.index || to.mem.segment) {
             reads_.clear();
-            receiver_globals_.clear();
+            global_origins_.clear();
             if (to.mem.base != X86_REG_RIP || to.mem.segment || to.mem.index) {
                 homes_.clear();
                 saved_slots_.clear();
@@ -713,22 +749,6 @@ class X64OperandFlow {
             value.spill = site;
             homes_.emplace(offset, value);
         }
-    }
-
-    bool receiver_reload(const Value& target, const Value& receiver) const {
-        if (target.receiver == receiver.token)
-            return true;
-        if (receiver.width != 8)
-            return false;
-        if (receiver.source == Source::stack_load) {
-            const auto home = receiver_homes_.find(receiver.offset);
-            return home != receiver_homes_.end() && home->second == target.receiver;
-        }
-        if (receiver.source == Source::storage) {
-            const auto global = receiver_globals_.find(receiver.address);
-            return global != receiver_globals_.end() && global->second == target.receiver;
-        }
-        return false;
     }
 
     void nested_call(const cs_x86_op& dst, Rva site, const CallBounds& bounds) {
@@ -766,22 +786,31 @@ class X64OperandFlow {
                 saved_slots_.emplace(offset, v);
         if (saved_slots_.empty()) {
             receiver_homes_.clear();
-            receiver_globals_.clear();
+            global_origins_.clear();
         } else {
             std::set<Rva> receivers;
             for (const auto& [offset, v] : saved_slots_)
                 receivers.insert(v.receiver);
+            const auto private_receiver = [&](Offset offset) {
+                return private_word(offset) &&
+                       (exposed_.empty() || *exposed_.begin() > offset - rsp);
+            };
             std::erase_if(receiver_homes_, [&](const auto& h) {
-                return !receivers.contains(h.second) || h.first - rsp < *area().outgoing_bytes;
+                return !receivers.contains(h.second.origin) ||
+                       h.first - rsp < *area().outgoing_bytes;
             });
+            for (auto& [offset, home] : receiver_homes_)
+                home.private_word &= private_receiver(offset);
             for (const auto& [offset, v] : homes_)
                 if (v.width == 8 && receivers.contains(v.token) &&
                     offset - rsp >= *area().outgoing_bytes)
-                    receiver_homes_[offset] = v.token;
+                    receiver_homes_[offset] = {v.token, private_receiver(offset)};
+            std::erase_if(global_origins_,
+                          [&](const auto& g) { return !receivers.contains(g.second); });
             for (const auto& [address, id] : globals_) {
                 const auto it = reads_.find(id);
                 if (it != reads_.end() && receivers.contains(it->second))
-                    receiver_globals_[address] = it->second;
+                    global_origins_[address] = it->second;
             }
         }
         std::erase_if(homes_, [&](const auto& h) {
@@ -953,7 +982,7 @@ class X64OperandFlow {
         }
     }
 
-    IndirectOperand operand(const cs_insn& insn, Transfer& row) {
+    IndirectOperand operand(const cs_insn& insn, Transfer& row, const CallBounds& bounds) {
         IndirectOperand out;
         const auto& receiver = regs_[argument_registers_.front()];
         if (incoming_ && incoming_ == receiver.token)
@@ -992,8 +1021,8 @@ class X64OperandFlow {
         out.spill = v.spill;
         if (v.source == Source::stack_load && v.definition > last_call_ && !saved_slots_.empty()) {
             const auto saved = saved_slots_.find(v.offset);
-            if (saved != saved_slots_.end() && !exposed(v.offset - regs_[4].offset, 8) &&
-                receiver_reload(saved->second, receiver)) {
+            if (saved != saved_slots_.end() &&
+                saved_dispatch(v, saved->second, receiver, row.site, bounds)) {
                 const auto& slot = saved->second;
                 out.receiver_entry.reset();
                 out.vfptr_load = slot.vfptr;

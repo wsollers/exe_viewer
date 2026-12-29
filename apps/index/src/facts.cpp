@@ -519,8 +519,11 @@ Win64CallBounds FactWriter::call_bounds(const IBinaryImage& image,
             bounds.outgoing_bytes = frame.first_local;
     }
     const auto local = site_bounds_.find(site);
-    if (local != site_bounds_.end() && local->second)
-        bounds.outgoing_bytes = local->second;
+    if (local != site_bounds_.end()) {
+        bounds.implicit_member_call = local->second.implicit_member_call;
+        if (local->second.outgoing)
+            bounds.outgoing_bytes = local->second.outgoing;
+    }
     if (!target)
         return bounds;
     if (const auto stub = incremental_.find(*target); stub != incremental_.end()) {
@@ -536,11 +539,11 @@ Win64CallBounds FactWriter::call_bounds(const IBinaryImage& image,
     const auto fn = procedures_.find(*target);
     if (fn != procedures_.end() && !fn->second.ambiguous) {
         bounds.register_only =
-            fn->second.registers && (local == site_bounds_.end() || local->second == 32);
+            fn->second.registers && (local == site_bounds_.end() || local->second.outgoing == 32);
         if (fn->second.outgoing) {
             bounds.outgoing_bytes = fn->second.outgoing;
-            if (local != site_bounds_.end() && local->second)
-                bounds.outgoing_bytes = std::max(*local->second, *fn->second.outgoing);
+            if (local != site_bounds_.end() && local->second.outgoing)
+                bounds.outgoing_bytes = std::max(*local->second.outgoing, *fn->second.outgoing);
         }
     }
     return bounds;
@@ -565,9 +568,14 @@ void FactWriter::call_site(const DebugCallSite& row) {
     signature(row.signature, row.locator, row.unit, row.function, &row);
     if (abi_ == X64Abi::windows && row.site) {
         const auto bound = row.complete_signature ? outgoing_area(row.signature) : std::nullopt;
-        const auto [it, unique] = site_bounds_.try_emplace(*row.site, bound);
-        if (!unique && it->second != bound)
-            it->second.reset();
+        const bool member = row.complete_signature && !row.function.empty() &&
+                            row.signature.implicit_receiver && !row.signature.pointer;
+        const auto [it, unique] = site_bounds_.try_emplace(*row.site, SiteBounds{bound, member});
+        if (!unique) {
+            it->second.implicit_member_call = false;
+            if (it->second.outgoing != bound)
+                it->second.outgoing.reset();
+        }
     }
 }
 

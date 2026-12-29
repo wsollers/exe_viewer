@@ -543,9 +543,14 @@ or field read. A saved slot can survive an intervening argument call when a
 fixed allocation and a bounded outgoing area put it outside shadow space and
 stack arguments. The bound uses a complete Win64 signature or the first named
 RSP local in a matched fixed PDB frame. A probed allocation requires a matching
-frame size. Overlap, escape, an unbounded write, a join or a loop can discard
-the chain. A receiver reload from the same location is **not** evidence that
-the object or memory stayed unchanged. The saved target supports candidates
+frame size. An address taken below the saved word can expose a pointer field
+inside a larger object. In that case only a direct use of the word in a
+matched frame at a unique, non-pointer PDB member call with an implicit
+receiver supports a compiler-temporary inference. Taking the address of the
+word itself rules it out even there. Overlap, an unbounded write, a join or
+a loop can discard the chain. A reload from a global or exposed receiver
+home after a call identifies a location, **not** the same object. It also
+requires the independent member-site evidence above. The saved target supports candidates
 from the site type, not an incoming `receiver_entry` binding or an exact edge.
 
 Schema 3 stores equivalent layout searches once. `virtual_set` keys a search by
