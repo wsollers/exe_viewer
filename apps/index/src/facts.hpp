@@ -64,6 +64,7 @@ class FactWriter final : public ImageFactSink, public ClassFactSink, public Call
                                 std::optional<std::uint64_t> target) const;
     void code_use(std::uint64_t site, std::uint64_t target, std::string_view kind);
     void protection(const IBinaryImage&, std::span<const std::uint8_t>);
+    void load_policy(const IBinaryImage&);
     bool needs_classes() const { return member_calls_; }
     StubProbes& probes() { return probes_; }
     std::span<const Extent> thunk_ranges() const { return thunk_ranges_; }

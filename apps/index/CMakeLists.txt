@@ -28,6 +28,7 @@ add_executable(peelf_index
   src/link_map.cpp
   src/facts.cpp
   src/resolution.cpp
+  src/loader.cpp
   src/pointer_paths.cpp
   src/receiver_limits.cpp
   src/code_provenance.cpp

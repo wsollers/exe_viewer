@@ -157,6 +157,20 @@ void FactWriter::protection(const IBinaryImage& image, std::span<const std::uint
     sink_.counts({"function_protection", {}, "image declarations, not enforcement", 1, 1, 1});
 }
 
+void FactWriter::load_policy(const IBinaryImage& image) {
+    if (image.format() != Format::PE)
+        return;
+    const auto directory =
+        std::ranges::find(image.pe_data_directories(), 10u, &PeDataDirectory::index);
+    std::optional<std::int64_t> flags;
+    if (const auto* config = image.pe_load_config_directory())
+        flags = config->dependent_load_flags;
+    else if (directory == image.pe_data_directories().end() || !directory->rva)
+        flags = 0;
+    write(0, "PE:LoadConfig:DependentLoadFlags", "INSERT INTO image_load_policy VALUES(?,?,?)",
+          flags);
+}
+
 Result<void> FactWriter::root(const ImageRoot& row) {
     constexpr std::array kinds{"entry", "export", "tls_callback", "initializer",
                                "exception_handler"};

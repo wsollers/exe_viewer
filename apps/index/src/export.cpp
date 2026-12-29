@@ -101,7 +101,13 @@ constexpr std::array tables{"build",
                             "virtual_source",
                             "virtual_option",
                             "virtual_import",
-                            "external_candidate"};
+                            "external_candidate",
+                            "image_load_policy",
+                            "loader_context",
+                            "loader_location",
+                            "loader_file",
+                            "loader_hop",
+                            "loader_prediction"};
 
 fs::path relative_to(const fs::path& file, const std::string& path) {
     if (path.empty())
@@ -189,6 +195,7 @@ Plan make_plan(const Options& opts) {
             validate_owners(row);
             plan.images.push_back(std::move(image));
         }
+        plan.loaders = read_loader_contexts(manifest, ids);
     }
     Sha256Hasher hash;
     hash.update(std::format("v{}:{}:{}:{}:{}:{}", schema_version, commit, version, opts.shards,
@@ -365,6 +372,7 @@ void verify_ownership(Database& shard, const Plan& plan, unsigned id, unsigned c
                                   "relocation",
                                   "image_family",
                                   "image_protection",
+                                  "image_load_policy",
                                   "class_descriptor",
                                   "class_base",
                                   "pdb_class",

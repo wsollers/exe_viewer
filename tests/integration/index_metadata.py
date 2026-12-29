@@ -9,6 +9,7 @@ import subprocess
 import sys
 import tempfile
 
+from index_loader import context, providers
 from index_providers import BODIES, INSIDE, WANTED, answers, build, digest
 
 
@@ -24,8 +25,9 @@ def check(exe, work, opt):
             row["extraction"] = "metadata"
         images.append(row)
     manifest = work / "providers.json"
-    manifest.write_text(json.dumps(dict(id="providers", variant=opt, revision="one", images=images)),
-                        encoding="utf-8")
+    target = context("mixed", app=dict(shared="shared", backend="backend"))
+    manifest.write_text(json.dumps(dict(id="providers", variant=opt, revision="one", images=images,
+                                        loader_contexts=[target])), encoding="utf-8")
     digests = set()
     for threads in ("1", "6"):
         out = work / threads
@@ -48,6 +50,7 @@ def check(exe, work, opt):
         with closing(sqlite3.connect((out / "index.sqlite").as_uri() + "?mode=ro", uri=True)) as db:
             assert not db.execute("PRAGMA foreign_key_check").fetchall()
             assert db.execute("SELECT count(*) FROM companion WHERE status='matched'").fetchone() == (3,)
+            assert set(db.execute("SELECT image_id FROM image_load_policy")) == {("app",), ("shared",), ("backend",)}
             assert db.execute("SELECT 1 FROM decoded_range WHERE image_id='app'").fetchone()
             assert not db.execute("SELECT 1 FROM decoded_range WHERE image_id<>'app'").fetchone()
             assert db.execute("SELECT image_id,name FROM image_layout WHERE kind='pe_dll' ORDER BY 1").fetchall() == [
@@ -63,6 +66,9 @@ def check(exe, work, opt):
                 WHERE image_id='app' AND target_image_id='shared' ORDER BY 1""").fetchall() == [
                 ("app",), ("shared",)]
     assert len(digests) == 1
+    [forward] = providers(exe, out, scope="app", context="mixed", name="forwarded")
+    assert forward["status"] == "predicted" and not forward["runtime_proof"], forward
+    assert [(h["image_id"], h["name"]) for h in forward["hops"]] == [("shared", "forwarded"), ("backend", "work")]
     rows, names, _ = answers(exe, out)
     assert rows.keys() == WANTED and not INSIDE.keys() & rows.keys()
     for name, row in rows.items():
@@ -78,6 +84,11 @@ def check(exe, work, opt):
             assert row["requested_import"]["binding"] == "bound", (opt, name)
             expected = "shared" if name in ("by_name", "by_ordinal") else "backend"
             assert {t["target_image_id"] for t in row["targets"]} == {expected}, (opt, name)
+            [prediction] = row["loader_predictions"]
+            assert prediction["status"] == "predicted" and prediction["target_image_id"] == expected, prediction
+            assert prediction["phase"] == ("delay" if name == "by_delay" else "startup"), prediction
+            if name == "by_forward":
+                assert prediction["provider_image_id"] == "shared" and prediction["body_id"] == forward["body_id"]
         else:
             assert {t["provider_status"] for t in row["external_targets"]} == {"bound"}, (opt, name)
 

@@ -319,6 +319,44 @@ CREATE TABLE pointer_flow(use_id TEXT REFERENCES pointer_fact, input_id TEXT REF
 CREATE TABLE parameter_summary(image_id TEXT REFERENCES image, entry TEXT, position INTEGER, effect TEXT,
                                witness_id TEXT REFERENCES pointer_fact, via_id TEXT REFERENCES pointer_fact,
                                PRIMARY KEY(image_id,entry,position,effect,witness_id,via_id)) WITHOUT ROWID;
+-- Loader model. These rows exist only for a manifest with loader_contexts. They
+-- are deductions from declared target facts, never observed loader behavior.
+-- DependentLoadFlags in the load config directory restrict where the loader
+-- looks for an image's own imports. NULL means that the field was not readable.
+CREATE TABLE image_load_policy(image_id TEXT PRIMARY KEY REFERENCES image, dependent_load_flags INTEGER,
+                               evidence_id TEXT REFERENCES evidence) WITHOUT ROWID;
+-- One declared process on a target. NULL means that the manifest does not say.
+-- dll_directory is default, removed or listed (SetDllDirectory).
+CREATE TABLE loader_context(id TEXT PRIMARY KEY, application_image_id TEXT NOT NULL REFERENCES image,
+                            app_type TEXT NOT NULL, windows_build INTEGER, safe_search INTEGER,
+                            dll_directory TEXT, delay_helper INTEGER, delay_search_changes INTEGER) WITHOUT ROWID;
+-- One place in the search. complete=1 states that a name without a loader_file
+-- row is absent there. path is a label and is never opened.
+CREATE TABLE loader_location(context_id TEXT REFERENCES loader_context, stage TEXT, position INTEGER,
+                             path TEXT, complete INTEGER NOT NULL CHECK(complete IN (0,1)),
+                             PRIMARY KEY(context_id,stage,position)) WITHOUT ROWID;
+-- requester_image_id is empty for any importing image. A NULL image_id is a file
+-- that the target has and this build does not supply.
+CREATE TABLE loader_file(context_id TEXT, name TEXT, stage TEXT, position INTEGER,
+                         requester_image_id TEXT NOT NULL, image_id TEXT REFERENCES image,
+                         PRIMARY KEY(context_id,name,stage,position,requester_image_id),
+                         FOREIGN KEY(context_id,stage,position) REFERENCES loader_location) WITHOUT ROWID;
+-- The search for one import, one row for each module on a forwarder chain. stage,
+-- position, path and image_id describe the file that the search selects. reason
+-- is on the last hop and says why the search stops without an entry.
+CREATE TABLE loader_hop(context_id TEXT REFERENCES loader_context, import_id TEXT REFERENCES import_slot,
+                        hop INTEGER, requester_image_id TEXT NOT NULL REFERENCES image, library TEXT,
+                        module_name TEXT, name TEXT, ordinal INTEGER, stage TEXT, position INTEGER, path TEXT,
+                        image_id TEXT REFERENCES image, export_id TEXT REFERENCES evidence, reason TEXT,
+                        PRIMARY KEY(context_id,import_id,hop)) WITHOUT ROWID;
+-- provider_image_id is the module that satisfies the import by name.
+-- target_image_id has the final entry after any forwarders. phase is startup,
+-- delay, or NULL when no load of the importing image was established.
+CREATE TABLE loader_prediction(context_id TEXT REFERENCES loader_context, import_id TEXT REFERENCES import_slot,
+                               phase TEXT, status TEXT NOT NULL CHECK(status IN ('predicted','open')),
+                               reason TEXT, provider_image_id TEXT REFERENCES image,
+                               target_image_id TEXT REFERENCES image, export_id TEXT REFERENCES evidence,
+                               raw_target TEXT, PRIMARY KEY(context_id,import_id)) WITHOUT ROWID;
 -- Secondary indexes are installed after merging the shards.
 CREATE INDEX inst_parent ON instance(parent_id) WHERE parent_id IS NOT NULL;
 CREATE INDEX inline_copy ON instance(inline_copy_id) WHERE inline_copy_id IS NOT NULL;
@@ -367,6 +405,8 @@ CREATE INDEX forward_ordinals ON export_forward(image_id,ordinal);
 CREATE INDEX binding_names ON export_binding(module_image_id,name);
 CREATE INDEX binding_ordinals ON export_binding(module_image_id,ordinal);
 CREATE INDEX import_calls ON call_site(import_id) WHERE import_id IS NOT NULL;
+CREATE INDEX predictions_by_import ON loader_prediction(import_id);
+CREATE INDEX hops_by_import ON loader_hop(import_id,hop);
 CREATE INDEX address_target ON address_use(image_id,target);
 CREATE INDEX exception_handlers ON exception_flow(image_id,handler);
 CREATE INDEX root_target ON root(image_id,target);
@@ -730,6 +770,53 @@ CREATE VIEW import_provider AS
             THEN 'export_body_not_identified'
           ELSE 'export_not_found' END AS status
  FROM import_slot s JOIN image i ON i.id=s.image_id;
+-- One row for each import and declared context, or one open row without a
+-- context. A prediction is inferred from the declared target and the supplied
+-- files. It is not an observed load, and it says nothing about program dispatch.
+CREATE VIEW loader_answer AS
+ SELECT s.evidence_id AS import_id,s.image_id,s.library,s.name,s.ordinal,s.delay_load,
+        p.context_id,c.application_image_id,p.phase,coalesce(p.status,'open') AS status,
+        CASE WHEN p.context_id IS NOT NULL THEN p.reason
+             WHEN i.format<>'PE' THEN 'unsupported_image_format'
+             ELSE 'loader_context_not_declared' END AS reason,
+        h.module_name,h.stage,h.position,h.path,p.provider_image_id,p.target_image_id,p.export_id,
+        p.raw_target,b.target,b.body_id,
+        CASE WHEN p.status='predicted' THEN 'inferred' END AS confidence,
+        CASE WHEN p.context_id IS NOT NULL THEN 'declared_loader_context' END AS basis,
+        CASE WHEN p.status IS NOT 'predicted' THEN '[]'
+             WHEN p.phase='delay' THEN '["declared_context_matches_target","no_other_same_name_module_loaded_first","default_image_load_policy","supplied_images_unmodified","exports_unmodified","imported_module_loads","delay_helper_not_hooked","search_state_unchanged_until_delay_load"]'
+             ELSE '["declared_context_matches_target","no_other_same_name_module_loaded_first","default_image_load_policy","supplied_images_unmodified","exports_unmodified","imported_module_loads"]'
+        END AS assumptions
+ FROM import_slot s JOIN image i ON i.id=s.image_id
+ LEFT JOIN loader_prediction p ON p.import_id=s.evidence_id
+ LEFT JOIN loader_context c ON c.id=p.context_id
+ LEFT JOIN loader_hop h ON h.context_id=p.context_id AND h.import_id=p.import_id AND h.hop=0
+ LEFT JOIN export_binding b ON b.source_id=p.export_id AND
+      (SELECT count(*) FROM export_binding x WHERE x.source_id=p.export_id)=1;
+-- Every file that could satisfy an import: supplied files with the requested
+-- name (context_id is NULL), and files that a context lists under that name.
+CREATE VIEW loader_candidate AS
+ WITH files AS (
+   SELECT s.evidence_id AS import_id,s.name,s.ordinal,NULL AS context_id,'module_name' AS basis,
+          NULL AS stage,NULL AS position,m.path,m.image_id
+   FROM import_slot s JOIN image i ON i.id=s.image_id AND i.format='PE' JOIN module m ON m.name=s.library
+   UNION ALL
+   SELECT s.evidence_id,s.name,s.ordinal,f.context_id,'declared_location',f.stage,f.position,l.path,f.image_id
+   FROM import_slot s JOIN loader_hop h ON h.import_id=s.evidence_id AND h.hop=0
+   JOIN loader_file f ON f.context_id=h.context_id AND f.name=h.module_name
+    AND f.requester_image_id IN ('',s.image_id)
+   JOIN loader_location l ON l.context_id=f.context_id AND l.stage=f.stage AND l.position=f.position
+ )
+ SELECT f.import_id,f.context_id,f.image_id,f.basis,f.stage,f.position,f.path,i.machine,
+        coalesce(i.status,'not_supplied') AS image_status,
+        CASE WHEN i.id IS NOT NULL THEN i.status='matched' AND length(i.sha256)=64
+             AND i.sha256 IS i.expected_sha256 END AS image_pinned,
+        CASE WHEN i.id IS NOT NULL THEN
+          EXISTS(SELECT 1 FROM root r WHERE r.image_id=f.image_id AND r.kind='export'
+                 AND ((f.ordinal IS NULL AND r.name=f.name) OR r.ordinal=f.ordinal))
+          OR EXISTS(SELECT 1 FROM export_forward x WHERE x.image_id=f.image_id
+                    AND ((f.ordinal IS NULL AND x.name=f.name) OR x.ordinal=f.ordinal)) END AS export_recorded
+ FROM files f LEFT JOIN image i ON i.id=f.image_id;
 CREATE VIEW dynamic_binding AS
  SELECT p.image_id,p.site,p.evidence_id AS source_id,d.site AS lookup_site,d.name_id,
         d.handle_id,d.module_site,m.name_id AS module_name_id,e.image_id AS target_image_id,

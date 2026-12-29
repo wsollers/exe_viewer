@@ -1290,6 +1290,8 @@ void Collector::run() {
         provider_ = "image";
         if (out_.functions())
             facts_.protection(*image, data.bytes());
+        if (!plan_.loaders.empty())
+            facts_.load_policy(*image);
         for (const auto& warning : image->parse_warnings())
             gap({"image",
                  {},
