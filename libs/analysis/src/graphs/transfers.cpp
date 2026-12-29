@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause
 #include <peelf/analysis/graphs/transfers.hpp>
 
+#include "code_paths.hpp"
 #include "x64_operand.hpp"
 
 #include <peelf/analysis/decode/disassembler.hpp>
@@ -100,6 +101,10 @@ class BodyIndex {
     [[nodiscard]] bool crosses_entry(Address start, Address end) const {
         const auto next = std::ranges::upper_bound(ranges_, start, {}, &Extent::start);
         return next != ranges_.end() && next->start < end;
+    }
+
+    [[nodiscard]] bool starts_at(Address rva) const {
+        return std::ranges::binary_search(ranges_, rva, {}, &Extent::start);
     }
 
     [[nodiscard]] std::span<const Extent> starting_at_or_after(Address start) const {
@@ -316,41 +321,20 @@ template <typename Detail, typename Type>
     return *va - image_base;
 }
 
+[[nodiscard]] std::optional<Address> memory_operand(const cs_insn& insn, Address image_base) {
+    const auto& x = insn.detail->x86;
+    if (x.op_count != 2)
+        return {};
+    for (const auto& op : {x.operands[1], x.operands[0]})
+        if (op.type == X86_OP_MEM)
+            return x86_memory_rva(insn, op.mem, image_base);
+    return {};
+}
+
 struct X86Load {
     x86_reg reg;
     Address va, slot;
 };
-
-// A streaming sink cannot retract a first-iteration fact when a later branch
-// returns to its definition. Keep only backward branch targets, not instructions.
-Result<std::vector<Address>> loop_headers(csh handle, cs_insn* insn, Address start,
-                                          std::span<const std::uint8_t> code) {
-    std::vector<Address> headers;
-    auto pc = start;
-    auto remaining = code.size();
-    const auto* data = code.data();
-    while (remaining) {
-        if (!cs_disasm_iter(handle, &data, &remaining, &pc, insn)) {
-            if (cs_errno(handle) != CS_ERR_OK)
-                return make_error("Capstone branch decoder failed");
-            ++data;
-            ++pc;
-            --remaining;
-            continue;
-        }
-        if (!insn->detail || !insn->size)
-            return make_error("Incomplete Capstone branch detail");
-        const auto& x = insn->detail->x86;
-        if (x.op_count != 1 || x.operands[0].type != X86_OP_IMM ||
-            !cs_insn_group(handle, insn, CS_GRP_BRANCH_RELATIVE) || insn->id == X86_INS_CALL)
-            continue;
-        const auto target = static_cast<Address>(x.operands[0].imm);
-        if (target >= start && target <= insn->address)
-            headers.push_back(target);
-    }
-    std::ranges::sort(headers);
-    return headers;
-}
 
 void x86_operand(Transfer& row, const cs_insn& insn, csh handle, Address image_base) {
     const auto& x = insn.detail->x86;
@@ -708,12 +692,16 @@ struct Scanner {
     const Pointer& pointer;
     const CallBounds& bounds;
     Scope scope;
+    // The survey pass fills paths and reports nothing.
+    CodePaths* paths{};
+    bool survey{};
     const Address base = image.image_base();
     const TargetLayout layout = TargetLayout::from_image(image);
     const std::map<Address, char> markers = arm_markers(image);
     ScanStats stats{};
     Extent pending{};
     DetailedDecoder engine{};
+    viewer::ScopedCsInsn scratch{};
 
     void flush_processed() {
         if (pending.start < pending.end && processed_range)
@@ -722,6 +710,8 @@ struct Scanner {
     }
 
     void decoded(Address begin, Address end) {
+        if (survey)
+            return;
         if (pending.end != begin) {
             flush_processed();
             pending.start = begin;
@@ -732,7 +722,7 @@ struct Scanner {
     }
 
     void skip_rva(Address begin, Address end, std::string_view reason) {
-        if (begin < end) {
+        if (begin < end && !survey) {
             flush_processed();
             stats.unread += end - begin;
             gap(begin, end, reason);
@@ -810,6 +800,37 @@ struct Scanner {
         emit(row);
     }
 
+    // Values carried by a backedge arrive after the header was reported. Walk the
+    // run once without reporting to collect them.
+    Result<void> refine(Address start, std::span<const std::uint8_t> code, bool enters,
+                        X64OperandFlow::Backs& backs) {
+        const auto handle = engine.handle.get();
+        if (!scratch)
+            scratch.reset(cs_malloc(handle), 1);
+        if (!scratch)
+            return make_error("Capstone instruction allocation failed");
+        const std::function<void(const PointerFact&)> silent;
+        X64OperandFlow flow(image, silent, *paths, nullptr, &backs);
+        const auto* data = code.data();
+        auto remaining = code.size();
+        auto pc = start;
+        for (bool first = true; remaining; first = false) {
+            if (!cs_disasm_iter(handle, &data, &remaining, &pc, scratch.get()))
+                return cs_errno(handle) == CS_ERR_OK
+                           ? Result<void>{}
+                           : make_error("Capstone transfer decoder failed");
+            const auto& insn = scratch[0];
+            if (!insn.detail || !insn.size)
+                return make_error("Incomplete Capstone instruction detail");
+            const auto site = insn.address - base, next = pc - base;
+            flow.begin(site, next, first && enters, first);
+            if (const auto loops = paths->loops(site, next); !loops.empty())
+                flow.loop_header(site, loops, bounds);
+            flow.step(insn, memory_operand(insn, base), bounds);
+        }
+        return {};
+    }
+
     Result<void> decode(Address start, std::span<const std::uint8_t> code, bool thumb) {
         const auto decoder = decoder_for(image, thumb);
         const auto ready = decoder ? engine.prepare(*decoder) : Result<bool>{false};
@@ -836,15 +857,10 @@ struct Scanner {
         std::optional<X86Load> load;
         std::optional<X64OperandFlow> operands;
         const bool x64 = image.architecture() == Architecture::X86_64;
-        std::vector<Address> headers;
-        if (x64_abi(image) != X64Abi::unsupported) {
-            operands.emplace(image, pointer);
-            auto found = loop_headers(handle.get(), insn.get(), start, code);
-            if (!found)
-                return std::unexpected(found.error());
-            headers = std::move(*found);
-        }
-        auto header = headers.begin();
+        X64OperandFlow::Backs backs;
+        if (paths && !survey)
+            operands.emplace(image, pointer, *paths, &backs);
+        bool fresh = true;
         auto entries = bodies.starting_at_or_after(start - base);
         std::set<Address> ends;
         while (remaining) {
@@ -885,21 +901,43 @@ struct Scanner {
                                        (!ends.empty() && *ends.begin() < next);
                 if (crossed || straddles)
                     load.reset();
-                if (operands) {
+                if (paths) {
                     const bool at_entry = insn[0].address == image.entry_point();
                     const bool process_entry = at_entry && image.format() == Format::ELF;
-                    operands->begin(site, (entry || at_entry) && !process_entry && !straddles,
-                                    process_entry || crossed || straddles ||
-                                        decoded_end != insn[0].address);
-                    if (header != headers.end() && *header < pc) {
-                        const auto first = header;
-                        while (header != headers.end() && *header < pc)
-                            ++header;
-                        operands->loop_header(site,
-                                              *first == insn[0].address && header - first == 1);
+                    const bool fragment = entry && paths->fragment(site);
+                    const bool enters =
+                        (entry || at_entry) && !process_entry && !straddles && !fragment;
+                    const bool interrupted = process_entry || crossed || straddles || fragment ||
+                                             fresh || decoded_end != insn[0].address;
+                    fresh = false;
+                    if (survey) {
+                        paths->visit(insn[0], site, enters || interrupted);
+                        decoded_end = pc;
+                        continue;
+                    }
+                    if (enters || interrupted) {
+                        backs.clear();
+                        if (const auto run = paths->looping(site)) {
+                            const auto at = static_cast<std::size_t>(insn[0].address - start);
+                            const auto size = std::min<Address>(run->end - site, code.size() - at);
+                            if (auto result =
+                                    refine(insn[0].address,
+                                           code.subspan(at, static_cast<std::size_t>(size)), enters,
+                                           backs);
+                                !result)
+                                return result;
+                        }
+                    }
+                    operands->begin(site, next, enters, interrupted);
+                    if (const auto loops = paths->loops(site, next); !loops.empty()) {
+                        operands->loop_header(site, loops, bounds);
                         load.reset();
                     }
                 }
+            }
+            if (survey) {
+                decoded_end = pc;
+                continue;
             }
             if (decoded_end != insn[0].address) {
                 load.reset();
@@ -922,15 +960,8 @@ struct Scanner {
             }
             transfer(insn[0], decoder->arch, handle.get(), clean_start, load,
                      operands ? &*operands : nullptr);
-            if (operands) {
-                const auto& x = insn[0].detail->x86;
-                std::optional<Address> memory;
-                if (x.op_count == 2 && x.operands[1].type == X86_OP_MEM)
-                    memory = x86_memory_rva(insn[0], x.operands[1].mem, base);
-                else if (x.op_count == 2 && x.operands[0].type == X86_OP_MEM)
-                    memory = x86_memory_rva(insn[0], x.operands[0].mem, base);
-                operands->step(insn[0], memory, bounds);
-            }
+            if (operands)
+                operands->step(insn[0], memory_operand(insn[0], base), bounds);
             // Keep just this instruction, never propagating across even a NOP or a control.
             if (decoder->arch == CS_ARCH_X86)
                 load = x86_data(insn[0]);
@@ -970,7 +1001,8 @@ struct Scanner {
 Result<ScanStats> scan(const IBinaryImage& image, std::span<const std::uint8_t> image_bytes,
                        std::span<const Extent> sorted, const Emit& emit, const Gap& gap,
                        const ProcessedRange& processed_range, const Use& use,
-                       const Pointer& pointer, const CallBounds& bounds, Scope scope) {
+                       const Pointer& pointer, const CallBounds& bounds, const ControlHints& hints,
+                       Scope scope) {
     if (!emit || !gap)
         return make_error("Missing transfer scan callback");
     if (!std::ranges::is_sorted(sorted, {}, &Extent::start) ||
@@ -1031,8 +1063,24 @@ Result<ScanStats> scan(const IBinaryImage& image, std::span<const std::uint8_t> 
     // when the effective section or the reason for an uncovered interval changes.
     std::ranges::sort(boundaries, {}, &Boundary::va);
     const BodyIndex bodies(sorted, scope);
-    Scanner scanner{image,           image_bytes, bodies,  emit,   gap,
-                    processed_range, use,         pointer, bounds, scope};
+    std::optional<CodePaths> paths;
+    if (const auto abi = x64_abi(image); abi != X64Abi::unsupported)
+        paths.emplace(image, image_bytes, abi == X64Abi::sysv, hints, [&](Address rva) {
+            return (bodies.starts_at(rva) && !hints.fragments.contains(rva)) ||
+                   (image.entry_point() >= image.image_base() &&
+                    image.entry_point() - image.image_base() == rva);
+        });
+    Scanner scanner{image,
+                    image_bytes,
+                    bodies,
+                    emit,
+                    gap,
+                    processed_range,
+                    use,
+                    pointer,
+                    bounds,
+                    scope,
+                    paths ? &*paths : nullptr};
     std::set<const Section*> active;
     std::ptrdiff_t present{}, truncated{};
     struct Source {
@@ -1062,42 +1110,61 @@ Result<ScanStats> scan(const IBinaryImage& image, std::span<const std::uint8_t> 
             scanner.skip_rva(rva.start, rva.end, "unmapped");
         return {};
     };
-    RequestedRanges requested{sorted};
-    Address start{};
-    for (auto it = boundaries.begin(); it != boundaries.end();) {
-        const auto end = it->va;
-        do {
-            if (const auto* section = it->section) {
-                if (end == section->virtual_address)
-                    active.insert(section);
-                else
-                    active.erase(section);
-            }
-            present += it->present;
-            truncated += it->truncated;
-            ++it;
-        } while (it != boundaries.end() && it->va == end);
-        const auto next = source();
-        if (next == current)
-            continue;
-        const auto stop = end - scanner.base;
-        if (scope == Scope::image) {
-            if (auto result = visit({start, stop}); !result)
-                return std::unexpected(result.error());
-        } else {
-            while (const auto range = requested.take_before(stop)) {
-                if (auto result = visit(*range); !result)
+    const auto walk = [&]() -> Result<void> {
+        active.clear();
+        present = truncated = 0;
+        current = {};
+        RequestedRanges requested{sorted};
+        Address start{};
+        for (auto it = boundaries.begin(); it != boundaries.end();) {
+            const auto end = it->va;
+            do {
+                if (const auto* section = it->section) {
+                    if (end == section->virtual_address)
+                        active.insert(section);
+                    else
+                        active.erase(section);
+                }
+                present += it->present;
+                truncated += it->truncated;
+                ++it;
+            } while (it != boundaries.end() && it->va == end);
+            const auto next = source();
+            if (next == current)
+                continue;
+            const auto stop = end - scanner.base;
+            if (scope == Scope::image) {
+                if (auto result = visit({start, stop}); !result)
                     return std::unexpected(result.error());
+            } else {
+                while (const auto range = requested.take_before(stop)) {
+                    if (auto result = visit(*range); !result)
+                        return std::unexpected(result.error());
+                }
             }
+            current = next;
+            start = stop;
         }
-        current = next;
-        start = stop;
+        if (scope == Scope::functions) {
+            while (const auto range = requested.take_before(std::numeric_limits<Address>::max()))
+                scanner.skip_rva(range->start, range->end, "unmapped");
+        }
+        return {};
+    };
+    if (paths) {
+        scanner.survey = true;
+        if (auto result = walk(); !result)
+            return std::unexpected(result.error());
+        paths->finish();
+        scanner.survey = false;
     }
-    if (scope == Scope::functions) {
-        while (const auto range = requested.take_before(std::numeric_limits<Address>::max()))
-            scanner.skip_rva(range->start, range->end, "unmapped");
-    }
+    if (auto result = walk(); !result)
+        return std::unexpected(result.error());
     scanner.flush_processed();
+    if (paths) {
+        const auto open = paths->open_runs();
+        scanner.stats.open.assign(open.begin(), open.end());
+    }
     return scanner.stats;
 }
 
@@ -1107,8 +1174,9 @@ Result<ScanStats> scan_transfers(const IBinaryImage& image,
                                  std::span<const std::uint8_t> image_bytes,
                                  std::span<const Extent> sorted, const Emit& emit, const Gap& gap,
                                  const ProcessedRange& processed_range, const Use& use,
-                                 const Pointer& pointer, const CallBounds& bounds) {
-    return scan(image, image_bytes, sorted, emit, gap, processed_range, use, pointer, bounds,
+                                 const Pointer& pointer, const CallBounds& bounds,
+                                 const ControlHints& hints) {
+    return scan(image, image_bytes, sorted, emit, gap, processed_range, use, pointer, bounds, hints,
                 Scope::image);
 }
 
@@ -1117,8 +1185,8 @@ Result<ScanStats> scan_function_transfers(const IBinaryImage& image,
                                           std::span<const Extent> sorted, const Emit& emit,
                                           const Gap& gap, const ProcessedRange& processed_range,
                                           const Use&, const Pointer& pointer,
-                                          const CallBounds& bounds) {
-    return scan(image, image_bytes, sorted, emit, gap, processed_range, {}, pointer, bounds,
+                                          const CallBounds& bounds, const ControlHints& hints) {
+    return scan(image, image_bytes, sorted, emit, gap, processed_range, {}, pointer, bounds, hints,
                 Scope::functions);
 }
 

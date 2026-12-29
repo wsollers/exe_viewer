@@ -6,7 +6,9 @@
 
 #include <cstdint>
 #include <functional>
+#include <map>
 #include <optional>
+#include <set>
 #include <span>
 #include <string>
 #include <string_view>
@@ -76,8 +78,29 @@ struct PointerFact {
     std::optional<PointerSelector> selector;
 };
 
+// Control flow that instructions do not show, such as exception metadata. A
+// handler is a funclet that runs on the frame of another function.
+struct ControlHints {
+    std::vector<std::uint64_t> labels;                // Entered from elsewhere in the function.
+    std::map<std::uint64_t, std::uint64_t> fragments; // Separated part to its function.
+    std::set<std::uint64_t> handlers;
+    std::set<std::uint64_t> opaque; // Functions whose handler data is not understood.
+    std::map<std::uint64_t, std::vector<std::uint64_t>> functions; // Function to its handlers.
+    // A label, or a handler that resumes at one, to the code that can lead there.
+    std::map<std::uint64_t, Extent> guarded;
+};
+
+// Code whose incoming paths are not all known. A value found in it can be a
+// possibility, never the only one. The reason is "unresolved_switch" or
+// "exception_handler".
+struct OpenFlow {
+    std::uint64_t start{}, end{};
+    std::string_view reason;
+};
+
 struct ScanStats {
     std::uint64_t processed{}, unread{}, instructions{};
+    std::vector<OpenFlow> open{}; // Ordered by start, without overlaps.
 };
 
 // Byte bounds from the caller's RSP at the call, including shadow space.
@@ -103,7 +126,8 @@ using CallBounds = std::function<Win64CallBounds(std::uint64_t entry, std::uint6
     const std::function<void(std::uint64_t start, std::uint64_t end, std::string_view reason)>& gap,
     const std::function<void(std::uint64_t start, std::uint64_t end)>& processed_range = {},
     const std::function<void(const CodeAddressUse&)>& use = {},
-    const std::function<void(const PointerFact&)>& pointer = {}, const CallBounds& bounds = {});
+    const std::function<void(const PointerFact&)>& pointer = {}, const CallBounds& bounds = {},
+    const ControlHints& hints = {});
 
 // Scan only the union of recorded body RVAs, accounting for unmapped portions as
 // gaps. Exact aliases count once; other overlaps retain ambiguous ownership.
@@ -115,7 +139,8 @@ using CallBounds = std::function<Win64CallBounds(std::uint64_t entry, std::uint6
     const std::function<void(std::uint64_t start, std::uint64_t end, std::string_view reason)>& gap,
     const std::function<void(std::uint64_t start, std::uint64_t end)>& processed_range = {},
     const std::function<void(const CodeAddressUse&)>& use = {},
-    const std::function<void(const PointerFact&)>& pointer = {}, const CallBounds& bounds = {});
+    const std::function<void(const PointerFact&)>& pointer = {}, const CallBounds& bounds = {},
+    const ControlHints& hints = {});
 
 // For a referenced, unowned destination selected by the caller. Inspect just
 // the instruction at rva, without resynchronizing or claiming coverage. Only

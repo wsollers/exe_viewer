@@ -9,6 +9,8 @@
 - On x64, inspect compatible virtual implementations, receiver and argument values, pointer origins, escape evidence and possible callback invocations. Call-site answers distinguish exact destinations, sets closed under stated assumptions and open results.
 - Call queries and graph walks now flag runtime choices and show the evidence for each target. On x64, a known address can survive a branch or conditional move even if the other arm is unknown. `flow_status` describes what you can follow, separately from strict proof.
 - On Windows x64, `receiver_table_missing` warns when an independently identified virtual table is missing from a site's applicable set. A false flag does not certify completeness.
+- On Windows x64, graph walks cross exception handling: `exception_transfer` rows link a function to its catch, cleanup, filter and `__finally` code, separately from calls. `lookup-function` and call results show handlers and code with unknown entries. Linux landing pads are not read.
+- On x64, call targets now follow pointer values through readable switch tables, loops and, on Windows, exception handlers. Each path can add a candidate; unknown paths stay visible.
 - Check dependency requests, possible providers and gaps in caller coverage before drawing conclusions about other callers.
 - Relate source definitions to inline copies, folded bodies and split ranges. Supply hashed COFF objects, MSVC link maps and build records to clarify ownership and check removal claims.
 - Inspect image protection declarations, Guard table membership and PDB frame and cookie records alongside variable locations.
@@ -18,6 +20,7 @@ See the [whole-image index quick start](docs/USER_GUIDE.md#144-whole-image-index
 
 ### Fixed
 
+- Calls after a `switch` fallthrough, `catch`, `__except` or reassigning loop could be reported as `exact` or `closed` with only one of their possible targets. They now list each known target and stay open unless every path is known. Re-export to a fresh directory to correct older indexes.
 - Windows x64 virtual calls can now recover a target saved in a private stack slot across argument calls, and match receiver reloads from globals and fields. An intervening call that can overwrite a function pointer through its enclosing struct invalidates that evidence. A mutable receiver reload needs independent member-call evidence. These are candidates, not exact bindings.
 - Functions exports recognize more MSVC PDB virtual tables, including local classes, anonymous namespaces and lambda-based implementations. Re-export to a fresh directory for the new evidence and warnings.
 - An x64 argument reloaded after a branch keeps its `stack_load` evidence. `argument_registers` and `stack_argument_paths` distinguish selected pointer values, their selectors and unknown arms from the load itself.

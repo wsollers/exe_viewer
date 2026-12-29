@@ -91,7 +91,8 @@ struct Capture {
 
     auto scan(const Image& image, const Bytes& bytes, std::span<const Extent> ranges = {},
               decltype(&scan_transfers) scanner = scan_transfers,
-              const peelf::index::CallBounds& bounds = {}) {
+              const peelf::index::CallBounds& bounds = {},
+              const peelf::index::ControlHints& hints = {}) {
         return scanner(
             image, bytes, ranges, [&](const Transfer& row) { rows.push_back(row); },
             [&](Address start, Address end, std::string_view reason) {
@@ -99,7 +100,8 @@ struct Capture {
             },
             [&](Address start, Address end) { processed.emplace_back(start, end); },
             [&](const CodeAddressUse& use) { uses.push_back(use); },
-            [&](const peelf::index::PointerFact& fact) { pointers.push_back(fact); }, bounds);
+            [&](const peelf::index::PointerFact& fact) { pointers.push_back(fact); }, bounds,
+            hints);
     }
 
     auto functions(const Image& image, const Bytes& bytes, std::span<const Extent> ranges) {
@@ -422,7 +424,13 @@ TEST(IndexTransfers, LoopHeadersForgetPriorSpillsAndIncomingArgumentValues) {
     image.format_ = peelf::Format::PE;
     Capture c;
     ASSERT_TRUE(c.scan(image, bytes));
-    EXPECT_TRUE(c.rows.back().inputs.empty());
+    // Neither store covers both paths, but the loop leaves both registers alone.
+    for (const auto& input : c.rows.back().inputs) {
+        EXPECT_EQ(input.kind, "incoming");
+        EXPECT_EQ(input.index, input.source_position);
+    }
+    ASSERT_TRUE(c.rows.back().operand);
+    EXPECT_EQ(c.rows.back().operand->spill, std::nullopt);
     EXPECT_TRUE(c.pointers.empty());
 }
 
@@ -945,6 +953,174 @@ TEST(IndexTransfers, ForwardLadderKeepsBothKnownArmsAndTheUnknownDefault) {
     EXPECT_EQ(c.pointers[2].value, 0x1050u);
 }
 
+// The possible values of indirect call operands. An empty value is an unknown path.
+std::vector<std::optional<Address>> choices(const Capture& c) {
+    std::vector<std::optional<Address>> out;
+    for (const auto& p : c.pointers)
+        if (p.role == "source" && p.kind == "selection")
+            out.push_back(p.value);
+    std::ranges::sort(out);
+    return out;
+}
+
+// The code section also covers the callees named by the cases below.
+Image pe(Bytes& bytes) {
+    bytes.resize(std::max<std::size_t>(bytes.size(), 0x100), 0xcc);
+    Image image(Architecture::X86_64, bytes.size());
+    image.format_ = peelf::Format::PE;
+    return image;
+}
+
+TEST(IndexTransfers, UnresolvedJumpKeepsItsFunctionOpen) {
+    for (bool leaves : {false, true}) {
+        Bytes bytes{0x48, 0x8d, 0x05, 0x39, 0, 0, 0}; // lea rax,[1040h]
+        if (leaves)
+            bytes.push_back(0x48); // REX.W marks an epilogue jump
+        bytes.insert(bytes.end(),
+                     {0xff, 0xe1,                                             // jmp rcx
+                      0x48, 0x8d, 0x05, std::uint8_t(0x40 - leaves), 0, 0, 0, // lea rax,[1050h]
+                      0xff, 0xd0});                                           // call rax
+        const auto end = 0x1000 + bytes.size();
+        const auto image = pe(bytes);
+        Capture c;
+        const auto stats = c.scan(image, bytes, std::array{Extent{0x1000, end}});
+        ASSERT_TRUE(stats);
+        const auto& call = *std::ranges::find(c.rows, "indirect_call", &Transfer::kind);
+        ASSERT_TRUE(call.operand);
+        if (leaves) {
+            EXPECT_EQ(call.operand->address, 0x1050u);
+            EXPECT_TRUE(stats->open.empty());
+            continue;
+        }
+        EXPECT_FALSE(call.operand->address);
+        EXPECT_EQ(choices(c), (std::vector<std::optional<Address>>{{}, 0x1050}));
+        ASSERT_EQ(stats->open.size(), 1u);
+        EXPECT_EQ(stats->open[0].start, 0x1000u);
+        EXPECT_EQ(stats->open[0].end, end);
+        EXPECT_EQ(stats->open[0].reason, "unresolved_switch");
+    }
+}
+
+TEST(IndexTransfers, SwitchCasesJoinTheCodeTheyFallInto) {
+    Bytes bytes{0x83, 0xf9, 1,                   // cmp ecx,1
+                0x77, 0x21,                      // ja end
+                0x4c, 0x8d, 0x05, 0x74, 0, 0, 0, // lea r8,[1080h]
+                0x48, 0x8d, 0x15, 0x25, 0, 0, 0, // lea rdx,[table]
+                0x48, 0x63, 0x04, 0x8a,          // movsxd rax,[rdx+rcx*4]
+                0x48, 0x01, 0xd0,                // add rax,rdx
+                0xff, 0xe0,                      // jmp rax
+                0x4c, 0x8d, 0x05, 0x6d, 0, 0, 0, // case 0: lea r8,[1090h]
+                0x41, 0xff, 0xd0,                // case 1: call r8
+                0xc3};                           // end: ret
+    bytes.resize(0x38, 0xcc);
+    bytes.insert(bytes.end(), {0xe4, 0xff, 0xff, 0xff, 0xeb, 0xff, 0xff, 0xff});
+    const std::array body{Extent{0x1000, 0x1027}};
+    const auto image = pe(bytes);
+    Capture c;
+    const auto stats = c.scan(image, bytes, body);
+    ASSERT_TRUE(stats);
+    EXPECT_TRUE(stats->open.empty());
+    EXPECT_EQ(choices(c), (std::vector<std::optional<Address>>{0x1080, 0x1090}));
+
+    // Without the bound, the table has no end and neither has the set.
+    bytes[3] = bytes[4] = 0x90;
+    Capture unbounded;
+    const auto open = unbounded.scan(image, bytes, body);
+    ASSERT_TRUE(open);
+    EXPECT_EQ(open->open.size(), 1u);
+    EXPECT_EQ(choices(unbounded), (std::vector<std::optional<Address>>{{}, 0x1090}));
+}
+
+TEST(IndexTransfers, LoopHeaderJoinsTheValueFromItsBackedge) {
+    Bytes bytes{0x48, 0x8d, 0x1d, 0x39, 0, 0, 0, // lea rbx,[1040h]
+                0xff, 0xd3,                      // loop: call rbx
+                0x48, 0x8d, 0x1d, 0x40, 0, 0, 0, // lea rbx,[1050h]
+                0xff, 0xce,                      // dec esi
+                0x75, 0xf3,                      // jne loop
+                0xc3};
+    const std::array body{Extent{0x1000, 0x1000 + bytes.size()}};
+    const auto image = pe(bytes);
+    Capture c;
+    ASSERT_TRUE(c.scan(image, bytes, body));
+    EXPECT_FALSE(c.rows.front().operand->address);
+    EXPECT_EQ(choices(c), (std::vector<std::optional<Address>>{0x1040, 0x1050}));
+
+    auto reload = bytes;
+    reload[10] = 0x8b; // mov rbx,[1050h]
+    Capture other;
+    ASSERT_TRUE(other.scan(image, reload, body));
+    EXPECT_FALSE(other.rows.front().operand->address);
+    EXPECT_EQ(choices(other), (std::vector<std::optional<Address>>{{}, 0x1040}));
+}
+
+TEST(IndexTransfers, ResumeLabelKeepsValuesThatWereLiveInProtectedCode) {
+    Bytes bytes{0x48, 0x83, 0xec, 0x38,             // sub rsp,56
+                0x48, 0x8d, 0x05, 0x75, 0,    0, 0, // lea rax,[1080h]
+                0x48, 0x89, 0x44, 0x24, 0x20,       // mov [rsp+32],rax
+                0xe8, 0xab, 0,    0,    0,          // protected: call 10c0h
+                0x48, 0x8d, 0x05, 0x74, 0,    0, 0, // lea rax,[1090h]
+                0x48, 0x89, 0x44, 0x24, 0x20,       // mov [rsp+32],rax
+                0xff, 0x54, 0x24, 0x20,             // resume: call [rsp+32]
+                0xc3};
+    bytes.resize(0x30, 0xcc);
+    const Bytes writes{0x48, 0x8d, 0x05, 0x69, 0, 0, 0, // handler: lea rax,[10a0h]
+                       0x48, 0x89, 0x42, 0x20,          // mov [rdx+32],rax
+                       0xc3};
+    const Bytes exposes{0x48, 0x8d, 0x4a, 0x20,    // handler: lea rcx,[rdx+32]
+                        0xe8, 0x87, 0,    0,    0, // call 10c0h
+                        0xc3};
+    const auto run = [&](const Bytes& handler, bool hinted) {
+        auto all = bytes;
+        all.insert(all.end(), handler.begin(), handler.end());
+        peelf::index::ControlHints hints;
+        if (hinted) {
+            hints.labels = {0x1021};
+            hints.guarded = {{0x1021, {0x1010, 0x1015}}, {0x1030, {0x1010, 0x1015}}};
+            hints.handlers = {0x1030};
+            hints.functions = {{0x1000, {0x1030}}};
+        }
+        const std::array bodies{Extent{0x1000, 0x1026}, Extent{0x1030, 0x1000 + all.size()}};
+        const auto image = pe(all);
+        const auto registers = [](Address, Address, std::optional<Address>) {
+            return Win64CallBounds{{}, {}, true};
+        };
+        Capture c;
+        EXPECT_TRUE(c.scan(image, all, bodies, scan_transfers, registers, hints));
+        return c;
+    };
+    const auto resumed = [](const Capture& c) {
+        return *std::ranges::find(c.rows, 0x1021u, &Transfer::site);
+    };
+    // Straight-line code alone proves the last write.
+    EXPECT_EQ(resumed(run(writes, false)).operand->address, 0x1090u);
+
+    const auto c = run(writes, true);
+    EXPECT_FALSE(resumed(c).operand->address);
+    EXPECT_EQ(choices(c), (std::vector<std::optional<Address>>{{}, 0x1080, 0x1090, 0x10a0}));
+
+    // A handler that passes the slot on can leave any value in it.
+    const auto exposed = run(exposes, true);
+    EXPECT_FALSE(resumed(exposed).operand->address);
+    EXPECT_TRUE(std::ranges::contains(choices(exposed), std::nullopt));
+    EXPECT_FALSE(std::ranges::contains(choices(exposed), std::optional<Address>(0x10a0)));
+}
+
+TEST(IndexTransfers, FragmentsHaveNoIncomingArguments) {
+    Bytes bytes{0xff, 0xd0, 0xc3, 0xff, 0xd0, 0xc3};
+    const auto image = pe(bytes);
+    const std::array bodies{Extent{0x1000, 0x1003}, Extent{0x1003, 0x1006}};
+    peelf::index::ControlHints hints;
+    hints.fragments[0x1003] = 0x1000;
+    for (bool separated : {false, true}) {
+        Capture c;
+        ASSERT_TRUE(c.scan(image, bytes, bodies, scan_transfers, {},
+                           separated ? hints : peelf::index::ControlHints{}));
+        const auto call = std::ranges::find(c.rows, 0x1003u, &Transfer::site);
+        ASSERT_NE(call, c.rows.end());
+        EXPECT_EQ(input(*call, "gpr", 0) == nullptr, separated);
+    }
+}
+
 TEST(IndexTransfers, PePointerSourcesAndWritesKeepArgumentAndIndexEvidence) {
     const Bytes bytes{0x48, 0x89, 0x51, 0x08,          // mov [rcx+8],rdx
                       0x48, 0x89, 0x15, 0x35, 0, 0, 0, // mov [1040h],rdx
@@ -1053,8 +1229,9 @@ TEST(IndexTransfers, PeSpilledCursorRequiresTheBackedgeToItsOwnIncrement) {
                       0xc3};                              // end: ret
     Image image(Architecture::X86_64, bytes.size());
     image.format_ = peelf::Format::PE;
+    const std::array ranges{Extent{0x1000, 0x1000 + bytes.size()}};
     Capture c;
-    ASSERT_TRUE(c.scan(image, bytes));
+    ASSERT_TRUE(c.scan(image, bytes, ranges));
     ASSERT_EQ(c.pointers.size(), 2u);
     EXPECT_EQ(c.pointers[0].kind, "frame");
     EXPECT_EQ(c.pointers[1].kind, "table");
@@ -1065,8 +1242,18 @@ TEST(IndexTransfers, PeSpilledCursorRequiresTheBackedgeToItsOwnIncrement) {
     auto bad = bytes;
     ++bad[60];
     Capture other;
-    ASSERT_TRUE(other.scan(image, bad));
+    ASSERT_TRUE(other.scan(image, bad, ranges));
     EXPECT_EQ(other.pointers.size(), 1u);
+    // The callee can reach the cursor once its address is in a register.
+    bad = bytes;
+    bad.insert(bad.begin(), {0x48, 0x8d, 0x4c, 0x24, 0x20}); // lea rcx,[rsp+32]
+    Image longer(Architecture::X86_64, bad.size());
+    longer.format_ = peelf::Format::PE;
+    const std::array whole{Extent{0x1000, 0x1000 + bad.size()}};
+    Capture exposed;
+    ASSERT_TRUE(exposed.scan(longer, bad, whole));
+    EXPECT_FALSE(std::ranges::any_of(exposed.pointers,
+                                     [](const auto& fact) { return fact.kind == "table"; }));
 }
 
 TEST(IndexTransfers, PeZeroExtentDoesNotTurnFilePaddingIntoUnscannedCode) {

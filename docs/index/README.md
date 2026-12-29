@@ -21,6 +21,7 @@ the stated inputs. **Unverified** means code exists but that acceptance case has
 | Manifest inventory, SHA-256, remaps, disposition evidence | Omission, wrong digest, scoped removal and conflict checked | Unverified | Normalized evidence supplied by the build; no automatic parsing of arbitrary compiler logs |
 | [COFF and map evidence](#scoped-removal) | Checked MSVC x64 external and local folds, inline ownership, pre-link removals, substituted objects and conflicting maps | Unverified | No `/GL` IR or arbitrary map formats. Source-only absence needs an exhaustive pinned disposition |
 | [ABI arguments and pointer flow](#destination-and-argument-evidence) | Checked x64 register, stack, aggregate uncertainty, return, forwarding, callback and store witnesses | Unverified | Not a complete argument list, memory history or lifetime proof |
+| [Control flow and exceptions](#control-flow-and-exceptions) | Checked MSVC x64 Debug and optimized switch fallthrough, C++ and SEH handlers, reassigning loops, catch-body calls and repeated parallel exports | Switches and loops only; landing pads are not read | A permitted transfer is not an observed throw. Unsupported handlers and unreadable jumps keep their function open |
 | [Runtime choices](#runtime-choices) | Checked MSVC x64 conditional branches, moves, partial and duplicate targets, table cells, receiver slots and two-way walks | Unverified | Static paths only. Neither a live choice nor an exhaustive path predicate |
 | [Code owners and call locations](#code-ownership-and-physical-calls) | MSVC x64 mixed contributions, EXE/DLL imports, callbacks, lexical variables and ambiguous bodies | Unverified | Declarations, static evidence and request hints, not authenticated ownership or observed execution |
 | [Frame and cookie evidence](#lazy-pdb-detail-opt-in) | Checked x64 frame layout and variable locations against PDB witnesses | Unverified | Site checks, per-variable protection and runtime enforcement unknown |
@@ -226,7 +227,8 @@ Compiler relations without an exact PC are not turned into instruction edges.
 `walk-functions` follows `main` to `far_call` to `direct_target` or traverses
 the same chain backwards. It expands each body once in breadth-first order,
 retains recursion and repeated sites, and reports `depth_limit_reached` separately
-from result pagination. Use positive `depth` and an optional positive `limit`;
+from result pagination. On x64 PE it also crosses
+[exception transfers](#control-flow-and-exceptions), as rows of their own. Use positive `depth` and an optional positive `limit`;
 resume an incomplete page with its `continuation` and the same request. Inspect
 `confidence` per edge: `definite` is a static binding, `candidate` includes tails,
 ambiguous ownership and pointer or virtual alternatives, and `unknown` preserves
@@ -758,18 +760,86 @@ The last request needs a functions index. The schema 3 reader can project
 existing pointer and virtual evidence without modifying an older publication
 with `virtual_source`. Selector fields are null where not recorded. Re-export
 to a fresh directory for `pointer_arm` and previously discarded arms. Do not
-merge old and new shards. The forward pass retains one witness per address
+merge old and new shards. The analysis retains one witness per address
 definition and a marker for unknown input, not every nested branch predicate.
-Unrecognized joins, incompatible frames, clobbers, loop headers and decode
-gaps can still lose paths. No change to strict closure, caller completeness,
-execution observations or the separate `unresolved-sites` diagnostic.
+Incompatible frames, clobbers and decode gaps can still lose paths. No change
+to caller completeness, execution observations or the separate
+`unresolved-sites` diagnostic.
+
+### Control flow and exceptions
+
+A value reaches an x64 call along every path, not only along the instructions
+printed above it. The indexer joins values at branch targets, at the cases of a
+switch whose table it can read, at loop headers and, in x64 PE images, where an
+exception handler resumes. Each distinct address becomes one alternative.
+A path whose source is unknown becomes an unknown arm.
+
+Two additive tables record what it could not follow and what the exception
+runtime can do:
+
+| Table | Meaning |
+|---|---|
+| `open_flow` | Intervals `start` to `end` with an incoming path that is not known. `unresolved_switch`: an indirect jump in the function has targets that no readable table describes. `exception_handler`: the function has handler data in an unsupported format. |
+| `exception_flow` | One row per function, `handler`, `kind` and `metadata` record. `start` and `end` bound the protected code; `range_count` says how many protected ranges lie between them. The `exception_transfer` view adds `source_body_id` and `target_body_id`. |
+
+Inside an `open_flow` interval a register value is a possibility, never a proof.
+The site stays `open` with `incoming_paths_incomplete`, or with the reason of its
+candidates. A direct call, or an import or pointer slot encoded in the instruction
+itself, keeps its proof. An import carried in a register still shows
+`flow_status:"external"` if no provider was found; read `proof_reason` with it.
+
+`exception_flow.kind` says how the runtime enters `handler`:
+
+| `kind` | Handler |
+|---|---|
+| `catch` | A catch block, compiled as a separate funclet on the frame of the function. `type_descriptor` is null for `catch (...)`. |
+| `unwind`, `finally`, `filter` | A cleanup, `__finally` or filter funclet on the same frame. |
+| `destructor` | An ordinary function that the unwinder calls. |
+| `except` | A label inside the function itself. `target_body_id` is null. |
+
+`provider` names the metadata format: `fh3` or `fh4` for C++ frame handlers, or
+`c_scope` for the C scope table. These rows are **not** calls. They never appear
+in `call`, `callers-of` or `callees-of`, and do not add to caller inventories.
+`walk-functions` crosses them in both directions as
+`entity:"exception_transfer"` and spends one level of `depth`. A call made in a
+catch block therefore leads back to the function that contains the `try`.
+`lookup-function` lists `exception_handlers`, `exception_parents` and
+`open_flow`. A call result inside a funclet has `exception_parents`, and one
+inside an open interval has `open_flow`. A transfer says that the metadata
+permits it, not that an exception is ever thrown there.
+
+```jsonl
+{"request":"down","scope":"image-1","question":"walk-functions","name":"guarded","direction":"callees","depth":2}
+{"request":"up","scope":"image-1","question":"walk-functions","name":"recover","direction":"callers","depth":2}
+```
+
+These names come from
+[`index_control_flow.py`](../../tests/integration/index_control_flow.py), which
+also holds the switch, exception and loop cases. For instance, `after_catch`
+sets a pointer to `f1`, calls something that can throw, and sets it to `f0` in
+a `catch`. Unoptimized code calls through one instruction. That site now lists
+both functions and stays open; before, it reported `f0` or `f1` as exact.
+
+The coverage family `exception_flow` counts runtime functions with a language
+handler. Its gaps are `unsupported_unwind_data`, `invalid_chained_unwind`,
+`truncated_handler_data`, `unsupported_handler_data`, `ambiguous_handler_owner`
+and `handler_data_limit`.
+
+Limits:
+
+- A join keeps at most 16 alternatives, then adds an unknown arm. A function keeps at most 4,096 joins with state, 256 stack words at each and 64 protected ranges. Past a limit the value becomes unknown, not exact.
+- Values that a handler can observe are joined at the point where it resumes. Which protected instruction threw is not modeled.
+- ELF landing pads (LSDA) are not read. ELF functions named `*.cold` are treated as parts of a function with unknown input.
+- On ELF, operand flow in an open interval keeps its earlier behavior, but its proofs are withheld in the same way.
+- Indexes exported before this feature have neither table. Queries on them omit the new fields. Re-export to correct old `exact` answers.
 
 ### Destination and argument evidence
 
 `call_answer` has one row per physical `(image_id,site)`. `exact` identifies
 one body by operand, resolved jump chain or uniquely bound pinned import.
 `closed` is conditional on the JSON string array in `assumptions`. The supported
-cases are a fully bound local address selection, a bounded read-only pointer
+cases are a fully bound local address selection with no unknown arm outside
+[open control flow](#control-flow-and-exceptions), a bounded read-only pointer
 table, a constant lookup against a unique pinned provider and conditional
 MSVC receiver tables as described below. `open` always
 has a `reason`; its candidates are **not**

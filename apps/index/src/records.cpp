@@ -5,6 +5,7 @@
 #include "schema.hpp"
 #include "symbol_detail.hpp"
 
+#include <peelf/analysis/graphs/pe_exceptions.hpp>
 #include <peelf/analysis/graphs/transfers.hpp>
 #include <peelf/foundation/endian_reader.hpp>
 #include <peelf/images/common/shared_image.hpp>
@@ -341,6 +342,7 @@ class Collector final : public Sink {
     void inventory();
     void scan(const IBinaryImage&, std::span<const std::uint8_t>);
     void unwind(const IBinaryImage&, Number length);
+    ControlHints control_flow(const IBinaryImage&, std::span<const std::uint8_t>);
     void record_bodies(const IBinaryImage&, Number length);
     void missing(std::string family, std::string code, std::string needed) {
         gap({family, {}, family, code, needed, {}, {}});
@@ -756,6 +758,57 @@ void Collector::record_bodies(const IBinaryImage& image, Number length) {
                 bodies_.size()});
 }
 
+// Exception handlers and separated parts run in the middle of a function,
+// although no instruction shows how they are entered.
+ControlHints Collector::control_flow(const IBinaryImage& image,
+                                     std::span<const std::uint8_t> bytes) {
+    if (image.format() == Format::ELF) {
+        ControlHints hints;
+        for (const auto& s : image.symbols()) {
+            const auto cold = s.name.find(".cold");
+            if (s.type == 2 && s.virtual_address > image.image_base() && cold != s.name.npos &&
+                (cold + 5 == s.name.size() || s.name[cold + 5] == '.')) {
+                const auto rva = s.virtual_address - image.image_base();
+                hints.fragments.try_emplace(rva, rva);
+            }
+        }
+        return hints;
+    }
+    auto flow = pe_exceptions(image, bytes);
+    if (!flow.functions)
+        return std::move(flow.hints);
+    const auto ev = evidence("x64 unwind and language handler data");
+    for (const auto& edge : flow.edges) {
+        consume();
+        out_.add(0, [=, image_id = id_](Database& db) {
+            db.run("INSERT INTO exception_flow VALUES(?,?,?,?,?,?,?,?,?,?,?)", image_id,
+                   hex(edge.function), hex(edge.handler), edge.kind, edge.provider,
+                   hex(edge.metadata), address(edge.type), address(edge.start), address(edge.end),
+                   edge.ranges, ev);
+        });
+    }
+    std::set<Number> lost;
+    for (const auto& loss : flow.losses) {
+        lost.insert(loss.function);
+        gap({"exception_flow",
+             {},
+             "language handler data",
+             std::string(loss.reason),
+             "C++ FH3 or FH4 function info, a C scope table or a stack cookie record",
+             loss.function,
+             loss.function});
+    }
+    counts({"exception_flow",
+            {},
+            "x64 runtime functions with a language handler",
+            flow.functions,
+            flow.functions,
+            flow.functions - std::min<Number>(flow.functions, lost.size()),
+            0,
+            lost.size()});
+    return std::move(flow.hints);
+}
+
 void Collector::scan(const IBinaryImage& image, std::span<const std::uint8_t> bytes) {
     std::vector<Extent> extents;
     std::vector<Extent> covered;
@@ -782,6 +835,7 @@ void Collector::scan(const IBinaryImage& image, std::span<const std::uint8_t> by
         if ((it == covered.begin() || std::prev(it)->end <= target) && !inspected.contains(target))
             pending.insert(target);
     };
+    const auto hints = control_flow(image, bytes);
     const auto ev = evidence(code_ ? "recorded functions:capstone-5.0.6"
                                    : "executable sections:capstone-5.0.6");
     const auto abi = x64_abi(image) == X64Abi::windows ? "windows_x64" : "sysv_x64";
@@ -895,12 +949,21 @@ void Collector::scan(const IBinaryImage& image, std::span<const std::uint8_t> by
         },
         [&](Number entry, Number site, std::optional<Number> target) {
             return facts_.call_bounds(image, bytes, entry, site, target);
-        });
+        },
+        hints);
     if (!result) {
         missing("transfers", "unsupported_decoder", result.error().message);
         if (!code_)
             return;
         missing("function_bytes", "unsupported_decoder", result.error().message);
+    } else {
+        for (const auto& open : result->open) {
+            consume();
+            out_.add(0, [=, image_id = id_](Database& db) {
+                db.run("INSERT INTO open_flow VALUES(?,?,?,?,?)", image_id, hex(open.start),
+                       hex(open.end), open.reason, ev);
+            });
+        }
     }
     if (code_) {
         if (result && extents.empty())

@@ -20,6 +20,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <tuple>
 #include <unordered_set>
 #include <utility>
 
@@ -336,7 +337,7 @@ std::string gap_query(std::string_view question, bool grouped, bool site, bool c
                    "'call','indirect_call','imports','delay_imports','exports','pdb.signature',"
                    "'pdb.tpi','pdb.class','pdb.thunk','rtti','lines','inline','thunk','class',"
                    "'class_base','vtable','vtable_slot','data_"
-                   "slots')";
+                   "slots','exception_flow')";
             if (site)
                 sql += " AND (start IS NULL OR (start<=?2 AND (end>?2 OR (end IS NULL AND "
                        "start=?2))))";
@@ -581,6 +582,10 @@ WHERE (owner_definition_id=:definition_id OR instance_id IN
   AND kind='{}' ORDER BY evidence_id
 )sql";
 
+bool exceptions_recorded(sqlite3* db) {
+    return Statement(db, "SELECT 1 FROM sqlite_schema WHERE name='exception_transfer'").next();
+}
+
 struct FunctionDetails {
     explicit FunctionDetails(sqlite3* db)
         : names(db, "SELECT kind,spelling FROM name WHERE definition_id=:definition_id "
@@ -625,7 +630,21 @@ struct FunctionDetails {
             SELECT * FROM function_protection WHERE image_id=:image_id AND body_id IN bodies
             UNION ALL SELECT * FROM function_protection
               WHERE image_id=:image_id AND body_id IS NULL AND NOT EXISTS(SELECT 1 FROM bodies)
-            ORDER BY body_id,entry_evidence_id)sql") {}
+            ORDER BY body_id,entry_evidence_id)sql") {
+        if (!exceptions_recorded(db))
+            return;
+        handlers.emplace(db, std::string(function_bodies) + R"sql(
+            SELECT * FROM exception_transfer WHERE source_body_id IN bodies
+            ORDER BY source_body_id,handler,kind,metadata)sql");
+        protected_by.emplace(db, std::string(function_bodies) + R"sql(
+            SELECT * FROM exception_transfer WHERE target_body_id IN bodies
+            ORDER BY target_body_id,function,kind,metadata)sql");
+        open_flow.emplace(db, std::string(function_bodies) + R"sql(
+            SELECT r.body_id,o.start,o.end,o.reason,o.evidence_id
+            FROM body_range r CROSS JOIN body b ON b.id=r.body_id
+            CROSS JOIN open_flow o ON o.image_id=b.image_id AND o.start<r.end AND o.end>r.start
+            WHERE r.body_id IN bodies ORDER BY r.body_id,o.start)sql");
+    }
 
     void append(std::string& json, const Statement& row, CodeProvenance& owners) {
         names.append_related(json, "names", row);
@@ -638,10 +657,16 @@ struct FunctionDetails {
         callees.append_related(json, "compiler_callees", row);
         graph.append_related(json, "graph", row);
         protections.append_related(json, "protections", row);
+        if (handlers) {
+            handlers->append_related(json, "exception_handlers", row);
+            protected_by->append_related(json, "exception_parents", row);
+            open_flow->append_related(json, "open_flow", row);
+        }
     }
 
     Statement names, instances, ranges, aliases, peers, signatures, callers, callees, graph,
         protections;
+    std::optional<Statement> handlers, protected_by, open_flow;
 };
 
 Plan lookup_function(bool by_name) {
@@ -778,6 +803,9 @@ struct CallFlow {
                 WHERE s.image_id=:image_id AND s.site=:site AND g.missing_table
                   AND NOT EXISTS(SELECT 1 FROM receiver_store r WHERE r.image_id=s.image_id AND r.site=s.site)
                 LIMIT 1)sql");
+        if (exceptions_recorded(db))
+            open_flow.emplace(db, "SELECT start,end,reason,evidence_id FROM open_flow WHERE "
+                                  "image_id=:image_id AND start<=:site AND end>:site");
     }
 
     void append(std::string& json, const Statement& row, CodeProvenance& owners) {
@@ -804,6 +832,8 @@ struct CallFlow {
                 summary += missing_table->next() ? R"(,"receiver_table_missing":true)"
                                                  : R"(,"receiver_table_missing":false)";
             }
+            if (open_flow)
+                open_flow->append_related(summary, "open_flow", row);
         }
         json += ',';
         json.append(summary, 1);
@@ -812,7 +842,7 @@ struct CallFlow {
     }
 
     Statement proof, choices, pointers, receivers;
-    std::optional<Statement> missing_table;
+    std::optional<Statement> missing_table, open_flow;
     std::string image, site, summary;
 };
 
@@ -866,6 +896,13 @@ struct CallDetails {
             flow.emplace(
                 db, edge, answers,
                 Statement(db, "SELECT 1 FROM sqlite_schema WHERE name='pointer_arm'").next());
+        if (exceptions_recorded(db))
+            handled.emplace(db, std::format(R"sql(
+                SELECT x.* FROM transfer_body t CROSS JOIN exception_transfer x
+                  ON x.image_id=t.image_id AND x.target_body_id=t.body_id
+                WHERE t.image_id=:image_id AND t.site=:site AND t.role='caller' {}
+                ORDER BY x.target_body_id,x.function,x.kind,x.metadata)sql",
+                                            edge ? "AND t.body_id=:source_body_id" : ""));
         if (answers) {
             if (Statement(db, "SELECT 1 FROM sqlite_schema WHERE name='argument_signature'")
                     .next()) {
@@ -926,6 +963,8 @@ struct CallDetails {
         source.append_related(json, "source", row);
         frames.append_related(json, "innermost", row, &owners);
         append_thunks(json, row);
+        if (handled)
+            handled->append_related(json, "exception_parents", row);
         if (flow)
             flow->append(json, row, owners);
         if (arguments) {
@@ -951,7 +990,7 @@ struct CallDetails {
     Statement callers, targets, aliases, types, source, frames, hop;
     std::optional<CallFlow> flow;
     std::optional<Statement> arguments, stack, sources, contexts, destinations, lines;
-    std::optional<Statement> signatures, inputs, actuals, escapes;
+    std::optional<Statement> signatures, inputs, actuals, escapes, handled;
 };
 
 std::string selected_bodies(const Fields& fields) {
@@ -1338,25 +1377,39 @@ class FunctionWalk {
           peer_(direction_ == "callers" ? "source_body_id" : "target_body_id"),
           edges_(db, std::string(direction_ == "callers" ? incoming_edges : outgoing_edges) +
                          edge_details) {
+        if (exceptions_recorded(db))
+            exceptions_.emplace(db, direction_ == "callers"
+                                        ? "SELECT * FROM exception_transfer WHERE target_body_id=?1 "
+                                          "ORDER BY image_id,function,kind,metadata"
+                                        : "SELECT * FROM exception_transfer WHERE source_body_id=?1 "
+                                          "ORDER BY image_id,handler,kind,metadata");
         while (roots.next())
             enqueue(roots.value("id"));
     }
 
     bool next() {
-        while (depth_ == 0 || !edges_.next()) {
+        // The calls of one body come first, then its exception transfers.
+        while (depth_ == 0 || !row().next()) {
+            if (depth_ != 0 && exceptions_ && !exception_) {
+                exception_ = true;
+                exceptions_->restart(*body_);
+                continue;
+            }
             if (frontier_.empty())
                 return false;
-            const auto [body, depth] = frontier_.front();
+            std::tie(body_, depth_) = frontier_.front();
             frontier_.pop_front();
-            depth_ = depth;
-            edges_.restart(*body);
+            exception_ = false;
+            edges_.restart(*body_);
         }
-        if (!edges_.is_null(peer_))
-            enqueue(edges_.value(peer_));
+        if (!row().is_null(peer_))
+            enqueue(row().value(peer_));
         return true;
     }
 
-    const Statement& row() const { return edges_; }
+    Statement& row() { return exception_ ? *exceptions_ : edges_; }
+    // The row is a transfer by the exception runtime, not a call.
+    bool exception() const { return exception_; }
 
     void append(std::string& json, bool summary, bool complete = true) const {
         put(json, "direction", direction_);
@@ -1386,6 +1439,9 @@ class FunctionWalk {
     std::int64_t limit_;
     std::string_view peer_;
     Statement edges_;
+    std::optional<Statement> exceptions_;
+    const std::string* body_{};
+    bool exception_{};
     std::int64_t depth_{};
     bool stopped_{};
     std::unordered_set<std::string> seen_;
@@ -1790,9 +1846,16 @@ void run(sqlite3* db, bool functions, QueryInputs& inputs, const Fields& fields,
             }
             std::string result = base;
             put(result, "type", "result");
-            put(result, "entity", selection.entity);
+            const bool exception = walk && walk->exception();
+            put(result, "entity", exception ? "exception_transfer" : selection.entity);
             const auto& rows = walk ? walk->row() : selection_rows;
             rows.append_fields(result);
+            if (exception) {
+                for (const auto* side : {"source", "target"})
+                    result += std::format(
+                        R"(,"{}_code_provenance":{})", side,
+                        owners.body(rows.optional_text(std::string(side) + "_body_id")).json());
+            }
             if (symbols || flow || details || function_details ||
                 selection.entity == "function_state") {
                 const auto body = rows.optional_text("body_id");
@@ -1812,7 +1875,7 @@ void run(sqlite3* db, bool functions, QueryInputs& inputs, const Fields& fields,
                 result += R"(,"code_provenance":)" + owner.json();
                 result += R"(,"procedure_code_provenance":)" + owners.scope(proc).json();
             }
-            if (description && !symbols) {
+            if (description && !symbols && !exception) {
                 const auto caller =
                     walk ? rows.optional_text("source_body_id") : std::string_view{};
                 const auto callee = walk ? rows.optional_text("target_body_id")
@@ -1883,14 +1946,15 @@ void run(sqlite3* db, bool functions, QueryInputs& inputs, const Fields& fields,
             } else {
                 if (walk) {
                     walk->append(result, false);
-                    current = rows.value("confidence") == "unknown" ? "unknown" : "matched";
+                    current =
+                        !exception && rows.value("confidence") == "unknown" ? "unknown" : "matched";
                     put(result, "status", current);
                 } else {
                     current = rows.value("status");
                 }
                 if (function_details)
                     function_details->append(result, rows, owners);
-                if (call_details)
+                if (call_details && !exception)
                     call_details->append(result, rows, owners);
             }
             merge_status(status, current);

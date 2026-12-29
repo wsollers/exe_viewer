@@ -350,11 +350,24 @@ void assess_receivers(Database& db) {
                        WHERE v.image_id=p.image_id AND v.site=p.site)
           AND p.owners=(SELECT count(*) FROM transfer_body b LEFT JOIN instance i
                         ON i.body_id=b.body_id AND i.kind<>'inline'
-                        WHERE b.image_id=p.image_id AND b.site=p.site AND b.role='caller');
+                        WHERE b.image_id=p.image_id AND b.site=p.site AND b.role='caller')
+          AND NOT EXISTS(SELECT 1 FROM temp.open_site o WHERE o.image_id=p.image_id AND o.site=p.site);
     )sql");
 }
 
 void assess_calls(Database& db) {
+    // Not every path into these sites is known. Values carried to one are
+    // possible, but only an operand encoded in the instruction can be proven.
+    db.exec(R"sql(
+        CREATE TEMP TABLE open_site(image_id TEXT, site TEXT, PRIMARY KEY(image_id,site)) WITHOUT ROWID;
+        INSERT INTO open_site SELECT c.image_id,c.site
+        FROM open_flow o CROSS JOIN call_site c
+          ON c.image_id=o.image_id AND c.site>=o.start AND c.site<o.end
+        CROSS JOIN transfer t ON t.image_id=c.image_id AND t.site=c.site
+        WHERE t.kind NOT IN ('direct_call','tail_candidate') AND t.target IS NULL
+          AND (t.slot IS NULL OR EXISTS(SELECT 1 FROM call_operand p WHERE p.image_id=t.image_id
+                                        AND p.site=t.site AND p.guard_slot IS NOT NULL));
+    )sql");
     assess_receivers(db);
     // A unique entry is a physical destination even if several logical names
     // share it. Do not infer a unique entry from the first matching range.
@@ -366,7 +379,8 @@ void assess_calls(Database& db) {
             ELSE 'thunk_chain' END
         WHERE resolution IN ('direct_address','address_operand','via_thunk') AND target IS NOT NULL
           AND (SELECT count(*) FROM body_entry b WHERE b.image_id=c.image_id AND b.entry=c.target)=1
-          AND NOT EXISTS(SELECT 1 FROM call_candidate p WHERE p.image_id=c.image_id AND p.site=c.site);
+          AND NOT EXISTS(SELECT 1 FROM call_candidate p WHERE p.image_id=c.image_id AND p.site=c.site)
+          AND NOT EXISTS(SELECT 1 FROM temp.open_site x WHERE x.image_id=c.image_id AND x.site=c.site);
 
         -- Check the module inventory as well as the surviving candidates. A
         -- missing or mismatched second provider is still a naming collision.
@@ -392,10 +406,12 @@ void assess_calls(Database& db) {
           GROUP BY b.image_id,b.site HAVING count(*)=1
         )
         UPDATE call_site AS c SET target_proof=p.proof FROM proven p
-        WHERE c.image_id=p.image_id AND c.site=p.site AND c.target IS NULL;
+        WHERE c.image_id=p.image_id AND c.site=p.site AND c.target IS NULL
+          AND NOT EXISTS(SELECT 1 FROM temp.open_site x WHERE x.image_id=c.image_id AND x.site=c.site);
 
-        -- A conditional address merge retains each defining instruction. An
-        -- unbound alternative, skipped instruction or loop defeats this proof.
+        -- An address merge retains each defining instruction. The decoder adds
+        -- an unbound alternative for each path it could not follow. That, a
+        -- skipped instruction or an open interval defeats this proof.
         WITH choices AS (
           SELECT p.image_id,p.site,p.entry FROM pointer_source p
           JOIN transfer_body o ON o.image_id=p.image_id AND o.site=p.site AND o.role='caller'
@@ -405,13 +421,11 @@ void assess_calls(Database& db) {
             AND EXISTS(SELECT 1 FROM decoded_range d WHERE d.image_id=p.image_id
                        AND d.start=(SELECT max(start) FROM decoded_range WHERE image_id=p.image_id
                                     AND start<=p.entry) AND d.end>p.site)
-            AND NOT EXISTS(SELECT 1 FROM transfer t WHERE t.image_id=p.image_id
-                           AND t.site>=p.entry AND t.site<r.end AND (t.kind='dispatch' OR
-                           (t.target>=p.entry AND t.target<=t.site AND t.kind NOT IN ('direct_call','indirect_call'))))
+            AND NOT EXISTS(SELECT 1 FROM temp.open_site x WHERE x.image_id=p.image_id AND x.site=p.site)
             AND NOT EXISTS(SELECT 1 FROM gap g WHERE g.image_id=p.image_id AND g.family='remaining_records')
           GROUP BY p.image_id,p.site
           HAVING count(*)>=2 AND count(*)=count(DISTINCT p.evidence_id)
-            AND min(p.definition>=p.entry AND p.definition<p.site)
+            AND min(p.definition>=p.entry AND p.definition<r.end)
             AND min(EXISTS(SELECT 1 FROM address_use a WHERE a.image_id=p.image_id
                        AND a.site=p.definition AND a.target=p.value AND a.kind='lea'))
             AND min((SELECT count(*) FROM pointer_target t WHERE t.source_id=p.evidence_id
@@ -443,6 +457,7 @@ void assess_calls(Database& db) {
         )
         UPDATE call_site AS c SET target_proof='readonly_table' FROM complete x
         WHERE c.image_id=x.image_id AND c.site=x.site AND c.target IS NULL AND c.import_id IS NULL
+          AND NOT EXISTS(SELECT 1 FROM temp.open_site o WHERE o.image_id=x.image_id AND o.site=x.site)
           AND NOT EXISTS(SELECT 1 FROM gap g WHERE g.image_id=x.image_id AND g.family='remaining_records')
           AND NOT EXISTS(SELECT 1 FROM call_candidate t WHERE t.image_id=x.image_id AND t.site=x.site
                          AND t.kind<>'table')
@@ -452,9 +467,13 @@ void assess_calls(Database& db) {
         UPDATE call_site AS c SET target_reason=CASE
           WHEN resolution='ambiguous_import' THEN 'ambiguous_import'
           WHEN import_id IS NOT NULL THEN CASE WHEN EXISTS(
+             SELECT 1 FROM temp.open_site x WHERE x.image_id=c.image_id AND x.site=c.site)
+             THEN 'incoming_paths_incomplete' WHEN EXISTS(
              SELECT 1 FROM call_candidate t WHERE t.image_id=c.image_id AND t.site=c.site)
              THEN 'import_binding_not_unique_or_unverified' ELSE 'import_provider_not_identified' END
           WHEN target IS NOT NULL THEN CASE WHEN EXISTS(
+             SELECT 1 FROM temp.open_site x WHERE x.image_id=c.image_id AND x.site=c.site)
+             THEN 'incoming_paths_incomplete' WHEN EXISTS(
              SELECT 1 FROM body_entry b WHERE b.image_id=c.image_id AND b.entry=c.target)
              THEN 'ambiguous_target_body' ELSE 'target_body_not_identified' END
           WHEN EXISTS(SELECT 1 FROM virtual_target v WHERE v.image_id=c.image_id AND v.site=c.site)
@@ -492,6 +511,7 @@ void assess_calls(Database& db) {
         )
         INSERT INTO caller_totals
         SELECT body_id,sum(n),sum(missing) FROM totals GROUP BY body_id;
+        DROP TABLE temp.open_site;
     )sql");
 }
 

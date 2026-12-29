@@ -22,6 +22,7 @@ peelf_module(peelf_analysis
     src/graphs/argument_flow.cpp
     src/graphs/receiver_flow.cpp
     src/graphs/image_facts.cpp
+    src/graphs/pe_exceptions.cpp
     src/graphs/class_facts.cpp
     src/languages/clr_metadata.cpp
     src/operations/decompile.cpp

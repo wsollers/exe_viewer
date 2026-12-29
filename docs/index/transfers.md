@@ -60,6 +60,13 @@ operand independently of the transfer kind:
   helper slot is evidence, not a destination. Lost provenance at joins, writes,
   unsupported operations or decoder gaps does not justify falling back to an
   arbitrary displacement. This is not a general interprocedural value analysis.
+* Operand tracking takes two passes over x64 code. The first collects loops, readable
+  jump tables, labels and handler stores; the second reports. A function with loops is
+  read once more so that a value from a backedge reaches the loop header. An optional
+  `ControlHints` argument supplies labels and funclets known from unwind data.
+  `ScanStats::open` lists intervals with an unknown incoming path. No register address
+  is reported as the only value there. See
+  [control flow and exceptions](README.md#control-flow-and-exceptions).
 
 The [post-merge resolver](README.md#call-evidence-and-read-only-queries) preserves
 these raw facts. The Windows x64 [compiler oracle](../../tests/fixtures/call_facts/README.md)
@@ -74,7 +81,7 @@ completeness. The following are export-time results, not runtime observations.
 | Form | Verified evidence | Remaining gap |
 |---|---|---|
 | Register or spilled virtual call, including Guard dispatch | Receiver-relative load, slot offset, distinct primary/secondary base tables, virtual base adjustment, member thunk and cross-image override | A complete nonempty partition depends on the [receiver assumptions](README.md#destination-and-argument-evidence). A missing class leaves the physical union open, even if its other logical contexts close. |
-| Function-pointer branch or indexed table | Local address alternatives and bounded read-only cells with relocations. Repeated witnesses for the same cell count once. [Runtime choices](README.md#runtime-choices) keep a bound arm alongside missing cells or an unknown address. | Partial and mutable tables, unbounded loads and incomplete joins remain open. |
+| Function-pointer branch or indexed table | Local address alternatives and bounded read-only cells with relocations. Repeated witnesses for the same cell count once. [Runtime choices](README.md#runtime-choices) keep a bound arm alongside missing cells or an unknown address. | Partial and mutable tables, unbounded loads and joins with an unknown path remain open. |
 | Parameter, object field, global and registry | Synthetic builds corroborate selected writes, argument positions, typed returns, recursive forwarding and candidate bodies. | Passing is not retention. An untyped return can support candidates, not escape. Observed writes do not prove that every writer was found. |
 | Imported, delayed, dynamically looked-up and callback targets | Pinned import/export joins, constant lookup, function argument and cross-image parameter-call paths | An unresolved provider or callback input is not a unique target. A registration is not a callback invocation. |
 

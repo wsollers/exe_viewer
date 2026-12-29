@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause
 #pragma once
 
+#include "code_paths.hpp"
 #include "x86_register.hpp"
 
 #include <peelf/analysis/graphs/transfers.hpp>
@@ -29,8 +30,11 @@ class X64OperandFlow {
         std::optional<Rva> address;
         Selector selector;
     };
-    // One witness per defining instruction, plus a null key for an unknown arm.
-    using Addresses = std::map<std::optional<Rva>, Arm>;
+    // One witness per defining instruction, or per incoming argument, plus a
+    // null key for an unknown arm. An argument arm has no address.
+    using ArmKey = std::pair<std::optional<Rva>, std::optional<Rva>>;
+    using Addresses = std::map<ArmKey, Arm>;
+    static constexpr std::size_t max_choices = 16;
     enum class Source {
         opaque,
         address,
@@ -77,6 +81,25 @@ class X64OperandFlow {
         Selector selector;
         bool compatible{true}, private_homes{true}, merged{};
     };
+    static constexpr std::size_t max_joins = 4096, max_homes = 256, max_guarded = 64;
+
+  public:
+    // Values that reach a loop header along its backedges, found by a pass
+    // that assumed nothing about them. Absent locations are unknown.
+    struct Back {
+        Offset rsp{};
+        Rva frame{};
+        std::map<unsigned, Value> registers;
+        std::map<Offset, Value> homes;
+        bool compatible{true};
+    };
+    using Backs = std::map<Rva, Back>;
+
+  private:
+    const CodePaths& paths_;
+    const Backs* refined_{};
+    Backs* collect_{};
+    bool open_{}, reached_{};
     std::array<Value, 16> regs_{};
     std::array<Value, 16> vectors_{};
     std::map<Offset, Value> homes_;
@@ -99,6 +122,14 @@ class X64OperandFlow {
     std::map<Rva, Rva> reads_;
     std::map<Rva, Rva> globals_;
     std::map<Rva, Incoming> joins_;
+    // Every value a stack home had inside code that an exception can leave.
+    struct Guarded {
+        Extent range;
+        Offset rsp{};
+        Rva frame{};
+        std::map<Offset, Value> homes;
+    };
+    std::vector<Guarded> guarded_;
     Selector path_;
     struct StackStep {
         Rva start{}, header{}, step{}, stride{};
@@ -145,7 +176,6 @@ class X64OperandFlow {
         regs_.fill({});
         vectors_.fill({});
         regs_[4] = fresh(Source::frame);
-        incoming_ = 0;
         frame_ = 0;
         private_homes_ = false;
     }
@@ -178,27 +208,113 @@ class X64OperandFlow {
         return v;
     }
 
-    Value combine(const Value& a, const Value& b, const Selector& first, const Selector& second) {
-        if (!a.materialized() && !b.materialized())
-            return {};
-        if (a.materialized() != b.materialized() && (!first || !second))
-            return {};
-        if (a.token == b.token && a.definition == b.definition)
+    static bool same(const Value& a, const Value& b) {
+        return a.token && a.token == b.token && a.definition == b.definition &&
+               a.source == b.source && a.width == b.width;
+    }
+
+    // Every justified arm survives, and any side without one stays an unknown
+    // arm. An argument is an arm only beside another candidate. Otherwise each
+    // partly overwritten register would look like a selection.
+    Value combine(const Value& a, const Value& b, const Selector& first = {},
+                  const Selector& second = {}) {
+        if (same(a, b))
             return a;
+        const auto argument = [](const Value& v) {
+            return v.source == Source::argument && v.width == 8;
+        };
+        if (!a.materialized() && !b.materialized() &&
+            !(argument(a) && argument(b) && a.address != b.address))
+            return {};
         auto choices = std::make_shared<Addresses>();
-        const auto add = [&](const Value& value, Selector arm) {
+        const auto add = [&](const Value& value, const Selector& arm) {
             if (value.choices)
                 choices->insert(value.choices->begin(), value.choices->end());
             else if (value.source == Source::address)
-                choices->emplace(value.definition, Arm{value.address, std::move(arm)});
+                choices->emplace(ArmKey{value.definition, {}}, Arm{value.address, arm});
+            else if (argument(value))
+                choices->emplace(ArmKey{value.definition, value.address}, Arm{{}, arm});
             else
-                choices->emplace(std::nullopt, Arm{{}, std::move(arm)});
+                choices->emplace(ArmKey{}, Arm{{}, arm});
         };
         add(a, first);
+        const auto known = choices->size();
         add(b, second);
+        if (choices->size() == known && a.materialized())
+            return a;
+        if (choices->size() > max_choices) {
+            while (choices->size() >= max_choices)
+                choices->erase(std::prev(choices->end()));
+            choices->emplace(ArmKey{}, Arm{});
+        }
         auto result = fresh(Source::alternatives);
         result.choices = std::move(choices);
         return result;
+    }
+
+    // Values worth keeping where paths meet. Scalars are not pointers, and a
+    // stack_load home only names a location whose contents were never seen.
+    static bool lasting(const Value& v) {
+        switch (v.source) {
+        case Source::address:
+        case Source::alternatives:
+        case Source::argument:
+        case Source::result:
+        case Source::load:
+        case Source::storage:
+        case Source::frame:
+        case Source::derived_address:
+        case Source::loop_seed:
+        case Source::advanced:
+        case Source::iterator:
+            return v.token != 0;
+        case Source::opaque:
+            return v.token != 0 && v.width == 8;
+        default:
+            return false;
+        }
+    }
+
+    // The reload of a stored selection is unconditional, but which store it
+    // reads now depends on the path.
+    static void unplace(Value& v) {
+        if (v.source == Source::alternatives) {
+            v.definition = 0;
+            v.spill.reset();
+        }
+    }
+
+    template <typename Map> static Value at(const Map& values, typename Map::key_type key) {
+        const auto it = values.find(key);
+        return it == values.end() ? Value{} : it->second;
+    }
+
+    template <typename State> void snapshot(State& out) const {
+        for (unsigned i = 0; i < regs_.size(); ++i)
+            if (i != 4 && lasting(regs_[i]))
+                out.registers.emplace(i, regs_[i]);
+        for (const auto& [offset, v] : homes_) {
+            if (out.homes.size() >= max_homes)
+                break;
+            if (lasting(v))
+                unplace(out.homes.emplace(offset, v).first->second);
+        }
+    }
+
+    template <typename State>
+    void merge(State& out, const Selector& first = {}, const Selector& second = {}) {
+        for (unsigned i = 0; i < regs_.size(); ++i)
+            if (i != 4 && regs_[i].materialized())
+                out.registers.try_emplace(i);
+        for (const auto& [offset, v] : homes_)
+            if (v.materialized() && out.homes.size() < max_homes)
+                out.homes.try_emplace(offset);
+        for (auto& [index, v] : out.registers)
+            v = combine(v, regs_[index], first, second);
+        for (auto& [offset, v] : out.homes)
+            v = combine(v, at(homes_, offset), first, second);
+        std::erase_if(out.registers, [](const auto& r) { return !r.second.token; });
+        std::erase_if(out.homes, [](const auto& h) { return !h.second.token; });
     }
 
     void branch(Rva target, Rva site) {
@@ -210,43 +326,131 @@ class X64OperandFlow {
             path.frame = frame_;
             path.branch = site;
             path.selector = path_;
-            for (unsigned i = 0; i < regs_.size(); ++i)
-                if (regs_[i].materialized() || regs_[i].source == Source::loop_seed)
-                    path.registers.emplace(i, regs_[i]);
-            for (const auto& [offset, v] : homes_) {
-                if (v.materialized() || v.source == Source::advanced) {
-                    auto& saved = path.homes.emplace(offset, v).first->second;
-                    if (saved.source == Source::alternatives) {
-                        saved.definition = 0;
-                        saved.spill.reset();
-                    }
-                }
-            }
-        } else {
-            path.compatible &= path.rsp == regs_[4].offset && path.frame == frame_;
-            // Keep each predecessor's actual conditional, not the jump to
-            // the join. An else-if ladder can have several different tests.
-            const bool split =
-                path.selector && path_ &&
-                (path.selector->site != path_->site || path.selector->taken != path_->taken);
-            path.merged = true;
-            if (!split)
-                path.selector.reset();
-            if (split) {
-                for (unsigned i = 0; i < regs_.size(); ++i)
-                    if (regs_[i].materialized())
-                        path.registers.try_emplace(i);
-                for (const auto& [offset, v] : homes_)
-                    if (v.materialized())
-                        path.homes.try_emplace(offset);
-            }
-            for (auto& [index, v] : path.registers)
-                v = combine(v, regs_[index], path.selector, path_);
-            for (auto& [offset, v] : path.homes) {
-                const auto home = homes_.find(offset);
-                v = combine(v, home == homes_.end() ? Value{} : home->second, path.selector, path_);
-            }
+            if (joins_.size() <= max_joins)
+                snapshot(path);
+            return;
         }
+        path.compatible &= path.rsp == regs_[4].offset && path.frame == frame_;
+        // Keep each predecessor's actual conditional, not the jump to
+        // the join. An else-if ladder can have several different tests.
+        const bool split =
+            path.selector && path_ &&
+            (path.selector->site != path_->site || path.selector->taken != path_->taken);
+        path.merged = true;
+        if (!split)
+            path.selector.reset();
+        merge(path, path.selector, split ? path_ : Selector{});
+    }
+
+    void backedge(Rva target) {
+        if (!collect_)
+            return;
+        auto [it, first] = collect_->try_emplace(target);
+        auto& back = it->second;
+        if (first) {
+            back.rsp = regs_[4].offset;
+            back.frame = frame_;
+            snapshot(back);
+            const auto other = [](const auto& v) { return !v.second.materialized(); };
+            std::erase_if(back.registers, other);
+            std::erase_if(back.homes, other);
+        } else {
+            back.compatible &= back.rsp == regs_[4].offset && back.frame == frame_;
+            merge(back);
+        }
+    }
+
+    void transfer_to(Rva target, Rva site) {
+        if (target > site)
+            branch(target, site);
+        else
+            backedge(target);
+    }
+
+    void resume() {
+        path_.reset();
+        saved_slots_.clear();
+        receiver_homes_.clear();
+        global_origins_.clear();
+        reads_.clear();
+        vectors_.fill({});
+    }
+
+    // The value is one possibility beside others that are not known.
+    Value possible(const Value& v) {
+        if (v.source != Source::argument || v.width != 8)
+            return combine(v, {});
+        auto result = fresh(Source::alternatives);
+        result.choices = std::make_shared<Addresses>(
+            Addresses{{ArmKey{v.definition, v.address}, Arm{}}, {ArmKey{}, Arm{}}});
+        return result;
+    }
+
+    void guard(Rva site, Rva next) {
+        for (const auto& range : paths_.regions(site, next)) {
+            if (guarded_.size() == max_guarded)
+                return;
+            auto& g = guarded_.emplace_back(range, regs_[4].offset, frame_);
+            for (const auto& [offset, v] : homes_)
+                if (g.homes.size() < max_homes)
+                    if (auto word = possible(v); word.token)
+                        g.homes.emplace(offset, std::move(word));
+        }
+    }
+
+    // Some edge into this instruction has no known source, such as the return
+    // from a catch handler. Known values stay possible but never complete.
+    void unknown_predecessor(Rva site, Rva next) {
+        resume();
+        for (unsigned i = 0; i < regs_.size(); ++i)
+            if (i != 4)
+                regs_[i] = combine(regs_[i], {});
+        for (auto& [offset, v] : homes_)
+            v = possible(v);
+        const auto* range = procedure_ ? paths_.guarded(site, next) : nullptr;
+        const auto from = std::ranges::find_if(guarded_, [&](const Guarded& g) {
+            return range && g.range.start == range->start && g.range.end == range->end;
+        });
+        if (from != guarded_.end()) {
+            if (!reached_) {
+                regs_[4].offset = from->rsp;
+                regs_[4].token = ++token_;
+                frame_ = from->frame;
+                reached_ = true;
+            }
+            if (regs_[4].offset == from->rsp && frame_ == from->frame)
+                for (const auto& [offset, v] : from->homes)
+                    if (auto& home = homes_[offset]; home.token)
+                        home = combine(home, v);
+                    else
+                        home = v;
+        }
+        for (auto& [offset, v] : homes_)
+            unplace(v);
+        std::erase_if(homes_, [](const auto& h) { return !h.second.token; });
+        private_homes_ = false;
+        // Only a handler that resumes here can have formed an address that a
+        // later call writes through. Any other source leaves the frame open.
+        if (!range || !paths_.handlers_complete())
+            frame_escaped_ = true;
+        if (!procedure_ || !reached_)
+            return;
+        paths_.handler_exposures(*procedure_,
+                                 [&](const HandlerExposure& e) { exposed_.insert(e.offset); });
+        paths_.handler_stores(*procedure_, [&](const HandlerStore& s) {
+            auto v = fresh(Source::address);
+            v.address = s.address;
+            v.definition = s.definition;
+            auto& home = homes_[regs_[4].offset + s.offset];
+            home = combine(home.materialized() ? home : combine(v, {}), v);
+        });
+    }
+
+    bool survives_call(Offset offset, const Value& v, bool register_only) const {
+        if (incoming_home(offset, v))
+            return true;
+        return private_homes_ && offset <= -8 && offset >= regs_[4].offset + 32 &&
+               v.materialized() && v.width == 8 && register_only;
     }
 
     static bool stack_word(const cs_x86_op& op) {
@@ -295,8 +499,10 @@ class X64OperandFlow {
         const auto& src = x.operands[1];
         if (insn.id == X86_INS_CMP && x.op_count == 2 && dst.size == 8 && src.type == X86_OP_REG) {
             const auto end = reg(src.reg);
-            if (dst.type == X86_OP_REG && end.source == Source::loop_seed &&
-                end.induction_reg == viewer::cfg_norm_x86_gpr(src.reg)) {
+            if (dst.type == X86_OP_REG &&
+                (end.source == Source::address ||
+                 (end.source == Source::loop_seed &&
+                  end.induction_reg == viewer::cfg_norm_x86_gpr(src.reg)))) {
                 const auto cursor = reg(dst.reg);
                 if (cursor.source == Source::advanced &&
                     cursor.induction_reg == viewer::cfg_norm_x86_gpr(dst.reg))
@@ -391,7 +597,7 @@ class X64OperandFlow {
     void report_store(const cs_x86_op& dst, const Value& value, Rva site,
                       std::optional<Rva> global) {
         if (!report_ || dst.size != 8 || dst.mem.segment ||
-            (value.source != Source::address && value.source != Source::argument))
+            (!value.materialized() && value.source != Source::argument))
             return;
         auto out = fact(site, "write");
         const auto p = reg(dst.mem.base);
@@ -418,6 +624,18 @@ class X64OperandFlow {
         } else {
             return;
         }
+        if (value.source == Source::alternatives) {
+            // Each known arm may be written. The unknown arm is not a writer.
+            for (const auto& [key, arm] : *value.choices) {
+                if (!key.first)
+                    continue;
+                out.definition = key.first;
+                out.value = arm.address;
+                out.source_position = key.second;
+                report_(out);
+            }
+            return;
+        }
         out.definition = value.definition;
         if (value.source == Source::address)
             out.value = value.address;
@@ -428,19 +646,26 @@ class X64OperandFlow {
 
     void report_selection(PointerFact out, const Value& value) const {
         out.kind = "selection";
-        for (const auto& [definition, arm] : *value.choices) {
-            out.definition = definition;
+        for (const auto& [key, arm] : *value.choices) {
+            out.definition = key.first;
+            out.source_position = key.second;
             out.value = arm.address;
             out.selector = arm.selector;
             report_(out);
         }
     }
 
+    // An unresolved jump can enter anywhere in its function, so a linear value
+    // there is a candidate, not the only one.
+    Value reported(const Value& v) {
+        return open_ && !sysv_ && v.source == Source::address ? combine(v, {}) : v;
+    }
+
     void report_call(Rva site, const Value& value) {
         if (!report_)
             return;
         for (unsigned i = 0; i < argument_registers_.size(); ++i) {
-            const auto& v = regs_[argument_registers_[i]];
+            const auto v = reported(regs_[argument_registers_[i]]);
             auto arg = fact(site, "argument");
             arg.position = i;
             if (v.source == Source::alternatives) {
@@ -747,6 +972,12 @@ class X64OperandFlow {
                               receiver_homes_.lower_bound(offset + to.size));
         if (to.size <= 8 && value.token && value.width <= to.size) {
             value.spill = site;
+            for (auto& g : guarded_)
+                if (site < g.range.end && g.frame == frame_ && g.homes.size() < max_homes)
+                    if (auto word = possible(value); word.token) {
+                        auto& home = g.homes[offset];
+                        home = home.token ? combine(home, word) : std::move(word);
+                    }
             homes_.emplace(offset, value);
         }
     }
@@ -779,6 +1010,15 @@ class X64OperandFlow {
                    std::cmp_less_equal(relative + 8, allocation_);
         };
         last_call_ = site;
+        if (dst.type == X86_OP_IMM && std::cmp_greater_equal(dst.imm, base_) &&
+            paths_.handler(static_cast<Rva>(dst.imm) - base_)) {
+            // A termination handler runs on this frame and can write any of it.
+            homes_.clear();
+            saved_slots_.clear();
+            receiver_homes_.clear();
+            global_origins_.clear();
+            return;
+        }
         std::erase_if(saved_slots_, [&](const auto& h) { return !private_word(h.first); });
         for (const auto& [offset, v] : homes_)
             if (v.source == Source::load && v.receiver && v.spill && v.width == 8 &&
@@ -814,16 +1054,11 @@ class X64OperandFlow {
             }
         }
         std::erase_if(homes_, [&](const auto& h) {
-            if (incoming_home(h.first, h.second))
-                return false;
-            return !private_homes_ || h.first > -8 || h.first < rsp + 32 ||
-                   !h.second.materialized() || h.second.width != 8 || !area().register_only;
+            return !survives_call(h.first, h.second, true) ||
+                   (!incoming_home(h.first, h.second) && !area().register_only);
         });
         for (auto& [offset, v] : homes_)
-            if (v.source == Source::alternatives) {
-                v.definition = 0;
-                v.spill.reset();
-            }
+            unplace(v);
     }
 
     static bool high_byte(x86_reg reg) {
@@ -887,8 +1122,11 @@ class X64OperandFlow {
     }
 
   public:
-    X64OperandFlow(const IBinaryImage& image, const std::function<void(const PointerFact&)>& report)
-        : base_(image.image_base()), report_(report), sysv_(image.format() == Format::ELF),
+    // refined holds the backedge values an earlier pass found through collect.
+    X64OperandFlow(const IBinaryImage& image, const std::function<void(const PointerFact&)>& report,
+                   const CodePaths& paths, const Backs* refined = {}, Backs* collect = {})
+        : paths_(paths), refined_(refined), collect_(collect), base_(image.image_base()),
+          report_(report), sysv_(image.format() == Format::ELF),
           argument_registers_(sysv_ ? std::span<const unsigned>(sysv_registers)
                                     : std::span<const unsigned>(windows_registers)) {
         const auto* cfg = sysv_ ? nullptr : image.pe_load_config_directory();
@@ -898,13 +1136,17 @@ class X64OperandFlow {
         forget();
     }
 
-    void begin(Rva site, bool entry, bool interrupted) {
+    void begin(Rva site, Rva next, bool entry, bool interrupted) {
         if (entry || interrupted) {
             joins_.clear();
+            guarded_.clear();
             pending_.clear();
             increment_ = {};
             comparison_ = {};
             forget();
+            incoming_ = 0;
+            open_ = paths_.open(site);
+            reached_ = true;
             exposed_.clear();
             allocation_ = probe_size_ = probe_return_ = last_call_ = 0;
             frame_escaped_ = !entry;
@@ -927,51 +1169,182 @@ class X64OperandFlow {
                 incoming_ = regs_[argument_registers_.front()].token;
                 entry_ = site;
             }
-        } else if (!joins_.empty() && joins_.begin()->first <= site) {
-            const bool skipped = increment_.stored && site == increment_.header;
-            if (falls_through_ && !skipped)
-                branch(site, site);
-            auto it = joins_.find(site);
-            forget();
-            if (it != joins_.end() && it->second.compatible && it == joins_.begin()) {
-                regs_[4].offset = it->second.rsp;
-                frame_ = it->second.frame;
-                if (!it->second.merged)
-                    path_ = std::move(it->second.selector);
-                private_homes_ = it->second.private_homes;
-                if (!skipped)
-                    for (const auto& [index, value] : it->second.registers)
-                        regs_[index] = value;
-                homes_ = std::move(it->second.homes);
-                if (skipped) {
-                    const auto cursor = regs_[4].offset + increment_.offset;
-                    std::erase_if(homes_, [&](const auto& home) {
-                        return home.first != cursor && home.second.source != Source::advanced;
-                    });
-                    if (auto h = homes_.find(cursor);
-                        h != homes_.end() && h->second.source == Source::address)
-                        h->second.source = Source::loop_seed;
-                }
-            } else {
-                known_entry_ = false;
-            }
-            joins_.erase(joins_.begin(), joins_.upper_bound(site));
+        } else {
+            const bool joined = !joins_.empty() && joins_.begin()->first <= site;
+            reached_ = falls_through_ || joined;
+            if (joined)
+                join(site);
+            if (paths_.labelled(site, next))
+                unknown_predecessor(site, next);
         }
         if (!frame_)
             frame_ = site;
         falls_through_ = true;
     }
 
-    void loop_header(Rva site, bool unique) {
-        // Reaching values on the first iteration need not survive the backedge.
-        // Only the induction recognizer can consume a pre-loop address seed.
+    void join(Rva site) {
+        const bool skipped = increment_.stored && site == increment_.header;
+        const auto cursor = regs_[4].offset + increment_.offset;
+        Value seed;
+        auto it = joins_.find(site);
+        if (skipped && it != joins_.end() && !it->second.merged &&
+            it->second.rsp == regs_[4].offset)
+            seed = at(it->second.homes, cursor);
+        if (falls_through_)
+            branch(site, site);
+        it = joins_.find(site);
+        if (it != joins_.end() && it->second.compatible && it == joins_.begin()) {
+            auto& path = it->second;
+            auto selector = path.merged ? Selector{} : std::move(path.selector);
+            resume();
+            path_ = std::move(selector);
+            regs_[4].offset = path.rsp;
+            regs_[4].token = ++token_;
+            for (unsigned i = 0; i < regs_.size(); ++i)
+                if (i != 4)
+                    regs_[i] = at(path.registers, i);
+            frame_ = path.frame;
+            private_homes_ = path.private_homes;
+            homes_ = std::move(path.homes);
+            if (seed.source == Source::address && !paths_.code(seed.address) &&
+                !exposed(increment_.offset, 8)) {
+                seed.source = Source::loop_seed;
+                homes_[cursor] = seed;
+            }
+        } else {
+            forget();
+            known_entry_ = false;
+        }
+        joins_.erase(joins_.begin(), joins_.upper_bound(site));
+    }
+
+    // A value survives a header only if no instruction of the loop can change
+    // it, or as one arm beside what the backedges carry. Paths that enter the
+    // loop below its header also reach the header along those backedges.
+    void loop_header(Rva site, std::span<const CodeLoop> loops, const CallBounds& bounds) {
         const auto before = regs_;
-        forget();
-        frame_ = site;
-        if (!unique || !report_)
+        const auto old_homes = homes_;
+        const auto& loop = loops.front();
+        const bool exact = loops.size() == 1 && loop.header == site;
+        const auto first = joins_.upper_bound(site), last = joins_.upper_bound(loop.end);
+        if (!reached_ && first != last) {
+            regs_[4].offset = first->second.rsp;
+            frame_ = first->second.frame;
+        }
+        const auto rsp = regs_[4].offset;
+        bool stable = exact && !loop.opaque && (reached_ || first != last);
+        bool private_homes = private_homes_ || !reached_;
+        for (auto it = first; it != last && stable; ++it) {
+            const auto& path = it->second;
+            stable = path.compatible && path.rsp == rsp && path.frame == frame_;
+            private_homes &= path.private_homes;
+        }
+        if (!stable) {
+            forget();
+            frame_ = site;
+        } else {
+            resume();
+            private_homes_ = private_homes;
+            const auto killed = [&](unsigned i) { return ((loop.registers >> i) & 1u) != 0; };
+            const auto placed = [&](const CodeLoop::Store& s) -> std::optional<Offset> {
+                const auto base = static_cast<unsigned>(s.base);
+                if (base == 4)
+                    return rsp + s.offset;
+                if (!reached_ || killed(base) || before[base].source != Source::frame)
+                    return {};
+                return before[base].offset + s.offset;
+            };
+            if (loop.exposes)
+                private_homes_ = false;
+            for (const auto& e : loop.frames) {
+                if (e.base == 4)
+                    private_homes_ = false;
+                if (const auto offset = placed(e))
+                    exposed_.insert(*offset - rsp);
+            }
+            frame_escaped_ |= loop.escapes;
+            bool any_home = loop.aliased, register_only = true, handled = false;
+            std::vector<Extent> written;
+            for (const auto& s : loop.stores) {
+                const auto offset = placed(s);
+                any_home |= !offset;
+                if (offset)
+                    written.push_back({static_cast<Rva>(*offset), s.size});
+            }
+            for (const auto& call : loop.calls) {
+                handled |= call.target && paths_.handler(*call.target);
+                register_only &= bounds && procedure_ && call.target && private_homes_ &&
+                                 bounds(*procedure_, call.site, call.target).register_only;
+            }
+            // The cursor or bound of a table walk names data, and its word is
+            // above the area a callee owns. Only an exposed one can change.
+            const auto walks = [&](Offset offset, const Value& v) {
+                return (v.source == Source::advanced ||
+                        (v.source == Source::address && !paths_.code(v.address))) &&
+                       offset - rsp >= 32 && !exposed(offset - rsp, 8);
+            };
+            const auto home_killed = [&](Offset offset, const Value& v) {
+                if (handled ||
+                    (!walks(offset, v) && (any_home || (!loop.calls.empty() &&
+                                                        !survives_call(offset, v, register_only)))))
+                    return true;
+                return std::ranges::any_of(written, [&](const Extent& w) {
+                    const auto at = static_cast<Offset>(w.start);
+                    return offset < at + static_cast<Offset>(w.end) && at < offset + 8;
+                });
+            };
+            const Back* back = nullptr;
+            if (refined_)
+                if (const auto it = refined_->find(site);
+                    it != refined_->end() && it->second.compatible && it->second.rsp == rsp &&
+                    it->second.frame == frame_)
+                    back = &it->second;
+            const bool label = paths_.labelled(site + 1, loop.end + 1);
+            const auto meet = [&](const Value& direct, bool overwritten, const auto& carried,
+                                  const auto& entering) {
+                if (overwritten)
+                    return reached_ ? combine(direct, carried()) : carried();
+                auto v = reached_ ? direct : entering(first->second);
+                for (auto it = first; it != last; ++it)
+                    v = combine(v, entering(it->second));
+                return label ? combine(v, {}) : v;
+            };
+            for (unsigned i = 0; i < regs_.size(); ++i) {
+                if (i == 4)
+                    continue;
+                const auto entering = [&](const Incoming& path) { return at(path.registers, i); };
+                const auto carried = [&] { return back ? at(back->registers, i) : Value{}; };
+                regs_[i] = meet(before[i], killed(i), carried, entering);
+            }
+            std::set<Offset> offsets;
+            const auto collect = [&](const auto& homes) {
+                for (const auto& [offset, v] : homes)
+                    if (offsets.size() < max_homes)
+                        offsets.insert(offset);
+            };
+            collect(old_homes);
+            for (auto it = first; it != last; ++it)
+                collect(it->second.homes);
+            if (back)
+                collect(back->homes);
+            homes_.clear();
+            for (const auto offset : offsets) {
+                const auto entering = [&](const Incoming& path) { return at(path.homes, offset); };
+                const auto carried = [&] { return back ? at(back->homes, offset) : Value{}; };
+                const auto direct = at(old_homes, offset);
+                const auto& present = reached_ ? direct : entering(first->second);
+                auto v = meet(direct, home_killed(offset, present), carried, entering);
+                unplace(v);
+                if (lasting(v))
+                    homes_.emplace(offset, std::move(v));
+            }
+        }
+        if (!exact || !loop.unique || !report_)
             return;
+        // Only the induction recognizer can consume a pre-loop address seed.
         for (unsigned i = 0; i < regs_.size(); ++i) {
-            if (before[i].source != Source::address)
+            if (before[i].source != Source::address || paths_.code(before[i].address) ||
+                (stable && !((loop.registers >> i) & 1u)))
                 continue;
             auto& seed = regs_[i];
             seed = before[i];
@@ -985,7 +1358,7 @@ class X64OperandFlow {
     IndirectOperand operand(const cs_insn& insn, Transfer& row, const CallBounds& bounds) {
         IndirectOperand out;
         const auto& receiver = regs_[argument_registers_.front()];
-        if (incoming_ && incoming_ == receiver.token)
+        if (incoming_ && incoming_ == receiver.token && !open_)
             out.receiver_entry = entry_;
         const auto& x = insn.detail->x86;
         auto v = x.addr_size == 8 || row.slot || x.operands[0].type == X86_OP_REG
@@ -1000,6 +1373,7 @@ class X64OperandFlow {
         }
         if (v.width != 8)
             v = {};
+        v = reported(v);
         if (row.kind != "dispatch") {
             inputs(row);
             report_call(row.site, v);
@@ -1040,6 +1414,7 @@ class X64OperandFlow {
         const auto& x = detail.x86;
         const auto site = insn.address - base_;
         const auto& dst = x.operands[0];
+        guard(site, site + insn.size);
         if (report_ && x.addr_size == 8) {
             stack_step(insn, site);
             loop(insn, site);
@@ -1142,13 +1517,16 @@ class X64OperandFlow {
         if (insn.id == X86_INS_LOOP || insn.id == X86_INS_LOOPE || insn.id == X86_INS_LOOPNE ||
             insn.id == X86_INS_XBEGIN)
             forget();
-        if (x.op_count == 1 && dst.type == X86_OP_IMM && std::cmp_greater(dst.imm, insn.address)) {
+        if (insn.id == X86_INS_JMP && dst.type != X86_OP_IMM)
+            for (const auto target : paths_.targets(site))
+                transfer_to(target, site);
+        if (x.op_count == 1 && dst.type == X86_OP_IMM && std::cmp_greater_equal(dst.imm, base_)) {
             for (unsigned i = 0; i < detail.groups_count; ++i) {
                 if (detail.groups[i] == CS_GRP_JUMP || detail.groups[i] == CS_GRP_BRANCH_RELATIVE) {
                     const bool conditional = insn.id != X86_INS_JMP && insn.mnemonic[0] == 'j';
                     if (conditional)
                         path_ = PointerSelector{site, insn.mnemonic, true};
-                    branch(static_cast<Rva>(dst.imm) - base_, site);
+                    transfer_to(static_cast<Rva>(dst.imm) - base_, site);
                     if (conditional)
                         path_->taken = false;
                     break;

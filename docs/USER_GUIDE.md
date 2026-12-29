@@ -1239,6 +1239,8 @@ peelf-index export --mode functions --image "$sample.exe" --debug "$sample.pdb" 
 
 Use an edge's `image_id` and `site` in `call-targets` to see all its siblings. Follow `target_body_id` with another walk using `body_id` in place of `name`. `proof_status` and `proof_reason` describe the strict site answer, not which branch ran. See [runtime choices](index/README.md#runtime-choices) for limits and older indexes.
 
+**Cross a `catch` block.** On x64 PE, a graph walk also shows where an exception can go: rows with `entity:"exception_transfer"` link a function to its catch, cleanup, filter and `__finally` code. They are not calls and do not mean that an exception was thrown. A call after a `switch`, a loop or a `catch` lists each function that some path can supply. `open_flow` in `lookup-function` or on a call marks code with an entry the indexer could not identify; nothing carried into it in a register is reported as exact. See [control flow and exceptions](index/README.md#control-flow-and-exceptions).
+
 **Find code boundaries.** Set `code_owner` on each known image in the build manifest, for example `"application"` for your EXE and `"third_party"` for a supplier DLL. Use [contribution rules](index/README.md#code-ownership-and-physical-calls) for mixed images. Unidentified code stays `unknown`. A statically linked CRT function can be `microsoft_runtime` inside a `pe_exe`.
 
 ```powershell

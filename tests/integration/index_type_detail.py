@@ -11,6 +11,7 @@ import subprocess
 import sys
 import tempfile
 
+from index_control_flow import check_control_flow
 from index_source_identity import check_source_identity
 from index_spills import check_spills
 
@@ -925,6 +926,7 @@ def check_pages(exe, work):
     check_folded_lines(exe, work)
     check_source_identity(exe, work)
     check_spills(exe, work)
+    check_control_flow(exe, work)
     # Two unrelated, internal types have the same display spelling, not the same identity.
     for unit, count in (("left", 2), ("right", 4)):
         src = ("namespace { struct Duplicate { int data[" + str(count) + "]; }; }\n"

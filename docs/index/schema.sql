@@ -120,6 +120,16 @@ CREATE TABLE pointer_extent(source_id TEXT PRIMARY KEY REFERENCES pointer_fact, 
                             file_start TEXT, cell_count INTEGER, reason TEXT) WITHOUT ROWID;
 CREATE TABLE decoded_range(image_id TEXT REFERENCES image, start TEXT, end TEXT, evidence_id TEXT REFERENCES evidence,
                            PRIMARY KEY(image_id,start)) WITHOUT ROWID;
+-- Code with an incoming path that is not known. A register value found here is
+-- a possibility, never the only one.
+CREATE TABLE open_flow(image_id TEXT REFERENCES image, start TEXT, end TEXT, reason TEXT,
+                       evidence_id TEXT REFERENCES evidence, PRIMARY KEY(image_id,start)) WITHOUT ROWID;
+-- Transfers the exception runtime can make. These are not call instructions,
+-- and the interval can hold several protected ranges with gaps between them.
+CREATE TABLE exception_flow(image_id TEXT REFERENCES image, function TEXT, handler TEXT, kind TEXT,
+                            provider TEXT, metadata TEXT, type_descriptor TEXT, start TEXT, end TEXT,
+                            range_count INTEGER, evidence_id TEXT REFERENCES evidence,
+                            PRIMARY KEY(image_id,function,handler,kind,metadata)) WITHOUT ROWID;
 CREATE TABLE root(image_id TEXT REFERENCES image, kind TEXT, target TEXT, name TEXT, ordinal INTEGER,
                   evidence_id TEXT PRIMARY KEY REFERENCES evidence) WITHOUT ROWID;
 CREATE TABLE import_slot(image_id TEXT REFERENCES image, slot TEXT, library TEXT, name TEXT,
@@ -313,6 +323,7 @@ CREATE INDEX export_names ON root(image_id,name) WHERE kind='export';
 CREATE INDEX export_ordinals ON root(image_id,ordinal) WHERE kind='export';
 CREATE INDEX import_calls ON call_site(import_id) WHERE import_id IS NOT NULL;
 CREATE INDEX address_target ON address_use(image_id,target);
+CREATE INDEX exception_handlers ON exception_flow(image_id,handler);
 CREATE INDEX root_target ON root(image_id,target);
 CREATE INDEX thunk_target ON thunk(image_id,target) WHERE target IS NOT NULL;
 CREATE INDEX pointer_value ON pointer_fact(image_id,value) WHERE kind='address' AND value IS NOT NULL;
@@ -577,6 +588,12 @@ CREATE VIEW parameter_flow AS
 CREATE VIEW body_entry AS
  SELECT b.image_id,r.start AS entry,b.id AS body_id,r.end,b.evidence_id
  FROM body b JOIN body_range r ON b.id=r.body_id;
+-- An __except block is a label inside its function, so it has no body of its own.
+CREATE VIEW exception_transfer AS
+ SELECT x.*,s.body_id AS source_body_id,t.body_id AS target_body_id
+ FROM exception_flow x
+ LEFT JOIN body_entry s ON s.image_id=x.image_id AND s.entry=x.function
+ LEFT JOIN body_entry t ON t.image_id=x.image_id AND t.entry=x.handler;
 -- At RET, even a void procedure may leave a copy in RAX. All standalone
 -- owners must agree on one recorded pointer type. A non-pointer defeats
 -- the candidate; missing or competing pointer types leave it unproved.
