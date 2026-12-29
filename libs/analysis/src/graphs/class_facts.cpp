@@ -323,9 +323,26 @@ std::string_view Reader::msvc_name(Address va) {
     if (va % width_ || data(va).size() <= 2 * width_)
         return {};
     const auto name = name_at(va + 2 * width_);
-    if (name.size() < 7 || !(name.starts_with(".?AV") || name.starts_with(".?AU")) ||
-        !name.ends_with("@@"))
+    if (name.size() < 7 || !(name.starts_with(".?AV") || name.starts_with(".?AU")))
         return {};
+    // A function-local class ends in its enclosing function signature,
+    // e.g. .?AUInner@?1??local_user@@YAHXZ@. Keep the entire scope.
+    if (!name.ends_with("@@")) {
+        const auto scope = name.find("@?", 5);
+        if (!name.ends_with("Z@") || scope == name.npos)
+            return {};
+        auto local = name.substr(scope + 2);
+        if (local.front() >= '0' && local.front() <= '9')
+            local.remove_prefix(1);
+        else {
+            const auto end = local.find_first_not_of("ABCDEFGHIJKLMNOP");
+            if (!end || end == local.npos || local[end] != '@')
+                return {};
+            local.remove_prefix(end + 1);
+        }
+        if (!local.starts_with("??") || local.find("@@", 3) == local.npos)
+            return {};
+    }
     return name;
 }
 
@@ -420,7 +437,7 @@ void Reader::msvc_symbols(std::span<const Address> pe_publics) {
     auto symbol = [&](Address va, std::string_view name, Address size) {
         if (data(va).empty())
             return;
-        if (name.starts_with("??_7")) {
+        if (name.starts_with("??_7") || name.starts_with("??_S")) {
             designate(va - base_, size, false);
         } else {
             pe_labels_.insert(va);
@@ -438,9 +455,28 @@ void Reader::msvc_symbols(std::span<const Address> pe_publics) {
 }
 
 void Reader::msvc_tables(std::span<const Address> pe_publics) {
-    if (points_ && points_->empty())
+    const bool check_missing =
+        points_ && layout_.architecture == Architecture::X86_64 && sink_.check_unlisted_tables();
+    if (points_ && points_->empty() && !check_missing)
         return;
     msvc_symbols(pe_publics);
+    if (check_missing) {
+        // Follow only native fixups to revision-1 self-identifying locators.
+        // Add headers to inspect, not address points to publish.
+        msvc_relocations();
+        for (const auto rva : pe_relocations_) {
+            const auto va = checked_add_u64(base_, rva);
+            if (!va || *va % width_)
+                continue;
+            const EndianReader header(data(*va), layout_);
+            if (!header.can_read(0, 2 * width_) || tables_.contains(*va + width_))
+                continue;
+            const auto col = *header.read_pointer(0);
+            const EndianReader loc(data(col), layout_);
+            if (loc.can_read(0, 24) && *loc.read_u32(0) == 1 && msvc_ref(*loc.read_u32(20)) == col)
+                pe_points_.insert(*va + width_);
+        }
+    }
     const auto signature = layout_.is_64bit() ? 1u : 0u;
     const auto col_size = layout_.is_64bit() ? 24u : 20u;
     const auto regions = table_regions();
@@ -461,13 +497,19 @@ void Reader::msvc_tables(std::span<const Address> pe_publics) {
             const bool self = !signature || msvc_ref(*loc.read_u32(20)) == col;
             const auto header = r.start + off;
             const auto point = header + width_;
-            // A neighboring public is a boundary, not a request to emit its
-            // class. Reserve its preceding word only for a validated locator.
-            if (points_ && !tables_.contains(point)) {
-                if (self && td && chd && (signature || data(*chd).size() >= 16) &&
-                    !msvc_name(*td).empty())
-                    boundaries_.insert(header);
-                continue;
+            const auto known = tables_.find(point);
+            const bool unlisted = points_ && known == tables_.end();
+            if (unlisted) {
+                // A neighboring symbol is only a boundary. An independent
+                // header and first-slot fixup can also witness an omission.
+                if (!self || !td || !chd || (!signature && data(*chd).size() < 16) ||
+                    msvc_name(*td).empty())
+                    continue;
+                boundaries_.insert(header);
+                if (!check_missing || !relocated(header) || !relocated(point) || *loc.read_u32(8) ||
+                    *chd % 4 || data(*chd).size() < 16 ||
+                    !code(*EndianReader(data(point), layout_).read_pointer(0)))
+                    continue;
             }
             if (!td || !chd || (!signature && data(*chd).size() < 16)) {
                 if (signature && self)
@@ -484,13 +526,12 @@ void Reader::msvc_tables(std::span<const Address> pe_publics) {
             }
             const auto offset = static_cast<std::int64_t>(*loc.read_u32(4));
             const auto cd = *loc.read_u32(8);
-            auto& table = tables_[point];
             VtableFact fact{RttiAbiKind::Msvc,
                             *td - base_,
                             point - base_,
                             range(header, width_),
                             col - base_,
-                            table.fact.symbol_rva,
+                            known == tables_.end() ? std::nullopt : known->second.fact.symbol_rva,
                             -offset,
                             {},
                             cd};
@@ -501,7 +542,10 @@ void Reader::msvc_tables(std::span<const Address> pe_publics) {
                      "construction displacement required", "complete object layout");
             boundaries_.insert(header);
             boundaries_.insert(col);
-            table.fact = fact;
+            if (unlisted)
+                deliver(sink_.on_unlisted_table(fact));
+            else
+                tables_[point].fact = fact;
         }
     }
     for (const auto& [va, table] : tables_) {
@@ -509,7 +553,7 @@ void Reader::msvc_tables(std::span<const Address> pe_publics) {
             loss(Family::Vtable, Loss::Missing, table.fact.header,
                  "vftable public without validated locator", "MSVC RTTI or type records");
     }
-    if (!tables_.empty())
+    if (!check_missing && !tables_.empty())
         msvc_relocations();
 }
 

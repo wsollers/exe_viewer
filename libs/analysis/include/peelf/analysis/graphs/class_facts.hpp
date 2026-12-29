@@ -103,6 +103,10 @@ class ClassFactSink {
     virtual ~ClassFactSink() = default;
     // Optional matched CodeView shape, keyed by the complete decorated name.
     virtual std::optional<std::uint16_t> primary_slots(std::string_view) const { return {}; }
+    // A selected visit can check relocated headers independently of symbol
+    // coverage. Retain the owner hierarchy, but never emit their slots.
+    virtual bool check_unlisted_tables() const { return false; }
+    virtual Result<void> on_unlisted_table(const VtableFact&) { return {}; }
     virtual Result<void> on_class(const ClassFact&) = 0;
     virtual Result<void> on_base(const ClassBaseFact&) = 0;
     virtual Result<void> on_vtable(const VtableFact&) = 0;
@@ -111,7 +115,7 @@ class ClassFactSink {
     virtual Result<void> on_counts(const ClassFactCounts&) = 0;
 };
 
-// All points are image-local MSVC vftable public RVAs from matched symbols.
+// All points are image-local MSVC vftable RVAs from matched symbols.
 // Supplying even an empty vtable_points span limits discovery to those PE
 // points or sized ELF groups; no anonymous section scan. pe_publics augments
 // full PE discovery or supplies additional boundaries during a selected visit.

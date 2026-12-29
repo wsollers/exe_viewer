@@ -687,6 +687,7 @@ void resolve_calls(Database& db, const Plan& plan) {
         CROSS JOIN call_site c ON c.image_id=s.image_id AND c.site=s.site;
         DROP TABLE temp.receiver_inputs;
 
+        CREATE TEMP VIEW receiver_objects AS
         WITH RECURSIVE receivers(set_id,target_image_id,class_rva,offset,subobject,path,complete_only) AS (
           SELECT s.set_id,d.image_id,d.descriptor,s.byte_offset,0,','||d.descriptor||',',0
           FROM virtual_set s
@@ -706,9 +707,19 @@ void resolve_calls(Database& db, const Plan& plan) {
                  r.path||b.class_rva||',',1
           FROM receivers r CROSS JOIN virtual_base b ON b.image_id=r.target_image_id AND b.base_rva=r.class_rva
           WHERE instr(r.path,','||b.class_rva||',')=0 AND r.path=','||r.class_rva||','
-        ), tables(set_id,image_id,class_rva,subobject,address_point,table_id,offset) AS (
+        )
+        SELECT set_id,target_image_id,class_rva,offset,subobject FROM receivers;
+
+        -- Apply exactly the same image, identity and subobject restrictions
+        -- to the independent inventory witnesses as to the candidate tables.
+        UPDATE virtual_set SET missing_table=1 WHERE set_id IN (
+            SELECT r.set_id FROM unlisted_vtable u CROSS JOIN receiver_objects r
+              ON u.image_id=r.target_image_id AND u.class_rva=r.class_rva AND u.object_offset=r.subobject
+        );
+
+        WITH tables(set_id,image_id,class_rva,subobject,address_point,table_id,offset) AS (
           SELECT r.set_id,v.image_id,v.class_rva,r.subobject,v.address_point,v.evidence_id,r.offset
-          FROM receivers r CROSS JOIN vtable v ON v.image_id=r.target_image_id AND v.class_rva=r.class_rva
+          FROM receiver_objects r CROSS JOIN vtable v ON v.image_id=r.target_image_id AND v.class_rva=r.class_rva
             AND v.object_offset=r.subobject
           UNION ALL
           SELECT g.set_id,v.image_id,v.class_rva,p.displacement,v.address_point,v.evidence_id,g.byte_offset
@@ -729,6 +740,7 @@ void resolve_calls(Database& db, const Plan& plan) {
         INSERT INTO virtual_option
         SELECT *,row_number() OVER (PARTITION BY set_id,slot_id,body_id ORDER BY table_id,subobject)=1
         FROM paths;
+        DROP VIEW temp.receiver_objects;
 
         INSERT INTO candidate_record
         SELECT image_id,site,target,body_id,'virtual_slot',slot_evidence_id,min(type_evidence_id)

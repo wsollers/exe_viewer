@@ -4627,6 +4627,31 @@ class PdbSymbolVisitor {
         emit(fn, scope_.at(off), fragments_);
     }
 
+    void data_symbol(std::uint32_t off, Bytes data, index::Counts& framing) const {
+        // DATA32 has the same address fields as PUB32, but starts with a
+        // type index, not flags. Its display name is not a class identity.
+        std::size_t pos = 10u;
+        auto name = read_cstr(data, pos);
+        if (!name) {
+            malformed(framing, off, "invalid-data-name");
+            return;
+        }
+        if (!name->ends_with("::`vftable'"))
+            return;
+        if (addresses_.omap) {
+            ++framing.unsupported;
+            scope_.gap(framing.family, off, "omap-unmapped", "Range-aware OMAP translation");
+            return;
+        }
+        const auto rva = addresses_.range(load_u16_le(data, 8u), load_u32_le(data, 4u), 0u);
+        if (!rva) {
+            malformed(framing, off, "invalid-symbol-rva");
+            return;
+        }
+        scope_.sink.vtable_point(*rva, std::move(*name), scope_.at(off));
+        ++framing.emitted;
+    }
+
     void symbol(std::uint32_t off, std::uint32_t next, std::uint16_t kind, Bytes data) {
         const bool pub = kind == kSPub32;
         auto& counts = pub ? publics_ : procedures_;
@@ -4645,7 +4670,7 @@ class PdbSymbolVisitor {
         }
         const bool data_public = pub && !(load_u32_le(data, 0u) & (kPubSymFlagFunction | 1u));
         if (data_public && scope_.sink.wants_vtable_points() && !name->starts_with("??_7") &&
-            !name->starts_with("??_8")) {
+            !name->starts_with("??_S") && !name->starts_with("??_8")) {
             ++counts.coalesced;
             return;
         }
@@ -4768,6 +4793,10 @@ class PdbSymbolVisitor {
             if (kind == kSPub32 || procedure(kind)) {
                 symbol(off, cursor, kind,
                        msf_.window(module_.stream, off + 4u, length - 2u, scratch));
+            } else if ((kind == kSLData32 || kind == kSGData32) && c13_ &&
+                       scope_.sink.wants_vtable_points()) {
+                data_symbol(off, msf_.window(module_.stream, off + 4u, length - 2u, scratch),
+                            framing);
             } else if (kind == kSInlineSite || kind == kSInlineSite2) {
                 site(off, cursor, kind,
                      msf_.window(module_.stream, off + 4u, length - 2u, scratch));
@@ -5108,7 +5137,7 @@ index::PdbTypeReader::table_publics(const IBinaryImage& image, std::uint64_t rva
         auto name = read_cstr(msf.window(stream, off, size, scratch), pos);
         if (!name)
             return std::unexpected(name.error());
-        if (name->starts_with("??_7"))
+        if (name->starts_with("??_7") || name->starts_with("??_S"))
             results.push_back({stream, off, std::move(*name)});
     }
     return results;

@@ -147,6 +147,11 @@ CREATE TABLE pdb_base(image_id TEXT, type_id INTEGER, field_offset INTEGER, base
                       FOREIGN KEY(image_id,type_id) REFERENCES pdb_class) WITHOUT ROWID;
 CREATE TABLE pdb_vftable(image_id TEXT REFERENCES image, address_point TEXT, name TEXT,
                          evidence_id TEXT PRIMARY KEY REFERENCES evidence) WITHOUT ROWID;
+-- Relocated, self-identifying MSVC headers omitted by symbol selection.
+-- These are inventory witnesses only, never sources of slot or target rows.
+CREATE TABLE unlisted_vtable(image_id TEXT REFERENCES image, address_point TEXT NOT NULL,
+                             class_rva TEXT NOT NULL, object_offset INTEGER NOT NULL, locator TEXT NOT NULL,
+                             evidence_id TEXT PRIMARY KEY REFERENCES evidence) WITHOUT ROWID;
 CREATE TABLE vtable(image_id TEXT REFERENCES image, address_point TEXT, class_rva TEXT, abi TEXT,
                     header TEXT, locator TEXT, symbol TEXT, offset_to_top INTEGER, object_offset INTEGER,
                     cd_offset INTEGER, evidence_id TEXT PRIMARY KEY REFERENCES evidence) WITHOUT ROWID;
@@ -220,6 +225,7 @@ CREATE TABLE receiver_proof(image_id TEXT, site TEXT, context_id TEXT REFERENCES
 -- a layout witness, not evidence that a particular site can use that table.
 CREATE TABLE virtual_set(set_id INTEGER PRIMARY KEY, image_id TEXT NOT NULL REFERENCES image,
                          identity TEXT NOT NULL, byte_offset INTEGER NOT NULL,
+                         missing_table INTEGER NOT NULL DEFAULT 0 CHECK(missing_table IN (0,1)),
                          UNIQUE(image_id,identity,byte_offset));
 CREATE TABLE virtual_source(image_id TEXT, site TEXT, type_evidence_id TEXT REFERENCES debug_signature,
                             operand_site TEXT, set_id INTEGER NOT NULL REFERENCES virtual_set,
@@ -779,7 +785,8 @@ CREATE VIEW receiver_inventory AS
                      AND g.code NOT IN ('unknown_rtti_denominator','dynamic virtual base displacement',
                                         'MSVC vftable extent supported only by a native relocation prefix'))))
             THEN 'incomplete_receiver_metadata'
-          WHEN headers<>tables OR EXISTS(
+          WHEN headers<>tables OR EXISTS(SELECT 1 FROM unlisted_vtable u WHERE u.image_id=c.image_id)
+            OR EXISTS(
             SELECT 1 FROM vtable v WHERE v.image_id=c.image_id AND
               (v.abi<>'MSVC' OR v.class_rva IS NULL OR v.object_offset IS NULL OR v.cd_offset<>0
                OR (SELECT count(*) FROM relocation r WHERE r.image_id=v.image_id
@@ -822,17 +829,18 @@ CREATE VIEW pdb_receiver_layout AS
    SELECT p.* FROM pdb_class p WHERE p.byte_size>=8 AND NOT EXISTS(
      SELECT 1 FROM pdb_class x WHERE x.image_id=p.image_id AND x.unique_name=p.unique_name
        AND x.type_id<>p.type_id)
- ), publics(image_id,owner,displacement,table_id,public_id) AS (
+ ), prefixes(prefix) AS (VALUES ('??_7'),('??_S')),
+ publics(image_id,owner,displacement,table_id,public_id) AS (
    SELECT p.image_id,p.type_id,0,v.evidence_id,s.evidence_id
-   FROM classes p CROSS JOIN pdb_vftable s
-     ON s.image_id=p.image_id AND s.name='??_7'||substr(p.unique_name,5)||'6B@'
+   FROM classes p CROSS JOIN prefixes CROSS JOIN pdb_vftable s
+     ON s.image_id=p.image_id AND s.name=prefix||substr(p.unique_name,5)||'6B@'
    JOIN vtable v USING(image_id,address_point)
    WHERE v.class_rva IS NULL AND v.locator IS NULL
    UNION ALL
    SELECT p.image_id,p.type_id,b.object_offset,v.evidence_id,s.evidence_id
    FROM classes p JOIN pdb_base b USING(image_id,type_id)
-   CROSS JOIN pdb_vftable s ON s.image_id=p.image_id AND
-      s.name='??_7'||substr(p.unique_name,5)||'6B'||substr(b.base_name,5)||'@'
+   CROSS JOIN prefixes CROSS JOIN pdb_vftable s ON s.image_id=p.image_id AND
+      s.name=prefix||substr(p.unique_name,5)||'6B'||substr(b.base_name,5)||'@'
    JOIN vtable v USING(image_id,address_point)
    WHERE v.class_rva IS NULL AND v.locator IS NULL AND b.object_offset+8<=p.byte_size
  ), anchors(image_id,owner,displacement,table_id,public_id) AS (

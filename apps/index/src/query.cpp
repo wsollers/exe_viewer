@@ -750,7 +750,14 @@ struct CallFlow {
             WHERE v.image_id=:image_id AND v.site=:site {}
             ORDER BY v.type_evidence_id,v.operand_site,v.table_evidence_id,v.slot_evidence_id,
                      v.body_id,v.receiver_offset,r.constructor_site,r.store_site)sql",
-                                    edge ? "AND v.body_id=:target_body_id" : "")) {}
+                                    edge ? "AND v.body_id=:target_body_id" : "")) {
+        if (Statement(db, "SELECT 1 FROM sqlite_schema WHERE name='unlisted_vtable'").next())
+            missing_table.emplace(db, R"sql(
+                SELECT 1 FROM virtual_source s JOIN virtual_set g USING(set_id)
+                WHERE s.image_id=:image_id AND s.site=:site AND g.missing_table
+                  AND NOT EXISTS(SELECT 1 FROM receiver_store r WHERE r.image_id=s.image_id AND r.site=s.site)
+                LIMIT 1)sql");
+    }
 
     void append(std::string& json, const Statement& row) {
         // Edges for one site are consecutive. Make the same choice visible
@@ -771,6 +778,11 @@ struct CallFlow {
             else
                 summary += R"(,"choices":[])";
             summary += choice ? R"(,"runtime_choice":true)" : R"(,"runtime_choice":false)";
+            if (missing_table) {
+                missing_table->bind_row(row);
+                summary += missing_table->next() ? R"(,"receiver_table_missing":true)"
+                                                 : R"(,"receiver_table_missing":false)";
+            }
         }
         json += ',';
         json.append(summary, 1);
@@ -779,6 +791,7 @@ struct CallFlow {
     }
 
     Statement proof, choices, pointers, receivers;
+    std::optional<Statement> missing_table;
     std::string image, site, summary;
 };
 

@@ -469,6 +469,67 @@ extern "C" __declspec(dllexport) int make() { Concrete c; return invoke(&c); }
                 (None, None)]
 
 
+def check_local_dispatch(exe, work):
+    (work / "local.cpp").write_text("""
+volatile int sink;
+struct Named { virtual int go(int x) { sink = 1; return x + 1; } };
+struct NamedImpl : Named { int go(int x) override { sink = 2; return x + 2; } };
+struct Loc { virtual int go(int x) { sink = 3; return x + 3; } };
+struct Lam { virtual int go(int x) { sink = 4; return x + 4; } };
+struct Ano { virtual int go(int x) { sink = 5; return x + 5; } };
+namespace { struct Hidden : Ano { int go(int x) override { sink = 6; return x + 6; } }; }
+template<class F> struct Holder : Lam {
+    F f; Holder(F x) : f(x) {} int go(int x) override { return f(x); }
+};
+__declspec(noinline) int call_named(Named* p, int x) { return p->go(x) + 1; }
+__declspec(noinline) int call_local(Loc* p, int x) { return p->go(x) + 2; }
+__declspec(noinline) int call_lambda(Lam* p, int x) { return p->go(x) + 3; }
+__declspec(noinline) int call_anon(Ano* p, int x) { return p->go(x) + 4; }
+template<class F> int with(F f) { Holder<F> h(f); return call_lambda(&h, 1); }
+int local_user() {
+    struct Inner : Loc { int go(int x) override { sink = 7; return x + 7; } };
+    Inner i; return call_local(&i, 1);
+}
+int main() {
+    Named n; NamedImpl m; Loc l; Lam a; Ano o; Hidden h;
+    int s = call_named(&n, 1) + call_named(&m, 1) + call_local(&l, 1) + local_user();
+    return s + call_lambda(&a, 1) + with([](int x) { sink = 8; return x + 8; })
+             + call_anon(&o, 1) + call_anon(&h, 1);
+}
+""", encoding="ascii")
+    subprocess.run(["cl", "/nologo", "/Od", "/MTd", "/Z7", "/GS-", "local.cpp",
+                    "/link", "/debug:full", "/incremental:no", "/opt:noref,noicf"],
+                   cwd=work, check=True, timeout=60)
+    original = (work / "local.pdb").read_bytes()
+    # Keep the PE and record sizes fixed. Hide one local address point and
+    # retain the named control through the alternate public spelling alone.
+    partial = original.replace(b"Hidden::`vftable'", b"Hidden::`ignored'")
+    assert partial != original and b"??_7NamedImpl@@6B@" in partial
+    (work / "partial.pdb").write_bytes(partial.replace(b"??_7NamedImpl@@6B@", b"??_SNamedImpl@@6B@"))
+    for label in ("local", "partial"):
+        output = work / f"{label}-index"
+        assert subprocess.call([exe, "export", "--mode", "functions", "--image", work / "local.exe",
+                                "--debug", work / f"{label}.pdb", "--output", output, "--threads", "1"],
+                               timeout=60) in (0, 3)
+        for caller, base, derived in (("call_named", "Named", "NamedImpl"),
+                                      ("call_lambda", "Lam", "Holder<"),
+                                      ("call_anon", "Ano", "Hidden"),
+                                      ("call_local", "Loc", "Inner")):
+            row, _ = site_query(exe, output, "image-1", "callees-of", name=caller, gap_detail="grouped")
+            missing = label == "partial" and caller == "call_anon"
+            assert row["receiver_table_missing"] is missing, (label, caller)
+            assert row["proof_status"] == "open" and row["proof_reason"] == "receiver_set_incomplete"
+            assert row["flow_status"] == "inferred" and row["runtime_choice"] is not missing
+            names = {n["spelling"] for n in row["targets"] if n["name_kind"] == "original"}
+            assert f"{base}::go" in names and len(names) == (1 if missing else 2), names
+            assert any(derived in n and n.endswith("::go") for n in names) is not missing, names
+            assert len({v["table_evidence_id"] for v in row["receiver_paths"]}) == len(names)
+            if missing:
+                answer, _ = site_query(exe, output, "image-1", "call-targets", site=row["site"])
+                assert answer["receiver_table_missing"] and answer["status"] == "open"
+                assert answer["choices"] == [] and len(answer["receiver_paths"]) == 1
+
+
 def check_pdb_only_dispatch(exe, work):
     interface = "namespace api { template<class T> struct Base { virtual int run() = 0; }; }\n"
     (work / "layout.cpp").write_text(interface + """
@@ -525,11 +586,15 @@ extern "C" __declspec(dllexport) int observe(api::Base<int>& p) { return p.run()
         # competing definition must not be chosen based on its display name.
         with closing(sqlite3.connect(":memory:")) as conflict:
             db.backup(conflict)
+            conflict.execute("UPDATE pdb_vftable SET name='??_STwo@@6B@' WHERE name='??_7Two@@6B@'")
+            assert conflict.execute("""SELECT r.unique_name FROM pdb_receiver_layout r JOIN pdb_vftable p
+                ON p.evidence_id=r.public_id WHERE p.name='??_STwo@@6B@' AND r.displacement=0
+                ORDER BY r.unique_name""").fetchall() == [(".?AU?$Base@H@api@@",), (".?AUTwo@@",)]
             conflict.execute("""INSERT INTO pdb_class SELECT image_id,0x7000,'.?AVTwo@@',
                 byte_size,field_list,shape,slots,evidence_id FROM pdb_class
                 WHERE image_id='layout' AND unique_name='.?AUTwo@@'""")
             assert not conflict.execute("""SELECT 1 FROM pdb_receiver_layout r JOIN pdb_vftable p
-                ON p.evidence_id=r.public_id WHERE p.name='??_7Two@@6B@'""").fetchone()
+                ON p.evidence_id=r.public_id WHERE p.name='??_STwo@@6B@'""").fetchone()
 
     # Identical overrides can fold the two tables too. Both subobjects
     # survive, but there is only one physical slot/body candidate.
@@ -723,6 +788,7 @@ def check_pages(exe, work):
     check_choices(exe, work)
     check_pointer_flow(exe, work)
     check_virtual_stubs(exe, work)
+    check_local_dispatch(exe, work)
     check_pdb_only_dispatch(exe, work)
     check_folded_lines(exe, work)
     check_source_identity(exe, work)

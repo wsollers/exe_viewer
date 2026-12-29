@@ -272,6 +272,12 @@ Result<void> FactWriter::on_base(const ClassBaseFact& row) {
     return {};
 }
 
+Result<void> FactWriter::on_unlisted_table(const VtableFact& row) {
+    write(0, locator(row.header), "INSERT INTO unlisted_vtable VALUES(?,?,?,?,?,?)",
+          hex(row.vtable_rva), address(row.class_rva), row.object_offset, address(row.locator_rva));
+    return {};
+}
+
 Result<void> FactWriter::on_vtable(const VtableFact& row) {
     write(0, locator(row.header), "INSERT INTO vtable VALUES(?,?,?,?,?,?,?,?,?,?,?)",
           hex(row.vtable_rva), address(row.class_rva), std::string(to_string(row.abi)),

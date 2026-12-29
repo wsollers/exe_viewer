@@ -115,11 +115,13 @@ struct Capture final : ClassFactSink {
     std::vector<ClassFact> classes;
     std::vector<ClassBaseFact> bases;
     std::vector<VtableFact> tables;
+    std::vector<VtableFact> unlisted;
     std::vector<VtableSlotFact> slots;
     std::vector<ClassFactLoss> losses;
     std::optional<ClassFactCounts> counts;
     std::optional<std::uint16_t> shape;
     bool reject_slot{};
+    bool check_unlisted{};
 
     std::optional<std::uint16_t> primary_slots(std::string_view name) const override {
         return name == ".?AVLeaf@@" ? shape : std::nullopt;
@@ -131,6 +133,11 @@ struct Capture final : ClassFactSink {
     }
     Result<void> on_base(const ClassBaseFact& item) override {
         bases.push_back(item);
+        return {};
+    }
+    bool check_unlisted_tables() const override { return check_unlisted; }
+    Result<void> on_unlisted_table(const VtableFact& item) override {
+        unlisted.push_back(item);
         return {};
     }
     Result<void> on_vtable(const VtableFact& item) override {
@@ -375,6 +382,29 @@ TEST(IndexClassFacts, MsvcOverlappingSymbolCannotSwallowLocatorAndBareCodeRunIsN
         EXPECT_TRUE(result->table_gap(0x1070, 0x1080, ClassLossKind::Ambiguous));
         EXPECT_TRUE(result->table_gap(0x1088, 0x1090, ClassLossKind::Missing));
     }
+}
+
+TEST(IndexClassFacts, UnlistedReceiverRequiresRelocatedCompleteHeaderAndCode) {
+    Fixture f(Format::PE);
+    for (std::size_t i = 0; i < 5; ++i) {
+        f.leaf(i * 0x100);
+        if (i != 1)
+            f.fixup(i * 0x100 + 104);
+        f.fixup(i * 0x100 + 112);
+    }
+    f.u32(80 + 4, 16);
+    f.u32(0x200 + 80 + 8, 4); // Construction displacement.
+    f.ptr(0x300 + 112, f.va(0));
+    f.u32(0x400 + 80 + 20, 0); // Bad self reference.
+    Capture result;
+    result.check_unlisted = true;
+    ASSERT_TRUE(visit_class_facts(f, f.bytes, result, std::span<const std::uint64_t>{}));
+    EXPECT_TRUE(result.tables.empty());
+    EXPECT_TRUE(result.slots.empty());
+    ASSERT_EQ(result.unlisted.size(), 1u);
+    EXPECT_EQ(result.unlisted.front().class_rva, 0x1000u);
+    EXPECT_EQ(result.unlisted.front().object_offset, 16);
+    EXPECT_EQ(result.unlisted.front().vtable_rva, 0x1070u);
 }
 
 TEST(IndexClassFacts, SelectedPublicStopsAtUnselectedLocatorWithoutPublishingItsOwner) {

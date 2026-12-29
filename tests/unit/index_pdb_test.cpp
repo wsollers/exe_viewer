@@ -239,6 +239,43 @@ TEST(IndexPdb, PreservesAliasesAndPerModuleC13EvidenceAcrossFragmentedStreams) {
     EXPECT_THROW(static_cast<void>(visit(msf, stop)), std::runtime_error);
 }
 
+TEST(IndexPdb, RetainsAlternateVftableSymbolsWithTheirOwnStreamAndAddress) {
+    struct Tables : Output {
+        std::vector<std::uint64_t> points;
+        std::vector<std::string> names, records;
+        bool wants_vtable_points() const noexcept override { return true; }
+        void vtable_point(std::uint64_t rva, std::string name, std::string locator) override {
+            points.push_back(rva);
+            names.push_back(std::move(name));
+            records.push_back(std::move(locator));
+        }
+    } out;
+    Msf7Builder msf;
+    msf.set_stream(1u, make_pdb_info_stream(guid, 1u, 5u));
+    ByteWriter globals;
+    globals.bytes(make_pub32_sym(0u, 2u, 0x80u, "??_SLocal@@6B@"));
+    globals.bytes(make_pub32_sym(0u, 2u, 0x88u, "??_R0?AVLocal@@@8"));
+    msf.set_stream(4u, globals.take());
+    ByteWriter symbols;
+    symbols.u32(4u);
+    symbols.bytes(make_data32_sym(0x110cu, 2u, 0x90u, 0x1003u, "Hidden::`vftable'"));
+    symbols.bytes(make_data32_sym(0x110du, 2u, 0xa0u, 0x1003u, "Other::`vftable'"));
+    symbols.bytes(make_data32_sym(0x110du, 2u, 0xb0u, 0x1003u, "Other::`vftable' suffix"));
+    symbols.bytes(make_data32_sym(0x110cu, 3u, 0x10u, 0x1003u, "Invalid::`vftable'"));
+    const std::array modules{module(msf, 6u, symbols)};
+    msf.set_stream(3u, make_dbi_stream(1u, 4u, modules));
+    const auto result = visit(msf, out);
+    ASSERT_TRUE(result) << result.error().message;
+    EXPECT_TRUE(out.functions.empty());
+    EXPECT_EQ(out.points, (std::vector<std::uint64_t>{0x2080, 0x2090, 0x20a0}));
+    EXPECT_EQ(out.names, (std::vector<std::string>{"??_SLocal@@6B@", "Hidden::`vftable'",
+                                                   "Other::`vftable'"}));
+    ASSERT_EQ(out.records.size(), 3u);
+    EXPECT_EQ(out.records[0], "pdb:4:0");
+    EXPECT_EQ(out.records[1], "pdb:6:4");
+    EXPECT_TRUE(out.loss("invalid-symbol-rva", "pdb:6"));
+}
+
 TEST(IndexPdb, SyntheticMarkersBoundSortedLineSpansButAreNotSourceRows) {
     Msf7Builder msf;
     ByteWriter symbols;

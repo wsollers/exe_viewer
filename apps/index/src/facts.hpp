@@ -32,6 +32,8 @@ class FactWriter final : public ImageFactSink, public ClassFactSink, public Call
     Result<void> coverage(const ImageCoverage&) override;
     Result<void> on_class(const ClassFact&) override;
     Result<void> on_base(const ClassBaseFact&) override;
+    bool check_unlisted_tables() const override { return true; }
+    Result<void> on_unlisted_table(const VtableFact&) override;
     Result<void> on_vtable(const VtableFact&) override;
     Result<void> on_slot(const VtableSlotFact&) override;
     Result<void> on_loss(const ClassFactLoss&) override;
