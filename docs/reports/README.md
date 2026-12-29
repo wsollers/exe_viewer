@@ -10,5 +10,6 @@ Dated audits, comparisons and final reports. Each one describes the revision it 
 | [2026-12-24 Bundled Ghidra engine](2026-12-24-bundled-ghidra-engine.md) | What was delivered, timings, comparison with Ghidra Headless and known gaps |
 | [2026-12-24 WU-60 review](2026-12-24-wu60-review.md) | Symbol downloads, dump stacks, malformed debug data and regression tests |
 | [2026-12-28 Function-index diagnostics](2026-12-28-index-diagnostics.md) | Static calls and arguments on three local builds, measured receiver candidates by original cohort, shared layout costs and remaining gaps |
+| [2026-12-28 Integrated index comparison](2026-12-28-index-integration.md) | Compiler scores, fixed PE cohorts, ELF changes, resource measurements and full one- versus eight-thread comparison |
 
 Name a new report `YYYY-MM-DD-topic.md`, state the revision it describes, and add a row here. This repository is public, so leave out secrets, machine names and private links.

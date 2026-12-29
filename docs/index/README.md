@@ -26,7 +26,7 @@ the stated inputs. **Unverified** means code exists but that acceptance case has
 | [Function graph](#symbol-first-function-graph) | Checked x64 PE boundaries, arguments, cycles, aliases, two-way traversal, CFG and CET; x64 ELF file intervals, SysV register witnesses and GNU properties | Unverified | Recorded extents and selected target evidence only; no general value recovery |
 | [On-demand types and dispatch](#type-detail-and-virtual-dispatch-opt-in) | Checked MSVC x64 layouts and two spilled virtual calls against DIA, map, listing and image | Unverified | Exact PE/PDB only; not a runtime receiver observation |
 | [Unresolved sites](#unresolved-sites-opt-in) | Verified ordered site keys, pagination and both models on MSVC x64 witnesses | Unverified | No candidate-only sites, no graph mutation |
-| SQLite publication, sharding, JSONL query | Verified on small inputs; large first-checkpoint 1/1 and 8/4 records and queries agreed | Unverified | Independent K/N jobs verified on small fixtures only |
+| SQLite publication, sharding, JSONL query | [Large fixed-plan comparison](../reports/2026-12-28-index-integration.md#thread-and-shard-comparison): all tables and views plus sampled JSONL agreed at 1 and 8 threads | Unverified | Shard-count and independent K/N controls on small fixtures only for this producer |
 | Independent observations and two-build comparison | Verified fixture counters (including scoped loss, zero and shared body) and companion substitution | Unverified | [Body counters and digest comparisons](observations.md); no source-level execution inference from a body probe |
 | Conditional indirect-target proofs | MSVC x64 address selection, read-only table, pinned lookup and nonempty receiver partitions checked | Unverified | No arbitrary memory, signature-only or empty receiver proof |
 | [Caller inventory](#caller-inventory) | Checked PE normal/delay and ELF `DT_NEEDED` requests; positive and open x64 PE static-entry controls | Unverified | No runtime, external caller or general indirect-call closure |
@@ -60,12 +60,15 @@ prove an empty set, a removal or the absence of other callers.
 Current work records Windows x64 pointer writes and tables, cross-image bindings,
 callbacks, lookups, destination status, function states and a caller census.
 Open gates include general write and receiver completeness, positive absence
-evidence, unified lean output, resource and digest checks, and ELF/DWARF parity.
+evidence, unified lean output, resource limits and ELF/DWARF parity.
 The [large-image diagnostics](../reports/2026-12-28-index-diagnostics.md)
 separate the frozen comparison, projections and finished publications.
 The [published PE correction](../reports/2026-12-28-index-diagnostics.md#published-pe-correction)
 checks the shared layout representation against the original site cohorts.
-It found compatible bodies, not runtime receivers or closed sets. Neither the
+The [integrated comparison](../reports/2026-12-28-index-integration.md)
+keeps those populations fixed, including sites that lost candidates. It also
+separates the five compiler scores from the independent transfer examples.
+Compatible bodies are not runtime receivers or closed sets. Neither the
 compiler matrix nor these measurements constitute an acceptance pass.
 
 Parameter names/types in `debug_signature` are **formal** parameters. They do
@@ -666,7 +669,10 @@ analysis gap, not evidence that the object must be selected at runtime.
 `entry_basis=containing_range` recovers the single physical procedure around a
 fact after register provenance was lost. It does not reconstruct incoming
 values. `unknown_owner` and `ambiguous_owner` keep `entry` null. `base` for a
-frame is the stack tracking origin, not the procedure address. `parameter_flow`
+frame is the stack tracking origin, not the procedure address. On x64 a
+loop header can start a new origin after the frame allocation. Compare
+displacements only at the same origin or with an independently established
+stack adjustment. `parameter_flow`
 distinguishes passing, returning a register value, writing through a parameter
 and storing in image memory. `pointer_flow` links immediate copies and
 `parameter_summary` records positive effects with a local `via_id` and terminal
