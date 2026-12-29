@@ -2,7 +2,9 @@
 """Native MSVC pointer paths, from an address to the call that uses it. The images are never run."""
 
 from contextlib import closing
+import hashlib
 import json
+import shutil
 import sqlite3
 import subprocess
 
@@ -351,6 +353,128 @@ def check_limits(exe, work):
                 assert bool(found) == shown, (opt, request, detail, summary["gaps"])
                 assert detail or {g["start"] for g in found} <= {far["site"]}, (opt, request, found)
                 assert not detail or [g["occurrences"] for g in found] == [1] * shown, (opt, request, found)
+
+
+# The callee lives in a DLL, and a search that stops at its limit in either image.
+CORE = """
+#define API extern "C" __declspec(dllexport) __declspec(noinline)
+using Fn = int (*)(int);
+struct Node { Node* next; Fn fn; };
+volatile int sink;
+API int f1(int x) { sink = x; return x + 11; }
+API int leaf(int x) { sink = x; return x + 12; }
+API int far_call(Fn f, int x) { return f(x) + 1; }
+API int far1(Node* n, int x) { return far_call(n->fn, x) + 1; }
+API int far2(Node* n, int x) { return far1(n->next, x) + 1; }
+API int far3(Node* n, int x) { return far2(n->next, x) + 1; }
+API int far4(Node* n, int x) { return far3(n->next, x) + 1; }
+API int far5(Node* n, int x) { return far4(n->next, x) + 1; }
+API int run_core(Node* n, int x) { return far5(n, x) + far_call(leaf, x) + 1; }
+"""
+OUTER = """
+#define API extern "C" __declspec(dllimport)
+#define KEEP extern "C" __declspec(noinline)
+using Fn = int (*)(int);
+struct Node { Node* next; Fn fn; };
+API int f1(int); API int leaf(int); API int run_core(Node*, int);
+Node nodes[6];
+volatile int sink;
+KEEP int own(int x) { sink = x; return x + 1; }
+KEEP int uses_leaf(int x) { return leaf(x) + 1; }
+KEEP int deep_call(Fn f, int x) { return f(x) + 1; }
+KEEP int deep1(Node* n, int x) { return deep_call(n->fn, x) + 1; }
+KEEP int deep2(Node* n, int x) { return deep1(n->next, x) + 1; }
+KEEP int deep3(Node* n, int x) { return deep2(n->next, x) + 1; }
+KEEP int deep4(Node* n, int x) { return deep3(n->next, x) + 1; }
+KEEP int deep5(Node* n, int x) { return deep4(n->next, x) + 1; }
+KEEP int into_core(int x) { return run_core(nodes, x) + 1; }
+KEEP int near_only(int x) { return own(x) + 1; }
+int main(int argc, char**) {
+    for (int i = 0; i < 5; ++i) { nodes[i].next = &nodes[i + 1]; nodes[i].fn = f1; }
+    nodes[5].fn = f1;
+    return uses_leaf(argc) + deep5(nodes, argc) + deep_call(own, argc) + into_core(argc) + near_only(argc);
+}
+"""
+
+
+# A walk crosses images, so it also says what was lost in the images where it can miss a call.
+def check_walk_limits(exe, work):
+    for opt in ("O2", "Od"):
+        build(work, "core", CORE, opt, "/dll", "/out:core.dll", "/incremental:no")
+        build(work, "outer", OUTER, opt, "/incremental:no", "core.lib")
+        manifest = work / f"walk-{opt}.json"
+        manifest.write_text(json.dumps(dict(id="walk", variant="pe", revision="one", images=[
+            dict(id=stem, path=str(path), sha256=hashlib.sha256(path.read_bytes()).hexdigest(),
+                 debug=str(path.with_suffix(".pdb")))
+            for stem, path in (("core", work / "core.dll"), ("outer", work / "outer.exe"))])))
+        out = work / f"walk-{opt}"
+        assert subprocess.call([exe, "export", "--mode", "functions", "--manifest", manifest, "--output", out],
+                               stdout=subprocess.DEVNULL, timeout=180) in (0, 3)
+        limit = ("pointer_paths", "pointer_path_limit")
+        with closing(connect(out)) as db:
+            lost = dict(db.execute("SELECT image_id,start FROM gap WHERE family=? AND code=?", limit))
+        assert set(lost) == {"core", "outer"}, (opt, lost)
+
+        def walk(scope, name, direction, depth):
+            return dict(question="walk-functions", scope=scope, name=name, direction=direction, depth=depth)
+        both = {"core", "outer"}
+        for request, images in (
+                (walk("core", "f1", "callers", 1), both),
+                (walk("core", "leaf", "callers", 2), both),
+                (dict(question="callers-of", scope="core", name="f1"), both),
+                # The first call leaves the image. The bodies behind it are not opened at that depth.
+                (walk("outer", "into_core", "callees", 1), {"outer"}),
+                (walk("outer", "into_core", "callees", 2), both),
+                (walk("outer", "near_only", "callees", 3), {"outer"}),
+                (walk("core", "run_core", "callees", 3), {"core"}),
+                (dict(question="call-targets", scope="outer", site=lost["outer"]), {"outer"}),
+                (dict(question="call-targets", scope="core", site=lost["core"]), {"core"})):
+            for detail in ({}, {"gap_detail": "grouped"}):
+                summary = summarize(exe, out, {**request, **detail})
+                assert {g["image_id"] for g in summary["gaps"]
+                        if (g["family"], g["code"]) == limit} == images, (opt, request, detail, summary["gaps"])
+        # The calls beside a symbol are the first step of the same walk.
+        row = json.dumps(dict(request="symbol", scope="core", question="symbol-detail", name="leaf"))
+        raw = subprocess.check_output([exe, "query", "--output", out, "--image", work / "core.dll", "--debug",
+                                       work / "core.pdb"], input=row.encode(), timeout=60)
+        result, summary = map(json.loads, raw.splitlines())
+        assert "outer" in {c["image_id"] for c in result["structural_calls"]["incoming"]}, (opt, result)
+        assert {g["image_id"] for g in summary["gaps"] if (g["family"], g["code"]) == limit} == both, (opt, summary)
+        # Only the losses that can hide a call are taken from the other image.
+        summary = summarize(exe, out, walk("core", "f1", "callers", 1))
+        own = [g for g in summarize(exe, out, walk("core", "f1", "callees", 1))["gaps"] if g["image_id"] == "core"]
+        assert [g for g in summary["gaps"] if g["image_id"] == "core"] == own, (opt, own)
+
+        # An earlier version stored these gaps beside a view that does not name them.
+        incoming = [walk("core", "f1", "callers", 1), dict(question="callers-of", scope="core", name="f1"),
+                    dict(question="caller-inventory", scope="core", name="f1"),
+                    dict(question="no-other-callers", scope="core", name="f1"),
+                    dict(question="symbol-detail", scope="core", name="leaf"),
+                    dict(question="call-targets", scope="outer", site=lost["outer"]),
+                    dict(question="call-targets", scope="outer", site="0x1")]
+        requests = [{**request, **detail} for request in incoming for detail in ({}, {"gap_detail": "grouped"})]
+        def losses(index):
+            inputs = ["--image", work / "core.dll", "--debug", work / "core.pdb"]
+            lines = "".join(json.dumps(dict(request="old", **request)) + "\n" for request in requests)
+            raw = subprocess.check_output([exe, "query", "--output", index, *inputs], input=lines.encode(), timeout=60)
+            return [row["gaps"] for row in map(json.loads, raw.splitlines()) if "gaps" in row]
+        old = work / f"walk-old-{opt}"
+        shutil.copytree(out, old)
+        with closing(sqlite3.connect(old / "index.sqlite")) as db:
+            view = db.execute("SELECT sql FROM sqlite_schema WHERE name='caller_gap'").fetchone()[0]
+            assert view.count(",'pointer_paths'") == 1, view
+            db.execute("DROP VIEW caller_gap")
+            db.execute(view.replace(",'pointer_paths'", ""))
+            db.commit()
+        manifest = json.loads((old / "manifest.json").read_bytes())
+        manifest["sha256"] = hashlib.sha256((old / "index.sqlite").read_bytes()).hexdigest()
+        (old / "manifest.json").write_text(json.dumps(manifest))
+        now, then = losses(out), losses(old)
+        assert len(now) == len(requests) and now == then, (opt, now, then)
+        for request, gaps in zip(requests, then):
+            found = sorted(g["image_id"] for g in gaps if (g["family"], g["code"]) == limit)
+            assert found == ([] if request.get("site") == "0x1" else ["outer"] if "site" in request
+                             else ["core", "outer"]), (opt, request, found)
 
 
 def summarize(exe, out, request):

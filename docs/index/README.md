@@ -231,7 +231,13 @@ Compiler relations without an exact PC are not turned into instruction edges.
 the same chain backwards. It expands each body once in breadth-first order,
 retains recursion and repeated sites, and reports `depth_limit_reached` separately
 from result pagination. On x64 PE it also crosses
-[exception transfers](#control-flow-and-exceptions), as rows of their own. Use positive `depth` and an optional positive `limit`;
+[exception transfers](#control-flow-and-exceptions), as rows of their own. The
+walk also crosses into other supplied images, and its `gaps` follow it. Beside
+every gap of the scoped image they list the losses that can hide a call: for
+`callers` in any image, for `callees` in the images whose calls the pages so far
+looked up. `symbol-detail`, which lists incoming calls, uses the rule for
+`callers`. A stored `pointer_path_limit` is listed for indexes from earlier
+versions too. Use positive `depth` and an optional positive `limit`;
 resume an incomplete page with its `continuation` and the same request. Inspect
 `confidence` per edge: `definite` is a static binding, `candidate` includes tails,
 ambiguous ownership and pointer or virtual alternatives, and `unknown` preserves

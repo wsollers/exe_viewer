@@ -12,7 +12,7 @@ import sys
 import tempfile
 
 from index_control_flow import check_control_flow
-from index_pointer_paths import check_evidence, check_forwarding, check_limits, check_stored
+from index_pointer_paths import check_evidence, check_forwarding, check_limits, check_stored, check_walk_limits
 from index_providers import check_providers
 from index_receiver_limits import check_receiver_limits
 from index_source_identity import check_source_identity
@@ -947,6 +947,7 @@ def check_pages(exe, work):
     check_evidence(exe, work)
     check_stored(exe, work)
     check_limits(exe, work)
+    check_walk_limits(exe, work)
     check_providers(exe, work)
     check_receiver_limits(exe, work)
     # Two unrelated, internal types have the same display spelling, not the same identity.
