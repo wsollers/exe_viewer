@@ -74,8 +74,11 @@ def check(exe, root, work):
                 assert hop["site"] == rva(calls[name]["rva"])
                 assert hop["entry"] == rva(functions[name]["start_rva"])
                 assert hop["body_id"] and hop["site_evidence"] and hop["signature_evidence"]
+                assert hop["source_location"]["rva"] == hop["site"]
                 if calls[name]["kind"] == "direct":
                     assert hop["direct_target"] == rva(calls[name]["target_rva"])
+                    assert hop["dispatch_kind"] == "direct"
+                    assert hop["destination_location"]["rva"] == hop["direct_target"]
         return mapped
 
     pointers = paths(landing)
@@ -102,6 +105,8 @@ def check(exe, root, work):
             assert path["target_status"] == "fixed_in_context" and path["target_body_id"]
             assert path["target_names"] == [case["action"]]
             assert path["address_rva"] == rva(case["action_rva"])
+            assert path["hops"][-1]["dispatch_kind"] == "pointer"
+            assert path["hops"][-1]["destination_location"]["rva"] == path["address_rva"]
             loads = [m for m in data["materializations"] if m["source"] == caller]
             steps = path["hops"][0]["steps"]
             assert steps[0]["site"] == rva(loads[-1]["rva"])
@@ -109,6 +114,7 @@ def check(exe, root, work):
         else:
             assert path["target_status"] == "unknown" and path["target_body_id"] is None
             assert path["address_rva"] is None and not path["target_names"]
+            assert path["hops"][-1]["destination_location"] is None
         value = integers[caller]
         assert value["integer"] == case["value"]
         assert [h["argument"] for h in value["hops"]] == [2, 2, 1]

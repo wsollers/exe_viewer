@@ -174,10 +174,10 @@ std::uint32_t tpi(std::string_view text) {
 }
 } // namespace
 
-TypePage append_type_detail(std::string& json, sqlite3* db, const MatchedPdb& pair,
-                            const PdbTypeReader& reader, std::string_view name,
-                            std::string_view type, std::string_view site, std::int64_t offset,
-                            std::int64_t limit) {
+TypePage append_type_detail(std::string& json, sqlite3* db, CodeProvenance& owners,
+                            const MatchedPdb& pair, const PdbTypeReader& reader,
+                            std::string_view name, std::string_view type, std::string_view site,
+                            std::int64_t offset, std::int64_t limit) {
     const auto facts = type.empty() ? reader.find(name) : reader.find(tpi(type));
     const auto count = static_cast<std::int64_t>(facts.definitions.size());
     if (offset && offset >= count)
@@ -212,7 +212,7 @@ TypePage append_type_detail(std::string& json, sqlite3* db, const MatchedPdb& pa
         json += R"(,"dispatch":)";
         if (count == 1 && facts.search_complete &&
             std::ranges::all_of(facts.losses, [](const auto& loss) { return loss.ipi; }))
-            json += type_dispatch(db, pair, reader, site, &facts.definitions.front());
+            json += type_dispatch(db, owners, pair, reader, site, &facts.definitions.front());
         else
             json += std::format(
                 R"({{"site":{},"runtime_proof":false,"status":"unknown","needed":"One unambiguous static receiver type with complete layout and search"}})",

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause
 #include "export.hpp"
+#include "code_provenance.hpp"
 #include "schema.hpp"
 
 #include <peelf/storage/bytes.hpp>
@@ -19,6 +20,11 @@ static_assert(split < queries && queries < function_indexes && function_indexes 
 constexpr std::array tables{"build",
                             "image",
                             "module",
+                            "image_layout",
+                            "image_section",
+                            "code_owner",
+                            "code_compiland",
+                            "data_variable",
                             "companion",
                             "unit",
                             "source",
@@ -164,6 +170,7 @@ Plan make_plan(const Options& opts) {
             image.expected_debug = field(row, "debug_sha256");
             image.identity = field(row, "identity");
             image.records = row;
+            validate_owners(row);
             plan.images.push_back(std::move(image));
         }
     }
@@ -321,6 +328,9 @@ void verify_ownership(Database& shard, const Plan& plan, unsigned id, unsigned c
     } else {
         for (const auto* table : {"build",
                                   "image",
+                                  "image_layout",
+                                  "image_section",
+                                  "code_owner",
                                   "companion",
                                   "remap",
                                   "body",
@@ -351,6 +361,8 @@ void verify_ownership(Database& shard, const Plan& plan, unsigned id, unsigned c
     // These references are local even before the cross-shard body and evidence joins.
     if (Statement(shard.get(), R"sql(
             SELECT 1 FROM source s WHERE NOT EXISTS(SELECT 1 FROM unit WHERE id=s.unit_id)
+            UNION ALL SELECT 1 FROM code_compiland c WHERE NOT EXISTS(SELECT 1 FROM unit WHERE id=c.unit_id)
+            UNION ALL SELECT 1 FROM data_variable v WHERE NOT EXISTS(SELECT 1 FROM unit WHERE id=v.unit_id)
             UNION ALL SELECT 1 FROM definition d WHERE NOT EXISTS(SELECT 1 FROM unit WHERE id=d.unit_id)
             UNION ALL SELECT 1 FROM build_decision d WHERE NOT EXISTS(SELECT 1 FROM unit WHERE id=d.unit_id)
             UNION ALL SELECT 1 FROM line_span l WHERE NOT EXISTS(SELECT 1 FROM source WHERE id=l.source_id)
@@ -537,9 +549,9 @@ int export_index(const Options& opts) {
     install(index);
     const auto scope =
         opts.functions
-            ? R"("mode":"functions","function_graph_version":1,"families":["identity","symbols","inline","function_bytes","function_ranges","function_protection","transfers","call","indirect_call","function_type","compiler_relation","thunk","guard_cf","guard_target","unscanned","dependencies","caller_inventory"],)"
+            ? R"("mode":"functions","function_graph_version":1,"families":["identity","symbols","inline","function_bytes","function_ranges","function_protection","transfers","call","indirect_call","function_type","compiler_relation","thunk","guard_cf","guard_target","unscanned","dependencies","caller_inventory","code_provenance","call_endpoints","data_variable"],)"
               R"("caller_evidence_requires":["complete_function_inventory","no_unscanned_ranges","call","indirect_call","dependencies","providers","audit_address_provenance"],)"
-            : R"("mode":"audit","families":["identity","symbols","lines","inline","transfers","inventory","decisions","call","indirect_call","address_taken","guard_cf","guard_target","vtable","vtable_slot","class_base","function_type","thunk","root","unscanned","dependencies","caller_inventory","caller_partition","code_addresses"],)"
+            : R"("mode":"audit","families":["identity","symbols","lines","inline","transfers","inventory","decisions","call","indirect_call","address_taken","guard_cf","guard_target","vtable","vtable_slot","class_base","function_type","thunk","root","unscanned","dependencies","caller_inventory","caller_partition","code_addresses","code_provenance","call_endpoints","data_variable"],)"
               R"("caller_evidence_requires":["no_unscanned_ranges","call","indirect_call","dependencies","providers","caller_partition","code_addresses","address_taken","root"],)";
     publish(manifest,
             std::format(

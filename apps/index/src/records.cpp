@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: BSD-2-Clause
+#include "code_provenance.hpp"
 #include "export.hpp"
 #include "facts.hpp"
 #include "schema.hpp"
@@ -7,6 +8,7 @@
 #include <peelf/analysis/graphs/transfers.hpp>
 #include <peelf/foundation/endian_reader.hpp>
 #include <peelf/images/common/shared_image.hpp>
+#include <peelf/images/pe/pe_characteristics.hpp>
 #include <peelf/storage/bytes.hpp>
 #include <peelf/symbols/dwarf/dwarf.hpp>
 #include <peelf/symbols/index/records.hpp>
@@ -60,6 +62,32 @@ struct Body {
     std::string evidence, origin;
 };
 
+std::string image_kind(const IBinaryImage& image) {
+    if (const auto* pe = image.pe_header()) {
+        if (pe->characteristics & pe::characteristics::DLL)
+            return "pe_dll";
+        if (pe->characteristics & pe::characteristics::EXECUTABLE_IMAGE)
+            return "pe_exe";
+    }
+    if (const auto* elf = image.elf_header()) {
+        if (elf->type == 2)
+            return "elf_executable";
+        if (elf->type == 3) {
+            const auto& entries = image.elf_dynamic_entries();
+            if (std::ranges::any_of(entries, [](const auto& e) {
+                    return e.tag == 0x6ffffffb && (e.value & 0x08000000); // DT_FLAGS_1: DF_1_PIE
+                }))
+                return "elf_pie";
+            if (image.elf_interpreter().empty() && std::ranges::any_of(entries, [](const auto& e) {
+                    return e.tag == 14;
+                })) // DT_SONAME
+                return "elf_shared_object";
+            return "elf_dynamic";
+        }
+    }
+    return "unknown";
+}
+
 // An overlap, virtual-only suffix or split across sections does not identify
 // a single file interval. The prefix maximum also catches nested sections.
 class SectionMap {
@@ -70,7 +98,7 @@ class SectionMap {
     std::vector<Mapping> sections_;
 
   public:
-    enum class Use { code, immutable_data };
+    enum class Use { code, immutable_data, layout };
 
     SectionMap(const IBinaryImage& image, Number length, Use use = Use::code) {
         for (const auto& s : image.sections()) {
@@ -86,16 +114,25 @@ class SectionMap {
             const auto start = s.virtual_address - image.image_base();
             const auto available = s.file_offset < length ? length - s.file_offset : 0;
             const bool eligible =
-                use == Use::code ? s.executable : s.readable && !s.writable && !s.executable;
+                use == Use::layout ||
+                (use == Use::code ? s.executable : s.readable && !s.writable && !s.executable);
             sections_.push_back({start, start + size, s.file_offset,
                                  eligible ? std::min(s.file_size, available) : 0, 0, s.name});
         }
-        std::ranges::sort(sections_, {}, &Mapping::start);
+        std::ranges::stable_sort(sections_, {}, &Mapping::start);
         Number previous{};
         for (auto& s : sections_) {
             s.previous_end = previous;
             previous = std::max(previous, s.end);
         }
+    }
+
+    void record(Database& db, std::string_view image) const {
+        Number ordinal{};
+        for (const auto& s : sections_)
+            db.run("INSERT INTO image_section VALUES(?,?,?,?,?,?,?,?)", image, hex(s.start),
+                   ordinal++, hex(s.end), hex(s.previous_end), hex(s.file), hex(s.backed),
+                   s.section);
     }
 
     std::optional<Number> offset(Number begin, Number end, std::string* name = nullptr) const {
@@ -235,6 +272,21 @@ class Collector final : public Sink {
     CallRecordSink* calls() noexcept override { return &facts_; }
     bool wants_line_spans() const noexcept override { return !out_.functions(); }
     bool wants_vtable_points() const noexcept override { return true; }
+    bool wants_data_variables() const noexcept override { return true; }
+    void data_variable(const PdbData& variable) override {
+        consume();
+        const auto uid = unit(variable.unit, variable.object, variable.library);
+        const auto shard = owner(uid, out_.count());
+        const auto ev = evidence(variable.locator, shard);
+        const auto scope = variable.scope.empty() ? Text{} : Text(id_ + ":d:" + variable.scope);
+        const auto proc =
+            variable.procedure.empty() ? Text{} : Text(id_ + ":d:" + variable.procedure);
+        out_.add(shard, [=](Database& db) {
+            db.run("INSERT INTO data_variable VALUES(?,?,?,?,?,?,?,?)", uid, variable.name,
+                   variable.global ? "global" : "static", variable.type, address(variable.rva),
+                   scope, proc, ev);
+        });
+    }
     void vtable_point(Number rva, std::string name, std::string locator) override {
         consume();
         vtable_points_.push_back(rva);
@@ -268,7 +320,7 @@ class Collector final : public Sink {
     Number serial_{};
     std::vector<Body> bodies_;
     std::vector<Number> vtable_points_;
-    std::unordered_set<std::string> units_, populated_;
+    std::unordered_set<std::string> units_, populated_, compilands_;
     std::map<std::string, std::string> inventory_;
     std::map<std::string, std::string> declared_objects_;
     std::string last_source_, last_key_;
@@ -312,6 +364,11 @@ std::string Collector::evidence(std::string locator, unsigned shard) {
 std::string Collector::unit(const std::string& context, std::string object, std::string library) {
     const auto key = id_ + ":u:" + context;
     const bool has_object = !object.empty() || !library.empty();
+    if (provider_ == "pdb" && has_object && compilands_.insert(key).second) {
+        out_.add(owner(key, out_.count()), [key, object, library](Database& db) {
+            db.run("INSERT INTO code_compiland VALUES(?,?,?)", key, object, library);
+        });
+    }
     if (units_.insert(key).second) {
         if (has_object)
             populated_.insert(key);
@@ -974,6 +1031,7 @@ void Collector::run() {
     out_.add(0, [=, build_id = plan_.id, &in](Database& db) {
         db.run("INSERT INTO image VALUES(?,?,?,?,?,?,?,?,?,?)", in.id, build_id, format, machine,
                in.digest, in.expected, identity, in.identity, status, ev);
+        record_owners(db, in.id, in.records);
     });
     counts({"identity", {}, "manifest image", 1, image ? 1u : 0u, 1});
     if (status != "matched") {
@@ -989,6 +1047,11 @@ void Collector::run() {
             missing(family, "unavailable_image", "verified image for this scope");
         return;
     }
+    out_.add(0, [id = id_, name = utf8(in.path.filename()), kind = image_kind(*image),
+                 layout = SectionMap(*image, data.size(), SectionMap::Use::layout)](Database& db) {
+        db.run("INSERT INTO image_layout VALUES(?,?,?)", id, name, kind);
+        layout.record(db, id);
+    });
     provider_ = debug.kind;
     digest_ = debug.digest;
     const auto debug_ev = evidence("companion identity");

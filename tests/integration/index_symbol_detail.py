@@ -31,7 +31,12 @@ def check(exe, root, output):
     capabilities = json.loads(subprocess.check_output([exe, "--capabilities"]))
     assert capabilities["symbol-detail"]["version"] == 1
     assert b"symbol-detail" in subprocess.check_output([exe, "--help"])
-    result = subprocess.run([exe, "export", "--mode", "functions", "--output", output, *pair])
+    inventory = output.parent / "detail.json"
+    entry = dict(id="image-1", path=str(image), debug=str(pdb), code_owner="application",
+                 sha256=digest(image), debug_sha256=digest(pdb))
+    inventory.write_text(json.dumps(dict(id="detail", variant="pe", revision="one", images=[entry])))
+    result = subprocess.run([exe, "export", "--mode", "functions", "--output", output,
+                             "--manifest", inventory])
     assert result.returncode in (0, 3)
     before = {p.name: digest(p) for p in output.iterdir() if p.is_file()}
 
@@ -64,6 +69,8 @@ def check(exe, root, output):
 
     proc, = query(selected)
     header, = proc["variables"]
+    assert proc["code_provenance"]["category"] == "application"
+    assert header["code_provenance"] == header["procedure_code_provenance"] == proc["code_provenance"]
     assert header["name"] == "header" and header["role"] == "parameter"
     assert header["type_name"] == "MessageHeader*" and header["pointer"] is True
     location, = header["locations"]
@@ -99,6 +106,12 @@ def check(exe, root, output):
         rest = query(preview[direction + "_next"], [])
         assert [e["site"] for e in preview[direction] + rest] == [
             rva(site) for site in witness["graph_edges"][0]["sites"]]
+        for e in preview[direction] + rest:
+            assert e["caller_code_provenance"] == main["code_provenance"]
+            assert e["callee_code_provenance"] == proc["code_provenance"]
+            assert e["source_location"]["rva"] == e["site"]
+            assert e["destination_location"]["rva"] == proc["start"]
+            assert e["dispatch_kind"] == "direct" and e["image_relation"] == "same_image"
     block, = witness["blocks"]
     stamps = dict(name="inspect_message", local="stamp")
     both, = query(dict(stamps, rva=rva(block["start_rva"])))
@@ -106,7 +119,13 @@ def check(exe, root, output):
     assert first["record"] != second["record"] and first["scope"] != second["scope"]
     assert [v["locations"][0]["offset"] for v in (first, second)] == [32, 36]
     for variable in (first, second):
+        assert variable["code_provenance"] == proc["code_provenance"]
         unknown(variable["locations"][0]["frame_association"])  # No range at this PC.
+    data = query(dict(name="observed"), [], "lookup-variable")
+    assert data and all(v["code_provenance"] == proc["code_provenance"] for v in data)
+    assert any(v["role"] == "static" and v["rva"] and v["locator"] for v in data)
+    assert data[0] in query(dict(rva=data[0]["rva"]), [], "lookup-variable")
+    query(dict(name="observed", rva=data[0]["rva"]), [], "lookup-variable", error=True)
     outside, = query(dict(stamps, rva=rva(block["end_rva"])))
     assert [v["record"] for v in outside["variables"]] == [first["record"]]
 

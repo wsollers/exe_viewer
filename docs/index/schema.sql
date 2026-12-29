@@ -8,6 +8,19 @@ CREATE TABLE image(id TEXT PRIMARY KEY, build_id TEXT REFERENCES build, format T
                    status TEXT, evidence_id TEXT REFERENCES evidence) WITHOUT ROWID;
 CREATE TABLE module(image_id TEXT PRIMARY KEY REFERENCES image, name TEXT COLLATE NOCASE,
                     path TEXT, debug_path TEXT) WITHOUT ROWID;
+-- Presentation only: the standalone filename is not a loader binding.
+CREATE TABLE image_layout(image_id TEXT PRIMARY KEY REFERENCES image, name TEXT, kind TEXT) WITHOUT ROWID;
+CREATE TABLE image_section(image_id TEXT REFERENCES image, start TEXT, ordinal INTEGER, end TEXT,
+                           previous_end TEXT, file_start TEXT, backed TEXT, section TEXT,
+                           PRIMARY KEY(image_id,start,ordinal)) WITHOUT ROWID;
+-- Image defaults are declarations, not provider verification. Keep DBI contributions
+-- separate from unit inventory (which can supply its own object/library spelling).
+CREATE TABLE code_owner(image_id TEXT REFERENCES image, selector TEXT, pattern TEXT, owner TEXT,
+                        PRIMARY KEY(image_id,selector,pattern,owner)) WITHOUT ROWID;
+CREATE TABLE code_compiland(unit_id TEXT PRIMARY KEY REFERENCES unit, object TEXT, library TEXT) WITHOUT ROWID;
+CREATE TABLE data_variable(unit_id TEXT REFERENCES unit, name TEXT, role TEXT, type_id INTEGER,
+                           rva TEXT, scope_id TEXT, procedure_id TEXT,
+                           evidence_id TEXT PRIMARY KEY REFERENCES evidence) WITHOUT ROWID;
 CREATE TABLE companion(image_id TEXT PRIMARY KEY REFERENCES image, kind TEXT, sha256 TEXT,
                        expected_sha256 TEXT, identity TEXT, method TEXT, status TEXT,
                        evidence_id TEXT REFERENCES evidence) WITHOUT ROWID;
@@ -259,6 +272,9 @@ CREATE TABLE parameter_summary(image_id TEXT REFERENCES image, entry TEXT, posit
                                PRIMARY KEY(image_id,entry,position,effect,witness_id,via_id)) WITHOUT ROWID;
 -- Secondary indexes are installed after merging the shards.
 CREATE INDEX inst_parent ON instance(parent_id) WHERE parent_id IS NOT NULL;
+CREATE INDEX inline_copy ON instance(inline_copy_id) WHERE inline_copy_id IS NOT NULL;
+CREATE INDEX variable_name ON data_variable(name,unit_id);
+CREATE INDEX variable_rva ON data_variable(rva,unit_id);
 -- Query indexes are built in bulk after associating sites and lines.
 CREATE INDEX image_identity ON image(identity,sha256);
 CREATE INDEX source_digest ON source(digest,unit_id);

@@ -473,6 +473,63 @@ def check_oracle(output, oracle):
         assert len({r[9] for r in symbols if r[0] == "inline_leaf"}) == 1
 
 
+def check_code_owners(image, companion, root, produce, request, call):
+    entry = dict(id="image-1", path=str(image), debug=str(companion), code_owner="application")
+    manifest = root / "owners.json"
+
+    def inventory():
+        manifest.write_text(json.dumps(dict(id="sample", variant="pe", revision="one", images=[entry])))
+        return ["--manifest", manifest]
+
+    graph, metadata = produce("owners", "--mode", "functions", inputs=inventory())
+    assert {"code_provenance", "call_endpoints", "data_variable"} <= set(metadata["families"])
+    main = request(graph, question="lookup-function", name="main")[:-1]
+    assert main and all(r["code_provenance"]["category"] == "application" for r in main)
+    with database(graph) as db:
+        runtime = db.execute("""SELECT n.spelling FROM name n JOIN definition d ON d.id=n.definition_id
+            JOIN code_compiland c USING(unit_id) JOIN instance i ON i.definition_id=d.id
+            WHERE n.kind='original' AND i.kind='standalone' AND n.spelling='__security_init_cookie'
+              AND c.library<>''""").fetchone()
+        contract = db.execute("""SELECT site FROM call WHERE library LIKE 'api-ms-win-crt-%'
+                                 ORDER BY site LIMIT 1""").fetchone()
+        scoped = db.execute("""SELECT v.name,v.evidence_id FROM data_variable v
+            JOIN code_compiland c USING(unit_id) WHERE v.procedure_id=v.scope_id
+            AND lower(c.library) LIKE '%msvcrt.lib' ORDER BY v.evidence_id LIMIT 1""").fetchone()
+    if runtime:
+        rows = request(graph, question="lookup-function", name=runtime[0])[:-1]
+        assert rows and all(r["code_provenance"]["category"] == "microsoft_runtime"
+                            and r["code_provenance"]["certainty"] == "inferred" for r in rows)
+        assert all(r["body_code_provenance"] == r["code_provenance"] for r in rows)
+    if scoped:
+        rows = request(graph, question="lookup-variable", name=scoped[0])[:-1]
+        variable, = [r for r in rows if r["evidence_id"] == scoped[1]]
+        assert variable["procedure_id"] and variable["procedure_id"] == variable["scope_id"]
+        assert variable["code_provenance"]["category"] == "microsoft_runtime"
+        assert variable["procedure_code_provenance"] == variable["code_provenance"]
+    if contract:
+        site, _ = request(graph, question="call-targets", site=contract[0])
+        hint = site["requested_import"]["code_provenance"]
+        assert hint["basis"] == "api_set_contract" and hint["certainty"] == "hint"
+        assert hint["category"] == "microsoft_runtime" and site["destination_location"] is None
+        assert site["callee_code_provenance"]["category"] == "unknown"
+    # Model a publication made before the optional families and their indexes.
+    old = root / "old-graph"
+    old.mkdir()
+    path = old / "index.sqlite"
+    shutil.copyfile(graph / path.name, path)
+    with closing(sqlite3.connect(path)) as db:
+        db.executescript("""DROP INDEX inline_copy; DROP TABLE code_owner; DROP TABLE data_variable;
+                            DROP TABLE code_compiland; DROP TABLE image_layout; DROP TABLE image_section;""")
+    metadata["sha256"] = hashlib.sha256(path.read_bytes()).hexdigest()
+    (old / "manifest.json").write_text(json.dumps(metadata))
+    edges = request(old, question="walk-functions", name="main", direction="callees", depth=1)[:-1]
+    assert edges and all(r["source_location"]["image_kind"] == "unknown" and
+                         r["caller_code_provenance"]["category"] == "unknown" for r in edges)
+    assert request(old, question="lookup-variable", name="g_sink")[-1]["status"] == "error"
+    entry["code_owner"] = "not-an-owner"
+    call("export", "--output", root / "invalid-owner", *inventory(), codes=(1,))
+
+
 def run(exe, image, companion, root):
     args = ["--image", image]
     if companion:
@@ -548,6 +605,7 @@ def run(exe, image, companion, root):
     if companion:
         if image.stem == "peelf_callgraph_fixture":
             check_msvc_arguments(functions, request)
+            check_code_owners(image, companion, root, produce, request, call)
         check_unwind_ranges(produce, functions, image, companion, root)
     for wrong in (dict(schema_version=1), dict(mode="audit"), dict(function_graph_version=2)):
         (functions / "manifest.json").write_text(json.dumps(graph | wrong), encoding="utf-8")

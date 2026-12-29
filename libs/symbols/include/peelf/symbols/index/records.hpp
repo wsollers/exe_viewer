@@ -54,12 +54,21 @@ struct PdbClassLayout {
     std::vector<Base> bases;
 };
 
+struct PdbData {
+    std::string locator, unit, object, library, name, scope, procedure;
+    std::optional<std::uint64_t> rva;
+    std::uint32_t type{};
+    bool global{};
+};
+
 class Sink {
   public:
     virtual ~Sink() = default;
     virtual CallRecordSink* calls() noexcept { return nullptr; }
     virtual bool wants_line_spans() const noexcept { return true; }
     virtual bool wants_vtable_points() const noexcept { return false; }
+    virtual bool wants_data_variables() const noexcept { return false; }
+    virtual void data_variable(const PdbData&) {}
     virtual void vtable_point(std::uint64_t, std::string, std::string) {}
     virtual void pdb_class(const PdbClassLayout&, std::string) {}
     virtual void vbtable(std::uint64_t, std::string, std::string) {}

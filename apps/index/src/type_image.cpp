@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: BSD-2-Clause
+#include "call_description.hpp"
 #include "export.hpp"
 #include "type_detail.hpp"
 
@@ -36,7 +37,7 @@ constexpr auto slots = R"sql(
     WHERE s.image_id=? AND s.address_point=? AND s.class_rva=?
 )sql";
 
-std::string slot_json(Statement& s, const TypeDefinition& owner) {
+std::string slot_json(Statement& s, const TypeDefinition& owner, std::string_view endpoint = {}) {
     const auto name = s.text(9);
     std::string link = "null";
     if (s.text(11) == owner.name && name.starts_with(owner.name + "::")) {
@@ -57,10 +58,10 @@ std::string slot_json(Statement& s, const TypeDefinition& owner) {
         }
     }
     return std::format(
-        R"({{"offset":{},"slot_rva":{},"raw_value":{},"raw_target":{},"thunk":{},"final_target":{},"body_id":{},"slot_evidence":{},"thunk_evidence":{},"name":{},"instance_id":{},"implementation_class":{},"method_type_id":{},"signature_evidence":{},"method_record":{},"needed":{}}})",
+        R"({{"offset":{},"slot_rva":{},"raw_value":{},"raw_target":{},"thunk":{},"final_target":{},"body_id":{},"slot_evidence":{},"thunk_evidence":{},"name":{},"instance_id":{},"implementation_class":{},"method_type_id":{},"signature_evidence":{},"method_record":{}{},"needed":{}}})",
         integer(s, 0), text(s.text(1)), text(s.text(2)), text(s.text(3)), text(s.text(4)),
         text(s.text(5)), text(s.text(6)), text(s.text(7)), text(s.text(8)), text(name),
-        text(s.text(10)), text(s.text(11)), text(s.text(12)), text(s.text(13)), link,
+        text(s.text(10)), text(s.text(11)), text(s.text(12)), text(s.text(13)), link, endpoint,
         s.text(5).empty()                   ? "\"Resolved slot or thunk target\""
         : s.text(6).empty() || name.empty() ? "\"Named body at the exact entry RVA\""
         : link == "null" ? "\"Unique declaring method record; consult the implementation class for "
@@ -140,7 +141,7 @@ struct ReceiverStore {
 Result<std::string> resolve(sqlite3* db, const MatchedPdb& pair, const PdbTypeReader& reader,
                             const TypeDefinition& declared, const Body& caller,
                             const VariableRecords& vars, const ReceiverPath& path,
-                            std::vector<ReceiverStore>* stores_out) {
+                            std::vector<ReceiverStore>* stores_out, CodeProvenance* owners) {
     auto ctor = constructor(db, pair, caller, path.constructor_site, path.constructor_target);
     if (!ctor)
         return std::unexpected(ctor.error());
@@ -220,7 +221,18 @@ Result<std::string> resolve(sqlite3* db, const MatchedPdb& pair, const PdbTypeRe
     slot.bind(4, path.slot_offset);
     if (!slot.next() || slot.text(5).empty() || slot.text(6).empty() || slot.text(9).empty())
         return make_error("Image slot, resolved thunk and named implementation body");
-    const auto destination = slot_json(slot, concrete);
+    std::string destination;
+    if (owners) {
+        ImageLocations locations(db);
+        const auto endpoint =
+            R"(,"dispatch_kind":"virtual","image_relation":"same_image","code_provenance":)" +
+            owners->body(slot.text(6)).json() + R"(,"destination_location":)" +
+            locations.location(pair.scope, slot.text(5)) + R"(,"raw_target_location":)" +
+            locations.location(pair.scope, slot.text(3)) + R"(,"slot_location":)" +
+            locations.location(pair.scope, slot.text(1)) + R"(,"thunk_location":)" +
+            locations.location(pair.scope, slot.text(4));
+        destination = slot_json(slot, concrete, endpoint);
+    }
     if (slot.next())
         return make_error("Unique recorded implementation for this table slot");
     if (stores_out) {
@@ -331,7 +343,7 @@ std::string type_tables(sqlite3* db, const MatchedPdb& pair, const PdbTypeReader
 namespace {
 std::string dispatch(sqlite3* db, const MatchedPdb& pair, const PdbTypeReader& reader,
                      std::string_view site, const TypeDefinition* selected,
-                     std::vector<ReceiverStore>* stores) {
+                     std::vector<ReceiverStore>* stores, CodeProvenance* owners = nullptr) {
     std::string result = R"({"site":)" + quote(site) + R"(,"runtime_proof":false)";
     const auto unknown = [&](std::string_view reason) {
         return result + R"(,"status":"unknown","needed":)" + quote(reason) + "}";
@@ -360,6 +372,10 @@ std::string dispatch(sqlite3* db, const MatchedPdb& pair, const PdbTypeReader& r
     auto paths = receiver_dispatch(caller->bytes, caller->entry, address_value(site));
     if (!paths)
         return unknown(paths.error().message);
+    if (owners)
+        result += R"(,"caller_code_provenance":)" +
+                  owners->caller(pair.scope, site, caller->id).json() + R"(,"source_location":)" +
+                  ImageLocations(db).location(pair.scope, site);
     // In a census, reject unsupported code before doing any TPI name search.
     TypeDetails facts;
     if (!selected) {
@@ -400,7 +416,8 @@ std::string dispatch(sqlite3* db, const MatchedPdb& pair, const PdbTypeReader& r
                         : path.taken        ? "true"
                                             : "false",
                         path.slot_offset);
-        const auto resolved = resolve(db, pair, reader, declared, *caller, *records, path, stores);
+        const auto resolved =
+            resolve(db, pair, reader, declared, *caller, *records, path, stores, owners);
         if (resolved)
             item += R"(,"evidence":)" + *resolved;
         else {
@@ -470,9 +487,10 @@ void virtual_bases(Database& db, const MatchedPdb& pair) {
 }
 } // namespace
 
-std::string type_dispatch(sqlite3* db, const MatchedPdb& pair, const PdbTypeReader& reader,
-                          std::string_view site, const TypeDefinition* selected) {
-    return dispatch(db, pair, reader, site, selected, nullptr);
+std::string type_dispatch(sqlite3* db, CodeProvenance& owners, const MatchedPdb& pair,
+                          const PdbTypeReader& reader, std::string_view site,
+                          const TypeDefinition* selected) {
+    return dispatch(db, pair, reader, site, selected, nullptr, &owners);
 }
 
 void record_receivers(Database& db, const Plan& plan) {

@@ -20,7 +20,12 @@ int run(const std::vector<std::string>& args) {
     if (args.size() == 2 && args[1] == "--capabilities") {
         std::cout
             << R"({"schema_version":)" << schema_version
-            << R"(,"modes":["audit","functions"],"symbol-detail":{"version":1,)"
+            << R"(,"modes":["audit","functions"],)"
+               R"("code-provenance":{"version":1,"categories":["application","windows_os","microsoft_runtime","third_party","unknown"],)"
+               R"("manifest":["code_owner","code_owners"],"runtime_proof":false},)"
+               R"("call-endpoints":{"version":1,"dispatch":true,"coordinates":"image-relative-byte-rva-hex16"},)"
+               R"("lookup-variable":{"version":1,"companion":"pdb","selectors":["name","rva"]},)"
+               R"("symbol-detail":{"version":1,)"
                R"("mode":"functions","format":"PE","backend":"builtin","lazy":true,)"
                R"("inputs":["--image","--debug"],"companion":"pdb","scope":"image",)"
                R"("selectors":["name","definition_id","instance_id","body_id"],)"
@@ -62,6 +67,7 @@ int run(const std::vector<std::string>& args) {
                "[--shard K/N] "
                "[--max-records N]\n"
                "peelf-index query --output DIR [--image PE --debug PDB] < requests.jsonl\n"
+               "    lookup-variable: indexed PDB data by name or rva (16 hex RVA)\n"
                "    symbol-detail: opt-in functions query; exact pair required, no value flow\n"
                "    type-detail: functions index, exact PE/PDB, qualified name or tpi:<decimal>\n"
                "      type_id from symbol-detail; optional site (16 hex RVA) for bounded x64\n"

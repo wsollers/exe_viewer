@@ -22,6 +22,7 @@ the stated inputs. **Unverified** means code exists but that acceptance case has
 | [COFF and map evidence](#scoped-removal) | Checked MSVC x64 external and local folds, inline ownership, pre-link removals, substituted objects and conflicting maps | Unverified | No `/GL` IR or arbitrary map formats. Source-only absence needs an exhaustive pinned disposition |
 | [ABI arguments and pointer flow](#destination-and-argument-evidence) | Checked x64 register, stack, aggregate uncertainty, return, forwarding, callback and store witnesses | Unverified | Not a complete argument list, memory history or lifetime proof |
 | [Runtime choices](#runtime-choices) | Checked MSVC x64 conditional branches, moves, partial and duplicate targets, table cells, receiver slots and two-way walks | Unverified | Static paths only. Neither a live choice nor an exhaustive path predicate |
+| [Code owners and call locations](#code-ownership-and-physical-calls) | MSVC x64 mixed contributions, EXE/DLL imports, callbacks, lexical variables and ambiguous bodies | Unverified | Declarations, static evidence and request hints, not authenticated ownership or observed execution |
 | [Frame and cookie evidence](#lazy-pdb-detail-opt-in) | Checked x64 frame layout and variable locations against PDB witnesses | Unverified | Site checks, per-variable protection and runtime enforcement unknown |
 | Whole-image calls, jumps and optimized tails | Verified on 11 x64 instruction witnesses | Unverified | Capstone 5.0.6; [architecture matrix](transfers.md) |
 | [Function graph](#symbol-first-function-graph) | Checked x64 PE boundaries, arguments, cycles, aliases, two-way traversal, CFG and CET; x64 ELF file intervals, SysV register witnesses and GNU properties | Unverified | Recorded extents and selected target evidence only; no general value recovery |
@@ -253,6 +254,119 @@ address-use or class inventory, comparisons and observations. `verify-build`,
 `no-other-callers`, `callers-of`, `callees-of` and exact-PC
 `candidates-for-site`, `call-targets`, `pointer-writes`, `virtual-paths` and
 `callback-invocations` remain available within the function scope.
+
+### Code ownership and physical calls
+
+An image is a location, not necessarily a single code owner. For example, this
+`--manifest` declares a default for the EXE, an exception for a linked library
+and a separate provider. Add the actual `sha256` and `debug_sha256` pins for each
+input when checking bindings. Ownership rules are not pins.
+
+```json
+{"id":"sample","variant":"x64","revision":"one","images":[
+  {"id":"client","path":"client.exe","debug":"client.pdb","code_owner":"application",
+   "code_owners":[{"selector":"library","pattern":"vendor.lib","owner":"third_party"},
+                  {"selector":"source_prefix","pattern":"C:\\deps\\vendor","owner":"third_party"}]},
+  {"id":"provider","path":"provider.dll","debug":"provider.pdb","code_owner":"third_party"}
+]}
+```
+
+`category` is `application` (first party), `windows_os`, `microsoft_runtime`,
+`third_party` or `unknown`. Inspect `certainty`, `basis` and optional `witness`:
+
+- `declared` means a manifest assertion. A `unit` pattern matches the exact
+  compilation context (such as `pdb:8`); `object` and `library` match a complete
+  path or a basename. `source_prefix` matches the original declaration path at
+  a directory boundary or exactly, before `remap`. PE paths compare with ASCII
+  case folding and equivalent slashes. No filesystem search or glob expansion.
+- `inferred` includes recognized CRT/STL/VCRuntime source trees or an object
+  contribution from a recognized runtime archive in a matching PDB. This can
+  identify startup and compiler helpers **inside** an application. A compiler
+  brand, symbol spelling, type, DLL basename or matching GUID/age alone is not
+  authorship. ELF uses explicit declarations, not Windows naming heuristics.
+- Contribution evidence takes precedence over an image default. Incompatible
+  contributions or folded owners give `unknown` with `conflicting` certainty;
+  inspect the individual definitions. Missing evidence stays `unknown`.
+  An inline declaration uses its own source, not the host object's library;
+  without an inline source it stays unknown. Exact public entry aliases can
+  inherit a physical body's consensus, not the nearest symbol.
+- `hint` on `requested_import.code_provenance` recognizes selected Windows and
+  runtime DLL names or API-set contracts (including CRT contracts). It never
+  labels the actual callee. `binding` is `unbound`, `candidate` or `bound`;
+  only an existing exact `import_binding` proof supports the last, under its
+  loader assumptions. An API-set name is not a resolved host DLL.
+
+For a functions export, send JSON Lines such as:
+
+```jsonl
+{"request":"fn","scope":"client","question":"lookup-function","name":"main"}
+{"request":"out","scope":"client","question":"walk-functions","name":"main","direction":"callees","depth":1,"limit":10}
+{"request":"data","scope":"client","question":"lookup-variable","name":"sink"}
+{"request":"arg","scope":"provider","question":"symbol-detail","name":"invoke","local":"f"}
+```
+
+Use the matching provider `--image` and `--debug` for the last request. Both
+modes support `lookup-definition`, `lookup-variable` and `call-targets` by
+`site`. `code_provenance` describes the definition or variable declaration;
+`body_code_provenance` describes the physical body. For lazy parameters and
+locals, `procedure_code_provenance` describes the containing procedure. Neither
+field replaces `provenance`, assigns a value origin or establishes escape.
+`lookup-variable` takes exactly one of `name` or `rva` (hex16), with ordinary
+scope and paging. It returns recorded CodeView `S_GDATA32` and `S_LDATA32`
+declarations, not an exhaustive variable list. Multiple records can describe
+one address; an unmapped declaration can have a null RVA. There is no DWARF
+variable reader here.
+
+Read a call in source-to-destination order, including reverse walks and pages:
+
+1. `source_location` identifies the instruction. `caller_code_provenance` uses
+   the recorded lexical contexts when available. `raw_dispatch` is the transfer
+   kind; `tail_candidate` does not assert that a jump is a call. `dispatch_kind`
+   distinguishes `direct`, `indirect`, `pointer`, `virtual`, `dynamic_lookup`,
+   `import`, `delay_import`, `mixed` and `unknown` independently of proof.
+2. Keep `raw_target_location`, `thunk_location`, `guard_location` and
+   `slot_location` separate. The import request names the requested `module`,
+   `name` or `ordinal` and `iat_location`. With no identified body,
+   `destination_location` is null and `image_relation` is `unknown`.
+3. Inspect **each** `destinations[]` witness by `body_id`, `evidence_id` and
+   `evidence_kind`. It keeps the final `destination_location`, any raw export
+   or table slot and its target, dispatch and owner. Locations include
+   `image_id`, `module`, `image_kind`, `rva`, `file_offset` and `section`.
+   Addresses are hex16 byte offsets; compare RVAs only within the same image.
+   Section and file mapping require unambiguous section evidence and file
+   offsets require backed bytes. PE characteristics distinguish `pe_exe` and
+   `pe_dll`. ELF uses `elf_executable`, `elf_pie` (DF_1_PIE),
+   `elf_shared_object` (SONAME without interpreter) or `elf_dynamic` for
+   unclassified ET_DYN. Unsupported kinds are `unknown`.
+
+The top-level destination is null when alternatives disagree. `image_relation`
+can be `same_image`, `cross_image`, `mixed` or `unknown`. The summary
+`callee_code_provenance` is not a choice between candidates. These annotations
+do not prune arguments, callbacks or unknown arms, change traversal, or close
+any proof. Registration is not invocation; no result observes entry into the OS.
+
+For example, the x64 fixtures give these JSONL projections (other fields
+omitted; RVAs vary by build). The first three show `inspect_message`, its
+`header` parameter from `symbol-detail` and a file-static variable from
+`lookup-variable` in `index_symbol_detail.py`. The last three are `call-targets`
+results from the linked images in `index_type_detail.py`:
+
+```jsonl
+{"question":"lookup-function","code_provenance":{"category":"application","certainty":"declared","basis":"manifest_image","witness":"image-1"}}
+{"question":"symbol-detail","variables":[{"name":"header","role":"parameter","code_provenance":{"category":"application","certainty":"declared","basis":"manifest_image"}}]}
+{"question":"lookup-variable","name":"observed","role":"static","rva":"0000000000003050","code_provenance":{"category":"application","certainty":"declared","basis":"manifest_image"}}
+{"site":"0000000000001030","status":"exact","raw_dispatch":"indirect_call","dispatch_kind":"import","image_relation":"cross_image","source_location":{"module":"client.exe","image_kind":"pe_exe"},"destination_location":{"module":"provider.dll","image_kind":"pe_dll","rva":"0000000000001000"},"callee_code_provenance":{"category":"third_party","basis":"manifest_object"}}
+{"site":"0000000000001041","status":"open","requested_import":{"module":"KERNEL32.dll","name":"GetModuleHandleA","binding":"unbound","code_provenance":{"category":"windows_os","certainty":"hint"}},"destination_location":null}
+{"site":"0000000000001011","status":"open","dispatch_kind":"pointer","source_location":{"module":"provider.dll"},"destination_location":{"module":"client.exe","rva":"0000000000001000"},"callee_code_provenance":{"category":"application"}}
+```
+
+`--capabilities` advertises `code-provenance`, `call-endpoints` and
+`lookup-variable`. Re-export to a fresh directory for the additive schema 3
+families `code_provenance`, `call_endpoints` and `data_variable`. The stored
+`code_owner`, `code_compiland`, `image_layout`, `image_section` and
+`data_variable` tables support read-only projection; older publications keep
+their existing questions with reduced evidence. Missing data tables give a
+re-export error for `lookup-variable`, not an empty inventory.
 
 ### Lazy PDB detail (opt-in)
 
@@ -910,7 +1024,8 @@ the indexer receives neither the oracle nor a compiler listing.
 
 Build inputs and the output map use UTF-8 JSON. Relative paths resolve against the
 containing JSON file. `images[]` entries take `id`, `path`, optional `debug`, `sha256`,
-`debug_sha256`, `identity`, `objects`, `link_map`, `units` and `decisions`. A unit supplies the reader's
+`debug_sha256`, `identity`, `objects`, `link_map`, `units`, `decisions` and
+[ownership declarations](#code-ownership-and-physical-calls) (`code_owner`, `code_owners`). A unit supplies the reader's
 `id` (for example `pdb:8`), `path`, digest including algorithm prefix, `compilation`
 (`compiled` or `excluded`), and optional `object` and `library`. `remap` at build level
 maps original prefixes to replacements; the longest match wins and both paths survive.

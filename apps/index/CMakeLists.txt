@@ -28,6 +28,8 @@ add_executable(peelf_index
   src/link_map.cpp
   src/facts.cpp
   src/resolution.cpp
+  src/code_provenance.cpp
+  src/call_description.cpp
   src/query.cpp
   src/symbol_detail.cpp
   src/type_query.cpp

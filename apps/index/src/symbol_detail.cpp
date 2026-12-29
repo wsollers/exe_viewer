@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause
 #include "symbol_detail.hpp"
+#include "code_provenance.hpp"
 #include "export.hpp"
 
 #include <algorithm>
@@ -172,7 +173,8 @@ std::string frame_association(FrameLayout layout, const VariableRecord& v,
 }
 
 void append_variable(std::string& json, const VariableRecord& v, std::optional<std::uint64_t> pc,
-                     bool conflict, FrameLayout layout) {
+                     bool conflict, FrameLayout layout, const Ownership& declaration,
+                     const Ownership& procedure) {
     separate(json);
     json +=
         std::format(R"({{"record":{},"record_kind":{},"scope":{},"name":{},"role":{},)"
@@ -226,7 +228,9 @@ void append_variable(std::string& json, const VariableRecord& v, std::optional<s
                         : recorded        ? "recorded"
                         : gap             ? "gap"
                                           : "unavailable";
-    json += R"(],"location_status":)" + quote(status) + R"(,"protection_coverage":)" +
+    json += R"(],"code_provenance":)" + declaration.json() + R"(,"procedure_code_provenance":)" +
+            procedure.json() + R"(,"location_status":)" + quote(status) +
+            R"(,"protection_coverage":)" +
             unknown("Compiler evidence linking a check to this variable and storage range") + "}";
 }
 
@@ -246,9 +250,9 @@ Result<VariableRecords> procedure_variables(const MatchedPdb& inputs, std::strin
                               local);
 }
 
-std::string_view append_symbol_detail(std::string& json, sqlite3* db, const MatchedPdb& inputs,
-                                      std::string_view instance, std::string_view local,
-                                      std::string_view rva) {
+std::string_view append_symbol_detail(std::string& json, sqlite3* db, CodeProvenance& owners,
+                                      const MatchedPdb& inputs, std::string_view instance,
+                                      std::string_view local, std::string_view rva) {
     // Follow the indexed instance's actual parent links, never a nearest symbol or shared address.
     Statement owner(db, R"sql(
         WITH RECURSIVE owners(id) AS (
@@ -275,6 +279,7 @@ std::string_view append_symbol_detail(std::string& json, sqlite3* db, const Matc
     if (!owner.next() || owner.text(4) != inputs.digest || owner.text(2).empty())
         return unavailable("Matched module procedure with a recorded extent");
     const auto proc = locator(owner.text(3));
+    const auto procedure = owners.scope(owner.text(0));
     const auto start = address_value(owner.text(1)), end = address_value(owner.text(2));
     json += R"(,"procedure":)" + quote(owner.text(3));
     if (owner.next())
@@ -318,8 +323,16 @@ std::string_view append_symbol_detail(std::string& json, sqlite3* db, const Matc
 
     // Keep distinct records even for the same name, register, or lexical PC.
     std::set<std::uint32_t> scopes;
+    std::map<std::uint32_t, Ownership> declarations;
     json += R"(,"scopes":[)";
     for (const auto& scope : records->scopes) {
+        if (scope.kind == "inline")
+            declarations[scope.offset] = owners.scope(
+                std::format("{}:d:pdb:{}:{}", inputs.scope, proc.stream, scope.offset));
+        else if (scope.offset == proc.record)
+            declarations[scope.offset] = procedure;
+        else if (scope.parent && declarations.contains(*scope.parent))
+            declarations[scope.offset] = declarations.at(*scope.parent);
         if ((scope.offset == target.record || (scope.parent && scopes.contains(*scope.parent))) &&
             (!pc || !scope.range || contains(*scope.range, *pc)) &&
             (!pc || scope.extents.empty() ||
@@ -360,7 +373,8 @@ std::string_view append_symbol_detail(std::string& json, sqlite3* db, const Matc
     json += R"(],"variables":[)";
     for (const auto& variable : records->variables)
         if (matches(variable))
-            append_variable(json, variable, pc, conflicts.contains(variable.offset), layout);
+            append_variable(json, variable, pc, conflicts.contains(variable.offset), layout,
+                            declarations[variable.scope], procedure);
     json += ']';
     return found ? "matched" : "unknown";
 }

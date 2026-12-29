@@ -41,9 +41,11 @@ using Fn = int (*)(int);
 Fn const fixed[] = {late, early};
 Fn mutable_table[] = {late, early};
 Fn const incomplete[] = {late, nullptr};
+Fn const repeated[] = {early, early};
 extern "C" __declspec(dllexport) int fixed_call(unsigned i) { return fixed[i & 1](i); }
 extern "C" __declspec(dllexport) int mutable_call(unsigned i) { return mutable_table[i & 1](i); }
 extern "C" __declspec(dllexport) int partial_call(unsigned i) { return incomplete[i & 1](i); }
+extern "C" __declspec(dllexport) int repeated_call(unsigned i) { return repeated[i & 1](i); }
 """, encoding="ascii")
     (work / "client.cpp").write_text("""
 using Fn = int (*)(int);
@@ -70,6 +72,8 @@ extern "C" int main() {
     images = [dict(id=p.stem, path=p.name, debug=p.with_suffix(".pdb").name, sha256=digest(p),
                    debug_sha256=digest(p.with_suffix(".pdb")))
               for p in (work / "client.exe", work / "provider.dll")]
+    images[0]["code_owner"] = "application"
+    images[1]["code_owners"] = [dict(selector="object", pattern="PROVIDER.obj", owner="third_party")]
     manifest = work / "linked.json"
 
     def export(label):
@@ -105,6 +109,39 @@ extern "C" int main() {
         assert (registered["image_id"], registered["site"]) == ("provider", site)
         args, _ = site_query(exe, output, "client", "call-targets", site=registration)
         assert args["flow_status"] == "exact" and args["external_boundary"] and not args["runtime_choice"]
+        assert args["caller_code_provenance"]["category"] == "application"
+        assert args["callee_code_provenance"]["category"] == "third_party"
+        assert args["callee_code_provenance"]["basis"] == "manifest_object"
+        assert args["dispatch_kind"] == "import" and args["image_relation"] == "cross_image"
+        assert args["source_location"]["image_kind"] == "pe_exe"
+        assert args["source_location"]["rva"] == registration
+        request = args["requested_import"]
+        assert request["module"].lower() == "provider.dll" and request["binding"] == "bound"
+        assert request["name"] == "invoke" and request["ordinal"] is None
+        assert request["iat_location"]["image_id"] == "client"
+        dest, = args["destinations"]
+        body = dest["destination_location"]
+        assert body["image_kind"] == "pe_dll" and body["module"] == "provider.dll"
+        assert body["rva"] == db.execute("SELECT target FROM import_binding").fetchone()[0]
+        assert body == dest["export_location"] and body["section"] == ".text" and body["file_offset"]
+        assert all(t["code_provenance"] == dest["code_provenance"] for t in args["targets"])
+        assert registered["source_location"]["image_id"] == "provider"
+        assert registered["caller_code_provenance"] == dest["code_provenance"]
+        assert registered["destination_location"]["image_id"] == "client"
+        assert registered["dispatch_kind"] == "pointer" and registered["requested_import"] is None
+        assert registered["destinations"][0]["evidence_id"] == registered["origin_id"]
+        assert registered["callee_code_provenance"]["category"] == "application"
+        # A known DLL request does not supply a provider or a physical destination.
+        win_site, = db.execute("SELECT site FROM call WHERE import_name='GetModuleHandleA'").fetchone()
+        win, _ = site_query(exe, output, "client", "call-targets", site=win_site)
+        hint = win["requested_import"]["code_provenance"]
+        assert hint["category"] == "windows_os" and hint["certainty"] == "hint"
+        assert win["requested_import"]["binding"] == "unbound" and not win["destinations"]
+        assert win["destination_location"] is None and win["callee_code_provenance"]["category"] == "unknown"
+        lookup, = db.execute("SELECT site FROM dynamic_binding").fetchone()
+        dynamic, _ = site_query(exe, output, "client", "candidates-for-site", site=lookup)
+        assert dynamic["dispatch_kind"] == "dynamic_lookup" and dynamic["requested_import"] is None
+        assert dynamic["destination_location"]["image_id"] == "provider"
         assert any(a["argument_id"] == invoked["argument_id"] and a["effect"] == "unknown"
                    for a in args["argument_escapes"])
         assert db.execute("""SELECT m.name,d.name FROM dynamic_binding b
@@ -130,14 +167,28 @@ extern "C" int main() {
             WHERE n.kind='original' AND p.image_id='provider' GROUP BY n.spelling ORDER BY 1""").fetchall()
         assert tables == [("fixed_call", "closed", "readonly_table", 2, None, 2),
                           ("mutable_call", "open", None, 2, "readonly_extent_not_verified", 2),
-                          ("partial_call", "open", None, 2, None, 1)], tables
+                          ("partial_call", "open", None, 2, None, 1),
+                          ("repeated_call", "closed", "readonly_table", 2, None, 1)], tables
         for site, count in db.execute("""SELECT p.site,count(DISTINCT u.site)
                 FROM pointer_source p JOIN pointer_target t ON p.evidence_id=t.source_id
                 JOIN address_use u ON u.evidence_id=t.origin_id WHERE p.kind='table' GROUP BY p.site"""):
             table, _ = site_query(exe, output, "provider", "call-targets", site=site)
-            assert table["runtime_choice"] and table["flow_status"] == "inferred"
-            assert table["choices"] == [dict(choice_basis="indexed_table", unknown_arms=2-count)]
+            assert table["flow_status"] == "inferred"
             assert len({p["data_slot"] for p in table["pointer_paths"]}) == count
+            if count == 2 and len({p["body_id"] for p in table["pointer_paths"]}) == 1:
+                # Two cells with the same body still have distinct physical witnesses.
+                assert not table["runtime_choice"] and table["choices"] == []
+                first, page = site_query(exe, output, "provider", "pointer-writes", site=site, limit=1)
+                last, _ = site_query(exe, output, "provider", "pointer-writes", site=site, limit=1,
+                                     continuation=page["continuation"])
+                assert first["data_slot"] != last["data_slot"]
+                for path in (first, last):
+                    dest, = path["destinations"]
+                    assert dest["slot_location"]["rva"] == path["data_slot"]
+                    assert dest["evidence_id"] == path["origin_id"]
+            else:
+                assert table["runtime_choice"]
+                assert table["choices"] == [dict(choice_basis="indexed_table", unknown_arms=2-count)]
         # Model a second logical owner of the lookup instruction without changing
         # the executable, fixture, publication, or physical answer.
         with closing(sqlite3.connect(":memory:")) as folded:
@@ -158,6 +209,8 @@ extern "C" int main() {
     row, summary = map(json.loads, result.splitlines())
     assert summary["count"] == 1 and row["image_id"] == "provider"
     assert {t["target_image_id"] for t in row["targets"]} == {"client"}
+    assert row["source_location"] == registered["source_location"]
+    assert row["destination_location"] == registered["destination_location"]
     assert not row["runtime_choice"]
 
     # Different clients can have identical registration and callback RVAs.
@@ -170,11 +223,18 @@ extern "C" int main() {
     assert called["status"] == "open" and called["flow_status"] == "inferred"
     assert called["choices"] == [dict(choice_basis="caller_input", unknown_arms=None)]
     paths = called["pointer_paths"]
+    assert called["callee_code_provenance"]["certainty"] == "conflicting"
+    assert called["destination_location"] is None
+    assert {(d["destination_location"]["image_id"], d["code_provenance"]["category"])
+            for d in called["destinations"]} == {("client", "application"), ("other", "unknown")}
     assert {p["argument_image_id"] for p in paths} == {"client", "other"}
     assert len({(p["argument_site"], p["target"]) for p in paths}) == 1
 
     images[1]["sha256"] = "0" * 64
     rejected = export("wrong-provider")
+    unbound, _ = site_query(exe, rejected, "client", "call-targets", site=registration)
+    assert unbound["requested_import"]["binding"] == "unbound"
+    assert unbound["destination_location"] is None and unbound["image_relation"] == "unknown"
     with closing(sqlite3.connect((rejected / "index.sqlite").as_uri() + "?mode=ro", uri=True)) as db:
         assert not db.execute("SELECT 1 FROM import_binding").fetchone()
         assert not db.execute("SELECT 1 FROM dynamic_binding").fetchone()
@@ -414,12 +474,17 @@ int main() { return 0; }
             assert [e["target_body_id"] for e in edges] == sorted({p["body_id"] for p in paths if p["body_id"]})
             for edge in edges:
                 assert edge["runtime_choice"] == row["runtime_choice"] and edge["choices"] == row["choices"]
+                assert edge["dispatch_kind"] == "pointer" and edge["image_relation"] == "same_image"
+                assert edge["destination_location"]["rva"] in {
+                    p["target"] for p in paths if p["body_id"] == edge["target_body_id"]}
                 assert edge["confidence"] == "candidate" and edge["proof_status"] == row["status"]
                 assert edge["pointer_paths"] == [p for p in paths if p["body_id"] in (None, edge["target_body_id"])]
         if mode == "functions":
             back, _ = site_query(exe, output, "image-1", "walk-functions",
                                  name="right_arm", direction="callers", depth=1)
             assert back["runtime_choice"] and len(back["pointer_paths"]) == 1
+            assert back["source_location"]["rva"] == back["site"]
+            assert back["destination_location"]["rva"] == back["pointer_paths"][0]["target"]
             assert back["pointer_paths"][0]["body_id"] == back["target_body_id"]
 
 
@@ -618,10 +683,72 @@ extern "C" __declspec(dllexport) int observe(api::Base<int>& p) { return p.run()
                                continuation=page["continuation"])
         assert not page["query_complete"] and end["query_complete"]
         assert [first["receiver_offset"], last["receiver_offset"]] == [0, 8]
+        for path in (first, last):
+            dest, = path["destinations"]
+            assert dest["evidence_id"] == path["slot_evidence_id"]
+            assert dest["destination_location"]["rva"] == path["target"]
+            assert dest["dispatch_kind"] == "virtual" and dest["slot_location"]
         assert first["class_rva"] is last["class_rva"] is None
         folded, _ = site_query(exe, output, "image-1", "call-targets", site=site)
         assert not folded["runtime_choice"] and folded["flow_status"] == "inferred"
         assert [v["receiver_offset"] for v in folded["receiver_paths"]] == [0, 8]
+
+
+def check_lexical_owners(exe, work):
+    (work / "vendor.h").write_text("""
+extern "C" int vendor(int x);
+__forceinline int wrap_vendor(int value) {
+    volatile int incremented = value + 1;
+    return vendor(incremented) + 2;
+}
+""", encoding="ascii")
+    (work / "vendor.cpp").write_text("""
+extern "C" __declspec(noinline) int vendor(int x) { return x * 3; }
+""", encoding="ascii")
+    (work / "app.cpp").write_text("""
+#include "vendor.h"
+extern "C" __declspec(noinline) int own(int x) { return x * 3; }
+extern "C" int main(int n) { return wrap_vendor(n) + own(n); }
+""", encoding="ascii")
+    subprocess.run(["cl", "/nologo", "/O2", "/Gy", "/Z7", "/GS-", "/Zl", "app.cpp", "vendor.cpp",
+                    "/link", "/debug:full", "/incremental:no", "/entry:main", "/subsystem:console",
+                    "/nodefaultlib", "/opt:icf"], cwd=work, check=True, timeout=60)
+    rules = [dict(selector="object", pattern="vendor.obj", owner="third_party"),
+             dict(selector="source_prefix", pattern=str((work / "vendor.h").resolve()), owner="third_party")]
+    entry = dict(id="app", path="app.exe", debug="app.pdb", code_owner="application", code_owners=rules)
+    inventory = work / "ownership.json"
+
+    def ask(mode, question, **fields):
+        request = dict(request="owners", question=question, scope="app", **fields)
+        out = subprocess.check_output([exe, "query", "--output", work / mode, "--image", work / "app.exe",
+                                       "--debug", work / "app.pdb"], input=json.dumps(request).encode() + b"\n")
+        *results, summary = map(json.loads, out.splitlines())
+        assert results and summary["status"] != "error", summary
+        return results
+
+    for mode in ("functions", "audit"):
+        inventory.write_text(json.dumps(dict(id="owners", variant="pe", revision="one", images=[entry])))
+        assert subprocess.call([exe, "export", "--mode", mode, "--manifest", inventory,
+                                "--output", work / mode], timeout=60) in (0, 3)
+        lookup = "lookup-function" if mode == "functions" else "lookup-definition"
+        for name, owner in (("own", "application"), ("vendor", "third_party")):
+            hits = ask(mode, lookup, name=name)
+            assert any(r["code_provenance"]["category"] == owner for r in hits)
+            assert any(r["body_code_provenance"]["certainty"] == "conflicting" for r in hits)
+        calls = ask(mode, "callees-of", name="main")
+        folded = [r for r in calls if {t["spelling"] for t in r["targets"]} >= {"own", "vendor"}]
+        assert folded and all(r["callee_code_provenance"]["category"] == "unknown" for r in folded)
+        assert {r["caller_code_provenance"]["category"] for r in folded} == {"application", "third_party"}
+        if mode == "functions":
+            copies = [r for r in ask(mode, "symbol-detail", name="wrap_vendor", local="incremented")
+                      if r["kind"] == "inline"]
+            assert copies and all(r["variables"] for r in copies)
+            for inline in copies:
+                assert inline["code_provenance"]["basis"] == "manifest_source_prefix"
+                assert inline["body_code_provenance"]["category"] == "application"
+                for var in inline["variables"]:
+                    assert var["code_provenance"] == inline["code_provenance"]
+                    assert var["procedure_code_provenance"] == inline["body_code_provenance"]
 
 
 def check_folded_lines(exe, work):
@@ -794,6 +921,7 @@ def check_pages(exe, work):
     check_virtual_stubs(exe, work)
     check_local_dispatch(exe, work)
     check_pdb_only_dispatch(exe, work)
+    check_lexical_owners(exe, work)
     check_folded_lines(exe, work)
     check_source_identity(exe, work)
     check_spills(exe, work)
@@ -1013,6 +1141,10 @@ def check(exe, root, work):
             targets.append(destination["name"])
             assert alternative["slot_offset"] == oracle["slot_offset"] and evidence["vfptr_store"]
             assert destination["body_id"] and destination["slot_evidence"] and destination["instance_id"]
+            assert destination["dispatch_kind"] == "virtual"
+            assert destination["destination_location"]["rva"] == destination["final_target"]
+            assert destination["raw_target_location"]["rva"] == destination["raw_target"]
+            assert dispatch["source_location"]["rva"] == dispatch["site"]
             lookup, = batch([dict(question="lookup-function", body_id=destination["body_id"])], inputs=[])
             assert all(hit["body_id"] == destination["body_id"] for hit in lookup)
             assert destination["name"] in {n["spelling"] for hit in lookup for n in hit["names"]}

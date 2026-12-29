@@ -29,6 +29,7 @@ class Statement {
             bind(index, nullptr);
     }
     bool next();
+    void restart(std::string_view key);
     std::string_view text(int column) const;
     sqlite3_stmt* get() const { return stmt_.get(); }
 

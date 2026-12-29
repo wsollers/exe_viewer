@@ -5,6 +5,7 @@
 ### Added
 
 - `peelf-index` exports an offline SQLite index of PE/PDB and ELF/DWARF builds. Query it with JSON Lines to trace callers and callees, follow thunks and inspect direct calls, indirect targets and possible tail calls.
+- Distinguish application, Windows, Microsoft runtime and third-party contributions on functions, calls and variable declarations. Call results separate dispatch, import requests, physical image locations and candidate bodies. Re-export for manifest ownership rules, section mappings and `lookup-variable` PDB data records.
 - On x64, inspect compatible virtual implementations, receiver and argument values, pointer origins, escape evidence and possible callback invocations. Call-site answers distinguish exact destinations, sets closed under stated assumptions and open results.
 - Call queries and graph walks now flag runtime choices and show the evidence for each target. On x64, a known address can survive a branch or conditional move even if the other arm is unknown. `flow_status` describes what you can follow, separately from strict proof.
 - On Windows x64, `receiver_table_missing` warns when an independently identified virtual table is missing from a site's applicable set. A false flag does not certify completeness.

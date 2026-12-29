@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: BSD-2-Clause
+#include "call_description.hpp"
 #include "index.hpp"
 #include "symbol_detail.hpp"
 #include "type_detail.hpp"
@@ -146,6 +147,10 @@ class Statement {
 
     std::string_view value(std::string_view name) const { return string_at(column(name)); }
 
+    std::string_view optional_text(std::string_view name) const {
+        return is_null(name) ? std::string_view{} : value(name);
+    }
+
     bool is_null(std::string_view name) const {
         return sqlite3_column_type(stmt_.get(), column(name)) == SQLITE_NULL;
     }
@@ -175,7 +180,8 @@ class Statement {
         }
     }
 
-    bool append_array(std::string& json, std::string_view key, std::string* status = nullptr) {
+    bool append_array(std::string& json, std::string_view key, std::string* status = nullptr,
+                      CodeProvenance* owners = nullptr) {
         member(json, key);
         json += '[';
         while (next()) {
@@ -189,6 +195,17 @@ class Statement {
             append_fields(json, key == "signatures");
             if (key == "instances" && value("kind") == "inline")
                 append_inline_extent(json);
+            if (owners) {
+                Ownership owner;
+                if (key == "contexts" || key == "innermost")
+                    owner = owners->scope(value(key == "contexts" ? "context_id" : "instance_id"));
+                else if (key == "context_destinations" || key == "pointer_paths" ||
+                         key == "receiver_paths" || is_null("definition_id"))
+                    owner = owners->body(optional_text("body_id"));
+                else
+                    owner = owners->definition(value("definition_id"));
+                json += R"(,"code_provenance":)" + owner.json();
+            }
             json += '}';
         }
         const bool found = json.back() != '[';
@@ -205,9 +222,10 @@ class Statement {
     }
 
     // Reuse detail queries without turning names, ranges and decisions into a Cartesian product.
-    bool append_related(std::string& json, std::string_view key, const Statement& row) {
+    bool append_related(std::string& json, std::string_view key, const Statement& row,
+                        CodeProvenance* owners = nullptr) {
         bind_row(row);
-        return append_array(json, key);
+        return append_array(json, key, nullptr, owners);
     }
 
   private:
@@ -348,6 +366,8 @@ std::string_view needed_evidence(std::string_view entity, const Fields& fields) 
     if (entity == "symbol_detail")
         return "A matching PDB procedure or inline instance with an extent covering the requested "
                "PC";
+    if (entity == "data_variable")
+        return "A matching PDB DATA32 declaration; absence does not prove removal";
     if (entity == "function")
         return "A recorded function definition, entry alias or physical body matching the selector";
     if (entity == "call")
@@ -527,10 +547,10 @@ struct Details {
                                                   AND digest<>''))
                              ORDER BY id)sql") {}
 
-    void append(std::string& json, const Statement& row) {
+    void append(std::string& json, const Statement& row, CodeProvenance& owners) {
         names.append_related(json, "names", row);
         ranges.append_related(json, "ranges", row);
-        peers.append_related(json, "other_instances", row);
+        peers.append_related(json, "other_instances", row, &owners);
         decisions.append_related(json, "decisions", row);
     }
 
@@ -607,12 +627,12 @@ struct FunctionDetails {
               WHERE image_id=:image_id AND body_id IS NULL AND NOT EXISTS(SELECT 1 FROM bodies)
             ORDER BY body_id,entry_evidence_id)sql") {}
 
-    void append(std::string& json, const Statement& row) {
+    void append(std::string& json, const Statement& row, CodeProvenance& owners) {
         names.append_related(json, "names", row);
-        instances.append_related(json, "instances", row);
+        instances.append_related(json, "instances", row, &owners);
         ranges.append_related(json, "ranges", row);
-        aliases.append_related(json, "entry_aliases", row);
-        peers.append_related(json, "other_instances", row);
+        aliases.append_related(json, "entry_aliases", row, &owners);
+        peers.append_related(json, "other_instances", row, &owners);
         signatures.append_related(json, "signatures", row);
         callers.append_related(json, "compiler_callers", row);
         callees.append_related(json, "compiler_callees", row);
@@ -760,7 +780,7 @@ struct CallFlow {
                 LIMIT 1)sql");
     }
 
-    void append(std::string& json, const Statement& row) {
+    void append(std::string& json, const Statement& row, CodeProvenance& owners) {
         // Edges for one site are consecutive. Make the same choice visible
         // on every page, but enumerate the fanout only once for the summary.
         if (image != row.value("image_id") || site != row.value("site")) {
@@ -787,8 +807,8 @@ struct CallFlow {
         }
         json += ',';
         json.append(summary, 1);
-        pointers.append_related(json, "pointer_paths", row);
-        receivers.append_related(json, "receiver_paths", row);
+        pointers.append_related(json, "pointer_paths", row, &owners);
+        receivers.append_related(json, "receiver_paths", row, &owners);
     }
 
     Statement proof, choices, pointers, receivers;
@@ -898,16 +918,16 @@ struct CallDetails {
         json += ']';
     }
 
-    void append(std::string& json, const Statement& row) {
-        callers.append_related(json, "callers", row);
-        targets.append_related(json, "targets", row);
-        aliases.append_related(json, "entry_aliases", row);
+    void append(std::string& json, const Statement& row, CodeProvenance& owners) {
+        callers.append_related(json, "callers", row, &owners);
+        targets.append_related(json, "targets", row, &owners);
+        aliases.append_related(json, "entry_aliases", row, &owners);
         types.append_related(json, "site_types", row);
         source.append_related(json, "source", row);
-        frames.append_related(json, "innermost", row);
+        frames.append_related(json, "innermost", row, &owners);
         append_thunks(json, row);
         if (flow)
-            flow->append(json, row);
+            flow->append(json, row, owners);
         if (arguments) {
             arguments->append_related(json, "argument_registers", row);
             if (stack)
@@ -922,8 +942,8 @@ struct CallDetails {
             escapes->append_related(json, "argument_escapes", row);
         }
         if (contexts) {
-            contexts->append_related(json, "contexts", row);
-            destinations->append_related(json, "context_destinations", row);
+            contexts->append_related(json, "contexts", row, &owners);
+            destinations->append_related(json, "context_destinations", row, &owners);
             lines->append_related(json, "context_sources", row);
         }
     }
@@ -1433,6 +1453,29 @@ Plan plan(sqlite3* db, const Fields& fields, bool functions) {
     }
     if (question == "callback-invocations" || question == "virtual-paths")
         return path_plan(db, fields, question == "callback-invocations");
+    if (question == "lookup-variable") {
+        if (!Statement(db, "SELECT 1 FROM sqlite_schema WHERE name='data_variable'").next())
+            throw std::invalid_argument("Data variables unavailable in this index; re-export it");
+        if (fields.contains("name") == fields.contains("rva"))
+            throw std::invalid_argument("Expected a variable name or hex16 rva");
+        for (const auto& [key, value] : fields) {
+            if (key == "limit" && value.as_i64().value_or(0) > 0)
+                continue;
+            if (!value.as_string() || value.as_string()->empty() ||
+                (key != "request" && key != "question" && key != "scope" && key != "name" &&
+                 key != "continuation" &&
+                 !(key == "gap_detail" && *value.as_string() == "grouped") &&
+                 !(key == "rva" && valid_rva(*value.as_string()))))
+                throw std::invalid_argument("Invalid variable selector: " + key);
+        }
+        return {std::string(R"sql(
+            SELECT u.image_id,v.unit_id,v.name,v.role,'tpi:'||v.type_id AS type_id,v.rva,v.scope_id,
+                   v.procedure_id,v.evidence_id,e.locator,'matched' AS status
+            FROM data_variable v JOIN unit u ON u.id=v.unit_id JOIN evidence e ON e.id=v.evidence_id
+            WHERE (:scope='build' OR u.image_id=:scope) AND )sql") +
+                    (fields.contains("name") ? "v.name=:name" : "v.rva=:rva"),
+                "data_variable", " ORDER BY u.image_id,v.rva,v.evidence_id"};
+    }
     const bool pdb_query = question == "symbol-detail" || question == "value-flow" ||
                            question == "type-detail" || question == "unresolved-sites";
     if (question == "lookup-function" || question == "walk-functions" || pdb_query) {
@@ -1603,7 +1646,7 @@ struct QueryInputs {
 // A popular function can have millions of edges. Bound the embedded preview,
 // then continue with the same ordered physical-edge query used by the graph.
 void append_edges(std::string& json, Statement& edges, const Statement& row, bool incoming,
-                  std::string_view digest) {
+                  std::string_view digest, CallDescription& description) {
     constexpr std::int64_t page = 64;
     const auto key = incoming ? "incoming" : "outgoing";
     const auto body = row.value("body_id");
@@ -1616,6 +1659,9 @@ void append_edges(std::string& json, Statement& edges, const Statement& row, boo
             json += ',';
         json += '{';
         edges.append_fields(json);
+        description.append(json, edges.value("image_id"), edges.value("site"),
+                           edges.optional_text("source_body_id"),
+                           edges.optional_text("target_body_id"));
         json += '}';
     }
     json += ']';
@@ -1690,6 +1736,18 @@ void run(sqlite3* db, bool functions, QueryInputs& inputs, const Fields& fields,
         std::optional<CallDetails> call_details;
         std::optional<FunctionWalk> walk;
         std::optional<Statement> incoming, outgoing;
+        CodeProvenance owners(db);
+        using CallSelection = CallDescription::Selection;
+        const bool virtual_path = selection.entity == "virtual_path";
+        const bool pointer_path =
+            selection.entity == "callback_invocation" || selection.entity == "pointer_write";
+        std::optional<CallDescription> description;
+        if (symbols || census || virtual_path || pointer_path || selection.entity == "call")
+            description.emplace(db, owners,
+                                virtual_path         ? CallSelection::virtual_path
+                                : pointer_path       ? CallSelection::pointer_path
+                                : walking || symbols ? CallSelection::edge
+                                                     : CallSelection::site);
         if (symbols || flow || types || census) {
             const auto scope = text(fields, "scope");
             if (!inputs.symbols || inputs.symbols->scope != scope) {
@@ -1735,25 +1793,57 @@ void run(sqlite3* db, bool functions, QueryInputs& inputs, const Fields& fields,
             put(result, "entity", selection.entity);
             const auto& rows = walk ? walk->row() : selection_rows;
             rows.append_fields(result);
+            if (symbols || flow || details || function_details ||
+                selection.entity == "function_state") {
+                const auto body = rows.optional_text("body_id");
+                const auto definition = rows.optional_text("definition_id");
+                const auto physical = owners.body(body);
+                result += R"(,"code_provenance":)" +
+                          (definition.empty() ? physical : owners.definition(definition)).json();
+                result += R"(,"body_code_provenance":)" + physical.json();
+            } else if (selection.entity == "root" || selection.entity == "caller_census" ||
+                       selection.entity == "vtable_slot" || selection.entity == "address_taken") {
+                result +=
+                    R"(,"code_provenance":)" + owners.body(rows.optional_text("body_id")).json();
+            } else if (selection.entity == "data_variable") {
+                const auto proc = rows.optional_text("procedure_id");
+                const auto owner = proc.empty() ? owners.unit(rows.value("unit_id"))
+                                                : owners.scope(rows.optional_text("scope_id"));
+                result += R"(,"code_provenance":)" + owner.json();
+                result += R"(,"procedure_code_provenance":)" + owners.scope(proc).json();
+            }
+            if (description && !symbols) {
+                const auto caller =
+                    walk ? rows.optional_text("source_body_id") : std::string_view{};
+                const auto callee = walk ? rows.optional_text("target_body_id")
+                                    : virtual_path || pointer_path ? rows.optional_text("body_id")
+                                                                   : std::string_view{};
+                const auto witness = virtual_path   ? rows.value("slot_evidence_id")
+                                     : pointer_path ? rows.optional_text("origin_id")
+                                                    : std::string_view{};
+                description->append(result, rows.value("image_id"), rows.value("site"), caller,
+                                    callee, witness,
+                                    virtual_path ? rows.value("target") : std::string_view{});
+            }
             std::string_view current;
             if (census) {
                 const auto site = rows.value("site");
                 const auto body = rows.is_null("caller_body_id") ? std::string_view{}
                                                                  : rows.value("caller_body_id");
                 result += R"(,"runtime_proof":false,"exhaustive":false,"depth":4)";
-                append_operand_flow(result, db, *inputs.symbols, body, site,
+                append_operand_flow(result, db, owners, *inputs.symbols, body, site,
                                     rows.value("transfer_kind"));
-                result +=
-                    R"(,"dispatch":)" + type_dispatch(db, *inputs.symbols, *inputs.types, site);
+                result += R"(,"dispatch":)" +
+                          type_dispatch(db, owners, *inputs.symbols, *inputs.types, site);
                 // Evidence in a specific context never promotes the base graph's status.
                 current = "unknown";
                 put(result, "status", current);
                 if (!valid_utf8(result))
                     throw std::invalid_argument("Invalid UTF-8 in unresolved site evidence");
             } else if (types) {
-                const auto page = append_type_detail(result, db, *inputs.symbols, *inputs.types,
-                                                     text(fields, "name"), text(fields, "type_id"),
-                                                     text(fields, "site"), offset, limit);
+                const auto page = append_type_detail(
+                    result, db, owners, *inputs.symbols, *inputs.types, text(fields, "name"),
+                    text(fields, "type_id"), text(fields, "site"), offset, limit);
                 current = page.matched && page.complete ? "matched" : "unknown";
                 put(result, "status", current);
                 if (!valid_utf8(result))
@@ -1764,21 +1854,21 @@ void run(sqlite3* db, bool functions, QueryInputs& inputs, const Fields& fields,
                 }
             } else if (flow) {
                 const auto* depth = find_field(fields, "depth");
-                current = append_value_flow(result, db, *inputs.symbols, rows.value("instance_id"),
-                                            text(fields, "local"),
+                current = append_value_flow(result, db, owners, *inputs.symbols,
+                                            rows.value("instance_id"), text(fields, "local"),
                                             depth ? static_cast<unsigned>(*depth->as_i64()) : 4u);
                 put(result, "status", current);
                 if (!valid_utf8(result))
                     throw std::invalid_argument("Invalid UTF-8 in flow evidence");
             } else if (symbols) {
-                current =
-                    append_symbol_detail(result, db, *inputs.symbols, rows.value("instance_id"),
-                                         text(fields, "local"), text(fields, "rva"));
+                current = append_symbol_detail(result, db, owners, *inputs.symbols,
+                                               rows.value("instance_id"), text(fields, "local"),
+                                               text(fields, "rva"));
                 put(result, "status", current);
                 result += R"(,"structural_calls":{"scope":"physical_body","value_flow":false)";
                 if (!rows.is_null("body_id")) {
-                    append_edges(result, *incoming, rows, true, digest);
-                    append_edges(result, *outgoing, rows, false, digest);
+                    append_edges(result, *incoming, rows, true, digest, *description);
+                    append_edges(result, *outgoing, rows, false, digest, *description);
                 } else {
                     result += R"(,"incoming":null,"outgoing":null)";
                 }
@@ -1789,7 +1879,7 @@ void run(sqlite3* db, bool functions, QueryInputs& inputs, const Fields& fields,
                 current = text(fields, "question") == "explain-presence" ? rows.value("presence")
                                                                          : "matched";
                 put(result, "status", current);
-                details->append(result, rows);
+                details->append(result, rows, owners);
             } else {
                 if (walk) {
                     walk->append(result, false);
@@ -1799,9 +1889,9 @@ void run(sqlite3* db, bool functions, QueryInputs& inputs, const Fields& fields,
                     current = rows.value("status");
                 }
                 if (function_details)
-                    function_details->append(result, rows);
+                    function_details->append(result, rows, owners);
                 if (call_details)
-                    call_details->append(result, rows);
+                    call_details->append(result, rows, owners);
             }
             merge_status(status, current);
             output << result << "}\n";

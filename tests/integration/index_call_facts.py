@@ -109,6 +109,17 @@ def check_functions(exe, output, parallel, oracle):
             assert hit["confidence"] == "definite"
             assert hit["file_offset"] == rva(ranges[source]["start_file_offset"] +
                                              edge["rva"] - edge["source_rva"])
+            assert hit["source_location"]["rva"] == hit["site"]
+            assert hit["source_location"]["file_offset"] == hit["file_offset"]
+            assert hit["image_relation"] == "same_image"
+            dest = hit["destination_location"]
+            assert dest["rva"] == rva(ranges[target]["start_rva"])
+            assert dest["file_offset"] == rva(ranges[target]["start_file_offset"])
+            assert dest["section"] == ranges[target]["section"]
+            assert dest["image_id"] == hit["image_id"] == "image-1"
+            assert dest["module"] == oracle["image"]
+            if oracle["format"] == "pe":
+                assert hit["source_location"]["image_kind"] == dest["image_kind"] == "pe_exe"
             if key == "forward":
                 assert hit["depth"] == {"main": 1, "mutual_b": 3}.get(source, 2), edge
             else:
@@ -120,21 +131,47 @@ def check_functions(exe, output, parallel, oracle):
     for kind, expected in calls.items():
         edges = [r for r in rows["edge-" + kind] if r["site"] == rva(expected["rva"])]
         assert edges, kind
+        for edge in edges:
+            assert edge["raw_dispatch"] == edge["transfer_kind"]
+            assert edge["caller_code_provenance"]["category"] == "unknown"
+            assert edge["callee_code_provenance"]["category"] == "unknown"
+            for dest in edge["destinations"]:
+                assert dest["body_id"] == edge["target_body_id"]
+                assert dest["destination_location"] == edge["destination_location"]
+                assert dest["code_provenance"] == edge["callee_code_provenance"]
         if kind == "unresolved":
             assert edges[0]["confidence"] == "unknown" and not edges[0]["target_body_id"]
+            assert edges[0]["image_relation"] == "unknown" and not edges[0]["destinations"]
+            assert edges[0]["destination_location"] is None
         elif kind == "pointer":
             assert {e["target_body_id"] for e in edges} == {bodies["pointer_target"]}
             assert all(e["confidence"] == "candidate" for e in edges)
+            assert all(e["dispatch_kind"] == "pointer" for e in edges)
         elif kind == "virtual" and flags["status"] == "verified":
             assert {e["target_body_id"] for e in edges} == {bodies[s["target"]]
                                                           for s in oracle["virtual_slots"]}
             assert all(e["confidence"] == "candidate" for e in edges)
+            assert all(e["dispatch_kind"] == "virtual" for e in edges)
         elif kind == "tail":
             assert edges[0]["kind"] == "tail" and edges[0]["confidence"] == "candidate"
+            assert edges[0]["tail_candidate"] and edges[0]["dispatch_kind"] == "direct"
         elif kind in ("stub", "import", "delay_import"):
             assert edges[0]["import_name"] == expected["target"] and edges[0]["import_id"]
             assert edges[0]["flow_status"] == "external" and edges[0]["external_boundary"]
             assert not edges[0]["runtime_choice"]
+            if oracle["format"] == "pe":
+                edge = edges[0]
+                assert edge["dispatch_kind"] == ("delay_import" if kind == "delay_import" else "import")
+                request = edge["requested_import"]
+                assert request["binding"] == "unbound" and request["name"] == expected["target"]
+                assert request["code_provenance"]["category"] == "unknown"
+                assert request["iat_location"] == edge["slot_location"]
+                assert edge["slot_location"]["rva"] == rva(expected["slot_rva"])
+                assert edge["destination_location"] is None and edge["image_relation"] == "unknown"
+                if kind == "stub":
+                    assert edge["via_thunk"] and edge["raw_dispatch"] == "direct_call"
+                    assert edge["thunk_location"] == edge["raw_target_location"]
+                    assert edge["thunk_location"]["rva"] == rva(expected["stub_rva"])
     selector = dict(body_id=bodies["mutual_a"], direction="callees", depth=100, limit=1)
     first, end = query(exe, output, {"cycle": ("walk-functions", selector)}, paged=True)
     selector["continuation"] = end["cycle"]["continuation"]
