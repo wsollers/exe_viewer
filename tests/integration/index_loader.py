@@ -227,6 +227,8 @@ PRECEDENCE = [
     (context("set-directory", system=dict(plug="b"), dll_directory=listing(plug="a")), "work", None, "dll_directory", "a", "a"),
     (context("no-current", current_directory=listing(plug="a"), path=[listing(), listing(plug="b")], dll_directory="",
              drop=("safe_search",)), "work", None, "path", "b", "b"),
+    (context("path-order", path=[listing(path="C:\\1"), listing(path="C:\\2", plug="b"), listing(path="C:\\3", plug="a")]), "work",
+     None, "path", "b", "b"),
     (context("known", known_dlls=listing(plug="b"), app=dict(plug="a")), "work", None, "known_dlls", "b", "b"),
     (context("loaded", loaded_modules=listing(plug="b"), known_dlls=listing(plug="a")), "work", None, "loaded_modules", "b", "b"),
     (context("sxs", sxs=listing(plug="b", requesters=dict(app={"PLUG.DLL": "a"})), app=dict(plug="b")), "work", None, "sxs",
@@ -315,9 +317,15 @@ def check_precedence(exe, work):
     [row] = providers(exe, out, scope="app", context="forward", name="fwd")
     assert [(h["requester_image_id"], h["module_name"], h["name"], h["image_id"]) for h in row["hops"]] == [
         ("app", "plug.dll", "fwd", "a"), ("a", "core.dll", "deep", "core")], row["hops"]
-    [row] = providers(exe, out, scope="app", context="application", name="work")
-    assert [(c["image_id"], c["stage"], c["export_recorded"]) for c in row["candidates"] if c["context_id"]] == [
-        ("a", "application_directory", 1), ("b", "system_directory", 1)], row["candidates"]
+    # Each candidate keeps its own place, wherever the search stops.
+    declared = [("a", "application_directory", 0, "C:\\app", 1), ("b", "system_directory", 0, "C:\\windows\\system32", 1)]
+    for target, status, expected in (
+            ("path-order", "predicted", [("b", "path", 1, "C:\\2", 1), ("a", "path", 2, "C:\\3", 1)]),
+            ("no-sxs", "open", declared), ("application", "predicted", declared)):
+        [row] = providers(exe, out, scope="app", context=target, name="work")
+        assert row["status"] == status and expected == [
+            (c["image_id"], c["stage"], c["position"], c["path"], c["export_recorded"])
+            for c in row["candidates"] if c["context_id"]], (target, row)
     assert row["path"] == "C:\\app" and row["basis"] == "declared_loader_context", row
     # An image that the declared process does not reach has no predicted imports.
     [row] = providers(exe, out, scope="strict", context="application")

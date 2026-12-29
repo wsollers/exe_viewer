@@ -805,7 +805,7 @@ CREATE VIEW loader_candidate AS
    FROM import_slot s JOIN loader_hop h ON h.import_id=s.evidence_id AND h.hop=0
    JOIN loader_file f ON f.context_id=h.context_id AND f.name=h.module_name
     AND f.requester_image_id IN ('',s.image_id)
-   JOIN loader_location l USING(context_id,stage,position)
+   JOIN loader_location l ON l.context_id=f.context_id AND l.stage=f.stage AND l.position=f.position
  )
  SELECT f.import_id,f.context_id,f.image_id,f.basis,f.stage,f.position,f.path,i.machine,
         coalesce(i.status,'not_supplied') AS image_status,
