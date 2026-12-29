@@ -2,6 +2,7 @@
 """Virtual calls with alternatives that have no recorded body, on native MSVC images. The images are never run."""
 
 from contextlib import closing
+import shutil
 import sqlite3
 import struct
 import subprocess
@@ -84,11 +85,28 @@ int main(int argc, char**) {
 }
 """
 
+# A class with the name of the program's Shape, whose constructor is in a third module. Neither module has a table for it.
+SHAPE = """
+struct __declspec(novtable) API Shape { Shape(); virtual int k(int x) = 0; int tag; };
+int __stdcall DllMain(void*, unsigned long, void*) { return 1; }
+"""
+PEER = SHAPE + """
+struct Square : Shape { int k(int x) override { return x + 18; } };
+extern "C" __declspec(dllexport) int use(int x) { return (new Square)->tag + x; }
+"""
+
+LEAD = """
+struct __declspec(novtable) Shape { virtual int k(int x) = 0; int tag; };
+struct Circle : Shape { __declspec(noinline) int k(int x) override { return x + 17; } };
+extern "C" __declspec(noinline) int abstract_base(Shape* p, int x) { return p->k(x) + 7; }
+int main(int argc, char**) { Circle circle; return abstract_base(&circle, argc); }
+"""
+
 CALLERS = {"no_body", "only_quiet", "one_body", "base_elsewhere", "base_only", "inherited", "abstract_base", "adjusted",
            "all_known"}
 
 
-def answers(exe, out):
+def answers(exe, out, callers=CALLERS):
     with closing(sqlite3.connect(out / "index.sqlite")) as db:
         names = dict(db.execute(NAMES))
         sites = {names.get(body): site for site, body in db.execute(
@@ -105,8 +123,8 @@ def answers(exe, out):
             SELECT table_evidence_id FROM virtual_import WHERE set_id=g.set_id UNION
             SELECT table_evidence_id FROM virtual_unresolved WHERE set_id=g.set_id AND table_evidence_id IS NOT NULL))
             """).fetchall()
-    assert CALLERS <= sites.keys(), sites
-    return {name: query(exe, out, dict(question="call-targets", scope="app", site=sites[name]))[0][0] for name in CALLERS}
+    assert callers <= sites.keys(), sites
+    return {name: query(exe, out, dict(question="call-targets", scope="app", site=sites[name]))[0][0] for name in callers}
 
 
 # Known bodies, imports, open slots as (reason, class), classes without a table as (class, module), choice.
@@ -202,7 +220,49 @@ def check_conflict(exe, work):
     assert row["proof_reason"] == "receiver_slot_not_resolved", row
 
 
+# Copy a module and change only the machine in its header. Its names, imports and debug identity stay.
+def other_machine(path, folder):
+    pe = bytearray(path.read_bytes())
+    struct.pack_into("<H", pe, struct.unpack_from("<I", pe, 0x3C)[0] + 4, 0xAA64)
+    folder.mkdir(exist_ok=True)
+    (folder / path.name).write_bytes(pe)
+    shutil.copy(path.with_suffix(".pdb"), folder)
+    return folder / path.name
+
+
+# The import of a class says something about a call only if its image, or the module it names, can take part in it.
+def check_import_leads(exe, work):
+    for name, api, source in (("shape", "dllexport", SHAPE + "Shape::Shape() : tag(1) {}"), ("peer", "dllimport", PEER),
+                              ("app", "", LEAD)):
+        (work / (name + ".cpp")).write_text((f"#define API __declspec({api})\n" if api else "") + source, encoding="ascii")
+        target = ["/out:app.exe"] if name == "app" else ["/dll", f"/out:{name}.dll"]
+        subprocess.run(["cl", "/nologo", "/std:c++20", "/Od", "/GS-", "/MD", "/w", "/Z7", name + ".cpp", "/link",
+                        "/debug:full", "/incremental:no", "/opt:noref,noicf", *target,
+                        *(["shape.lib"] if name == "peer" else [])], cwd=work, check=True, timeout=90)
+    peer = dict(peer=other_machine(work / "peer.dll", work / "other"))
+    shape = dict(shape=other_machine(work / "shape.dll", work / "other"))
+    listed, both = dict(peer="pinned"), dict(peer="pinned", shape="pinned")
+    for label, providers, files, library, square in (
+            ("alone", {}, {}, None, False), ("same", listed, {}, "shape.dll", True), ("machine", listed, peer, None, False),
+            ("digest", dict(peer="wrong"), {}, None, False), ("supplied", both, {}, None, True),
+            ("supplied-machine", both, shape, "shape.dll", True)):
+        out = export(exe, work, "lead-" + label, providers, "audit", files)
+        row = answers(exe, out, {"abstract_base"})["abstract_base"]
+        bodies = {"Circle::k"} | ({"Square::k"} if square else set())
+        assert outcome(row) == (bodies, set(), set(), {(".?AUShape@@", library)}, square), (label, outcome(row))
+        assert bool(row["destination_location"]) == (not square), (label, row["destination_location"])
+        # A class without a table does not prevent a proof that assumes a complete build. A lead to a missing module
+        # does, and so does an image without verified, complete class records.
+        proven = label == "alone"
+        assert row["proof_status"] == ("closed" if proven else "open"), (label, row)
+        assert row["proof_kind"] == ("receiver_tables" if proven else None), (label, row)
+        assert ("build_complete" in row["assumptions"]) == proven, (label, row)
+
+
 def check_missing(exe, work):
+    leads = work / "leads"
+    leads.mkdir()
+    check_import_leads(exe, leads)
     for opt in ("Od", "O2"):
         path = work / ("missing-" + opt)
         path.mkdir()

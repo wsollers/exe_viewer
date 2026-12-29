@@ -308,6 +308,8 @@ CREATE TABLE virtual_import(set_id INTEGER REFERENCES virtual_set, table_image_i
 -- abstract, so the row does not say that an object of it exists. class_rva and
 -- address_point belong to table_image_id. import_id is one of several imports
 -- of the slot or, for a class, a member it takes from a module that is not here.
+-- The import belongs to the calling image or to a matched image of its format
+-- and machine. It is a lead, not proof that the module has a table.
 CREATE TABLE virtual_unresolved(id INTEGER PRIMARY KEY, set_id INTEGER REFERENCES virtual_set, reason TEXT NOT NULL,
                                 class_name TEXT,
                                 table_image_id TEXT REFERENCES image, class_rva TEXT, receiver_offset INTEGER,

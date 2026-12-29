@@ -1269,13 +1269,20 @@ names of that address (`target_names`).
 
 **A class without a table is not a proven target.** It can be abstract, so that
 no object of it exists. If it takes its constructor, destructor or table from a
-module you did not supply, `library` and `import_name` name that module. Supply it
-to continue. An abstract class can have such an import too.
+module you did not supply, `library` and `import_name` name that module. This is
+a lead: supply the module to continue. It does not prove that the module has a
+table or a function for this call, and an abstract class can have such an import
+too. Only imports of the calling image count, and those of other images with the
+same format and machine if both are `matched`. A class with the same name in any
+other image says nothing about this call.
 
 These rows never add a target, set `runtime_choice` or close an answer. They
 withhold the top-level `destination_location`, unless all of them are
-`class_table_not_recorded` without such an import. For example, a call through `Base*`
-where only the slot of `Quiet` is unresolved:
+`class_table_not_recorded` without such an import. Only in that case can a
+`receiver_tables` answer still be `closed`: its assumption `build_complete`
+says that no table is missing.
+
+A call through `Base*` where only the slot of `Quiet` is unresolved:
 
 ```json
 {"targets":[{"spelling":"Base::f"}],"runtime_choice":false,"destination_location":null,"unresolved_slot_count":1,"unrecorded_class_count":0,"unresolved_receivers":[{"reason":"target_body_not_identified","class_name":".?AUQuiet@@","target_names":["?f@Quiet@@UEAAHH@Z"]}]}

@@ -396,26 +396,37 @@ void unresolved_receivers(Database& db) {
         DROP TABLE temp.pure_slot;
 
         -- A class that takes its constructor, destructor or table from a
-        -- module that this build does not have is defined there. An abstract
-        -- class can do that too.
+        -- module that this build does not have comes from there. That is a
+        -- lead: an abstract class can do it too. Only images that could give
+        -- the set a table count, as an importer or as a supplied module.
         CREATE TEMP TABLE absent_import AS
-        WITH members(prefix) AS (VALUES ('??0'),('??1'),('??_7'),('??_G'),('??_E')), names AS (
-          SELECT DISTINCT a.raw_name FROM temp.receiver_absent a JOIN virtual_set g USING(set_id)
+        WITH members(prefix) AS (VALUES ('??0'),('??1'),('??_7'),('??_G'),('??_E')), wanted AS MATERIALIZED (
+          SELECT DISTINCT g.image_id,a.raw_name FROM temp.receiver_absent a JOIN virtual_set g USING(set_id)
           WHERE instr(a.raw_name,'?A0x')=0 AND a.address_point IS NULL
+        ), imports AS MATERIALIZED (
+          SELECT c.raw_name,s.image_id,lower(s.library) AS library,min(s.evidence_id) AS import_id
+          FROM (SELECT DISTINCT raw_name FROM wanted) c CROSS JOIN members m
+          CROSS JOIN import_slot s ON s.name>=m.prefix||substr(c.raw_name,5)
+            AND s.name<m.prefix||substr(c.raw_name,5)||'~'
+          GROUP BY c.raw_name,s.image_id,lower(s.library)
+        ), peers AS MATERIALIZED (
+          SELECT g.id AS image_id,p.id AS peer_id FROM image g CROSS JOIN image p
+            ON p.format=g.format AND p.machine=g.machine
+          WHERE g.id IN (SELECT image_id FROM wanted)
+            AND (p.id=g.id OR (g.status='matched' AND p.status='matched'))
         )
-        SELECT c.raw_name,min(s.evidence_id) AS import_id
-        FROM names c CROSS JOIN members m
-        CROSS JOIN import_slot s ON s.name>=m.prefix||substr(c.raw_name,5)
-          AND s.name<m.prefix||substr(c.raw_name,5)||'~'
-        CROSS JOIN image i ON i.id=s.image_id AND i.format='PE'
-        WHERE NOT EXISTS(SELECT 1 FROM module x JOIN image p ON p.id=x.image_id WHERE x.name=s.library
-                         AND p.status='matched' AND p.format=i.format AND p.machine=i.machine)
-        GROUP BY c.raw_name,lower(s.library);
+        SELECT w.image_id,w.raw_name,min(s.import_id) AS import_id
+        FROM imports s CROSS JOIN wanted w ON w.raw_name=s.raw_name
+        CROSS JOIN peers p ON p.image_id=w.image_id AND p.peer_id=s.image_id
+        WHERE NOT EXISTS(SELECT 1 FROM module x JOIN peers q ON q.peer_id=x.image_id
+                         WHERE x.name=s.library AND q.image_id=w.image_id)
+        GROUP BY w.image_id,w.raw_name,s.library;
         INSERT INTO virtual_unresolved
         SELECT NULL,a.set_id,CASE WHEN a.address_point IS NULL THEN 'class_table_not_recorded' ELSE 'table_not_decoded' END,
                a.raw_name,a.image_id,a.class_rva,a.subobject,a.address_point,NULL,NULL,NULL,NULL,NULL,m.import_id
         FROM temp.receiver_absent a JOIN virtual_set g USING(set_id)
-        LEFT JOIN temp.absent_import m ON m.raw_name=a.raw_name AND a.address_point IS NULL
+        LEFT JOIN temp.absent_import m ON m.image_id=g.image_id AND m.raw_name=a.raw_name
+          AND a.address_point IS NULL
         ORDER BY a.set_id,a.raw_name,a.image_id,a.subobject,m.import_id;
         DROP TABLE temp.absent_import;
         DROP TABLE temp.receiver_absent;

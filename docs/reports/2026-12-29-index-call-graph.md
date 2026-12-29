@@ -108,6 +108,15 @@ adjusting thunk. No body is added, and the known ones stay. In the self-index,
 answers and pairs are the same. Large private builds were not measured. The
 ELF trap was tested on a synthetic file.
 
+The review of that commit found that the import of a class was matched by name
+across all PE images. A class with the same name in an image for another machine
+could attach its DLL to an unrelated call and remove the destination. An import
+now counts only for its own image and for matched images of the same format and
+machine. The commit message also said that missing alternatives always withhold
+proof. That is wrong for a class without a table and without such an import: an
+`audit` answer can still be `closed`, on the stated assumption that the build is
+complete. A test now covers both.
+
 Correcting the switch check opened two more functions in an optimized image.
 None of its 63,351 answers and 36,384 targets changed. The self-index
 kept all 1,367 pairs and the same runtime choices.
