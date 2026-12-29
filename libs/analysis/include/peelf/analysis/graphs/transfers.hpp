@@ -126,6 +126,8 @@ using CallBounds = std::function<Win64CallBounds(std::uint64_t entry, std::uint6
 // receive RVAs and may throw to abort the scan. processed_range receives maximal
 // half-open spans of successfully decoded bytes. use receives static x86/x64
 // LEA and pointer-width MOV immediate operands; the caller checks entry matches.
+// With workers > 1, bounds must be safe for concurrent reads. Output callbacks
+// still run one at a time in scan order, but may run on different threads.
 // See docs/index/transfers.md.
 [[nodiscard]] Result<ScanStats> scan_transfers(
     const IBinaryImage& image, std::span<const std::uint8_t> image_bytes,
@@ -134,12 +136,12 @@ using CallBounds = std::function<Win64CallBounds(std::uint64_t entry, std::uint6
     const std::function<void(std::uint64_t start, std::uint64_t end)>& processed_range = {},
     const std::function<void(const CodeAddressUse&)>& use = {},
     const std::function<void(const PointerFact&)>& pointer = {}, const CallBounds& bounds = {},
-    const ControlHints& hints = {});
+    const ControlHints& hints = {}, unsigned workers = 1);
 
 // Scan only the union of recorded body RVAs, accounting for unmapped portions as
 // gaps. Exact aliases count once; other overlaps retain ambiguous ownership.
 // Emits calls, tail candidates, unresolved unconditional jumps (unknown_jump)
-// and static-slot jump stubs (dispatch). No address-use search; use is ignored.
+// and static-slot jump stubs (dispatch). Same callback concurrency as scan_transfers.
 [[nodiscard]] Result<ScanStats> scan_function_transfers(
     const IBinaryImage& image, std::span<const std::uint8_t> image_bytes,
     std::span<const Extent> sorted, const std::function<void(const Transfer&)>& emit,
@@ -147,7 +149,7 @@ using CallBounds = std::function<Win64CallBounds(std::uint64_t entry, std::uint6
     const std::function<void(std::uint64_t start, std::uint64_t end)>& processed_range = {},
     const std::function<void(const CodeAddressUse&)>& use = {},
     const std::function<void(const PointerFact&)>& pointer = {}, const CallBounds& bounds = {},
-    const ControlHints& hints = {});
+    const ControlHints& hints = {}, unsigned workers = 1);
 
 // For a referenced, unowned destination selected by the caller. Inspect just
 // the instruction at rva, without resynchronizing or claiming coverage. Only

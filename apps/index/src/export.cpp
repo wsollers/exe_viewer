@@ -442,7 +442,7 @@ void Writers::Lane::flush() {
 
 Writers::Writers(const Options& opts, const Plan& plan)
     : opts_(opts), plan_(plan), databases_(opts.shards),
-      lanes_(std::min(opts.threads - 1, opts.shards)) {
+      lanes_(std::min({opts.threads / 3, opts.single ? 1u : opts.shards, 8u})) {
     for (unsigned i = 0; i < count(); ++i) {
         if (!enabled(i))
             continue;

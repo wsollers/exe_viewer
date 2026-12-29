@@ -5,6 +5,7 @@
 #include "schema.hpp"
 #include "symbol_detail.hpp"
 
+#include <peelf/analysis/graphs/ordered_stream.hpp>
 #include <peelf/analysis/graphs/pe_exceptions.hpp>
 #include <peelf/analysis/graphs/transfers.hpp>
 #include <peelf/foundation/endian_reader.hpp>
@@ -259,7 +260,7 @@ Companion verify_debug(const Input& in, const IBinaryImage& image) {
 
 class Collector final : public Sink {
   public:
-    Collector(const Plan& plan, const Input& input, Writers& writers, Number& remaining,
+    Collector(const Plan& plan, const Input& input, ImageWriter& writers, Number& remaining,
               Number limit)
         : plan_(plan), input_(input), out_(writers), remaining_(remaining), limit_(limit),
           id_(input.id), digest_(input.digest), facts_(
@@ -314,7 +315,7 @@ class Collector final : public Sink {
   private:
     const Plan& plan_;
     const Input& input_;
-    Writers& out_;
+    ImageWriter& out_;
     Number& remaining_;
     Number limit_;
     std::string id_, digest_, provider_{"image"};
@@ -1007,7 +1008,7 @@ void Collector::scan(const IBinaryImage& image, std::span<const std::uint8_t> by
         [&](Number entry, Number site, std::optional<Number> target) {
             return facts_.call_bounds(image, bytes, entry, site, target);
         },
-        hints);
+        hints, out_.threads);
     if (!result) {
         missing("transfers", "unsupported_decoder", result.error().message);
         if (!code_)
@@ -1400,6 +1401,13 @@ void record_lookups(Database& db, const Plan& plan) {
     associate_declarations(db);
 }
 
+void ImageWriter::add(unsigned shard, std::function<void(Database&)> write) {
+    if (writers.enabled(shard))
+        stream.send([&out = writers, shard, write = std::move(write)]() mutable {
+            out.add(shard, std::move(write));
+        });
+}
+
 void extract(const Options& opts, const Plan& plan, Writers& out) {
     out.add(0, [&plan, max = opts.max_records, functions = opts.functions](Database& db) {
         db.run("INSERT INTO build VALUES(?,?,?,?,?,?,?,?)", plan.id, plan.variant, plan.revision,
@@ -1408,9 +1416,37 @@ void extract(const Options& opts, const Plan& plan, Writers& out) {
         for (const auto& [from, to] : plan.remaps)
             db.run("INSERT INTO remap VALUES(?,?)", from, to);
     });
+    // A capped build spends one record allowance in manifest order. Otherwise
+    // admit only a small window of mapped inputs, isolating oversized pairs.
+    constexpr std::uintmax_t window = 512u << 20;
+    const auto workers = opts.max_records ? 1u : std::min(out.producers(), 16u);
+    const auto width = std::min(workers, 4u);
     auto remaining = opts.max_records;
-    for (const auto& in : plan.images)
-        Collector(plan, in, out, remaining, opts.max_records).run();
+    std::span images(plan.images);
+    while (!images.empty()) {
+        unsigned count{}, largest{};
+        std::uintmax_t total{}, biggest{};
+        for (const auto& in : images.first(std::min<std::size_t>(width, images.size()))) {
+            const auto size = (in.digest.empty() ? 0 : fs::file_size(in.path)) +
+                              (in.debug_digest.empty() ? 0 : fs::file_size(in.debug));
+            if (count && (total >= window || size > window - total))
+                break;
+            if (size > biggest) {
+                biggest = size;
+                largest = count;
+            }
+            total += size;
+            ++count;
+        }
+        OrderedStream::run(count, count, [&](std::size_t index, OrderedStream& stream) {
+            ImageWriter writer{out, stream, index == largest ? workers - count + 1 : 1};
+            Number unlimited{};
+            Collector(plan, images[index], writer, opts.max_records ? remaining : unlimited,
+                      opts.max_records)
+                .run();
+        });
+        images = images.subspan(count);
+    }
 }
 
 namespace {

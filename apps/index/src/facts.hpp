@@ -16,7 +16,7 @@ namespace peelf::index {
 
 class FactWriter final : public ImageFactSink, public ClassFactSink, public CallRecordSink {
   public:
-    FactWriter(Writers& writers, std::string image, Sink& sink,
+    FactWriter(ImageWriter& writers, std::string image, Sink& sink,
                std::function<std::string(std::string, unsigned)> evidence,
                std::function<void()> consume)
         : writers_(writers), image_(std::move(image)), sink_(sink), evidence_(std::move(evidence)),
@@ -59,7 +59,7 @@ class FactWriter final : public ImageFactSink, public ClassFactSink, public Call
     const std::set<std::uint64_t>& root_targets() const { return root_targets_; }
 
   private:
-    Writers& writers_;
+    ImageWriter& writers_;
     std::string image_;
     Sink& sink_;
     std::function<std::string(std::string, unsigned)> evidence_;

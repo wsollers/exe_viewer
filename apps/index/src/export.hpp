@@ -47,6 +47,7 @@ class Writers {
     void add(unsigned shard, std::function<void(Database&)> write);
     void finish();
     unsigned count() const { return opts_.shards; }
+    unsigned producers() const { return opts_.threads - static_cast<unsigned>(lanes_.size()); }
     bool functions() const { return opts_.functions; }
     bool enabled(unsigned shard) const { return !opts_.single || *opts_.single == shard; }
 
@@ -62,6 +63,18 @@ class Writers {
     std::vector<Lane> lanes_;
     // A failed write must stop the export even if a reader reports it as a loss.
     std::exception_ptr failure_;
+};
+
+class OrderedStream;
+
+struct ImageWriter {
+    Writers& writers;
+    OrderedStream& stream;
+    unsigned threads;
+
+    unsigned count() const { return writers.count(); }
+    bool functions() const { return writers.functions(); }
+    void add(unsigned shard, std::function<void(Database&)> write);
 };
 
 void extract(const Options&, const Plan&, Writers&);

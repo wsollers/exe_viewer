@@ -614,6 +614,39 @@ def run(exe, image, companion, root):
 
     assert json.loads(call("--version", codes=(0,)).stdout)["schema_version"] == 3
     check_static_callers(produce, request, root)
+    # Use the same pinned build for both schedules, including a much smaller
+    # image, a missing input and an import resolved after every producer joins.
+    small = dict(id="small", path="static.exe")
+    consumer = dict(id="consumer", path="dependency.exe")
+    main_image = dict(id="image-1", path=str(image))
+    if companion:
+        main_image["debug"] = str(companion)
+    batch = root / "batch.json"
+    for label, items, limit in (
+            ("uneven", [main_image, consumer, small, dict(id="missing", path="absent")], 0),
+            ("reversed", [small, consumer, main_image], 0),
+            ("limited", [small, consumer, main_image], 4)):
+        batch.write_text(json.dumps(dict(id="batch", variant="test", revision="one", images=items)),
+                         encoding="utf-8")
+        options = ("--mode", "functions", "--shards", "2", "--max-records", str(limit))
+        inputs = ["--manifest", batch]
+        serial, left = produce(label + "-one", *options, inputs=inputs)
+        parallel, right = produce(label + "-many", *options, "--threads", "6", inputs=inputs)
+        for key in ("plan", "logical_digest", "counts", "coverage", "gaps", "complete"):
+            assert left[key] == right[key], (label, key)
+        if limit:
+            with database(parallel) as db:
+                assert db.execute("SELECT 1 FROM gap WHERE code='budget_stop'").fetchone()
+        else:
+            lookup = dict(scope="consumer", question="dependencies")
+            rows = request(parallel, **lookup)
+            assert rows == request(serial, **lookup) and rows[0]["provider_image_id"] == "small"
+    invalid = dict(id="invalid", path="static.exe", units=False)
+    batch.write_text(json.dumps(dict(id="bad", variant="test", revision="one",
+                                     images=[main_image, invalid, small])), encoding="utf-8")
+    failed = root / "worker-failure"
+    error = call("export", "--manifest", batch, "--output", failed, "--threads", "6", codes=(1,))
+    assert "units must be an array" in error.stderr and not (failed / "manifest.json").exists()
     first, one = produce("one")
     assert request(first)[-1]["status"] == "matched"
     assert one["counts"]["transfer"] and one["counts"]["body"] and one["counts"]["definition"]

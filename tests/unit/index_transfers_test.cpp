@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: BSD-2-Clause
+#include <peelf/analysis/graphs/ordered_stream.hpp>
 #include <peelf/analysis/graphs/pe_exceptions.hpp>
 #include <peelf/analysis/graphs/transfers.hpp>
 
@@ -6,6 +7,7 @@
 
 #include <algorithm>
 #include <array>
+#include <latch>
 #include <limits>
 #include <stdexcept>
 #include <utility>
@@ -97,7 +99,7 @@ struct Capture {
     auto scan(const Image& image, const Bytes& bytes, std::span<const Extent> ranges = {},
               decltype(&scan_transfers) scanner = scan_transfers,
               const peelf::index::CallBounds& bounds = {},
-              const peelf::index::ControlHints& hints = {}) {
+              const peelf::index::ControlHints& hints = {}, unsigned workers = 1) {
         return scanner(
             image, bytes, ranges, [&](const Transfer& row) { rows.push_back(row); },
             [&](Address start, Address end, std::string_view reason) {
@@ -105,14 +107,87 @@ struct Capture {
             },
             [&](Address start, Address end) { processed.emplace_back(start, end); },
             [&](const CodeAddressUse& use) { uses.push_back(use); },
-            [&](const peelf::index::PointerFact& fact) { pointers.push_back(fact); }, bounds,
-            hints);
+            [&](const peelf::index::PointerFact& fact) { pointers.push_back(fact); }, bounds, hints,
+            workers);
     }
 
     auto functions(const Image& image, const Bytes& bytes, std::span<const Extent> ranges) {
         return scan(image, bytes, ranges, scan_function_transfers);
     }
 };
+
+TEST(IndexTransfers, OrderedWorkersBoundLookaheadAndStopOnDelayedWriteFailure) {
+    using peelf::index::OrderedStream;
+    std::latch second(1);
+    std::vector<std::size_t> writes;
+    const auto produce = [&](std::size_t i, OrderedStream& stream) {
+        if (i == 0)
+            second.wait();
+        stream.send([&, i] { writes.push_back(i); });
+        if (i == 1) {
+            stream.send([] { throw std::runtime_error("failed write"); });
+            second.count_down();
+        }
+        if (i == 2)
+            for (int j = 0; j < 5000; ++j)
+                stream.send([&] { writes.push_back(3); });
+    };
+    EXPECT_THROW(OrderedStream::run(3, 3, produce), std::runtime_error);
+    EXPECT_EQ(writes, (std::vector<std::size_t>{0, 1}));
+}
+
+TEST(IndexTransfers, ParallelPassRetainsSurveyBoundariesAndOrderedCallbacks) {
+    Bytes bytes(128 * 1024, 0x90);
+    Image image(Architecture::X86_64, bytes.size(), 0x14000'0000ULL);
+    image.format_ = peelf::Format::PE;
+    std::vector<Extent> bodies;
+    for (Address at = 0; at < bytes.size(); at += 1024) {
+        bodies.push_back({0x1000 + at, 0x1400 + at});
+        const Bytes code{0x48, 0x8d, 0x0d, 0, 0, 0, 0, 0xe8, 0, 0, 0, 0, 0xff, 0xd0};
+        std::ranges::copy(code, bytes.begin() + static_cast<std::ptrdiff_t>(at));
+    }
+    bodies[31].end += 64; // The nominal batch boundary lies inside an overlapping body.
+    bytes[65536] = 0x06;
+    bytes[98303] = 0x06;
+    bodies.push_back({0x22000, 0x22010});
+    for (auto scan : {scan_transfers, scan_function_transfers}) {
+        const auto collect = [&](unsigned workers) {
+            std::vector<std::string> events;
+            const auto result = scan(
+                image, bytes, bodies,
+                [&](const Transfer& t) { events.push_back(t.kind + std::to_string(t.site)); },
+                [&](Address a, Address b, std::string_view reason) {
+                    events.emplace_back(std::string(reason) + std::to_string(a) + ":" +
+                                        std::to_string(b));
+                },
+                [&](Address a, Address b) {
+                    events.emplace_back(std::to_string(a) + ":" + std::to_string(b));
+                },
+                [&](const CodeAddressUse& u) {
+                    events.emplace_back("use" + std::to_string(u.site));
+                },
+                [&](const peelf::index::PointerFact& p) {
+                    events.emplace_back(std::string(p.role) + std::to_string(p.site));
+                },
+                {}, {}, workers);
+            EXPECT_TRUE(result);
+            if (result) {
+                EXPECT_EQ(result->processed, bytes.size() - 2);
+                EXPECT_EQ(result->unread, scan == scan_transfers ? 2u : 18u);
+                events.push_back(std::to_string(result->instructions));
+            }
+            return events;
+        };
+        EXPECT_EQ(collect(1), collect(4));
+        const auto fail = [](const Transfer& transfer) {
+            if (transfer.site >= 0x11000)
+                throw std::runtime_error("stop");
+        };
+        EXPECT_THROW((void)scan(
+                         image, bytes, bodies, fail, [](auto...) {}, {}, {}, {}, {}, {}, 4),
+                     std::runtime_error);
+    }
+}
 
 TEST(IndexTransfers, X64RelativeCallsSlotsAndTailEvidence) {
     const Bytes bytes{

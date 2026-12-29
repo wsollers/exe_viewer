@@ -5,6 +5,7 @@
 #include "x64_operand.hpp"
 
 #include <peelf/analysis/decode/disassembler.hpp>
+#include <peelf/analysis/graphs/ordered_stream.hpp>
 #include <peelf/foundation/endian_reader.hpp>
 
 #include <algorithm>
@@ -681,6 +682,13 @@ struct SectionEnds {
     return {backed, va + std::min(backed - va, available)};
 }
 
+struct Region {
+    const Section* section;
+    Extent rva;
+    std::string_view reason;
+};
+constexpr Address batch_bytes = 32u << 10;
+
 struct Scanner {
     const IBinaryImage& image;
     std::span<const std::uint8_t> bytes;
@@ -702,6 +710,7 @@ struct Scanner {
     Extent pending{};
     DetailedDecoder engine{};
     viewer::ScopedCsInsn scratch{};
+    std::vector<Address>* cuts{};
 
     void flush_processed() {
         if (pending.start < pending.end && processed_range)
@@ -712,11 +721,7 @@ struct Scanner {
     void decoded(Address begin, Address end) {
         if (survey)
             return;
-        if (pending.end != begin) {
-            flush_processed();
-            pending.start = begin;
-        }
-        pending.end = end;
+        append({begin, end});
         stats.processed += end - begin;
         ++stats.instructions;
     }
@@ -862,6 +867,7 @@ struct Scanner {
             operands.emplace(image, pointer, *paths, &backs);
         bool fresh = true;
         auto entries = bodies.starting_at_or_after(start - base);
+        Address previous_end{};
         std::set<Address> ends;
         while (remaining) {
             if (!cs_disasm_iter(handle.get(), &data, &remaining, &pc, insn.get())) {
@@ -885,8 +891,10 @@ struct Scanner {
                 bool entry = false;
                 const auto next = pc - base;
                 bool crossed = !entries.empty() && entries.front().start < site;
+                const bool separate = previous_end <= site && !crossed;
                 while (!entries.empty() && entries.front().start <= site) {
                     entry |= entries.front().start == site;
+                    previous_end = std::max(previous_end, entries.front().end);
                     if (entries.front().end < start - base + code.size())
                         ends.insert(entries.front().end);
                     entries = entries.subspan(1);
@@ -911,6 +919,11 @@ struct Scanner {
                                              fresh || decoded_end != insn[0].address;
                     fresh = false;
                     if (survey) {
+                        // Audit may split only at a decoded entry where no body
+                        // spans the cut. In particular, never split an instruction.
+                        if (cuts && enters && separate && cuts->size() < 65536 &&
+                            site - (cuts->empty() ? start - base : cuts->back()) >= batch_bytes)
+                            cuts->push_back(site);
                         paths->visit(insn[0], site, enters || interrupted);
                         decoded_end = pc;
                         continue;
@@ -996,13 +1009,72 @@ struct Scanner {
         skip(std::max(start, backed), end, "not_file_backed");
         return {};
     }
+
+    Result<void> visit(const Region& part) {
+        if (part.section)
+            return region(*part.section, base + part.rva.start, base + part.rva.end);
+        skip_rva(part.rva.start, part.rva.end, part.reason);
+        return {};
+    }
+
+    // The decoder and operand flow belong to a single batch. Only ordered
+    // callbacks touch the parent scanner and the collector's evidence counters.
+    void batch(std::span<const Region> parts, OrderedStream& stream) {
+        const Emit row = [&](const Transfer& t) { stream.send([this, t] { emit(t); }); };
+        const Gap loss = [&](Address a, Address b, std::string_view reason) {
+            stream.send([this, a, b, reason] { skip_rva(a, b, reason); });
+        };
+        const ProcessedRange range = [&](Address a, Address b) {
+            stream.send([this, a, b] {
+                append({base + a, base + b});
+                flush_processed();
+            });
+        };
+        Use address;
+        if (use)
+            address = [&](const CodeAddressUse& u) { stream.send([this, u] { use(u); }); };
+        Pointer fact;
+        if (pointer)
+            fact = [&](const PointerFact& p) { stream.send([this, p] { pointer(p); }); };
+        Scanner local{image, bytes, bodies, row, loss, range, address, fact, bounds, scope, paths};
+        stream.send([this, start = parts.front().rva.start] {
+            if (pending.end != base + start)
+                flush_processed();
+        });
+        for (const auto& part : parts) {
+            if (auto status = local.visit(part); !status) {
+                stream.send([error = std::move(status.error())] { throw DecodeError{error}; });
+                return;
+            }
+        }
+        stream.send([this, tail = local.pending, processed = local.stats.processed,
+                     instructions = local.stats.instructions] {
+            if (tail.start < tail.end)
+                append(tail);
+            stats.processed += processed;
+            stats.instructions += instructions;
+        });
+    }
+
+    // A processed interval can span multiple adjacent batches.
+    void append(Extent part) {
+        if (pending.end != part.start) {
+            flush_processed();
+            pending.start = part.start;
+        }
+        pending.end = part.end;
+    }
+
+    struct DecodeError {
+        Error error;
+    };
 };
 
 Result<ScanStats> scan(const IBinaryImage& image, std::span<const std::uint8_t> image_bytes,
                        std::span<const Extent> sorted, const Emit& emit, const Gap& gap,
                        const ProcessedRange& processed_range, const Use& use,
                        const Pointer& pointer, const CallBounds& bounds, const ControlHints& hints,
-                       Scope scope) {
+                       Scope scope, unsigned workers) {
     if (!emit || !gap)
         return make_error("Missing transfer scan callback");
     if (!std::ranges::is_sorted(sorted, {}, &Extent::start) ||
@@ -1100,14 +1172,56 @@ Result<ScanStats> scan(const IBinaryImage& image, std::span<const std::uint8_t> 
         return {};
     };
     Source current;
+    const bool parallel =
+        workers > 1 &&
+        (paths || (scope == Scope::functions && image.architecture() == Architecture::X86));
+    std::vector<Address> cuts;
+    if (parallel && scope == Scope::image)
+        scanner.cuts = &cuts;
+    std::vector<Region> window;
+    const auto drain = [&]() -> Result<void> {
+        if (window.empty())
+            return {};
+        std::vector<std::size_t> offsets{0};
+        Address size{};
+        for (std::size_t i = 0; i < window.size(); ++i) {
+            if (size >= batch_bytes || i - offsets.back() >= 512) {
+                offsets.push_back(i);
+                size = 0;
+            }
+            size += window[i].rva.end - window[i].rva.start;
+        }
+        offsets.push_back(window.size());
+        try {
+            OrderedStream::run(
+                offsets.size() - 1, std::min(workers, 16u),
+                [&](std::size_t i, OrderedStream& stream) {
+                    scanner.batch(
+                        std::span(window).subspan(offsets[i], offsets[i + 1] - offsets[i]), stream);
+                });
+        } catch (const Scanner::DecodeError& error) {
+            return std::unexpected(error.error);
+        }
+        window.clear();
+        return {};
+    };
+    std::size_t cut{};
     const auto visit = [&](Extent rva) -> Result<void> {
-        if (current.section)
-            return scanner.region(*current.section, scanner.base + rva.start,
-                                  scanner.base + rva.end);
-        if (!current.reason.empty())
-            scanner.skip_rva(rva.start, rva.end, current.reason);
-        else if (scope == Scope::functions)
-            scanner.skip_rva(rva.start, rva.end, "unmapped");
+        if (!current.section && current.reason.empty() && scope == Scope::image)
+            return {};
+        const auto reason = current.reason.empty() ? "unmapped" : current.reason;
+        if (!parallel || scanner.survey)
+            return scanner.visit({current.section, rva, reason});
+        while (rva.start < rva.end) {
+            while (cut < cuts.size() && cuts[cut] <= rva.start)
+                ++cut;
+            const auto stop = cut == cuts.size() ? rva.end : std::min(rva.end, cuts[cut]);
+            window.push_back({current.section, {rva.start, stop}, reason});
+            if (window.size() >= 16384)
+                if (auto result = drain(); !result)
+                    return result;
+            rva.start = stop;
+        }
         return {};
     };
     const auto walk = [&]() -> Result<void> {
@@ -1146,10 +1260,12 @@ Result<ScanStats> scan(const IBinaryImage& image, std::span<const std::uint8_t> 
             start = stop;
         }
         if (scope == Scope::functions) {
+            current = {};
             while (const auto range = requested.take_before(std::numeric_limits<Address>::max()))
-                scanner.skip_rva(range->start, range->end, "unmapped");
+                if (auto result = visit(*range); !result)
+                    return result;
         }
-        return {};
+        return drain();
     };
     if (paths) {
         scanner.survey = true;
@@ -1175,9 +1291,9 @@ Result<ScanStats> scan_transfers(const IBinaryImage& image,
                                  std::span<const Extent> sorted, const Emit& emit, const Gap& gap,
                                  const ProcessedRange& processed_range, const Use& use,
                                  const Pointer& pointer, const CallBounds& bounds,
-                                 const ControlHints& hints) {
+                                 const ControlHints& hints, unsigned workers) {
     return scan(image, image_bytes, sorted, emit, gap, processed_range, use, pointer, bounds, hints,
-                Scope::image);
+                Scope::image, workers);
 }
 
 Result<ScanStats> scan_function_transfers(const IBinaryImage& image,
@@ -1185,9 +1301,10 @@ Result<ScanStats> scan_function_transfers(const IBinaryImage& image,
                                           std::span<const Extent> sorted, const Emit& emit,
                                           const Gap& gap, const ProcessedRange& processed_range,
                                           const Use& use, const Pointer& pointer,
-                                          const CallBounds& bounds, const ControlHints& hints) {
+                                          const CallBounds& bounds, const ControlHints& hints,
+                                          unsigned workers) {
     return scan(image, image_bytes, sorted, emit, gap, processed_range, use, pointer, bounds, hints,
-                Scope::functions);
+                Scope::functions, workers);
 }
 
 Result<std::optional<Transfer>> decode_jump_stub(const IBinaryImage& image,
