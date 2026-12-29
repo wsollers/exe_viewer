@@ -23,6 +23,7 @@ the stated inputs. **Unverified** means code exists but that acceptance case has
 | [ABI arguments and pointer flow](#destination-and-argument-evidence) | Checked x64 register, stack, aggregate uncertainty, return, forwarding, callback and store witnesses | Unverified | Not a complete argument list, memory history or lifetime proof |
 | [Control flow and exceptions](#control-flow-and-exceptions) | Checked MSVC x64 Debug and optimized switch fallthrough, C++ and SEH handlers, reassigning loops, catch-body calls and repeated parallel exports | Switches and loops only; landing pads are not read | A permitted transfer is not an observed throw. Unsupported handlers and unreadable jumps keep their function open |
 | [Imported targets](#imported-targets-and-providers) | Checked MSVC x64 Debug and optimized EXE/DLL sets: named, ordinal, delay and forwarded imports, imported virtual slots, and pinned, unpinned, wrong and missing providers | Import targets and providers not recorded | A listed DLL is a possible provider, not the module the loader chose |
+| [Pointer paths](#pointer-paths) | Checked MSVC x64 Debug and optimized callbacks through arguments, results, fields, globals and DLL boundaries, with controls for replaced, late, unrelated and uncalled values | Unverified | Candidates only. Not a list of all writers, nor which one was last |
 | [Runtime choices](#runtime-choices) | Checked MSVC x64 conditional branches, moves, partial and duplicate targets, table cells, receiver slots and two-way walks | Unverified | Static paths only. Neither a live choice nor an exhaustive path predicate |
 | [Code owners and call locations](#code-ownership-and-physical-calls) | MSVC x64 mixed contributions, EXE/DLL imports, callbacks, lexical variables and ambiguous bodies | Unverified | Declarations, static evidence and request hints, not authenticated ownership or observed execution |
 | [Frame and cookie evidence](#lazy-pdb-detail-opt-in) | Checked x64 frame layout and variable locations against PDB witnesses | Unverified | Site checks, per-variable protection and runtime enforcement unknown |
@@ -664,8 +665,9 @@ frame size. An address taken below the saved word can expose a pointer field
 inside a larger object. In that case only a direct use of the word in a
 matched frame at a unique, non-pointer PDB member call with an implicit
 receiver supports a compiler-temporary inference. Taking the address of the
-word itself rules it out even there. Overlap, an unbounded write, a join or
-a loop can discard the chain. A reload from a global or exposed receiver
+word itself rules it out even there. A saved slot survives a branch such as
+`p->f(a ? b : c)` if every path keeps the same word. Overlap, an unbounded write
+on any path or a loop can discard the chain. A reload from a global or exposed receiver
 home after a call identifies a location, **not** the same object. It also
 requires the independent member-site evidence above. The saved target supports candidates
 from the site type, not an incoming `receiver_entry` binding or an exact edge.
@@ -862,8 +864,69 @@ before it is passed on, so only the new value is listed. A value truncated to
 32 bits is not followed. A function that receives a pointer without calling it
 is a registration at most, and never appears in `callback-invocations`.
 
-Limits: register arguments only, not those passed on the stack; full 64-bit
-copies only; the site must belong to exactly one function range.
+Forwarding covers register arguments only, not those passed on the stack, and
+full 64-bit copies only. The site must belong to exactly one function range.
+
+**Through objects, globals and results.** From each unresolved pointer call the
+indexer searches backwards for values that can reach it. It follows arguments,
+returned pointers, fields of objects that a caller or callee owns, words in image
+memory and pointers in constant data, over several calls and in combination. A
+candidate gets a `pointer_paths` row on the call. Its `kind` says where the call
+read the pointer:
+
+| `kind` | The call reads its target from |
+|---|---|
+| `parameter` | An argument. |
+| `return_value` | The result of another call. |
+| `field` | An object whose address is an argument. |
+| `result_field` | An object whose address another call returned. |
+| `pointee` | An object reached through a further pointer. |
+| `frame` | An object in the function's own stack frame. |
+| `global`, `table` | Image memory. |
+| `callback` | Any of these, where the value came from another image in the manifest. |
+| `field_writer` | A field of an object that the search could not identify. The function was stored in the same field of the same class **somewhere**, not necessarily in this object. |
+
+`origin_id` is where the address was taken. `write_id` is the store that the
+call reads, `argument_id` the call that passed the value and `object_id` the call
+that passed the object it was stored in. `setter_id` is the call that
+gave the object to the function that stored it.
+
+The search remembers which call it entered a function through, so a value
+passed at one call does not come back out at another. Two local objects of one
+type stay apart. A store after the call, or one that a later store in the same
+straight-line code replaces, is not a candidate. A callee that receives the
+object can replace a field, so both values are listed.
+
+`field_writer` is the weakest evidence and is used only if the search finds
+nothing. It needs matching decorated class names from the PDB for `this` or the
+first parameter, in one image. It never counts as a callback invocation or as a
+runtime choice. Fields at the same offset of another class do not match.
+
+`runtime_choice` needs more than two values. Two callers that each pass their own
+object give `caller_input`. Two stores to one global do not: they show
+what the word can hold, not that a call uses both.
+
+In the same file, `check_stored` has a case for each rule. `any_box` is called
+from `box0` and `box1` with different objects and lists `f0` and `f1` as a
+choice. `one_box` lists only `f2`, although an object holding `f3` is
+passed elsewhere. `remember` stores `f5` in an object that nothing calls through,
+so `f5` is in `address-uses-of` but not in `callback-invocations`.
+
+These sites stay `open` with one of these reasons, whether or not they have a
+candidate: `parameter_inputs_incomplete`, `field_writes_incomplete`,
+`global_writes_incomplete`, `table_writes_incomplete`, `return_value_not_proven`
+or `local_writes_incomplete`. The last one is for a pointer in the function's own
+frame.
+
+Limits:
+
+- For one call, the search visits at most 16,384 places, remembers eight nested calls and follows four further loads. If it stops early, the gap `pointer_path_limit` in the family `pointer_paths` names the call. Older nested calls are forgotten rather than guessed, which can add candidates but not remove them.
+- Objects on the heap are known only by the call that returned them. Containers, lists and pointers computed from an index are not followed.
+- A store through a pointer that a getter returned is found only with `field_writer` evidence. A store through two pointers, as in `p->q->cb = f`, is not found.
+- For an object reached through a parameter, every earlier store counts. Which one was last is not decided.
+- A pair of pointers stored with one 128-bit move is not read, nor is a value or object passed on the stack. A store that follows the call inside a loop is not listed.
+- Reading a local array through an index makes the whole frame visible to unknown writes. The index does not know where the array ends, so saved pointers beside it are lost.
+- Data that an image imports from another (`__declspec(dllimport)` variables) is not read across the two. Calls and values cross images only on PE.
 
 ### Destination and argument evidence
 
@@ -1081,8 +1144,20 @@ forwarder and `export_binding` the result of following it, over any number of
 listed modules. A missing module stops the chain and a cycle reaches no body. If
 two listed modules share a name, both are followed and neither is verified.
 
+Values cross too, in both directions. In
+[`index_providers.py`](../../tests/integration/index_providers.py) the EXE passes
+`cb_run` to an imported `run`, which hands it to an internal function that calls
+it. With both files in the manifest, that call inside the DLL lists `cb_run` with
+`kind:"callback"`. A function returned by an export is linked the same way, and so
+is one that an export stores in a global of the DLL. These answers stay open even
+with pinned digests. An unpinned DLL carries values as well; a DLL with the wrong
+digest carries none.
+
 These are leads. An imported alternative keeps a virtual set open even if every
 other table is known.
+
+Not covered: ELF, where an import names no library; `GetProcAddress` results that
+are stored before they are called; and functions looked up by ordinal at run time.
 
 ### Entry points and address uses
 

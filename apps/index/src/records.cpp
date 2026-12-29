@@ -983,13 +983,16 @@ void Collector::scan(const IBinaryImage& image, std::span<const std::uint8_t> by
                 });
             }
             out_.add(shard, [=, image_id = id_](Database& db) {
-                db.run("INSERT INTO pointer_fact VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                db.run("INSERT INTO pointer_fact VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,"
+                       "?,?,?,?,?)",
                        image_id, hex(fact.site), fact.role, fact.kind, address(fact.entry),
                        address(fact.definition), fact.position, address(fact.base),
                        address(fact.last), address(fact.value), fact.source_position, fact.offset,
                        fact.stride, address(fact.bound_site), address(fact.step_site),
                        address(fact.backedge), fact.entry ? "decoder_entry" : "unknown_owner",
-                       proof);
+                       proof, fact.loaded_kind.empty() ? Text{} : Text(fact.loaded_kind),
+                       address(fact.loaded_base), fact.loaded_parameter, fact.loaded_offset,
+                       fact.next);
                 if (fact.selector)
                     db.run("INSERT INTO pointer_arm VALUES(?,?,?,?)", proof,
                            hex(fact.selector->site), fact.selector->operation,

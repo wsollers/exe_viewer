@@ -567,9 +567,9 @@ int export_index(const Options& opts) {
     install(index);
     const auto scope =
         opts.functions
-            ? R"("mode":"functions","function_graph_version":1,"families":["identity","symbols","inline","function_bytes","function_ranges","function_protection","transfers","call","indirect_call","function_type","compiler_relation","thunk","address_taken","root","function_addresses","guard_cf","guard_target","unscanned","dependencies","caller_inventory","code_provenance","call_endpoints","data_variable"],)"
+            ? R"("mode":"functions","function_graph_version":1,"families":["identity","symbols","inline","function_bytes","function_ranges","function_protection","transfers","call","indirect_call","function_type","compiler_relation","thunk","address_taken","root","function_addresses","guard_cf","guard_target","unscanned","dependencies","caller_inventory","code_provenance","call_endpoints","data_variable","exception_flow","external_targets","pointer_paths"],)"
               R"("caller_evidence_requires":["complete_function_inventory","no_unscanned_ranges","call","indirect_call","dependencies","providers","audit_address_provenance"],)"
-            : R"("mode":"audit","families":["identity","symbols","lines","inline","transfers","inventory","decisions","call","indirect_call","address_taken","guard_cf","guard_target","vtable","vtable_slot","class_base","function_type","thunk","root","unscanned","dependencies","caller_inventory","caller_partition","code_addresses","code_provenance","call_endpoints","data_variable"],)"
+            : R"("mode":"audit","families":["identity","symbols","lines","inline","transfers","inventory","decisions","call","indirect_call","address_taken","guard_cf","guard_target","vtable","vtable_slot","class_base","function_type","thunk","root","unscanned","dependencies","caller_inventory","caller_partition","code_addresses","code_provenance","call_endpoints","data_variable","exception_flow","external_targets","pointer_paths"],)"
               R"("caller_evidence_requires":["no_unscanned_ranges","call","indirect_call","dependencies","providers","caller_partition","code_addresses","address_taken","root"],)";
     publish(manifest,
             std::format(

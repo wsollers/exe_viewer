@@ -282,82 +282,14 @@ void pointer_targets(Database& db) {
                slots.text(0), slots.text(1), slots.text(2), slots.text(6), slots.text(7),
                slots.text(8), slots.text(9), slots.text(10));
     }
-    // The rows below are supporting paths, not a claim that every write was
-    // found. In particular, a signature by itself cannot create a value path.
+    // These are supporting paths, not a claim that every write was found. In
+    // particular, a signature by itself cannot create a value path.
+    follow_pointers(db);
     db.exec(R"sql(
-        CREATE TEMP TABLE pointer_origin AS
-        WITH RECURSIVE sources AS MATERIALIZED (
-            SELECT p.* FROM pointer_fact p JOIN call_site c USING(image_id,site)
-            WHERE p.role='source' AND c.resolution='unresolved'
-        ), frames AS MATERIALIZED (
-            SELECT p.image_id,p.site,p.evidence_id,p.displacement,a.base,a.site AS pass_site,
-                   a.displacement AS object_offset,a.evidence_id AS argument_id
-            FROM sources p CROSS JOIN call_site c ON c.image_id=p.image_id AND c.target=p.entry
-            CROSS JOIN pointer_fact a ON a.image_id=c.image_id AND a.site=c.site
-            WHERE p.kind='field' AND a.role='argument' AND a.kind='frame' AND a.position=p.position
-        ), stores AS (
-            SELECT p.evidence_id,w.evidence_id AS write_id,NULL AS object_id,NULL AS setter_id
-            FROM sources p CROSS JOIN pointer_write w ON w.image_id=p.image_id AND w.kind=p.kind
-                 AND w.base=p.base AND w.last=p.last AND w.stride IS p.stride
-            WHERE p.kind IN ('global','table')
-            UNION ALL
-            SELECT f.evidence_id,w.evidence_id,f.argument_id,x.evidence_id
-            FROM frames f CROSS JOIN pointer_fact x ON x.image_id=f.image_id
-                 AND x.kind='frame' AND x.role='argument' AND x.base=f.base
-                 AND x.displacement=f.object_offset AND x.site<f.pass_site
-            CROSS JOIN call_site c ON c.image_id=x.image_id AND c.site=x.site
-            CROSS JOIN pointer_write w ON w.image_id=c.image_id AND w.entry=c.target
-                 AND w.kind='field' AND w.displacement=f.displacement AND w.position=x.position
-        ), origins(source_id,origin_id,write_id,argument_id,object_id,setter_id) AS (
-            SELECT evidence_id,evidence_id,NULL,NULL,NULL,NULL
-            FROM sources WHERE kind IN ('selection','address','parameter','return_value')
-            UNION
-            SELECT f.evidence_id,w.evidence_id,w.evidence_id,NULL,f.argument_id,NULL
-            FROM frames f CROSS JOIN pointer_write w ON w.image_id=f.image_id AND w.base=f.base
-              AND w.displacement=f.object_offset+f.displacement AND w.site<f.pass_site
-            WHERE w.kind='frame'
-            UNION
-            SELECT evidence_id,write_id,write_id,NULL,object_id,setter_id FROM stores
-            UNION
-            SELECT o.source_id,e.input_id,o.write_id,
-                   CASE WHEN e.kind='argument' THEN e.input_id ELSE o.argument_id END,
-                   o.object_id,o.setter_id
-            FROM origins o CROSS JOIN pointer_flow e ON e.use_id=o.origin_id
-            WHERE o.setter_id IS NULL OR o.origin_id<>o.write_id
-               OR (SELECT site FROM pointer_fact WHERE evidence_id=o.setter_id)=
-                  (SELECT site FROM pointer_fact WHERE evidence_id=e.input_id)
-        )
-        SELECT * FROM origins;
-
-        INSERT INTO pointer_target
-        SELECT p.image_id,p.site,o.source_id,o.origin_id,o.write_id,o.argument_id,
-               o.object_id,o.setter_id,f.value,b.entry,b.body_id,p.kind
-        FROM temp.pointer_origin o CROSS JOIN pointer_fact f ON f.evidence_id=o.origin_id
-        CROSS JOIN pointer_fact p ON p.evidence_id=o.source_id
-        LEFT JOIN thunk h ON h.image_id=f.image_id AND h.start=f.value
-        CROSS JOIN body_entry b ON b.image_id=f.image_id AND b.entry=
-            CASE WHEN h.start IS NULL THEN f.value ELSE h.target END
-        WHERE f.value IS NOT NULL;
-
-        -- An import is a value like any other, whether its stub's address or
-        -- the contents of its slot are passed on.
-        INSERT INTO external_candidate
-        SELECT DISTINCT p.image_id,p.site,s.import_id,p.kind,o.source_id,o.origin_id,o.write_id,o.argument_id
-        FROM temp.pointer_origin o CROSS JOIN pointer_fact f ON f.evidence_id=o.origin_id
-        CROSS JOIN pointer_fact p ON p.evidence_id=o.source_id
-        CROSS JOIN import_stub s ON s.image_id=f.image_id AND s.start=f.value;
-        DROP TABLE temp.pointer_origin;
-
         INSERT INTO pointer_target
         SELECT DISTINCT e.image_id,e.site,e.source_id,e.evidence_id,e.write_id,e.argument_id,NULL,NULL,
                b.raw_target,b.target,b.body_id,e.kind
         FROM external_candidate e CROSS JOIN import_body b ON b.import_id=e.import_id;
-
-        INSERT INTO pointer_target
-        SELECT DISTINCT p.image_id,p.site,p.evidence_id,a.argument_id,NULL,a.argument_id,NULL,NULL,
-               a.raw_target,a.target,a.body_id,'callback'
-        FROM callback_argument a JOIN pointer_fact p ON p.evidence_id=a.source_id
-        WHERE a.basis='parameter_call';
 
         INSERT INTO pointer_target
         SELECT d.image_id,d.site,d.source_id,d.export_id,NULL,d.name_id,NULL,NULL,
@@ -637,6 +569,9 @@ void assess_calls(Database& db) {
           ELSE coalesce((SELECT CASE p.kind
                   WHEN 'parameter' THEN 'parameter_inputs_incomplete'
                   WHEN 'field' THEN 'field_writes_incomplete'
+                  WHEN 'pointee' THEN 'field_writes_incomplete'
+                  WHEN 'result_field' THEN 'field_writes_incomplete'
+                  WHEN 'frame' THEN 'local_writes_incomplete'
                   WHEN 'global' THEN 'global_writes_incomplete'
                   WHEN 'table' THEN 'table_writes_incomplete'
                   WHEN 'selection' THEN 'selection_paths_incomplete'

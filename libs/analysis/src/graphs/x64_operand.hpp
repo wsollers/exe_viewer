@@ -67,15 +67,34 @@ class X64OperandFlow {
         int induction_reg{-1};
         unsigned width{8};
         std::optional<Rva> spill;
+        // The pointer a load went through: an argument, an image slot or a
+        // call result, and the offset of the load before it, if any.
+        struct Path {
+            Source root{};
+            Rva object{};
+            Offset first{}, bias{};
+            unsigned depth{};
+        } path{};
         std::shared_ptr<const Addresses> choices;
         std::shared_ptr<const Sequence> sequence;
         bool materialized() const {
             return source == Source::address || source == Source::alternatives;
         }
     };
+    struct ReceiverHome {
+        Rva origin;
+        bool private_word;
+    };
+    // Virtual targets saved in the frame and the places their receivers came from.
+    struct Saved {
+        std::map<Offset, Value> slots;
+        std::map<Offset, ReceiverHome> homes;
+        std::map<Rva, Rva> globals;
+    };
     struct Incoming {
         Offset rsp{};
         Rva frame{}, branch{};
+        Saved saved;
         std::map<unsigned, Value> registers;
         std::map<Offset, Value> homes;
         Selector selector;
@@ -106,10 +125,6 @@ class X64OperandFlow {
     // A saved target can outlive the receiver read. These are source locations,
     // not permission to reuse a memory value or bind an incoming parameter.
     std::map<Offset, Value> saved_slots_;
-    struct ReceiverHome {
-        Rva origin;
-        bool private_word;
-    };
     std::map<Offset, ReceiverHome> receiver_homes_;
     std::map<Rva, Rva> global_origins_;
     std::set<Offset> exposed_;
@@ -148,6 +163,18 @@ class X64OperandFlow {
         Rva increment, exit;
     };
     std::vector<Deferred> pending_;
+    // Stores of other values to the frame matter only if a callee receives the
+    // address of their object, or a call later reads the word itself.
+    struct Held {
+        PointerFact fact;
+        Rva block;
+    };
+    std::vector<Held> held_;
+    std::set<Offset> written_;
+    std::optional<Offset> passed_, kept_;
+    Rva block_{};
+    static constexpr std::size_t max_held = 256, max_contents = 16;
+    static constexpr Offset object_window = 4096;
     Rva token_{}, base_, incoming_{}, entry_{}, frame_{};
     std::optional<Rva> guard_;
     const std::function<void(const PointerFact&)>& report_;
@@ -291,7 +318,8 @@ class X64OperandFlow {
 
     template <typename State> void snapshot(State& out) const {
         for (unsigned i = 0; i < regs_.size(); ++i)
-            if (i != 4 && lasting(regs_[i]))
+            if (i != 4 && (lasting(regs_[i]) ||
+                           (regs_[i].source == Source::stack_load && regs_[i].width == 8)))
                 out.registers.emplace(i, regs_[i]);
         for (const auto& [offset, v] : homes_) {
             if (out.homes.size() >= max_homes)
@@ -317,6 +345,50 @@ class X64OperandFlow {
         std::erase_if(out.homes, [](const auto& h) { return !h.second.token; });
     }
 
+    static bool saved_slot(const Value& v) {
+        return v.source == Source::load && v.receiver && v.spill && v.width == 8 && v.offset >= 0 &&
+               v.offset % 8 == 0;
+    }
+
+    // Words this path knows, and those an earlier call left as locations only.
+    Saved saved() const {
+        Saved out{saved_slots_, receiver_homes_, global_origins_};
+        for (const auto& [offset, v] : homes_)
+            if (saved_slot(v) && out.slots.size() < max_homes)
+                out.slots.emplace(offset, v);
+        std::set<Rva> receivers;
+        for (const auto& [offset, v] : out.slots)
+            receivers.insert(v.receiver);
+        for (const auto& [offset, v] : homes_)
+            if (v.width == 8 && receivers.contains(v.token))
+                out.homes.insert_or_assign(offset, ReceiverHome{v.token, true});
+        for (const auto& [address, id] : globals_)
+            if (const auto it = reads_.find(id);
+                it != reads_.end() && receivers.contains(it->second))
+                out.globals.insert_or_assign(address, it->second);
+        return out;
+    }
+
+    // Only what every path into a join left the same.
+    static void meet(Saved& out, const Saved& other) {
+        std::erase_if(out.slots, [&](const auto& s) {
+            const auto it = other.slots.find(s.first);
+            return it == other.slots.end() || !same(s.second, it->second) ||
+                   s.second.spill != it->second.spill;
+        });
+        std::erase_if(out.homes, [&](auto& h) {
+            const auto it = other.homes.find(h.first);
+            if (it == other.homes.end() || it->second.origin != h.second.origin)
+                return true;
+            h.second.private_word &= it->second.private_word;
+            return false;
+        });
+        std::erase_if(out.globals, [&](const auto& g) {
+            const auto it = other.globals.find(g.first);
+            return it == other.globals.end() || it->second != g.second;
+        });
+    }
+
     void branch(Rva target, Rva site) {
         auto [it, first] = joins_.try_emplace(target);
         auto& path = it->second;
@@ -326,8 +398,10 @@ class X64OperandFlow {
             path.frame = frame_;
             path.branch = site;
             path.selector = path_;
-            if (joins_.size() <= max_joins)
+            if (joins_.size() <= max_joins) {
                 snapshot(path);
+                path.saved = saved();
+            }
             return;
         }
         path.compatible &= path.rsp == regs_[4].offset && path.frame == frame_;
@@ -340,6 +414,7 @@ class X64OperandFlow {
         if (!split)
             path.selector.reset();
         merge(path, path.selector, split ? path_ : Selector{});
+        meet(path.saved, saved());
     }
 
     void backedge(Rva target) {
@@ -594,13 +669,126 @@ class X64OperandFlow {
         return result;
     }
 
+    // Where a value came from, for one that is neither an address, a choice
+    // nor an argument.
+    bool describe(const Value& v, PointerFact& out) const {
+        if (v.width != 8)
+            return false;
+        switch (v.source) {
+        case Source::storage:
+            out.loaded_kind = "global";
+            out.loaded_base = v.address;
+            return true;
+        case Source::result:
+            out.loaded_kind = "return_value";
+            return true;
+        case Source::stack_load:
+        case Source::frame:
+            if (!frame_)
+                return false;
+            out.loaded_kind = v.source == Source::frame ? "frame_address" : "frame";
+            out.loaded_base = frame_;
+            out.loaded_offset = v.offset;
+            return true;
+        case Source::load:
+            break;
+        default:
+            return false;
+        }
+        const auto& path = v.path;
+        if (!path.depth)
+            return false;
+        if (path.root == Source::argument) {
+            out.loaded_kind = "field";
+            out.loaded_parameter = path.object;
+        } else {
+            out.loaded_kind = path.root == Source::storage ? "pointee" : "result_field";
+            out.loaded_base = path.object;
+        }
+        out.loaded_offset = path.depth == 1 ? v.offset + path.bias : path.first;
+        if (path.depth == 2)
+            out.next = v.offset;
+        return true;
+    }
+
+    static void locate(PointerFact& out, const PointerFact& from) {
+        out.kind = from.loaded_kind;
+        out.base = from.loaded_base;
+        out.position = from.loaded_parameter;
+        out.offset = from.loaded_offset;
+        out.next = from.next;
+    }
+
+    // An object can extend upwards from the address, but a local one does not
+    // reach the words above the return address.
+    static bool inside(Offset object, Offset word) {
+        return word >= object && word - object < object_window && (object >= 0 || word < 0);
+    }
+
+    // The address of an object stored elsewhere can be read at any later call.
+    void release_source(const PointerFact& f) {
+        if (f.loaded_kind == "frame_address") {
+            release(*f.loaded_offset);
+            if (f.kind != "frame")
+                kept_ = std::min(kept_.value_or(*f.loaded_offset), *f.loaded_offset);
+        } else if (f.loaded_kind == "frame") {
+            release(*f.loaded_offset, true);
+        }
+    }
+
+    void release(Offset object, bool word = false) {
+        std::vector<PointerFact> reached;
+        std::erase_if(held_, [&](const Held& h) {
+            const auto offset = *h.fact.offset;
+            if (h.fact.base != frame_ || (word ? offset != object : !inside(object, offset)))
+                return false;
+            report_(h.fact);
+            written_.insert(offset);
+            if (h.fact.loaded_offset)
+                reached.push_back(h.fact);
+            return true;
+        });
+        for (const auto& f : reached)
+            release_source(f);
+    }
+
+    // A word that is known where its object is passed replaces every earlier
+    // store to it. Name the one that counts if another could be mistaken for it.
+    void report_contents(Rva site, Rva position, Offset object) {
+        std::size_t count = 0;
+        for (auto it = homes_.lower_bound(object); it != homes_.end() && count < max_contents;
+             ++it) {
+            const auto& [offset, v] = *it;
+            if (!inside(object, offset))
+                break;
+            if (!v.spill || v.width != 8 ||
+                (!written_.contains(offset) && !(passed_ && *passed_ <= offset)))
+                continue;
+            auto out = fact(site, "content");
+            out.kind = "frame";
+            out.position = position;
+            out.base = frame_;
+            out.offset = offset;
+            out.definition = v.spill;
+            report_(out);
+            ++count;
+        }
+    }
+
     void report_store(const cs_x86_op& dst, const Value& value, Rva site,
                       std::optional<Rva> global) {
-        if (!report_ || dst.size != 8 || dst.mem.segment ||
-            (!value.materialized() && value.source != Source::argument))
+        if (!report_ || dst.size != 8 || dst.mem.segment)
             return;
         auto out = fact(site, "write");
         const auto p = reg(dst.mem.base);
+        const bool frame = !global && !dst.mem.index && p.source == Source::frame && frame_;
+        if (frame)
+            std::erase_if(held_, [&](const Held& h) {
+                return h.block == block_ && h.fact.base == frame_ &&
+                       h.fact.offset == p.offset + dst.mem.disp;
+            });
+        if (!value.materialized() && value.source != Source::argument && !describe(value, out))
+            return;
         if (global) {
             out.kind = "global";
             out.base = out.last = global;
@@ -617,13 +805,31 @@ class X64OperandFlow {
             out.kind = "field";
             out.position = p.address;
             out.offset = dst.mem.disp;
-        } else if (p.source == Source::frame && frame_ && value.source == Source::address) {
+        } else if (p.source == Source::derived_address && p.address) {
+            out.kind = "field";
+            out.position = p.address - 1;
+            out.offset = p.offset + dst.mem.disp;
+        } else if ((p.source == Source::storage || p.source == Source::result) && p.width == 8) {
+            out.kind = p.source == Source::storage ? "pointee" : "result_field";
+            out.base = p.source == Source::storage ? p.address : p.definition;
+            out.offset = dst.mem.disp;
+        } else if (frame) {
             out.kind = "frame";
             out.base = frame_;
             out.offset = p.offset + dst.mem.disp;
         } else {
             return;
         }
+        const auto report = [&](const PointerFact& f) {
+            if (frame && value.source != Source::address && held_.size() < max_held) {
+                held_.push_back({f, block_});
+                return;
+            }
+            report_(f);
+            if (frame)
+                written_.insert(*f.offset);
+            release_source(f);
+        };
         if (value.source == Source::alternatives) {
             // Each known arm may be written. The unknown arm is not a writer.
             for (const auto& [key, arm] : *value.choices) {
@@ -632,16 +838,16 @@ class X64OperandFlow {
                 out.definition = key.first;
                 out.value = arm.address;
                 out.source_position = key.second;
-                report_(out);
+                report(out);
             }
             return;
         }
         out.definition = value.definition;
         if (value.source == Source::address)
             out.value = value.address;
-        else
+        else if (value.source == Source::argument)
             out.source_position = value.address;
-        report_(out);
+        report(out);
     }
 
     void report_selection(PointerFact out, const Value& value) const {
@@ -661,9 +867,12 @@ class X64OperandFlow {
         return open_ && !sysv_ && v.source == Source::address ? combine(v, {}) : v;
     }
 
-    void report_call(Rva site, const Value& value) {
+    void report_arguments(Rva site) {
         if (!report_)
             return;
+        auto lowest = passed_;
+        if (kept_)
+            release(*kept_);
         for (unsigned i = 0; i < argument_registers_.size(); ++i) {
             const auto v = reported(regs_[argument_registers_[i]]);
             auto arg = fact(site, "argument");
@@ -683,12 +892,28 @@ class X64OperandFlow {
                 arg.kind = "frame";
                 arg.base = frame_;
                 arg.offset = v.offset;
+                release(v.offset);
+                report_contents(site, i, v.offset);
+                lowest = std::min(lowest.value_or(v.offset), v.offset);
+            } else if (v.source == Source::stack_load || (v.source == Source::load && !v.address)
+                           ? describe(v, arg)
+                           : false) {
+                // The columns of a store say what was loaded. ABI inputs already
+                // do for a global and for a field of a parameter.
+                arg.kind = "loaded";
+                release_source(arg);
             } else {
                 continue;
             }
             arg.definition = v.definition;
             report_(arg);
         }
+        passed_ = lowest;
+    }
+
+    void report_source(Rva site, const Value& value, bool dispatch) {
+        if (!report_)
+            return;
         auto out = fact(site, "source");
         out.definition = value.definition;
         if (value.source == Source::alternatives) {
@@ -721,10 +946,11 @@ class X64OperandFlow {
                 if (seq.backedge)
                     out.backedge = seq.backedge;
             }
-        } else if (value.source == Source::load && !value.receiver && value.address) {
-            out.kind = "field";
-            out.position = value.address - 1;
-            out.offset = value.offset;
+        } else if (PointerFact from;
+                   !dispatch && value.source != Source::frame && describe(value, from)) {
+            // A table slot of an identified receiver is not a stored callback.
+            locate(out, from);
+            release_source(from);
         } else {
             return;
         }
@@ -901,6 +1127,16 @@ class X64OperandFlow {
         v.offset = disp;
         if (p.source == Source::argument)
             v.address = p.address + 1;
+        if (p.width == 8) {
+            if (p.source == Source::argument || p.source == Source::storage)
+                v.path = {p.source, p.address, 0, 0, 1};
+            else if (p.source == Source::result)
+                v.path = {p.source, p.definition, 0, 0, 1};
+            else if (p.source == Source::derived_address && p.address)
+                v.path = {Source::argument, p.address - 1, 0, p.offset, 1};
+            else if (p.source == Source::load && p.path.depth == 1)
+                v.path = {p.path.root, p.path.object, p.offset + p.path.bias, 0, 2};
+        }
         if (p.width == 8 && (p.source == Source::load || p.source == Source::stack_load ||
                              p.source == Source::storage)) {
             v.receiver = p.from;
@@ -952,7 +1188,10 @@ class X64OperandFlow {
             reads_.clear();
             global_origins_.clear();
             if (to.mem.base != X86_REG_RIP || to.mem.segment || to.mem.index) {
-                homes_.clear();
+                // Nothing can name a frame whose address was never formed. The
+                // words above the register homes belong to the caller.
+                std::erase_if(
+                    homes_, [&](const auto& home) { return !private_homes_ || home.first >= 40; });
                 saved_slots_.clear();
                 receiver_homes_.clear();
             }
@@ -1021,8 +1260,7 @@ class X64OperandFlow {
         }
         std::erase_if(saved_slots_, [&](const auto& h) { return !private_word(h.first); });
         for (const auto& [offset, v] : homes_)
-            if (v.source == Source::load && v.receiver && v.spill && v.width == 8 &&
-                v.offset >= 0 && v.offset % 8 == 0 && private_word(offset))
+            if (saved_slot(v) && private_word(offset))
                 saved_slots_.emplace(offset, v);
         if (saved_slots_.empty()) {
             receiver_homes_.clear();
@@ -1141,6 +1379,11 @@ class X64OperandFlow {
             joins_.clear();
             guarded_.clear();
             pending_.clear();
+            held_.clear();
+            written_.clear();
+            passed_.reset();
+            kept_.reset();
+            block_ = site;
             increment_ = {};
             comparison_ = {};
             forget();
@@ -1171,10 +1414,13 @@ class X64OperandFlow {
             }
         } else {
             const bool joined = !joins_.empty() && joins_.begin()->first <= site;
+            const bool labelled = paths_.labelled(site, next);
             reached_ = falls_through_ || joined;
+            if (joined || labelled)
+                block_ = site;
             if (joined)
                 join(site);
-            if (paths_.labelled(site, next))
+            if (labelled)
                 unknown_predecessor(site, next);
         }
         if (!frame_)
@@ -1206,6 +1452,9 @@ class X64OperandFlow {
             frame_ = path.frame;
             private_homes_ = path.private_homes;
             homes_ = std::move(path.homes);
+            saved_slots_ = std::move(path.saved.slots);
+            receiver_homes_ = std::move(path.saved.homes);
+            global_origins_ = std::move(path.saved.globals);
             if (seed.source == Source::address && !paths_.code(seed.address) &&
                 !exposed(increment_.offset, 8)) {
                 seed.source = Source::loop_seed;
@@ -1222,6 +1471,7 @@ class X64OperandFlow {
     // it, or as one arm beside what the backedges carry. Paths that enter the
     // loop below its header also reach the header along those backedges.
     void loop_header(Rva site, std::span<const CodeLoop> loops, const CallBounds& bounds) {
+        block_ = site;
         const auto before = regs_;
         const auto old_homes = homes_;
         const auto& loop = loops.front();
@@ -1376,7 +1626,7 @@ class X64OperandFlow {
         v = reported(v);
         if (row.kind != "dispatch") {
             inputs(row);
-            report_call(row.site, v);
+            report_arguments(row.site);
         }
         // SysV register addresses are open pointer candidates, not direct bindings.
         if (!sysv_ && v.source == Source::address)
@@ -1393,10 +1643,24 @@ class X64OperandFlow {
             v.source != Source::loop_seed && v.source != Source::alternatives)
             out.definition = v.definition;
         out.spill = v.spill;
-        if (v.source == Source::stack_load && v.definition > last_call_ && !saved_slots_.empty()) {
-            const auto saved = saved_slots_.find(v.offset);
+        if (!out.slot_offset && !saved_slots_.empty()) {
+            auto word = v;
+            auto saved = saved_slots_.end();
+            if (v.source == Source::stack_load && v.definition > last_call_) {
+                saved = saved_slots_.find(v.offset);
+            } else if (saved_slot(v)) {
+                // The target is still known, but its receiver was reloaded.
+                saved = std::ranges::find_if(saved_slots_, [&](const auto& s) {
+                    return same(s.second, v) && s.second.spill == v.spill;
+                });
+                if (saved != saved_slots_.end()) {
+                    word.offset = saved->first;
+                    word.definition = x.operands[0].type == X86_OP_MEM ? row.site : v.definition;
+                    word.spill.reset();
+                }
+            }
             if (saved != saved_slots_.end() &&
-                saved_dispatch(v, saved->second, receiver, row.site, bounds)) {
+                saved_dispatch(word, saved->second, receiver, row.site, bounds)) {
                 const auto& slot = saved->second;
                 out.receiver_entry.reset();
                 out.vfptr_load = slot.vfptr;
@@ -1406,6 +1670,8 @@ class X64OperandFlow {
                 out.definition = slot.definition;
             }
         }
+        if (row.kind != "dispatch")
+            report_source(row.site, v, out.slot_offset.has_value());
         return out;
     }
 
@@ -1426,6 +1692,12 @@ class X64OperandFlow {
                 probe_size_ = regs_[0].address;
                 probe_return_ = site + insn.size;
             }
+            block_ = site;
+            // The callee overwrites whatever lies below the stack pointer.
+            std::erase_if(held_, [&](const Held& h) {
+                return regs_[4].source == Source::frame && h.fact.base == frame_ &&
+                       *h.fact.offset < regs_[4].offset;
+            });
             nested_call(dst, site, bounds);
             reads_.clear();
             vectors_.fill({});
@@ -1498,21 +1770,23 @@ class X64OperandFlow {
             forget();
             return;
         }
-        if (report_ && insn.id == X86_INS_RET && regs_[0].width == 8 &&
-            (regs_[0].source == Source::argument || regs_[0].source == Source::address ||
-             regs_[0].source == Source::result)) {
+        if (report_ && insn.id == X86_INS_RET && regs_[0].width == 8) {
+            const auto& value = regs_[0];
             auto returned = fact(site, "return");
-            if (regs_[0].source == Source::argument) {
+            PointerFact from;
+            if (value.source == Source::argument) {
                 returned.kind = "parameter";
-                returned.source_position = regs_[0].address;
-            } else if (regs_[0].source == Source::address) {
+                returned.source_position = value.address;
+            } else if (value.source == Source::address) {
                 returned.kind = "address";
-                returned.value = regs_[0].address;
-            } else {
-                returned.kind = "return_value";
+                returned.value = value.address;
+            } else if (value.source != Source::frame && describe(value, from)) {
+                locate(returned, from);
+                release_source(from);
             }
-            returned.definition = regs_[0].definition;
-            report_(returned);
+            returned.definition = value.definition;
+            if (!returned.kind.empty())
+                report_(returned);
         }
         if (insn.id == X86_INS_LOOP || insn.id == X86_INS_LOOPE || insn.id == X86_INS_LOOPNE ||
             insn.id == X86_INS_XBEGIN)
@@ -1524,6 +1798,7 @@ class X64OperandFlow {
             for (unsigned i = 0; i < detail.groups_count; ++i) {
                 if (detail.groups[i] == CS_GRP_JUMP || detail.groups[i] == CS_GRP_BRANCH_RELATIVE) {
                     const bool conditional = insn.id != X86_INS_JMP && insn.mnemonic[0] == 'j';
+                    block_ = site;
                     if (conditional)
                         path_ = PointerSelector{site, insn.mnemonic, true};
                     transfer_to(static_cast<Rva>(dst.imm) - base_, site);

@@ -12,7 +12,7 @@ import sys
 import tempfile
 
 from index_control_flow import check_control_flow
-from index_pointer_paths import check_evidence, check_forwarding
+from index_pointer_paths import check_evidence, check_forwarding, check_stored
 from index_providers import check_providers
 from index_source_identity import check_source_identity
 from index_spills import check_spills
@@ -375,7 +375,10 @@ int main() {
                 JOIN call_answer x ON x.image_id=t.image_id AND x.site=t.site
                 WHERE p.entry<>?""", (names["local_dispatch"],)).fetchall()
             expected = {"first_result": "first_cb", "second_result": "second_cb", "invoke": "second_cb",
-                        "through_identity": "first_cb", "fire": "first_cb", "read_box": "first_cb"}
+                        "through_identity": "first_cb", "fire": "first_cb", "read_box": "first_cb",
+                        # The call in between has stack arguments, so the local's value
+                        # is no longer proven. The store before it is still a candidate.
+                        "after_five": "first_cb", "after_variadic": "first_cb"}
             assert sorted(targets) == sorted((names[src], names[dst], "open", None)
                                              for src, dst in expected.items()), (targets, names)
             effects = db.execute("""SELECT a.callee,e.effect,e.escape_status FROM call_argument a
@@ -941,6 +944,7 @@ def check_pages(exe, work):
     check_control_flow(exe, work)
     check_forwarding(exe, work)
     check_evidence(exe, work)
+    check_stored(exe, work)
     check_providers(exe, work)
     # Two unrelated, internal types have the same display spelling, not the same identity.
     for unit, count in (("left", 2), ("right", 4)):

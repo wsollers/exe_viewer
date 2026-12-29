@@ -184,7 +184,10 @@ TEST(IndexTransfers, SysVTracksIntegerPositionsAfterFrameSetupAndInvalidatesVola
         Capture c;
         ASSERT_TRUE(c.scan(image, bytes, bodies, scanner));
         ASSERT_EQ(c.rows.size(), 4u);
-        ASSERT_EQ(c.pointers.size(), 4u);
+        // The last call reads a word that the calls before it overwrote.
+        ASSERT_EQ(c.pointers.size(), 5u);
+        EXPECT_EQ(c.pointers[4].kind, "frame");
+        EXPECT_EQ(c.pointers[4].site, c.rows.back().site);
         EXPECT_EQ(c.pointers[0].role, "write");
         EXPECT_EQ(c.pointers[0].position, 0u);
         EXPECT_EQ(c.pointers[0].source_position, 3u);
@@ -218,7 +221,13 @@ TEST(IndexTransfers, SysVSlotRequiresSameRdiAndDoesNotAssumeProcessArguments) {
     Capture c;
     ASSERT_TRUE(c.functions(image, bytes, bodies));
     ASSERT_EQ(c.rows.size(), 3u);
-    EXPECT_TRUE(c.pointers.empty());
+    // The last call can only use a table reached through its fourth parameter.
+    ASSERT_EQ(c.pointers.size(), 1u);
+    EXPECT_EQ(c.pointers[0].kind, "field");
+    EXPECT_EQ(c.pointers[0].site, c.rows[2].site);
+    EXPECT_EQ(c.pointers[0].position, 3u);
+    EXPECT_EQ(c.pointers[0].offset, 0);
+    EXPECT_EQ(c.pointers[0].next, 8);
     ASSERT_TRUE(c.rows[1].operand);
     EXPECT_EQ(c.rows[1].operand->receiver_entry, 0x1002u);
     EXPECT_EQ(c.rows[1].operand->slot_offset, 8u);
@@ -273,7 +282,12 @@ TEST(IndexTransfers, RepeatedReceiverHomeNeedsNoAssumedValueAndLosesIdentityOnWr
     EXPECT_EQ(valid.rows[0].operand->slot_offset, 24u);
     EXPECT_EQ(valid.rows[0].operand->vfptr_load, 0x1005u);
     EXPECT_FALSE(valid.rows[0].operand->receiver_entry);
-    EXPECT_TRUE(valid.pointers.empty());
+    // The argument names the word it was read from, not a value for it.
+    ASSERT_EQ(valid.pointers.size(), 1u);
+    EXPECT_EQ(valid.pointers[0].role, "argument");
+    EXPECT_EQ(valid.pointers[0].kind, "loaded");
+    EXPECT_EQ(valid.pointers[0].loaded_kind, "frame");
+    EXPECT_FALSE(valid.pointers[0].value || valid.pointers[0].source_position);
     for (const Bytes& middle :
          std::vector<Bytes>{{0x89, 0x54, 0x24, 0x3c}, // high half of the receiver
                             {0x48, 0x89, 0x17},       // possible alias
@@ -431,7 +445,76 @@ TEST(IndexTransfers, LoopHeadersForgetPriorSpillsAndIncomingArgumentValues) {
     }
     ASSERT_TRUE(c.rows.back().operand);
     EXPECT_EQ(c.rows.back().operand->spill, std::nullopt);
-    EXPECT_TRUE(c.pointers.empty());
+    // Both stores are possible, and neither is named as the one that counts.
+    ASSERT_EQ(c.pointers.size(), 3u);
+    for (const auto i : {0u, 1u}) {
+        EXPECT_EQ(c.pointers[i].role, "write");
+        EXPECT_EQ(c.pointers[i].kind, "frame");
+        EXPECT_EQ(c.pointers[i].offset, 32);
+        EXPECT_EQ(c.pointers[i].source_position, i);
+    }
+    EXPECT_EQ(c.pointers[2].role, "source");
+    EXPECT_EQ(c.pointers[2].kind, "frame");
+    EXPECT_EQ(c.pointers[2].offset, 32);
+}
+
+TEST(IndexTransfers, PointerFactsNameObjectsAndTheStoreThatReachesACall) {
+    const auto scan = [](const Bytes& bytes) {
+        Image image(Architecture::X86_64, bytes.size());
+        image.format_ = peelf::Format::PE;
+        const std::array bodies{Extent{0x1000, 0x1000 + bytes.size()}};
+        Capture c;
+        EXPECT_TRUE(c.scan(image, bytes, bodies));
+        return c.pointers;
+    };
+    const auto local = scan({0x48, 0x83, 0xec, 0x48,       // sub rsp,48h
+                             0x48, 0x89, 0x4c, 0x24, 0x28, // mov [rsp+28h],rcx
+                             0x48, 0x89, 0x54, 0x24, 0x28, // mov [rsp+28h],rdx
+                             0x48, 0x8d, 0x4c, 0x24, 0x20, // lea rcx,[rsp+20h]
+                             0xe8, 0,    0,    0,    0});  // call
+    // The first store is overwritten before anything can read it.
+    ASSERT_EQ(local.size(), 3u);
+    EXPECT_EQ(local[0].role, "write");
+    EXPECT_EQ(local[0].source_position, 1u);
+    EXPECT_EQ(local[1].role, "content");
+    EXPECT_EQ(local[1].definition, 0x1009u);
+    EXPECT_EQ(local[1].offset, local[0].offset);
+    EXPECT_EQ(local[2].role, "argument");
+    EXPECT_EQ(local[2].kind, "frame");
+    EXPECT_EQ(*local[2].offset + 8, *local[0].offset);
+
+    const auto fields = scan({0x48, 0x8b, 0x05, 0x79, 0, 0, 0, // mov rax,[1080h]
+                              0x48, 0x89, 0x50, 0x10,          // mov [rax+10h],rdx
+                              0x48, 0x8b, 0x41, 0x18,          // mov rax,[rcx+18h]
+                              0xff, 0x50, 0x20});              // call [rax+20h]
+    ASSERT_EQ(fields.size(), 2u);
+    EXPECT_EQ(fields[0].kind, "pointee");
+    EXPECT_EQ(fields[0].base, 0x1080u);
+    EXPECT_EQ(fields[0].offset, 16);
+    EXPECT_EQ(fields[0].source_position, 1u);
+    EXPECT_EQ(fields[1].role, "source");
+    EXPECT_EQ(fields[1].kind, "field");
+    EXPECT_EQ(fields[1].position, 0u);
+    EXPECT_EQ(fields[1].offset, 24);
+    EXPECT_EQ(fields[1].next, 32);
+
+    const auto result = scan({0xe8, 0, 0, 0, 0,   // call
+                              0xff, 0x50, 0x08}); // call [rax+8]
+    ASSERT_EQ(result.size(), 1u);
+    EXPECT_EQ(result[0].kind, "result_field");
+    EXPECT_EQ(result[0].base, 0x1000u);
+    EXPECT_EQ(result[0].offset, 8);
+
+    // A pointer read from the frame is passed on after paths that agree on it.
+    const auto passed = scan({0x48, 0x83, 0xec, 0x28,       // sub rsp,28h
+                              0x48, 0x8b, 0x4c, 0x24, 0x50, // mov rcx,[rsp+50h]
+                              0x74, 0x01, 0x90,             // je +1; nop
+                              0xe8, 0, 0, 0, 0});           // call
+    ASSERT_EQ(passed.size(), 1u);
+    EXPECT_EQ(passed[0].role, "argument");
+    EXPECT_EQ(passed[0].kind, "loaded");
+    EXPECT_EQ(passed[0].loaded_kind, "frame");
+    EXPECT_EQ(passed[0].definition, 0x1004u);
 }
 
 TEST(IndexTransfers, NestedExtentEndInvalidatesReceiverAndAdjacentLoads) {
@@ -607,25 +690,44 @@ TEST(IndexTransfers, SavedVirtualSlotIsNotAReceiverBindingOrAnOutgoingArgument) 
     EXPECT_FALSE(rewritten.operand->receiver_entry);
     ASSERT_NE(input(rewritten, "gpr", 0), nullptr);
     EXPECT_EQ(input(rewritten, "gpr", 0)->kind, "stack_load");
-    for (const auto& lost : {scan(24, fixed, {}, {}),             // shadow space
-                             scan(32, fixed, {}, {}),             // writable fifth parameter
-                             scan(40, {72, {}}, {}, {}),          // unknown outgoing extent
-                             scan(40, {64, 32}, {}, {}),          // incompatible allocation
-                             scan(48, fixed, local_address, {}),  // escaped aggregate field at +8
-                             scan(40, member, local_address, {}), // direct escape even with a type
-                             scan(40, fixed, receiver_address, {}), // exposed receiver home
-                             scan(48, {{}, 40, false, true}, local_address, {}), // unverified frame
-                             scan(40, fixed, {0x48, 0x8d, 0x4c, 0x24, 0x2c}, {}), // interior escape
-                             scan(40, fixed, {0x48, 0x8d, 0x0c, 0xc4}, {}),       // indexed escape
-                             scan(40, fixed, {0x48, 0x8d, 0x44, 0x24, 0x40, 0x48, 0x8d, 0x0c, 0x03},
-                                  {}),                                   // frame-derived index
-                             scan(40, fixed, {0x48, 0x83, 0xec, 8}, {}), // second allocation
-                             scan(40, fixed, {}, {0x58}),                // pop changes coordinates
-                             scan(40, fixed, {}, {0x89, 0x54, 0x24, 0x2c}), // high half
-                             scan(40, fixed, {}, {0x48, 0x89, 0x17}),       // possible alias
-                             scan(40, fixed, {}, {0x31, 0xc9}),             // clobbered receiver
-                             scan(40, fixed, {}, {0x74, 1, 0x90}),          // join
-                             scan(40, fixed, {}, {0x75, 0xf7})}) {          // loop
+    // Every path into the join keeps both words.
+    for (const auto& joined :
+         {scan(40, fixed, {}, {0x74, 1, 0x90}), scan(40, fixed, {0x74, 1, 0x90}, {}),
+          scan(40, fixed, {0x74, 2, 0xff, 0xd2}, {}), // one arm calls
+          scan(40, fixed, {0x75, 4, 0xff, 0xd2, 0xeb, 1, 0x90}, {}),
+          // No register ever held an address in this frame.
+          scan(40, fixed, {0x74, 3, 0x48, 0x89, 0x17}, {})}) {
+        ASSERT_TRUE(joined.operand);
+        EXPECT_EQ(joined.operand->slot_offset, 8u);
+        EXPECT_EQ(joined.operand->spill, 0x1010u);
+        EXPECT_FALSE(joined.operand->receiver_entry);
+    }
+    for (const auto& lost :
+         {scan(24, fixed, {}, {}),                             // shadow space
+          scan(32, fixed, {}, {}),                             // writable fifth parameter
+          scan(40, {72, {}}, {}, {}),                          // unknown outgoing extent
+          scan(40, {64, 32}, {}, {}),                          // incompatible allocation
+          scan(48, fixed, local_address, {}),                  // escaped aggregate field at +8
+          scan(40, member, local_address, {}),                 // direct escape even with a type
+          scan(40, fixed, receiver_address, {}),               // exposed receiver home
+          scan(48, {{}, 40, false, true}, local_address, {}),  // unverified frame
+          scan(40, fixed, {0x48, 0x8d, 0x4c, 0x24, 0x2c}, {}), // interior escape
+          scan(40, fixed, {0x48, 0x8d, 0x0c, 0xc4}, {}),       // indexed escape
+          scan(40, fixed, {0x48, 0x8d, 0x44, 0x24, 0x40, 0x48, 0x8d, 0x0c, 0x03},
+               {}),                                      // frame-derived index
+          scan(40, fixed, {0x48, 0x83, 0xec, 8}, {}),    // second allocation
+          scan(40, fixed, {}, {0x58}),                   // pop changes coordinates
+          scan(40, fixed, {}, {0x89, 0x54, 0x24, 0x2c}), // high half
+          scan(40, fixed, {}, {0x48, 0x89, 0x17}),       // possible alias
+          scan(40, fixed, {}, {0x31, 0xc9}),             // clobbered receiver
+          // One arm writes the saved word, the receiver or an unknown place.
+          scan(40, fixed, {0x74, 5, 0x48, 0x89, 0x54, 0x24, 0x28}, {}),
+          scan(40, fixed, {0x74, 5, 0x48, 0x89, 0x54, 0x24, 0x38}, {}),
+          scan(40, fixed, {0x48, 0x8d, 0x4c, 0x24, 0x40, 0x74, 3, 0x48, 0x89, 0x17}, {}),
+          scan(40, fixed, {}, {0x74, 5, 0x48, 0x89, 0x54, 0x24, 0x28}),
+          scan(40, fixed, {}, {0x74, 3, 0x48, 0x89, 0x17}),
+          scan(40, fixed, {}, {0x74, 2, 0x31, 0xc9}), // clobbered receiver
+          scan(40, fixed, {}, {0x75, 0xf7})}) {       // loop
         ASSERT_TRUE(lost.operand);
         EXPECT_FALSE(lost.operand->slot_offset);
     }
@@ -1243,7 +1345,10 @@ TEST(IndexTransfers, PeSpilledCursorRequiresTheBackedgeToItsOwnIncrement) {
     ++bad[60];
     Capture other;
     ASSERT_TRUE(other.scan(image, bad, ranges));
-    EXPECT_EQ(other.pointers.size(), 1u);
+    // What is left says where the stored and the returned words are.
+    ASSERT_EQ(other.pointers.size(), 2u);
+    for (const auto& f : other.pointers)
+        EXPECT_EQ(f.kind, "frame");
     // The callee can reach the cursor once its address is in a register.
     bad = bytes;
     bad.insert(bad.begin(), {0x48, 0x8d, 0x4c, 0x24, 0x20}); // lea rcx,[rsp+32]

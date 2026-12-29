@@ -192,3 +192,99 @@ def check_evidence(exe, work):
             assert all(r["evidence_scope"] == "recorded_functions" for r in uses if r["type"] == "result")
         census, = query(exe, outs["functions"], dict(question="no-other-callers", name="only_called"))
         assert not census[0]["no_other_callers"] and census[0]["reason"] == "function_scope_only", census
+
+
+STORED = """
+#include <stdlib.h>
+using Fn = int (*)(int);
+volatile int sink;
+#define KEEP __declspec(noinline)
+struct Box { int tag; Fn fn; };
+extern "C" {
+KEEP int f0(int x) { return x + 10; }
+KEEP int f1(int x) { return x + 11; }
+KEEP int f2(int x) { return x + 12; }
+KEEP int f3(int x) { return x + 13; }
+KEEP int f4(int x) { return x + 14; }
+KEEP int f5(int x) { return x + 15; }
+KEEP int f6(int x) { return x + 16; }
+KEEP int quiet(int x) { sink = x; return x; }
+// A callee can replace what the caller stored.
+KEEP void refill(Box* b, int x) { if (x) b->fn = f1; }
+KEEP int overwritten(int x) { Box b; b.tag = x; b.fn = f0; refill(&b, x); return b.fn(x) + 1; }
+// The second store replaces the first. The third comes too late.
+KEEP int late_use(Box* b, int x) { return b->fn(x) + 1; }
+KEEP int late(int x) { Box b; b.fn = f5; quiet(x); b.fn = f6; b.tag = late_use(&b, x); b.fn = f4; return b.tag + quiet(x) + (b.fn != 0); }
+// Two objects of one type: only one of them reaches the call.
+KEEP int one_box(Box* b, int x) { return b->fn(x) + 1; }
+KEEP int no_call(Box* b, int x) { return quiet(b->tag + x) + 1; }
+KEEP int apart(int x) { Box a, b; a.tag = b.tag = x; a.fn = f2; b.fn = f3; return one_box(&a, x) + no_call(&b, x); }
+// Two callers that each hold their own object.
+KEEP int any_box(Box* b, int x) { return b->fn(x) + 1; }
+KEEP int box0(int x) { Box b; b.tag = x; b.fn = f0; return any_box(&b, x) + 1; }
+KEEP int box1(int x) { Box b; b.tag = x; b.fn = f1; return any_box(&b, x) + 1; }
+// Two stores to one place say that either value may be there, not that both are used.
+Fn hook;
+KEEP void set_hook(Fn f) { hook = f; }
+KEEP int fire_hook(int x) { return hook(x) + 1; }
+KEEP void hooks(int x) { set_hook(f0); if (x) set_hook(f1); sink = x; }
+// Stored, and never called.
+Box forgotten;
+KEEP void remember(Fn f) { forgotten.fn = f; }
+KEEP int forget(int x) { remember(f5); return forgotten.fn != 0; }
+// The object comes from a call.
+Box shared_box;
+KEEP Box* find_box(int x) { quiet(x); return &shared_box; }
+KEEP void fill_box(Fn f, int x) { shared_box.fn = f; sink = x; }
+KEEP int found(int x) { return find_box(x)->fn(x) + 1; }
+KEEP Box* make_box(Fn f) { Box* b = (Box*)malloc(sizeof(Box)); b->tag = 1; b->fn = f; return b; }
+KEEP int made(int x) { Box* b = make_box(f3); int r = b->fn(x); free(b); return r; }
+// The pointer comes back from a call that was given it in an object.
+KEEP Fn content(Box* b) { quiet(b->tag); return b->fn; }
+KEEP int fetched(int x) { Box b; b.tag = x; b.fn = f4; return content(&b)(x) + 1; }
+}
+// The classes differ and the offsets agree.
+struct Widget { int tag; Fn fn; KEEP void set(Fn f) { fn = f; } KEEP int fire(int x) { return fn(x) + 1; } };
+struct Gadget { int tag; Fn fn; KEEP void set(Fn f) { fn = f; } KEEP int fire(int x) { return fn(x) + 1; } };
+Widget* widgets[2]; Gadget* gadgets[2];
+struct Base { virtual int go(int x) { return x + 1; } virtual int stop(int x) { return x + 2; } };
+struct Derived : Base { int go(int x) override { return x + 3; } int stop(int x) override { return x + 4; } };
+// The table is read before the branch and the call comes after it.
+KEEP int branch_arg(Base* b, int x) { return b->stop(x > 3 ? x : quiet(x)) + 1; }
+int main(int argc, char**) {
+    Base base; Derived derived;
+    for (int i = 0; i < 2; ++i) { widgets[i] = new Widget; gadgets[i] = new Gadget; }
+    widgets[argc & 1]->set(f4); gadgets[argc & 1]->set(f5);
+    hooks(argc); fill_box(f2, argc);
+    return overwritten(argc) + late(argc) + apart(argc) + box0(argc) + box1(argc) + fire_hook(argc) + forget(argc) +
+           found(argc) + made(argc) + fetched(argc) + widgets[1]->fire(argc) + gadgets[1]->fire(argc) +
+           branch_arg(&base, argc) + branch_arg(&derived, argc);
+}
+"""
+
+
+# The bodies, whether they are alternatives of the caller, and how the value arrived.
+TRACKED = {"overwritten": ({"f0", "f1"}, False, "frame"), "late_use": ({"f6"}, False, "field"),
+           "one_box": ({"f2"}, False, "field"), "any_box": ({"f0", "f1"}, True, "field"),
+           "fire_hook": ({"f0", "f1"}, False, "global"), "found": ({"f2"}, False, "result_field"),
+           "made": ({"f3"}, False, "result_field"), "fetched": ({"f4"}, False, "return_value"),
+           "Widget::fire": ({"f4"}, False, "field_writer"), "Gadget::fire": ({"f5"}, False, "field_writer")}
+
+
+def check_stored(exe, work):
+    for opt in ("O2", "Od"):
+        build(work, "stored", STORED, opt, "/incremental:no")
+        out = export(exe, work, "stored", f"stored-{opt}")
+        found = answers(exe, out, [*TRACKED, "branch_arg"])
+        for name, (bodies, choice, kind) in TRACKED.items():
+            row, = [r for r in found[name] if not r["requested_import"]]
+            assert spellings(row) == bodies, (opt, name, row)
+            assert row["proof_status"] == "open" and row["runtime_choice"] == choice, (opt, name, row)
+            assert {p["kind"] for p in row["pointer_paths"]} == {kind}, (opt, name, row["pointer_paths"])
+        row, = found["branch_arg"]
+        assert spellings(row) == {"Base::stop", "Derived::stop"} and row["proof_status"] == "open", (opt, row)
+        # Storing a function is not calling it, and neither is knowing who writes to such a field.
+        with closing(connect(out)) as db:
+            called = {name for name, in db.execute("""SELECT n.spelling FROM callback_invocation v
+                JOIN instance i ON i.body_id=v.body_id JOIN name n USING(definition_id) WHERE n.kind='original'""")}
+        assert {"f0", "f1", "f2", "f3", "f6"} <= called and "f5" not in called, (opt, called)

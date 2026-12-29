@@ -69,6 +69,10 @@ struct PointerSelector {
 // An ABI register value is not necessarily a formal parameter. A bounded
 // indexed location includes both endpoints, in byte strides. For a frame
 // location, base identifies the start of the shared stack-coordinate system.
+// A source of kind "pointee" or "result_field" was loaded through the pointer
+// in the image slot base, or through the result of the call at base. The
+// loaded_* fields describe a written, passed or returned value the same way,
+// and next is the offset of a second load through the first one.
 struct PointerFact {
     std::uint64_t site{};
     std::string_view role, kind;
@@ -76,6 +80,9 @@ struct PointerFact {
     std::optional<std::int64_t> offset;
     std::optional<std::uint64_t> stride, bound_site, step_site, backedge;
     std::optional<PointerSelector> selector;
+    std::string_view loaded_kind{};
+    std::optional<std::uint64_t> loaded_base{}, loaded_parameter{};
+    std::optional<std::int64_t> loaded_offset{}, next{};
 };
 
 // Control flow that instructions do not show, such as exception metadata. A

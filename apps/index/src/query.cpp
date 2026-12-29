@@ -716,10 +716,13 @@ Plan lookup_function(bool by_name) {
 // An endpoint is a recorded body or, without one, the imported function itself.
 constexpr auto site_choices = R"sql(
     WITH externals AS MATERIALIZED ({}), found AS (
-        SELECT t.source_id,t.origin_id,t.argument_id,t.body_id AS endpoint,b.image_id||':'||t.target AS target
+        -- An argument behind a store belongs to a caller of the writer.
+        SELECT t.source_id,t.origin_id,coalesce(t.object_id,CASE WHEN t.write_id IS NULL THEN t.argument_id END)
+                 AS argument_id,t.body_id AS endpoint,b.image_id||':'||t.target AS target
         FROM pointer_target t JOIN body b ON b.id=t.body_id WHERE t.image_id=:image_id AND t.site=:site
         UNION ALL
-        SELECT source_id,evidence_id,argument_id,endpoint,endpoint FROM externals WHERE source_id IS NOT NULL
+        SELECT source_id,evidence_id,CASE WHEN write_id IS NULL THEN argument_id END,endpoint,endpoint
+        FROM externals WHERE source_id IS NOT NULL
     ), paths AS MATERIALIZED (
         SELECT p.kind,p.evidence_id AS source_id,p.bound_site,x.cell_count,
                t.endpoint,t.target,u.site AS cell,a.image_id AS argument_image,a.site AS argument_site,
@@ -728,9 +731,15 @@ constexpr auto site_choices = R"sql(
         LEFT JOIN pointer_extent x ON x.source_id=p.evidence_id
         LEFT JOIN found t ON t.source_id=p.evidence_id
         LEFT JOIN address_use u ON u.evidence_id=t.origin_id
-        LEFT JOIN pointer_fact a ON a.evidence_id=t.argument_id AND a.kind IN ('address','selection')
+        LEFT JOIN pointer_fact a ON a.evidence_id=t.argument_id
         WHERE p.role='source' AND p.image_id=:image_id AND p.site=:site
-          AND p.kind IN ('selection','table','parameter')
+          AND p.kind IN ('selection','table','parameter','field')
+    ), inputs AS (
+        -- A caller that can supply several destinations does not select one.
+        SELECT source_id,min(endpoint) AS endpoint,min(target) AS target FROM paths
+        WHERE kind IN ('parameter','field') AND argument_site IS NOT NULL AND endpoint IS NOT NULL
+        GROUP BY source_id,argument_image,argument_site
+        HAVING count(DISTINCT endpoint)=1
     ), tables AS (
         SELECT v.type_evidence_id,v.operand_site,v.table_evidence_id,v.body_id AS endpoint,
                b.image_id||':'||v.target AS target
@@ -749,10 +758,13 @@ constexpr auto site_choices = R"sql(
         HAVING count(DISTINCT cell)<cell_count OR
                (count(DISTINCT cell)>1 AND count(DISTINCT target)>1 AND count(DISTINCT endpoint)>1)
         UNION ALL
-        SELECT 'caller_input',NULL FROM paths WHERE kind='parameter' AND argument_site IS NOT NULL
+        SELECT 'caller_input',NULL FROM paths WHERE kind='parameter' AND argument_kind IN ('address','selection')
         GROUP BY source_id HAVING count(DISTINCT endpoint)>1 AND
             (count(DISTINCT argument_image)>1 OR
              ((count(DISTINCT argument_site)>1 OR max(argument_kind='selection')) AND count(DISTINCT target)>1))
+        UNION ALL
+        SELECT 'caller_input',NULL FROM inputs GROUP BY source_id
+        HAVING count(DISTINCT endpoint)>1 AND count(DISTINCT target)>1
         UNION ALL
         SELECT 'receiver_slot',NULL FROM tables GROUP BY type_evidence_id,operand_site
         HAVING count(DISTINCT table_evidence_id)>1 AND count(DISTINCT endpoint)>1
@@ -764,14 +776,14 @@ constexpr auto site_choices = R"sql(
 
 // Imported functions that no supplied module gives a body, once per function.
 constexpr auto unbound_externals = R"sql(
-    SELECT x.source_id,x.evidence_id,x.argument_id,x.type_evidence_id,x.operand_site,x.table_evidence_id,
+    SELECT x.source_id,x.evidence_id,x.write_id,x.argument_id,x.type_evidence_id,x.operand_site,x.table_evidence_id,
            lower(coalesce(s.library,''))||'!'||coalesce(nullif(s.name,''),'#'||s.ordinal) AS endpoint
     FROM external_target x JOIN import_slot s ON s.evidence_id=x.import_id
     WHERE x.image_id=:image_id AND x.site=:site
       AND NOT EXISTS(SELECT 1 FROM import_body b WHERE b.import_id=x.import_id)
 )sql";
 constexpr auto no_externals = R"sql(
-    SELECT NULL AS source_id,NULL AS evidence_id,NULL AS argument_id,NULL AS type_evidence_id,
+    SELECT NULL AS source_id,NULL AS evidence_id,NULL AS write_id,NULL AS argument_id,NULL AS type_evidence_id,
            NULL AS operand_site,NULL AS table_evidence_id,NULL AS endpoint WHERE 0
 )sql";
 
@@ -801,7 +813,9 @@ struct CallFlow {
                    {} t.origin_id,t.write_id,t.argument_id,t.object_id,t.setter_id,
                    t.kind,t.raw_target,t.target,b.image_id AS target_image_id,t.body_id,
                    w.entry AS write_entry,w.site AS write_site,a.image_id AS argument_image_id,
-                   a.site AS argument_site,a.position AS argument_position,u.site AS data_slot,
+                   a.site AS argument_site,a.position AS argument_position,
+                   o.image_id AS object_image_id,o.site AS object_site,o.position AS object_position,
+                   n.image_id AS setter_image_id,n.site AS setter_site,u.site AS data_slot,
                    CASE WHEN p.kind='selection' AND p.value IS NULL THEN 'unknown_arm'{}
                         WHEN t.body_id IS NULL THEN 'target_not_identified' END AS path_gap
             FROM pointer_fact p
@@ -810,6 +824,8 @@ struct CallFlow {
             LEFT JOIN body b ON b.id=t.body_id
             LEFT JOIN pointer_fact w ON w.evidence_id=t.write_id
             LEFT JOIN pointer_fact a ON a.evidence_id=t.argument_id
+            LEFT JOIN pointer_fact o ON o.evidence_id=t.object_id
+            LEFT JOIN pointer_fact n ON n.evidence_id=t.setter_id
             LEFT JOIN address_use u ON u.evidence_id=t.origin_id
             WHERE p.role='source' AND p.image_id=:image_id AND p.site=:site
               AND (t.body_id IS NOT NULL OR p.kind='selection') {}

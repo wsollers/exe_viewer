@@ -160,7 +160,7 @@ def answers(exe, out):
             JOIN transfer_body t USING(image_id,site) WHERE t.role='caller' ORDER BY 1,2""").fetchall()
     result = {}
     for image, site, body in sites:
-        if image == "backend" or names.get(body) not in WANTED:
+        if image == "backend" or names.get(body) not in WANTED | INSIDE.keys():
             continue
         row = query(exe, out, dict(question="call-targets", scope=image, site=site))[0][0]
         if names[body] == "from_dll" and row["requested_import"]:
@@ -169,9 +169,12 @@ def answers(exe, out):
     return result, names
 
 
-WANTED = {"by_name", "by_ordinal", "by_forward", "by_delay", "mixed", "only_import"}
+WANTED = {"by_name", "by_ordinal", "by_forward", "by_delay", "mixed", "only_import", "through", "from_dll"}
+# Calls in shared.dll of functions that app.exe hands over: as an argument, in an object and through a global.
+INSIDE = {"inner": {"cb_run"}, "run_ops": {"cb_ops"}, "fire": {"cb_install"}}
 BODIES = {"by_name": {"named"}, "by_ordinal": {"numbered"}, "by_forward": {"work"}, "by_delay": {"delayed"},
-          "mixed": {"Local::write", "Shared::write"}, "only_import": {"Shared::close"}}
+          "mixed": {"Local::write", "Shared::write"}, "only_import": {"Shared::close"},
+          "through": {"named"}, "from_dll": {"chosen"}, **INSIDE}
 
 
 def check_images(exe, work, mode):
@@ -179,30 +182,39 @@ def check_images(exe, work, mode):
     for how, status in states.items():
         out = export(exe, work, f"{mode}-{how}", dict(shared=how, backend=how) if how else {}, mode)
         rows, names = answers(exe, out)
-        assert rows.keys() == WANTED, rows.keys()
         supplied = how in ("pinned", "listed")
+        assert rows.keys() == (WANTED | INSIDE.keys() if supplied else WANTED), rows.keys()
         for name, row in rows.items():
             bodies = {names[t["body_id"]] for t in row["targets"]}
             local = {b for b in BODIES[name] if b.startswith("Local::")}
             outside = row["external_targets"]
             assert bodies == (BODIES[name] if supplied else local), (how, name, bodies)
+            if name in INSIDE or name == "from_dll":
+                # The value crossed a file, not the call. A pinned digest does not close what else may write it.
+                assert not outside and not row["external_boundary"] and not row["runtime_choice"], (how, name, row)
+                assert row["proof_status"] == "open", (how, name, row)
+                assert row["flow_status"] == ("inferred" if supplied else "unresolved"), (how, name, row)
+                continue
             assert row["external_boundary"], (how, name)
             assert {x["provider_status"] for x in outside} <= {status}, (how, name, outside)
             # An unbound import never gets an invented address in the requested module.
             assert all(x["library"] and (x["target"] is None) == (x["body_id"] is None) == (not supplied)
                        for x in outside), outside
             virtual = name in ("mixed", "only_import")
-            assert len({x["import_id"] for x in outside}) == virtual, (how, name, outside)
+            carried = virtual or name == "through"
+            assert len({x["import_id"] for x in outside}) == carried, (how, name, outside)
             assert row["runtime_choice"] == (name == "mixed"), (how, name)
-            if virtual:
-                assert row["proof_status"] == "open" and row["proof_reason"] == "receiver_set_incomplete", row
-                assert outside[0]["library"] == "shared.dll" and outside[0]["iat_slot"] and outside[0]["stub"], outside
+            if carried:
+                assert row["proof_status"] == "open" and row["proof_reason"] == (
+                    "receiver_set_incomplete" if virtual else "parameter_inputs_incomplete"), row
+                assert outside[0]["library"] == "shared.dll" and outside[0]["iat_slot"], outside
+                assert bool(outside[0]["stub"]) or not virtual, outside
             else:
                 asked = row["requested_import"]
                 assert asked["module"] == ("shared.dll" if name != "by_delay" else "backend.dll"), asked
                 assert (asked["ordinal"] == 77) == (name == "by_ordinal"), asked
                 assert row["proof_status"] == ("exact" if how == "pinned" else "open"), (how, name, row)
-            assert row["flow_status"] == ("exact" if how == "pinned" and not virtual else "inferred" if bodies
+            assert row["flow_status"] == ("exact" if how == "pinned" and not carried else "inferred" if bodies
                                           else "external"), (how, name, row["flow_status"])
         # A walk reaches each function once: a body where it is known, the import where it is not.
         if mode == "audit":

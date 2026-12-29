@@ -111,7 +111,9 @@ CREATE TABLE pointer_fact(image_id TEXT REFERENCES image, site TEXT, role TEXT, 
                           definition TEXT, position INTEGER, base TEXT, last TEXT, value TEXT,
                           source_position INTEGER, displacement INTEGER, stride INTEGER,
                           bound_site TEXT, step_site TEXT, backedge TEXT, entry_basis TEXT,
-                          evidence_id TEXT PRIMARY KEY REFERENCES evidence) WITHOUT ROWID;
+                          evidence_id TEXT PRIMARY KEY REFERENCES evidence,
+                          loaded_kind TEXT, loaded_base TEXT, loaded_parameter INTEGER,
+                          loaded_offset INTEGER, next_offset INTEGER) WITHOUT ROWID;
 -- A selection source with a NULL value is an explicit unknown arm, not an
 -- address of zero. The selector is the conditional, not a jump to the join.
 CREATE TABLE pointer_arm(source_id TEXT PRIMARY KEY REFERENCES pointer_fact, selector_site TEXT NOT NULL,
@@ -348,6 +350,8 @@ CREATE INDEX pointer_homes ON pointer_fact(image_id,base,displacement,site) WHER
 CREATE INDEX pointer_fields ON pointer_fact(image_id,entry,position,displacement) WHERE role='write' AND kind='field';
 CREATE INDEX pointer_sources ON pointer_fact(image_id,site,kind) WHERE role='source';
 CREATE INDEX pointer_returns ON pointer_fact(image_id,entry) WHERE role='return';
+CREATE INDEX pointer_results ON pointer_fact(image_id,definition) WHERE role='argument' AND kind='return_value';
+CREATE INDEX global_inputs ON abi_input(image_id,value) WHERE kind='global_load';
 CREATE INDEX flow_inputs ON pointer_flow(input_id,kind);
 CREATE INDEX module_name ON module(name);
 CREATE INDEX export_names ON root(image_id,name) WHERE kind='export';
@@ -770,8 +774,10 @@ CREATE VIEW callback_invocation AS
  JOIN transfer i ON i.image_id=t.image_id AND i.site=t.site AND i.kind='indirect_call'
  LEFT JOIN pointer_fact a ON a.evidence_id=t.argument_id
  LEFT JOIN pointer_fact w ON w.evidence_id=t.write_id
- WHERE (p.kind IN ('parameter','return_value') AND a.role='argument' AND t.kind<>'dynamic_lookup')
-    OR (w.role='write' AND (w.entry IS NOT p.entry OR w.site<coalesce(p.definition,p.site)));
+ WHERE t.kind<>'field_writer' AND (
+       (p.kind IN ('parameter','return_value','field','pointee','result_field','frame')
+        AND a.role='argument' AND t.kind<>'dynamic_lookup')
+    OR (w.role='write' AND (w.entry IS NOT p.entry OR w.site<coalesce(p.definition,p.site))));
 CREATE VIEW function_range AS
  SELECT r.body_id,b.image_id,r.section,r.start,r.end,r.size,r.file_start,r.file_end,
         b.evidence_id,b.origin,b.certainty
