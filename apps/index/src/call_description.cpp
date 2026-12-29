@@ -108,6 +108,12 @@ CallDescription::CallDescription(sqlite3* db, CodeProvenance& owners, Selection 
             JOIN image i ON i.id=s.image_id
             WHERE x.image_id=?1 AND x.site=?2 {} ORDER BY 1,2,3)sql",
                                        selection == Selection::edge ? "AND x.import_id=?3" : ""));
+    // A class without a table can be abstract, so its absence alone does not
+    // make the known destination one of several.
+    if (selection == Selection::site && available(db, "unresolved_receiver"))
+        unresolved_.emplace(db, R"sql(
+            SELECT 1 FROM unresolved_receiver WHERE image_id=?1 AND site=?2
+              AND (reason<>'class_table_not_recorded' OR import_id IS NOT NULL) LIMIT 1)sql");
 }
 
 ImageLocations::ImageLocations(sqlite3* db)
@@ -236,6 +242,20 @@ void CallDescription::append(std::string& json, std::string_view image, std::str
                 : std::to_string(sqlite3_column_int64(row.get(), first + 2)),
             quote(status), location(module, iat), (pe ? import_hint(library) : Ownership{}).json());
     };
+    // An alternative without a known body counts too. The summary must not
+    // present the bodies beside it as the only destinations.
+    const auto withhold = [&] {
+        destination = "null";
+        relation = "unknown";
+        if (target)
+            target->combine({});
+    };
+    if (unresolved_) {
+        unresolved_->restart(image);
+        unresolved_->bind(2, site);
+        if (unresolved_->next())
+            withhold();
+    }
     // Imported alternatives of a call through a pointer or a table. An edge
     // stands for one of them, and the site itself for all.
     bool requested = false;
@@ -247,14 +267,8 @@ void CallDescription::append(std::string& json, std::string_view image, std::str
             row.bind(3, external);
         while (row.next()) {
             const std::string_view method = row.text(0) == "virtual" ? "virtual" : "pointer";
-            // An import without a body is an alternative too. The summary must
-            // not present the bodies beside it as the only destinations.
-            if (selection_ == Selection::site && row.text(7) == "0") {
-                destination = "null";
-                relation = "unknown";
-                if (target)
-                    target->combine({});
-            }
+            if (selection_ == Selection::site && row.text(7) == "0")
+                withhold();
             if (!external.empty() && !requested) {
                 request(row, 3, row.text(1), row.text(2), "unbound", row.text(6) == "PE");
                 requested = true;

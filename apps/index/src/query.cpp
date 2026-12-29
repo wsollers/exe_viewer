@@ -171,7 +171,7 @@ class Statement {
                 break;
             case SQLITE_TEXT:
                 if ((signature && (name == "parameters" || name == "parameter_names")) ||
-                    name == "assumptions")
+                    name == "assumptions" || name == "target_names")
                     append_parameters(json, string_at(i));
                 else
                     append_json_escaped(json, string_at(i));
@@ -958,6 +958,32 @@ struct CallFlow {
                 SELECT (SELECT count(DISTINCT endpoint) FROM ({})) AS functions,
                        EXISTS(SELECT 1 FROM external_target WHERE image_id=:image_id AND site=:site) AS crossed)sql",
                                              unbound_externals));
+        if (Statement(db, "SELECT 1 FROM sqlite_schema WHERE name='unresolved_receiver'").next()) {
+            open_slots.emplace(db, R"sql(
+                SELECT count(DISTINCT CASE WHEN table_evidence_id IS NOT NULL
+                                      THEN coalesce(slot_evidence_id,table_evidence_id) END) AS unresolved_slot_count,
+                       count(DISTINCT CASE WHEN table_evidence_id IS NULL THEN class_name END)
+                         AS unrecorded_class_count
+                FROM unresolved_receiver WHERE image_id=:image_id AND site=:site)sql");
+            if (!edge)
+                unresolved.emplace(db, R"sql(
+                    SELECT x.reason,x.class_name,x.table_image_id,x.class_rva,x.receiver_offset,x.address_point,
+                           x.byte_offset,x.type_evidence_id,x.operand_site,x.table_evidence_id,x.slot_evidence_id,
+                           s.slot,s.raw_value,s.symbol,x.target,x.final_target,x.thunk_id,
+                           (SELECT json_group_array(spelling) FROM (
+                              SELECT DISTINCT n.spelling FROM instance p JOIN definition d ON d.id=p.definition_id
+                              JOIN unit u ON u.id=d.unit_id AND u.image_id=x.table_image_id
+                              JOIN name n ON n.definition_id=p.definition_id AND n.kind='linkage'
+                              WHERE p.kind='public' AND p.body_id IS NULL
+                                AND p.start=coalesce(x.final_target,x.target) ORDER BY 1)) AS target_names,
+                           x.import_id,i.library,i.name AS import_name,i.ordinal
+                    FROM unresolved_receiver x LEFT JOIN slot_record s ON s.evidence_id=x.slot_evidence_id
+                    LEFT JOIN import_slot i ON i.evidence_id=x.import_id
+                    WHERE x.image_id=:image_id AND x.site=:site
+                    ORDER BY x.table_evidence_id IS NULL,x.table_image_id,x.class_name,x.receiver_offset,
+                             x.table_evidence_id,x.slot_evidence_id,x.type_evidence_id,x.operand_site,
+                             x.reason,x.import_id)sql");
+        }
         if (exceptions_recorded(db))
             open_flow.emplace(db, "SELECT start,end,reason,evidence_id FROM open_flow WHERE "
                                   "image_id=:image_id AND start<=:site AND end>:site");
@@ -1002,6 +1028,11 @@ struct CallFlow {
                 summary += pure_slot->next() ? R"(,"pure_virtual_slot":true)"
                                              : R"(,"pure_virtual_slot":false)";
             }
+            if (open_slots) {
+                open_slots->bind_row(row);
+                open_slots->next();
+                open_slots->append_fields(summary);
+            }
             if (open_flow)
                 open_flow->append_related(summary, "open_flow", row);
         }
@@ -1011,13 +1042,16 @@ struct CallFlow {
         receivers.append_related(json, "receiver_paths", row, &owners);
         if (externals)
             externals->append_related(json, "external_targets", row);
+        if (unresolved)
+            unresolved->append_related(json, "unresolved_receivers", row);
     }
 
     static constexpr auto crosses_import = R"sql((
         EXISTS(SELECT 1 FROM call_site WHERE image_id=:image_id AND site=:site AND import_id IS NOT NULL)
         OR EXISTS(SELECT 1 FROM external_target WHERE image_id=:image_id AND site=:site)))sql";
     Statement proof, choices, pointers, receivers;
-    std::optional<Statement> missing_table, limits, pure_slot, open_flow, externals, boundary;
+    std::optional<Statement> missing_table, limits, pure_slot, open_slots, open_flow, externals,
+        unresolved, boundary;
     std::string image, site, summary;
 };
 

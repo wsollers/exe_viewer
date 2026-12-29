@@ -27,7 +27,7 @@ class CallDescription {
     CodeProvenance& owners_;
     Selection selection_;
     Statement site_, destinations_;
-    std::optional<Statement> externals_;
+    std::optional<Statement> externals_, unresolved_;
     ImageLocations locations_;
 };
 } // namespace peelf::index

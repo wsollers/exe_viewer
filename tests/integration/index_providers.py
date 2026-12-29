@@ -163,7 +163,8 @@ def export(exe, work, name, providers, mode="functions", files={}):
                 "SELECT image_id,site,raw_target,target,kind FROM pointer_target ORDER BY 1,2,3,4,5",
                 "SELECT x.image_id,x.site,x.kind,s.library,s.name,s.ordinal FROM external_target x "
                 "JOIN import_slot s ON s.evidence_id=x.import_id ORDER BY 1,2,3,4,5,6",
-                "SELECT image_id,start,kind,resolution FROM thunk ORDER BY 1,2,3,4")])
+                "SELECT image_id,start,kind,resolution FROM thunk ORDER BY 1,2,3,4",
+                "SELECT * FROM virtual_unresolved ORDER BY id")])
     assert same[0] == same[1]
     return out
 

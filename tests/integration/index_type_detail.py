@@ -13,6 +13,7 @@ import tempfile
 
 from index_control_flow import check_control_flow
 from index_loader import check_loader
+from index_missing_targets import check_missing
 from index_pointer_paths import check_evidence, check_forwarding, check_limits, check_stored, check_walk_limits
 from index_providers import check_providers
 from index_receiver_limits import check_receiver_limits
@@ -611,6 +612,11 @@ int main() {
                 answer, _ = site_query(exe, output, "image-1", "call-targets", site=row["site"])
                 assert answer["receiver_table_missing"] and answer["status"] == "open"
                 assert answer["choices"] == [] and len(answer["receiver_paths"]) == 1
+                # The table is known to exist, so the other body is not the only destination.
+                assert [(g["reason"], g["table_evidence_id"]) for g in answer["unresolved_receivers"]] == [
+                    ("table_not_decoded", None)] and answer["unresolved_receivers"][0]["address_point"], answer
+                assert answer["unresolved_slot_count"] == 0 and answer["unrecorded_class_count"] == 1, answer
+                assert not answer["destination_location"], answer
 
 
 def check_pdb_only_dispatch(exe, work):
@@ -951,6 +957,7 @@ def check_pages(exe, work):
     check_walk_limits(exe, work)
     check_providers(exe, work)
     check_loader(exe, work)
+    check_missing(exe, work)
     check_receiver_limits(exe, work)
     # Two unrelated, internal types have the same display spelling, not the same identity.
     for unit, count in (("left", 2), ("right", 4)):

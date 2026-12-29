@@ -25,10 +25,13 @@ void stubs(Database& db, std::string_view image) {
     Statement records(db.get(), R"sql(
         SELECT start,kind,evidence_id,target,NULL FROM debug_thunk WHERE image_id=?1
         UNION ALL
-        SELECT d.start,d.kind,d.evidence_id,t.target,NULL
+        -- An adjustor of an inherited import ends in a jump through its slot.
+        SELECT d.start,d.kind,d.evidence_id,t.target,t.slot
         FROM debug_thunk d CROSS JOIN transfer t
           ON t.image_id=d.image_id AND t.site>d.start AND t.site<d.end
-        WHERE d.image_id=?1 AND t.next_pc=d.end AND t.mnemonic='jmp' AND t.target IS NOT NULL
+        WHERE d.image_id=?1 AND t.next_pc=d.end AND t.mnemonic='jmp'
+          AND (t.target IS NOT NULL OR
+               EXISTS(SELECT 1 FROM import_slot i WHERE i.image_id=t.image_id AND i.slot=t.slot))
           AND NOT EXISTS (SELECT 1 FROM transfer x WHERE x.image_id=d.image_id
                           AND x.site>=d.start AND x.site<t.site)
           AND EXISTS (SELECT 1 FROM decoded_range r WHERE r.image_id=d.image_id AND
@@ -301,6 +304,135 @@ void pointer_targets(Database& db) {
     )sql");
 }
 
+// Classes that a receiver can have by its type, but without a table for that
+// subobject in any image that the set admits. The same class in two images is
+// one class, unless its name is local to a file.
+void missing_receivers(Database& db) {
+    db.exec(R"sql(
+        CREATE TEMP TABLE receiver_absent AS
+        WITH present AS MATERIALIZED (
+          SELECT t.set_id,CASE WHEN instr(d.raw_name,'?A0x') THEN d.image_id ELSE '' END AS owner,
+                 substr(d.raw_name,5) AS name,t.subobject
+          FROM temp.receiver_table t CROSS JOIN class_descriptor d
+            ON d.image_id=t.image_id AND d.descriptor=t.class_rva
+          UNION
+          SELECT t.set_id,CASE WHEN instr(c.unique_name,'?A0x') THEN c.image_id ELSE '' END,
+                 substr(c.unique_name,5),t.subobject
+          FROM temp.receiver_table t JOIN temp.pdb_layout p
+            ON p.table_evidence_id=t.table_id AND p.displacement=t.subobject
+          CROSS JOIN pdb_class c ON c.image_id=p.image_id AND c.type_id=p.complete_type_id
+          WHERE t.class_rva IS NULL
+        ), classes AS MATERIALIZED (
+          SELECT r.set_id,CASE WHEN instr(d.raw_name,'?A0x') THEN d.image_id ELSE '' END AS owner,
+                 substr(d.raw_name,5) AS name,r.subobject,d.raw_name,r.target_image_id,r.class_rva,
+                 (SELECT min(u.address_point) FROM unlisted_vtable u WHERE u.image_id=r.target_image_id
+                    AND u.class_rva=r.class_rva AND u.object_offset=r.subobject) AS address_point
+          FROM temp.receiver_objects r CROSS JOIN class_descriptor d
+            ON d.image_id=r.target_image_id AND d.descriptor=r.class_rva
+          CROSS JOIN image i ON i.id=d.image_id AND i.format='PE'
+          UNION ALL
+          SELECT g.set_id,CASE WHEN instr(g.identity,'?A0x') THEN g.image_id ELSE '' END,
+                 substr(g.identity,5),0,g.identity,NULL,NULL,NULL
+          FROM virtual_set g CROSS JOIN image i ON i.id=g.image_id AND i.format='PE'
+          WHERE NOT EXISTS(SELECT 1 FROM temp.receiver_objects r WHERE r.set_id=g.set_id)
+        ), ranked AS (
+          SELECT c.*,row_number() OVER (PARTITION BY set_id,owner,name,subobject
+                                        ORDER BY address_point IS NULL,target_image_id,class_rva) AS place
+          FROM classes c WHERE NOT EXISTS(SELECT 1 FROM present p WHERE p.set_id=c.set_id
+            AND p.owner=c.owner AND p.name=c.name AND p.subobject=c.subobject)
+        )
+        SELECT set_id,raw_name,target_image_id AS image_id,class_rva,subobject,address_point
+        FROM ranked WHERE place=1;
+        CREATE INDEX temp.receiver_absences ON receiver_absent(set_id);
+    )sql");
+}
+
+// Account for each selected table and class that gave no option and no import.
+// Known alternatives stay as they are.
+void unresolved_receivers(Database& db) {
+    db.exec(R"sql(
+        CREATE TEMP TABLE receiver_gap AS
+        SELECT r.set_id,r.image_id,r.class_rva,r.subobject,r.address_point,r.table_id,
+               s.evidence_id AS slot_id,s.target,s.symbol,t.start AS thunk,t.resolution,t.slot,
+               t.evidence_id AS thunk_id,CASE WHEN t.start IS NULL THEN s.target ELSE t.target END AS final_target
+        FROM temp.receiver_table r
+        LEFT JOIN slot_record s ON s.image_id=r.image_id AND s.address_point=r.address_point
+          AND s.byte_offset=r.offset
+        LEFT JOIN thunk t ON t.image_id=s.image_id AND t.start=s.target
+        WHERE NOT EXISTS(SELECT 1 FROM virtual_option o WHERE o.set_id=r.set_id AND o.table_evidence_id=r.table_id
+                         AND o.slot_evidence_id=s.evidence_id AND o.receiver_offset=r.subobject)
+          AND NOT EXISTS(SELECT 1 FROM virtual_import o WHERE o.set_id=r.set_id AND o.table_evidence_id=r.table_id
+                         AND o.slot_evidence_id=s.evidence_id AND o.receiver_offset=r.subobject);
+
+        -- The trap without an import: an ELF dynamic symbol, or a public name
+        -- of an address that has no recorded body.
+        CREATE TEMP TABLE pure_slot AS
+        SELECT DISTINCT g.slot_id FROM temp.receiver_gap g CROSS JOIN image i ON i.id=g.image_id
+        WHERE (i.format='ELF' AND (g.symbol='__cxa_pure_virtual' OR g.symbol GLOB '__cxa_pure_virtual@*'))
+           OR (i.format='PE' AND (SELECT count(DISTINCT n.spelling)=1 AND min(n.spelling)='_purecall'
+                 FROM instance p JOIN definition d ON d.id=p.definition_id
+                 JOIN unit u ON u.id=d.unit_id AND u.image_id=g.image_id
+                 JOIN name n ON n.definition_id=p.definition_id AND n.kind='linkage'
+                 WHERE p.kind='public' AND p.body_id IS NULL AND p.start=g.final_target));
+        INSERT INTO virtual_import
+        SELECT DISTINCT set_id,image_id,class_rva,subobject,address_point,NULL,NULL,table_id,slot_id,1
+        FROM temp.receiver_gap WHERE slot_id IN (SELECT slot_id FROM temp.pure_slot);
+
+        INSERT INTO virtual_unresolved
+        SELECT DISTINCT NULL,g.set_id,CASE WHEN g.slot_id IS NULL THEN 'slot_not_recorded'
+                 WHEN g.target IS NULL THEN 'slot_target_not_recorded'
+                 WHEN g.resolution='conflict' THEN 'thunk_conflict'
+                 WHEN i.evidence_id IS NOT NULL THEN 'ambiguous_import'
+                 WHEN g.thunk IS NOT NULL AND g.final_target IS NULL THEN 'thunk_target_not_identified'
+                 ELSE 'target_body_not_identified' END,
+               d.raw_name,g.image_id,g.class_rva,g.subobject,g.address_point,g.table_id,g.slot_id,
+               g.target,g.final_target,g.thunk_id,i.evidence_id
+        FROM temp.receiver_gap g
+        LEFT JOIN class_descriptor d ON d.image_id=g.image_id AND d.descriptor=g.class_rva
+        LEFT JOIN import_slot i ON g.resolution='slot' AND i.image_id=g.image_id AND i.slot=g.slot
+        WHERE g.slot_id IS NULL OR g.slot_id NOT IN (SELECT slot_id FROM temp.pure_slot)
+        ORDER BY g.set_id,g.table_id,g.subobject,g.slot_id,i.evidence_id;
+        DROP TABLE temp.receiver_gap;
+        DROP TABLE temp.pure_slot;
+
+        -- A class that takes its constructor, destructor or table from a
+        -- module that this build does not have comes from there. That is a
+        -- lead: an abstract class can do it too. Only images that could give
+        -- the set a table count, as an importer or as a supplied module.
+        CREATE TEMP TABLE absent_import AS
+        WITH members(prefix) AS (VALUES ('??0'),('??1'),('??_7'),('??_G'),('??_E')), wanted AS MATERIALIZED (
+          SELECT DISTINCT g.image_id,a.raw_name FROM temp.receiver_absent a JOIN virtual_set g USING(set_id)
+          WHERE instr(a.raw_name,'?A0x')=0 AND a.address_point IS NULL
+        ), imports AS MATERIALIZED (
+          SELECT c.raw_name,s.image_id,lower(s.library) AS library,min(s.evidence_id) AS import_id
+          FROM (SELECT DISTINCT raw_name FROM wanted) c CROSS JOIN members m
+          CROSS JOIN import_slot s ON s.name>=m.prefix||substr(c.raw_name,5)
+            AND s.name<m.prefix||substr(c.raw_name,5)||'~'
+          GROUP BY c.raw_name,s.image_id,lower(s.library)
+        ), peers AS MATERIALIZED (
+          SELECT g.id AS image_id,p.id AS peer_id FROM image g CROSS JOIN image p
+            ON p.format=g.format AND p.machine=g.machine
+          WHERE g.id IN (SELECT image_id FROM wanted)
+            AND (p.id=g.id OR (g.status='matched' AND p.status='matched'))
+        )
+        SELECT w.image_id,w.raw_name,min(s.import_id) AS import_id
+        FROM imports s CROSS JOIN wanted w ON w.raw_name=s.raw_name
+        CROSS JOIN peers p ON p.image_id=w.image_id AND p.peer_id=s.image_id
+        WHERE NOT EXISTS(SELECT 1 FROM module x JOIN peers q ON q.peer_id=x.image_id
+                         WHERE x.name=s.library AND q.image_id=w.image_id)
+        GROUP BY w.image_id,w.raw_name,s.library;
+        INSERT INTO virtual_unresolved
+        SELECT NULL,a.set_id,CASE WHEN a.address_point IS NULL THEN 'class_table_not_recorded' ELSE 'table_not_decoded' END,
+               a.raw_name,a.image_id,a.class_rva,a.subobject,a.address_point,NULL,NULL,NULL,NULL,NULL,m.import_id
+        FROM temp.receiver_absent a JOIN virtual_set g USING(set_id)
+        LEFT JOIN temp.absent_import m ON m.image_id=g.image_id AND m.raw_name=a.raw_name
+          AND a.address_point IS NULL
+        ORDER BY a.set_id,a.raw_name,a.image_id,a.subobject,m.import_id;
+        DROP TABLE temp.absent_import;
+        DROP TABLE temp.receiver_absent;
+    )sql");
+}
+
 void assess_receivers(Database& db) {
     if (!Statement(db.get(), "SELECT 1 FROM virtual_target LIMIT 1").next() ||
         Statement(db.get(), "SELECT 1 FROM receiver_inventory WHERE reason IS NOT NULL LIMIT 1")
@@ -347,6 +479,7 @@ void assess_receivers(Database& db) {
           LEFT JOIN relocation r ON r.image_id=s.image_id AND r.site=s.slot
           WHERE g.set_id IN (SELECT set_id FROM types)
             AND NOT EXISTS(SELECT 1 FROM virtual_import x WHERE x.set_id=g.set_id)
+            AND NOT EXISTS(SELECT 1 FROM virtual_unresolved x WHERE x.set_id=g.set_id AND x.import_id IS NOT NULL)
           GROUP BY g.set_id
           HAVING count(*)=z.paths AND count(*)=count(DISTINCT l.table_evidence_id)
              AND count(*)=count(v.body_id) AND count(*)=count(r.evidence_id)
@@ -566,6 +699,8 @@ void assess_calls(Database& db) {
                AND NOT EXISTS(SELECT 1 FROM virtual_source s JOIN virtual_set g USING(set_id)
                               WHERE s.image_id=c.image_id AND s.site=c.site
                                 AND (g.table_count OR g.missing_table)) THEN 'receiver_table_not_recorded'
+             WHEN EXISTS(SELECT 1 FROM unresolved_receiver u WHERE u.image_id=c.image_id AND u.site=c.site
+                         AND u.table_evidence_id IS NOT NULL) THEN 'receiver_slot_not_resolved'
              ELSE 'receiver_table_not_identified' END
           ELSE coalesce((SELECT CASE p.kind
                   WHEN 'parameter' THEN 'parameter_inputs_incomplete'
@@ -782,7 +917,7 @@ void resolve_calls(Database& db, const Plan& plan) {
         INSERT INTO virtual_set(image_id,identity,byte_offset)
         SELECT DISTINCT image_id,identity,offset FROM receiver_inputs ORDER BY image_id,identity,offset;
 
-        CREATE TEMP VIEW receiver_objects AS
+        CREATE TEMP TABLE receiver_objects AS
         WITH RECURSIVE receivers(set_id,target_image_id,class_rva,offset,subobject,path,complete_only) AS (
           SELECT s.set_id,d.image_id,d.descriptor,s.byte_offset,0,','||d.descriptor||',',0
           FROM virtual_set s
@@ -803,7 +938,9 @@ void resolve_calls(Database& db, const Plan& plan) {
           FROM receivers r CROSS JOIN virtual_base b ON b.image_id=r.target_image_id AND b.base_rva=r.class_rva
           WHERE NOT r.complete_only AND instr(r.path,','||b.class_rva||',')=0
         )
-        SELECT set_id,target_image_id,class_rva,offset,subobject FROM receivers;
+        SELECT DISTINCT set_id,target_image_id,class_rva,offset,subobject FROM receivers;
+        CREATE INDEX temp.receiver_classes ON receiver_objects(target_image_id,class_rva);
+        CREATE TEMP TABLE pdb_layout AS SELECT * FROM pdb_receiver_layout;
 
         -- Apply exactly the same image, identity and subobject restrictions
         -- to the independent inventory witnesses as to the candidate tables.
@@ -819,7 +956,7 @@ void resolve_calls(Database& db, const Plan& plan) {
             AND v.object_offset=r.subobject
           UNION ALL
           SELECT g.set_id,v.image_id,v.class_rva,p.displacement,v.address_point,v.evidence_id,g.byte_offset
-          FROM pdb_receiver_layout p CROSS JOIN virtual_set g
+          FROM temp.pdb_layout p CROSS JOIN virtual_set g
             ON g.identity=p.unique_name AND g.byte_offset<p.slots*8
           CROSS JOIN image i ON i.id=g.image_id AND i.format='PE' AND i.machine='x86-64'
           CROSS JOIN vtable v ON v.evidence_id=p.table_evidence_id
@@ -827,6 +964,7 @@ void resolve_calls(Database& db, const Plan& plan) {
         )
         SELECT DISTINCT * FROM tables;
     )sql");
+    missing_receivers(db);
     limit_receivers(db);
     db.exec(R"sql(
         CREATE TEMP TABLE receiver_choice(image_id TEXT, site TEXT, type_id TEXT, operand_site TEXT,
@@ -894,8 +1032,12 @@ void resolve_calls(Database& db, const Plan& plan) {
                table_id,slot_id,
                row_number() OVER (PARTITION BY set_id,slot_id,body_id ORDER BY table_id,subobject)=1,import_id
         FROM paths;
+    )sql");
+    unresolved_receivers(db);
+    db.exec(R"sql(
         DROP TABLE temp.receiver_table;
-        DROP VIEW temp.receiver_objects;
+        DROP TABLE temp.receiver_objects;
+        DROP TABLE temp.pdb_layout;
 
         INSERT INTO candidate_record
         SELECT image_id,site,target,body_id,'virtual_slot',slot_evidence_id,min(type_evidence_id)

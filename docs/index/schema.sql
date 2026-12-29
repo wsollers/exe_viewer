@@ -302,6 +302,20 @@ CREATE TABLE virtual_import(set_id INTEGER REFERENCES virtual_set, table_image_i
                             slot_evidence_id TEXT REFERENCES slot_record,
                             pure_virtual INTEGER NOT NULL CHECK(pure_virtual IN (0,1)),
                             PRIMARY KEY(set_id,table_evidence_id,slot_evidence_id,receiver_offset)) WITHOUT ROWID;
+-- What a set could not account for. A row with a table names a slot that is
+-- neither a body, an import nor the runtime's trap. A row without one names a
+-- class at receiver_offset whose table is not in this build. That class can be
+-- abstract, so the row does not say that an object of it exists. class_rva and
+-- address_point belong to table_image_id. import_id is one of several imports
+-- of the slot or, for a class, a member it takes from a module that is not here.
+-- The import belongs to the calling image or to a matched image of its format
+-- and machine. It is a lead, not proof that the module has a table.
+CREATE TABLE virtual_unresolved(id INTEGER PRIMARY KEY, set_id INTEGER REFERENCES virtual_set, reason TEXT NOT NULL,
+                                class_name TEXT,
+                                table_image_id TEXT REFERENCES image, class_rva TEXT, receiver_offset INTEGER,
+                                address_point TEXT, table_evidence_id TEXT REFERENCES vtable,
+                                slot_evidence_id TEXT REFERENCES slot_record, target TEXT, final_target TEXT,
+                                thunk_id TEXT REFERENCES evidence, import_id TEXT REFERENCES import_slot);
 CREATE TABLE pointer_target(image_id TEXT, site TEXT, source_id TEXT REFERENCES pointer_fact,
                             origin_id TEXT REFERENCES evidence, write_id TEXT REFERENCES pointer_fact,
                             argument_id TEXT REFERENCES pointer_fact, object_id TEXT REFERENCES pointer_fact,
@@ -385,6 +399,7 @@ CREATE INDEX normalized ON evidence(image_id,locator) WHERE method='normalized';
 CREATE INDEX transfer_target ON transfer(image_id,target) WHERE target IS NOT NULL;
 CREATE INDEX transfer_return ON transfer(image_id,next_pc) WHERE kind IN ('direct_call','indirect_call');
 CREATE INDEX body_sites ON transfer_body(body_id,role);
+CREATE INDEX imports_by_name ON import_slot(name) WHERE name IS NOT NULL;
 CREATE INDEX imports_by_slot ON import_slot(image_id,slot) WHERE slot IS NOT NULL;
 CREATE INDEX address_site ON address_use(image_id,site);
 CREATE INDEX pointer_sites ON pointer_fact(image_id,site,position) WHERE role='argument';
@@ -438,6 +453,7 @@ CREATE INDEX calls_by_target ON call_site(image_id,target) WHERE target IS NOT N
 CREATE INDEX calls_by_line ON call_line(line_id);
 CREATE INDEX candidates_by_body ON candidate_record(body_id);
 CREATE INDEX virtual_by_body ON virtual_option(body_id,set_id);
+CREATE INDEX virtual_gaps ON virtual_unresolved(set_id,reason);
 CREATE INDEX virtual_by_type ON virtual_set(identity,image_id,byte_offset);
 CREATE INDEX virtual_sites ON virtual_source(set_id,shared);
 CREATE INDEX source_origins ON pointer_target(source_id);
@@ -971,6 +987,16 @@ CREATE VIEW external_target AS
         CAST(NULL AS TEXT),CAST(NULL AS INTEGER),CAST(NULL AS TEXT),CAST(NULL AS TEXT),CAST(NULL AS TEXT),
         source_id,write_id,argument_id
  FROM external_candidate;
+-- Alternatives of a virtual call without a known destination. A site whose
+-- constructor names the table keeps only the rows of that table.
+CREATE VIEW unresolved_receiver AS
+ SELECT s.image_id,s.site,s.type_evidence_id,s.operand_site,g.byte_offset,o.reason,o.class_name,
+        o.table_image_id,o.class_rva,o.receiver_offset,o.address_point,o.table_evidence_id,
+        o.slot_evidence_id,o.target,o.final_target,o.thunk_id,o.import_id
+ FROM virtual_source s JOIN virtual_set g USING(set_id) JOIN virtual_unresolved o USING(set_id)
+ WHERE s.shared OR NOT EXISTS(SELECT 1 FROM receiver_store x WHERE x.image_id=s.image_id AND x.site=s.site)
+    OR EXISTS(SELECT 1 FROM receiver_store x WHERE x.image_id=s.image_id AND x.site=s.site
+              AND x.table_evidence_id=o.table_evidence_id);
 -- Match TEXT affinity in both arms so SQLite can push correlated site probes
 -- into the indexes instead of building the full union for each lookup.
 CREATE VIEW call_candidate AS
@@ -1188,7 +1214,8 @@ CREATE VIEW context_destination AS
 CREATE VIEW context_answer AS
  WITH answers AS (
    SELECT c.*,a.status,a.reason,a.assumptions,a.proof_kind,
-          a.proof_kind IS 'receiver_tables' OR a.reason IS 'receiver_set_incomplete' AS receiver,
+          a.proof_kind IS 'receiver_tables'
+            OR coalesce(a.reason,'') IN ('receiver_set_incomplete','receiver_slot_not_resolved') AS receiver,
           p.context_id IS NOT NULL AS certified,
           c.shared AND EXISTS(SELECT 1 FROM candidate_record p WHERE p.image_id=c.image_id AND p.site=c.site
                               AND p.kind NOT IN ('virtual_slot','import')) AS unassigned
@@ -1206,7 +1233,11 @@ CREATE VIEW context_answer AS
               AND NOT EXISTS(
                SELECT 1 FROM external_target v JOIN debug_signature d ON d.evidence_id=v.type_evidence_id
                WHERE v.image_id=c.image_id AND v.site=c.site AND d.instance_id=c.context_id)
-             THEN 'receiver_table_not_identified'
+             THEN CASE WHEN EXISTS(
+               SELECT 1 FROM unresolved_receiver v JOIN debug_signature d ON d.evidence_id=v.type_evidence_id
+               WHERE v.image_id=c.image_id AND v.site=c.site AND d.instance_id=c.context_id
+                 AND v.table_evidence_id IS NOT NULL)
+               THEN 'receiver_slot_not_resolved' ELSE 'receiver_table_not_identified' END
              WHEN receiver THEN 'receiver_set_incomplete' ELSE c.reason END AS reason,
         CASE WHEN unassigned THEN '[]' WHEN receiver THEN
                CASE WHEN certified THEN (SELECT assumptions FROM receiver_assumptions) ELSE '[]' END
