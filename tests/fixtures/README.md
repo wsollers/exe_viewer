@@ -5,6 +5,9 @@ Small binary samples used by the unit tests.
 The [PDB variable witnesses](symbol_detail/README.md) are source-only. Build
 them separately for the native `symbol-detail` integration check.
 
+The [C and C++ transfer examples](transfer_cases/README.md) build and check
+an x64 EXE and callback DLL without running them.
+
 ## Files
 
 - `hello.elf` — a 64-bit, little-endian, PIE ELF executable, dynamically linked

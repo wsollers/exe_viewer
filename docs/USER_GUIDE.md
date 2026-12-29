@@ -31,7 +31,7 @@ When overwriting an existing symbolic link, the viewer now updates its target an
 11. [Crash dump analysis](#11-crash-dump-analysis)
 12. [Debugger and remote targets](#12-debugger-and-remote-targets)
 13. [Security audit](#13-security-audit)
-14. [Headless CLI and automation](#14-headless-cli-and-automation)
+14. [Headless CLI and automation](#14-headless-cli-and-automation), including the [whole-image index](#144-whole-image-index)
 15. [Troubleshooting](#15-troubleshooting)
 
 ---
@@ -1197,6 +1197,50 @@ jobs:
         if: always() && steps.audit.outcome != 'success'
         run: exit 2
 ```
+
+### 14.4 Whole-image index
+
+`peelf-index` traces static calls without running the program. Build target `peelf_index` with `PEELF_BUILD_INDEX` and `PEELF_BUILD_ANALYSIS` enabled. See the [index reference](index/README.md) for build commands, manifests, query selectors and [SQLite views](index/schema.sql).
+
+**Find calls from `driver`.** Run this [example](../tests/fixtures/debug_calls/debug_calls.c) from the repository root in PowerShell with `peelf-index` on `PATH` and a fresh output directory:
+
+```powershell
+$sample = 'tests\fixtures\debug_calls\debug_calls-x64'
+peelf-index export --image "$sample.exe" --debug "$sample.pdb" --output out\guide-audit
+@'
+{"request":"identity","scope":"build","question":"verify-build","gap_detail":"grouped"}
+{"request":"out","scope":"image-1","question":"callees-of","name":"driver","limit":5,"gap_detail":"grouped"}
+'@ | peelf-index query --output out\guide-audit
+```
+
+PE debug evidence requires a matching PDB (GUID and age). For embedded DWARF use `--image "$sample.elf"` alone; for separate DWARF add `--debug` with the matching file (build ID or debug-link CRC). The indexer does not discover dependencies on disk. Use `--manifest build.json` instead of `--image` and `--debug` to list images and pin their hashes.
+
+The default `audit` scans executable sections. Exit **3** means incomplete evidence here. If `manifest.json` says `finished:true`, you can still query `index.sqlite`. Check identity, coverage and gaps. Each JSON Lines request ends with a `summary`; repeat the request with its `continuation` for another page. `query_complete` does not imply complete build coverage.
+
+**Compare a direct call and its callback.** The first site is in `driver`; the second is inside `apply`. For other builds, copy `site` from `callees-of`: the instruction's image-relative byte offset in 16 lowercase hex digits. `image-1` is the single-image scope.
+
+```powershell
+@'
+{"request":"direct","scope":"image-1","question":"call-targets","site":"0000000000001131","gap_detail":"grouped"}
+{"request":"callback","scope":"image-1","question":"call-targets","site":"000000000000109c","gap_detail":"grouped"}
+'@ | peelf-index query --output out\guide-audit
+```
+
+`matched` means a query found a record, not that it proved a target. Inspect the operand and `thunks` for evidence. Here `exact` identifies `apply` as the direct destination. The callback is `open`: `compare_keys` is a candidate, but `reason` explains why other inputs cannot be ruled out. `closed` means a complete set under the listed `assumptions`. Count distinct target bodies, not paths or names. Even an exact destination does not prove a tail call or runtime execution.
+
+| Question | What to inspect |
+|---|---|
+| Which override fits? | On x64, `virtual-paths` links receiver types and slot loads to compatible tables and bodies. Check `contexts` in `call-targets` for logical callers sharing an instruction. A compatible slot does not identify the live object. |
+| What was passed? | Compare `argument_signatures` with `abi_inputs` and `actual_arguments` for Windows x64 or System V AMD64, including the implicit object when recorded. A formal parameter is not a recovered value. |
+| Where did a pointer go? | `pointer-writes` traces possible origins. `argument_escapes` separates forwarding, return, writes through parameters and image stores. A store does not prove lifetime. Query `callback-invocations` by `registration_site` or invocation `site`; registration alone is not execution. |
+| Which modules might supply a function? | `dependencies` lists PE imports, delay imports and ELF `DT_NEEDED` requests. Matching providers are candidates, not observed loader choices. |
+| Who else can call this body? | In `callers-of`, `scope` selects the callee; callers may come from other listed images. `caller-inventory` shows blockers. `no-other-callers` applies only to static body entries in a fully covered, pinned x64 PE audit under stated assumptions. Neither zero rows nor `unknown` proves absence. |
+| Was a function removed? | `function-state` distinguishes inline-only definitions, folded bodies and split ranges. `no_body_found` is not removal. For `explain-presence`, supply `context`, `compiler_id` and source `digest`. `absent_in_scope` requires affirmative [removal evidence](index/README.md#scoped-removal) in every expected image. |
+
+**Graph walks and protections.** Export to a new directory with `--mode functions` to scan recorded function ranges only. Select a `name` or `body_id` for either query:
+
+- `walk-functions` follows `callers` or `callees` (set `direction` and a positive `depth`).
+- `lookup-function` reports ranges, signatures and `protections`: PE CFG, Guard membership and CET compatibility, or ELF IBT and shadow-stack properties. For x64 PDB frame, cookie and variable locations, pass the same `--image` and `--debug` to `query` and request `symbol-detail`. These records do not prove per-variable protection or runtime enforcement.
 
 ---
 
