@@ -7,8 +7,10 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cwctype>
 #include <format>
+#include <iostream>
 #include <set>
 
 namespace peelf::index {
@@ -498,15 +500,28 @@ void Writers::finish() {
 }
 
 int export_index(const Options& opts) {
+    using Clock = std::chrono::steady_clock;
+    auto phase = [&opts, start = Clock::now()](std::string_view name) mutable {
+        if (opts.timings) {
+            const auto end = Clock::now();
+            const auto us = std::chrono::duration_cast<std::chrono::microseconds>(end - start);
+            std::cerr << std::format(R"({{"phase":"{}","elapsed_us":{}}})", name, us.count())
+                      << '\n';
+            start = Clock::now();
+        }
+    };
     const auto index = opts.output / "index.sqlite";
     const auto manifest = opts.output / "manifest.json";
     if (fs::exists(manifest) || fs::exists(index) || fs::exists(stage(index)))
         throw std::runtime_error("use a fresh output directory");
     const auto plan = make_plan(opts);
+    phase("plan");
     if (!opts.merge) {
         Writers writers(opts, plan);
         extract(opts, plan, writers);
+        phase("extract");
         writers.finish();
+        phase("finish_shards");
         if (opts.single)
             return 3;
     }
@@ -517,6 +532,7 @@ int export_index(const Options& opts) {
         Database db(stage(index) / "data.sqlite", true);
         db.exec(schema.substr(0, split));
         shards = merge(opts, plan, db);
+        phase("merge");
         db.exec("BEGIN");
         db.exec(schema.substr(split, queries - split));
         db.exec(R"sql(
@@ -529,7 +545,9 @@ int export_index(const Options& opts) {
         db.exec(schema.substr(queries, function_indexes - queries));
         if (opts.functions)
             db.exec(schema.substr(function_indexes));
+        phase("associate");
         resolve_calls(db, plan);
+        phase("resolve_calls");
         if (!opts.functions)
             db.exec(R"sql(
                 INSERT INTO gap
@@ -555,7 +573,9 @@ int export_index(const Options& opts) {
         coverage = family_summary(db);
         complete =
             losses == "0" && db.scalar("SELECT count(*) FROM coverage WHERE NOT complete") == "0";
+        phase("validate");
         logical = db.digest();
+        phase("digest");
     }
     std::string inputs = "[";
     for (const auto& input : plan.images) {
@@ -583,6 +603,7 @@ int export_index(const Options& opts) {
                 schema_version, version, commit, plan.fingerprint, inputs, plan.manifest_digest,
                 sqlite3_libversion(), scope, coverage, opts.threads, opts.max_records, shards,
                 totals, losses, file_digest(index), logical, complete));
+    phase("publish");
     return complete ? 0 : 3;
 }
 } // namespace peelf::index

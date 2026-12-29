@@ -65,7 +65,7 @@ int run(const std::vector<std::string>& args) {
                "--manifest FILE)\n"
                "    [--mode audit|functions] [--threads N] [--shards N] [--output-map JSON] "
                "[--shard K/N] "
-               "[--max-records N]\n"
+               "[--max-records N] [--timings phases] (JSONL to stderr)\n"
                "peelf-index query --output DIR [--image PE --debug PDB] < requests.jsonl\n"
                "    lookup-variable: indexed PDB data by name or rva (16 hex RVA)\n"
                "    symbol-detail: opt-in functions query; exact pair required, no value flow\n"
@@ -116,6 +116,8 @@ int run(const std::vector<std::string>& args) {
             opts.shards = static_cast<unsigned>(number(value, 256));
         else if (producing && option == "--max-records")
             opts.max_records = number(value);
+        else if (producing && option == "--timings" && value == "phases")
+            opts.timings = true;
         else if (command == "export" && option == "--shard") {
             const auto slash = value.find('/');
             if (slash == value.npos)

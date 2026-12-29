@@ -83,7 +83,7 @@ def check_static_callers(produce, request, root):
         assert bool(row["no_other_callers"]) == (row["status"] == "matched") == (row["reason"] is None)
         return row
 
-    complete = publish("static", data)
+    complete = publish("static", data, "--timings", "phases")
     check_bulk_lookups(complete)
     row = census(complete)
     assert row["no_other_callers"] and row["reference_count"] == 1, row
@@ -567,6 +567,12 @@ def run(exe, image, companion, root):
     def produce(name, *options, inputs=args, command="export"):
         output = root / name
         outcome = call(command, "--output", output, *inputs, *options)
+        if "--timings" in options:
+            phases = [json.loads(line) for line in outcome.stderr.splitlines()]
+            expected = ["plan", "extract", "finish_shards", "merge", "associate",
+                        "resolve_calls", "validate", "digest", "publish"]
+            assert [row["phase"] for row in phases] == expected
+            assert all(row["elapsed_us"] >= 0 for row in phases) and not outcome.stdout
         manifest = json.loads((output / "manifest.json").read_bytes())
         assert manifest["finished"] and manifest["schema_version"] == 3
         assert manifest["complete"] == (outcome.returncode == 0)
