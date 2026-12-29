@@ -877,6 +877,9 @@ For MSVC virtual calls, keep three questions separate:
    `S_LDATA32`/`S_GDATA32` module vftable records identify address points,
    including anonymous, lambda-related and function-local types. A display
    name alone cannot bind a class. `vtable.locator` and `class_descriptor` link them to image RTTI.
+   For a simple type nested in two anonymous namespaces, the reader recognizes
+   MSVC's repeated scope (`.?AUNested@?A0x1234abcd@1@`) and keeps the full
+   decorated name. It does not infer an owner from an arbitrary numeric suffix.
    `class_base` is an RTTI hierarchy, not an exhaustive copy of PDB type records.
    A prefix of relocated slot words does not prove the size of the table.
 2. **Which implementations fit this call?** A matching receiver value, vfptr

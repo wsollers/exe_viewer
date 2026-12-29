@@ -22,7 +22,7 @@ See the [whole-image index quick start](docs/USER_GUIDE.md#144-whole-image-index
 
 - Calls after a `switch` fallthrough, `catch`, `__except` or reassigning loop could be reported as `exact` or `closed` with only one of their possible targets. They now list each known target and stay open unless every path is known. Re-export to a fresh directory to correct older indexes.
 - Windows x64 virtual calls can now recover a target saved in a private stack slot across argument calls, and match receiver reloads from globals and fields. An intervening call that can overwrite a function pointer through its enclosing struct invalidates that evidence. A mutable receiver reload needs independent member-call evidence. These are candidates, not exact bindings.
-- Functions exports recognize more MSVC PDB virtual tables, including local classes, anonymous namespaces and lambda-based implementations. Re-export to a fresh directory for the new evidence and warnings.
+- Functions exports recognize more MSVC PDB virtual tables, including local classes, anonymous namespaces and lambda-based implementations. They also link tables for simple types in nested anonymous namespaces to their RTTI so the override appears in call queries. Re-export to a fresh directory for the new evidence and warnings.
 - An x64 argument reloaded after a branch keeps its `stack_load` evidence. `argument_registers` and `stack_argument_paths` distinguish selected pointer values, their selectors and unknown arms from the load itself.
 - The Lua monitor library now builds with Visual Studio 2026 (MSVC 14.52). The fix does not change the Lua API.
 - Index queries report thunk hops in traversal order. Pointer-flow summaries no longer infer an escape through an unverified pointer return.
