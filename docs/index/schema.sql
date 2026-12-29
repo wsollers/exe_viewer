@@ -555,15 +555,17 @@ CREATE VIEW pointer_return AS
 -- Prefer exact site evidence. In its absence use only a direct, unthunked
 -- standalone entry. Keep competing signatures separate, never infer arity
 -- from occupied registers or promote a local stack store without a type.
+-- Drive the fallback from sites: starting at signatures can rescan every
+-- call in the image per signature when aggregating actual_argument.
 CREATE VIEW argument_signature AS
    SELECT c.image_id,c.site,c.evidence_id AS signature_id,'site' AS signature_basis
    FROM call_signature c
    UNION ALL
    SELECT c.image_id,c.site,s.evidence_id,'callee'
-   FROM call_site c JOIN transfer t USING(image_id,site)
-   JOIN body_entry b ON b.image_id=c.image_id AND b.entry=c.target
-   JOIN instance i ON i.body_id=b.body_id AND i.start=b.entry AND i.kind='standalone'
-   JOIN function_type s ON s.image_id=c.image_id AND s.instance_id=i.id
+   FROM call_site c CROSS JOIN transfer t USING(image_id,site)
+   CROSS JOIN body_entry b ON b.image_id=c.image_id AND b.entry=c.target
+   CROSS JOIN instance i ON i.body_id=b.body_id AND i.start=b.entry AND i.kind='standalone'
+   CROSS JOIN function_type s ON s.image_id=c.image_id AND s.instance_id=i.id
    WHERE t.kind IN ('direct_call','tail_candidate') AND c.first_thunk IS NULL
      AND c.target=t.target AND NOT s.pointer AND NOT EXISTS (
        SELECT 1 FROM call_signature x WHERE x.image_id=c.image_id AND x.site=c.site);
@@ -710,7 +712,8 @@ CREATE VIEW address_taken AS
  JOIN body_entry b ON b.image_id=a.image_id AND b.entry=CASE WHEN t.start IS NULL THEN a.target ELSE t.target END
  UNION ALL
  SELECT s.image_id,s.slot,s.final_target,'vtable',s.evidence_id,s.body_id,b.evidence_id,s.target,s.thunk_evidence_id
- FROM vtable_slot s JOIN body b ON b.id=s.body_id;
+ -- Resolve the optional thunk before probing bodies, not all slots per body.
+ FROM vtable_slot s CROSS JOIN body b ON b.id=s.body_id;
 CREATE VIEW call AS
  SELECT c.*,t.kind AS transfer_kind,t.target AS raw_target,i.library,i.name AS import_name,i.ordinal,
         (SELECT CASE WHEN count(*)=1 THEN min(body_id) END FROM transfer_body b

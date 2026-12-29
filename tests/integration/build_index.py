@@ -21,6 +21,32 @@ def database(output):
     return closing(sqlite3.connect((output / "index.sqlite").resolve().as_uri() + "?mode=ro", uri=True))
 
 
+def check_bulk_lookups(graph):
+    # One site, signature and slot per body. Bound VM work, not wall time:
+    # rescanning all sites per signature or all slots per body is quadratic.
+    with database(graph) as source, closing(sqlite3.connect(":memory:")) as db:
+        source.backup(db)
+        db.execute("CREATE TEMP TABLE keys(id TEXT PRIMARY KEY, stop TEXT)")
+        db.executemany("INSERT INTO keys VALUES(?,?)", [(f"{i:016x}", f"{i+1:016x}") for i in range(0x2000, 0x2400)])
+        db.executescript("""
+            INSERT INTO body(id,image_id) SELECT id,'image-1' FROM keys;
+            INSERT INTO body_range(body_id,start,end) SELECT id,id,stop FROM keys;
+            INSERT INTO instance(id,body_id,start,kind) SELECT id,id,id,'standalone' FROM keys;
+            INSERT INTO debug_signature(image_id,instance_id,kind,pointer,evidence_id)
+                SELECT 'image-1',id,'function',0,id FROM keys;
+            INSERT INTO abi_formal(signature_id,ordinal,role) SELECT id,0,'formal' FROM keys;
+            INSERT INTO transfer(image_id,site,target,kind) SELECT 'image-1',id,id,'direct_call' FROM keys;
+            INSERT INTO call_site(image_id,site,target) SELECT 'image-1',id,id FROM keys;
+            INSERT INTO slot_record(image_id,slot,target,evidence_id) SELECT 'image-1',id,id,id FROM keys;
+        """)
+        db.set_progress_handler(lambda: 1, 1_000_000)
+        assert db.execute("""SELECT reason,count(*) FROM actual_argument
+                             GROUP BY reason""").fetchall() == [("missing_reaching_value", 1024)]
+        rows = db.execute("SELECT * FROM address_taken ORDER BY image_id,site")
+        assert [r[1] for r in rows if r[3] == "vtable" and r[1] == r[5]] == [
+            f"{i:016x}" for i in range(0x2000, 0x2400)]
+
+
 def check_static_callers(produce, request, root):
     # Freestanding x64 PE: three disjoint runtime functions tile .text exactly.
     # Entry calls the second body; the third has no incoming call.
@@ -58,6 +84,7 @@ def check_static_callers(produce, request, root):
         return row
 
     complete = publish("static", data)
+    check_bulk_lookups(complete)
     row = census(complete)
     assert row["no_other_callers"] and row["reference_count"] == 1, row
     assert row["proof_scope"] == "pinned_static_body_entries" and "ordinary_returns" in row["assumptions"]
