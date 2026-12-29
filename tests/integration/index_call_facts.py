@@ -180,9 +180,13 @@ def check_functions(exe, output, parallel, oracle):
     with closing(sqlite3.connect((output / "index.sqlite").as_uri() + "?mode=ro", uri=True)) as db:
         assert not db.execute("PRAGMA foreign_key_check").fetchall()
         assert not db.execute("SELECT 1 FROM transfer WHERE mnemonic IN ('int3','nop','ret')").fetchone()
-        assert not db.execute("SELECT 1 FROM address_use WHERE kind NOT IN ('data_slot','relocation')").fetchone()
-        for table in ("line_span", "call_line", "line_instance", "root", "relocation"):
+        assert not db.execute("""SELECT 1 FROM address_use u WHERE kind IN ('lea','mov_immediate') AND NOT EXISTS(
+            SELECT 1 FROM body_entry b WHERE b.entry=u.target UNION ALL SELECT 1 FROM thunk t WHERE t.start=u.target
+            )""").fetchone()
+        for table in ("line_span", "call_line", "line_instance", "relocation"):
             assert not db.execute(f"SELECT 1 FROM {table}").fetchone()
+        recorded = {(r["kind"], rva(r["rva"])) for r in oracle["roots"] if r["kind"] != "guard_cf"}
+        assert recorded <= set(db.execute("SELECT kind,target FROM root"))
 
 
 def check_receiver_proof(exe, image, debug, site, scratch):

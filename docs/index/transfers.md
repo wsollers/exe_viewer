@@ -9,7 +9,10 @@ call, or compiler optimization decision.
 `--mode functions` instead uses `scan_function_transfers` over the union of
 recorded extents. It retains calls, possible tails, unresolved unconditional
 jumps and static-slot stub evidence, **not** ordinary intra-body jumps, returns,
-interrupts or a section-wide address inventory. A referenced x86/x64 destination
+interrupts or a section-wide address inventory. An x86/x64 `lea` or pointer-sized
+`mov` of a recorded entry or jump stub is kept as an
+[address use](README.md#entry-points-and-address-uses), not a call. A referenced
+x86/x64 destination
 outside the union can be probed for one near jump; this does not extend the
 coverage denominator. See [function queries](README.md#symbol-first-function-graph).
 
@@ -126,7 +129,7 @@ are not recovered targets or the [44-marker index scores](../reports/2026-12-28-
 
 | ISA / mode | Calls | Jumps, dispatch and returns | Capability boundary / untested variants | Test and status |
 |---|---|---|---|---|
-| Function mode, x64 | Deep direct and indirect sites; union of disjoint/overlapping extents | Selected tails, unresolved jumps and exact jump-stub probes | No padding rows. Missing backing is reported; non-x86 point stubs unsupported. No claim of per-ISA graph parity. | `IndexTransfers.FunctionScanVisitsOnlyRecordedRegionsWithoutAWindowLimit`, `IndexTransfers.FunctionScanClipsAtEntriesAndDoesNotProveTailsAcrossSections`, `IndexTransfers.FunctionScanDistinguishesAliasesOverlapsAndUnresolvedJumps`, `IndexTransfers.FunctionScanKeepsLoadAndEntryJumpSlotsWithoutAddressUseNoise`, `IndexTransfers.FunctionScanPartitionsOnlyRequestedBytesAcrossMappingsAndHoles`, `IndexTransfers.FunctionScanPreservesModesAndReportsUnsupportedOrAbsentCoverage`, `IndexTransfers.PointStubDecodesOneExactDirectOrImportJump` — passed (Windows x64) |
+| Function mode, x64 | Deep direct and indirect sites; union of disjoint/overlapping extents | Selected tails, unresolved jumps and exact jump-stub probes | No padding rows. Missing backing is reported; non-x86 point stubs unsupported. No claim of per-ISA graph parity. | `IndexTransfers.FunctionScanVisitsOnlyRecordedRegionsWithoutAWindowLimit`, `IndexTransfers.FunctionScanClipsAtEntriesAndDoesNotProveTailsAcrossSections`, `IndexTransfers.FunctionScanDistinguishesAliasesOverlapsAndUnresolvedJumps`, `IndexTransfers.FunctionScanKeepsLoadAndEntryJumpSlotsAndAddressOperands`, `IndexTransfers.FunctionScanPartitionsOnlyRequestedBytesAcrossMappingsAndHoles`, `IndexTransfers.FunctionScanPreservesModesAndReportsUnsupportedOrAbsentCoverage`, `IndexTransfers.PointStubDecodesOneExactDirectOrImportJump` — passed (Windows x64) |
 | x86, 32-bit LE | Near relative, register and memory `call`; far immediate `lcall` is segmented, not a flat RVA. | Near `jmp`, far `ljmp`, Jcc/JCXZ family, LOOP family, XBEGIN abort target, RET/RETF/IRET and system exits. Same indirect-tail filter as x64. | No 16-bit mode, segment translation or indirect target recovery. High-bit 32-bit addresses preserved. | `IndexTransfers.X86HighAddressesLoopsAndFarTransfers` — passed (Windows x64) |
 | x86-64, LE | Relative `call`, register, RIP-relative and other memory calls. | Direct near jump classification, Jcc, loops, register/memory dispatch, returns. | No IAT/PLT dereference, switch expansion or proof of code boundaries. | `IndexTransfers.X64RelativeCallsSlotsAndTailEvidence`, `IndexTransfers.UnrepresentableTargetDoesNotWrapIntoAnRva` — passed (Windows x64) |
 | x86/x64 indirect tail heuristic | Does not change calls. | Only a terminal, uniquely owned near `jmp` with an unresolved register or unindexed memory operand. | Indexed branches, possible indexed switch sequences, incomplete bodies, overlaps and ordinary unresolved jumps remain `dispatch`. Synthetic case runs in x64 mode. | `IndexTransfers.IndirectTailsNeedCleanUniqueBodyEnds` — passed (Windows x64) |

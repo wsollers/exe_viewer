@@ -1184,9 +1184,9 @@ Result<ScanStats> scan_function_transfers(const IBinaryImage& image,
                                           std::span<const std::uint8_t> image_bytes,
                                           std::span<const Extent> sorted, const Emit& emit,
                                           const Gap& gap, const ProcessedRange& processed_range,
-                                          const Use&, const Pointer& pointer,
+                                          const Use& use, const Pointer& pointer,
                                           const CallBounds& bounds, const ControlHints& hints) {
-    return scan(image, image_bytes, sorted, emit, gap, processed_range, {}, pointer, bounds, hints,
+    return scan(image, image_bytes, sorted, emit, gap, processed_range, use, pointer, bounds, hints,
                 Scope::functions);
 }
 

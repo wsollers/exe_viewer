@@ -1035,6 +1035,37 @@ funclets and initializer pointers. The latter two are static evidence, not
 proof of registration or execution. Follow their outgoing calls to the user
 filter or constructor.
 
+### Entry points and address uses
+
+`roots` lists code that something other than a call can enter: the image entry,
+exports, TLS callbacks, initializers and exception handlers. `address-uses-of`
+lists where the address of a function is taken: an x86 or x64 `lea` or `mov`, an
+indexed or directly read data slot, a relocated pointer, an export or an unwind
+handler. Neither is a call. They are leads for finding one.
+
+Both work in `audit` and `functions` mode. Read `evidence_scope` on each result:
+
+| `evidence_scope` | What was read |
+|---|---|
+| `audited_image` | Every file-backed executable byte and the image tables. |
+| `recorded_functions` | Code in recorded function ranges, image tables, relocated pointers to a recorded entry or jump stub, and data slots or indexed tables which that code reads. |
+
+A functions index does not search data for values that look like pointers, nor
+padding for code. It also leaves out addresses of data and of labels inside a
+function. A pointer in data with neither a relocation nor a reader is therefore
+missing. An indexed table of more than 65,536 cells reports
+`table_cell_limit` instead of its values. Address operands on other
+architectures report `unsupported_address_operands`. **Zero rows do not show that
+nothing takes the address.** `no-other-callers` still answers
+`function_scope_only`.
+
+Compiler and linker choices change these rows. An incremental link can record a
+jump stub instead of the function; `address-uses-of` follows it to the body.
+
+A functions index made before this evidence existed rejects both queries and
+asks for a new export. `slots-of-class`, `lookup-source`, `explain-presence` and
+selection by source line or digest still need an audit.
+
 ### Caller inventory
 
 `dependency` preserves each PE normal or delay import descriptor and ELF

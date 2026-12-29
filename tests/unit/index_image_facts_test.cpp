@@ -153,11 +153,12 @@ struct Capture : ImageFactSink {
     std::vector<Import> imports;
     std::vector<std::pair<std::string, std::string>> dependencies;
 
-    Result<void> visit(const File& file, std::optional<std::span<const U64>> slots = {}) {
+    Result<void> visit(const File& file, std::optional<std::span<const U64>> slots = {},
+                       std::function<bool(U64)> entry = {}) {
         auto parsed = peelf::parse_image(file.b);
         if (!parsed)
             return std::unexpected(parsed.error());
-        return visit_image_facts(**parsed, file.b, *this, slots);
+        return visit_image_facts(**parsed, file.b, *this, slots, std::move(entry));
     }
     Result<void> root(const ImageRoot& r) override {
         roots.emplace_back(r.kind, r.target_rva);
@@ -241,9 +242,8 @@ TEST(IndexImageFacts, FunctionScopeReadsOnlySelectedDataSlotsAndKeepsGuardEviden
     ASSERT_EQ(c.uses.size(), 1u);
     EXPECT_TRUE(c.used(ImageUseKind::DataSlot, 0x2710, 0x1090));
     EXPECT_EQ(c.guards, (std::vector<U64>{0x1030}));
-    EXPECT_TRUE(c.roots.empty());
+    EXPECT_EQ(c.roots, (std::vector{std::pair{ImageRootKind::Entry, U64{0x1010}}}));
     EXPECT_TRUE(c.relocs.empty());
-    EXPECT_EQ(c.counts.size(), 5u);
     EXPECT_EQ(c.counts.at(ImageFamily::Dependencies).status, ImageStatus::Empty);
     EXPECT_EQ(c.counts.at(ImageFamily::DataSlots).raw_records, 1u);
     Capture empty;
@@ -259,6 +259,47 @@ TEST(IndexImageFacts, FunctionScopeReadsOnlySelectedDataSlotsAndKeepsGuardEviden
     EXPECT_FALSE(conflict.tables.at(0).present.has_value());
     EXPECT_EQ(conflict.guards, c.guards);
     EXPECT_EQ(conflict.counts.at(ImageFamily::GuardCf).losses, 1u);
+}
+
+// The first relocated pointer is a function entry, the second a label inside one
+// and the third is an operand slot. Two functions share an exception handler.
+TEST(IndexImageFacts, FunctionScopeKeepsRelocatedEntriesAndDistinctHandlers) {
+    Pe p;
+    p.dir(5, 0x2100, 16);
+    p.put(0x500, 0x2000);
+    p.put(0x504, 16);
+    p.put(0x508, 0xa700, 2);
+    p.put(0x50a, 0xa708, 2);
+    p.put(0x50c, 0xa710, 2);
+    p.put(0xb00, Pe::base + 0x1030, 8);
+    p.put(0xb08, Pe::base + 0x1034, 8);
+    p.put(0xb10, Pe::base + 0x1038, 8);
+    p.dir(3, 0x2500, 24);
+    for (const U64 i : {0, 1}) {
+        p.put(0x900 + 12 * i, 0x1040 + 0x10 * i);
+        p.put(0x904 + 12 * i, 0x1050 + 0x10 * i);
+        p.put(0x908 + 12 * i, 0x2520 + 0x10 * i);
+        p.put(0x920 + 0x10 * i, 9);
+        p.put(0x924 + 0x10 * i, 0x1070);
+    }
+    const U64 operand[]{0x2710};
+    Capture audit, scoped, unasked;
+    ASSERT_TRUE(audit.visit(p));
+    ASSERT_TRUE(scoped.visit(p, std::span(operand), [](U64 rva) { return rva == 0x1030; }));
+    ASSERT_TRUE(unasked.visit(p, std::span(operand)));
+    using enum ImageUseKind;
+    EXPECT_TRUE(audit.used(Relocation, 0x2708, 0x1034));
+    EXPECT_EQ(audit.relocs.size(), 3u);
+    EXPECT_TRUE(scoped.used(Relocation, 0x2700, 0x1030));
+    EXPECT_TRUE(scoped.used(Relocation, 0x2710, 0x1038));
+    EXPECT_FALSE(scoped.used(Relocation, 0x2708, 0x1034));
+    EXPECT_TRUE(scoped.relocs.empty());
+    EXPECT_FALSE(unasked.used(Relocation, 0x2700, 0x1030));
+    const auto handler = std::pair{ImageRootKind::ExceptionHandler, U64{0x1070}};
+    EXPECT_EQ(std::ranges::count(audit.roots, handler), 2);
+    EXPECT_EQ(std::ranges::count(scoped.roots, handler), 1);
+    EXPECT_EQ(scoped.counts.at(ImageFamily::ExceptionHandlers).raw_records,
+              audit.counts.at(ImageFamily::ExceptionHandlers).raw_records);
 }
 
 TEST(IndexImageFacts, MissingEmptyUnknownAndTruncatedGuardCountsAreDistinct) {

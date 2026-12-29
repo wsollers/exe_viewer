@@ -74,6 +74,10 @@ PATHS = {"fallthrough": {"f0", "f1"}, "after_catch": {"f0", "f1"}, "after_reassi
          "after_filter": {"f0", "f1"}, "rotates": {"f0", "f1"}}
 
 
+# Every way into these calls is decoded, so the two functions are all there is.
+CLOSED = {"fallthrough", "after_filter", "rotates"}
+
+
 def query(exe, out, *requests):
     lines = "".join(json.dumps(dict(request=str(i), scope="build", **r)) + "\n" for i, r in enumerate(requests))
     raw = subprocess.check_output([exe, "query", "--output", out], input=lines.encode(), timeout=60)
@@ -163,7 +167,8 @@ def check_control_flow(exe, work):
             if name == "settled":
                 assert targets == {"f2"} and row["proof_status"] == "exact", (opt, row)
             elif opt == "Od":
-                assert row["flow_status"] == "inferred" and row["proof_status"] == "open", (opt, name, row)
+                proof = "closed" if name in CLOSED else "open"
+                assert row["flow_status"] == "inferred" and row["proof_status"] == proof, (opt, name, row)
                 assert row["runtime_choice"], (opt, name)
         assert {n: t for n, t in found.items() if n != "settled"} == PATHS or opt == "O2", (opt, found)
         for name, targets in found.items():

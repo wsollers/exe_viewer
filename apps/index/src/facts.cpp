@@ -138,6 +138,7 @@ void FactWriter::protection(const IBinaryImage& image, std::span<const std::uint
 Result<void> FactWriter::root(const ImageRoot& row) {
     constexpr std::array kinds{"entry", "export", "tls_callback", "initializer",
                                "exception_handler"};
+    root_targets_.insert(row.target_rva);
     write(0, locator(row.source), "INSERT INTO root VALUES(?,?,?,?,?,?)",
           std::string(kinds.at(std::to_underlying(row.kind))), hex(row.target_rva),
           std::string(row.name), row.ordinal);

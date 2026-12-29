@@ -615,7 +615,7 @@ void inventory_callers(Database& db) {
         INSERT INTO gap
         SELECT image_id||':caller-inventory',image_id,image_id,'caller_inventory',reason,
                CASE reason
-                 WHEN 'function_scope_only' THEN 'Audit executable sections, roots, relocations and general data slots'
+                 WHEN 'function_scope_only' THEN 'Audit of all executable sections, relocations and general data slots'
                  WHEN 'unpinned_image' THEN 'Explicit image SHA-256 in the build manifest'
                  WHEN 'unsupported_caller_model' THEN 'Static entry coverage for this format and architecture'
                  WHEN 'provider_boundary' THEN 'Complete loader, binding and callback inventory across providers'
@@ -855,8 +855,7 @@ void resolve_calls(Database& db, const Plan& plan) {
             UNION ALL SELECT 'compiler_relation' WHERE EXISTS(
                 SELECT 1 FROM build WHERE options LIKE 'mode=functions;%')) f
         WHERE NOT EXISTS(SELECT 1 FROM build WHERE options LIKE 'mode=functions;%')
-           OR (f.name NOT IN ('address_taken','root') AND
-               (f.name<>'guard_target' OR EXISTS(SELECT 1 FROM guard_table WHERE image_id=i.id)));
+           OR f.name<>'guard_target' OR EXISTS(SELECT 1 FROM guard_table WHERE image_id=i.id);
         INSERT INTO gap
         SELECT e.id,e.image_id,e.image_id,e.locator,'unknown_guard_inventory',
                'Complete Guard CF table or verified absence',NULL,NULL,e.id
@@ -876,7 +875,9 @@ void resolve_calls(Database& db, const Plan& plan) {
         INSERT INTO gap
         SELECT e.id,e.image_id,e.image_id,e.locator,'partial_evidence',
             CASE e.locator
-                WHEN 'address_taken' THEN 'Complete code and data pointer provenance; static operands and recorded data slots only'
+                WHEN 'address_taken' THEN CASE WHEN EXISTS(SELECT 1 FROM build WHERE options LIKE 'mode=functions;%')
+                    THEN 'Complete code and data pointer provenance; recorded functions, relocations and referenced slots only'
+                    ELSE 'Complete code and data pointer provenance; static operands and recorded data slots only' END
                 WHEN 'function_type' THEN 'Recorded signatures for all definitions, including missing or unsupported type records'
                 WHEN 'compiler_relation' THEN 'Complete compiler caller and callee records; omission is not proof of no relationship'
                 WHEN 'root' THEN 'Complete runtime initialization and exception registration records'
@@ -897,8 +898,7 @@ void resolve_calls(Database& db, const Plan& plan) {
           UNION ALL SELECT c.image_id,'indirect_call',count(*) FROM call_site c JOIN transfer t
               USING(image_id,site) WHERE t.kind IN ('indirect_call','indirect_tail_candidate') GROUP BY c.image_id
           UNION ALL SELECT image_id,'thunk',count(*) FROM thunk GROUP BY image_id
-          UNION ALL SELECT image_id,'address_taken',count(*) FROM address_taken
-            WHERE NOT EXISTS(SELECT 1 FROM build WHERE options LIKE 'mode=functions;%') GROUP BY image_id
+          UNION ALL SELECT image_id,'address_taken',count(*) FROM address_taken GROUP BY image_id
           UNION ALL SELECT image_id,'root',count(*) FROM root GROUP BY image_id
           UNION ALL SELECT image_id,'guard_target',count(*) FROM guard_target GROUP BY image_id
           UNION ALL SELECT image_id,'function_type',count(*) FROM function_type GROUP BY image_id

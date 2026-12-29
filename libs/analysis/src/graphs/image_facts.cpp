@@ -83,6 +83,8 @@ struct Visitor {
     Bytes bytes;
     ImageFactSink& sink;
     std::optional<std::span<const U64>> functionSlots;
+    std::function<bool(U64)> functionEntry;
+    std::set<U64> handlers;
     const U64 base = image.image_base();
     const bool wide = image.is_64bit();
     const bool big = image.endianness() == Endianness::Big;
@@ -102,13 +104,13 @@ struct Visitor {
     bool skipArrays{}, skipData{};
 
     Visitor(const IBinaryImage& img, Bytes file, ImageFactSink& out,
-            std::optional<std::span<const U64>> selected)
-        : image(img), bytes(file), sink(out), functionSlots(selected) {}
+            std::optional<std::span<const U64>> selected, std::function<bool(U64)> entry)
+        : image(img), bytes(file), sink(out), functionSlots(selected),
+          functionEntry(std::move(entry)) {}
 
     bool requested(Family f) const {
-        return !functionSlots || f == Family::Dependencies || f == Family::Imports ||
-               f == Family::DataSlots ||
-               (pe && (f == Family::GuardCf || f == Family::DelayImports));
+        return !functionSlots || pe ||
+               (f != Family::GuardCf && f != Family::DelayImports && f != Family::TlsCallbacks);
     }
 
     std::uint16_t u16(U64 off) const { return detail::rd16(bytes, off, big); }
@@ -139,7 +141,7 @@ struct Visitor {
     void loss(ImageSource src, std::string_view reason, std::string_view needed, Maybe begin = none,
               Maybe size = none, Maybe affected = none, Status status = Status::Malformed,
               Maybe limit = none, Maybe observed = none, std::string_view unit = {}) {
-        if (!requested(src.family) && src.family != Family::Relocations)
+        if (!requested(src.family))
             return;
         auto& c = count(src.family);
         c.status = std::max(c.status, status);
@@ -236,7 +238,7 @@ struct Visitor {
 
     void root(ImageSource src, Root kind, U64 target, Maybe site = none, std::string_view name = {},
               std::optional<std::uint32_t> ordinal = none) {
-        if (functionSlots)
+        if (functionSlots && kind == Root::ExceptionHandler && !handlers.insert(target).second)
             return;
         if (!executable(target)) {
             loss(src, "root is not mapped code", "file-backed executable target", site, width, 1);
@@ -760,16 +762,12 @@ void Visitor::relocated(ImageRelocation rec) {
     const auto src = rec.source;
     const auto site = rec.site_rva;
     const bool code = rec.target_rva && executable(*rec.target_rva);
-    if (functionSlots) {
-        if (std::ranges::binary_search(*functionSlots, site)) {
-            overridden.insert(site);
-            if (code)
-                accept(sink.address_use({src, Use::Relocation, site, *rec.target_rva}));
-        }
-        return;
-    }
-    emit(src, sink.relocation(rec));
-    if (code)
+    const bool listed = functionSlots && std::ranges::binary_search(*functionSlots, site);
+    if (listed)
+        overridden.insert(site);
+    if (!functionSlots)
+        emit(src, sink.relocation(rec));
+    if (code && (!functionSlots || listed || (functionEntry && functionEntry(*rec.target_rva))))
         emit(src, sink.address_use({src, Use::Relocation, site, *rec.target_rva}));
     const auto next = arrays.upper_bound(site);
     const bool init = !pe && next != arrays.begin() && site < std::prev(next)->second.end &&
@@ -778,6 +776,8 @@ void Visitor::relocated(ImageRelocation rec) {
     const auto value = w.size >= width ? word(w.offset) : 0;
     // RELA bytes are not the relocated value. Suppress stale raw candidates;
     // remember only conflicting data slots and relocated initializers.
+    if (!init && functionSlots)
+        return;
     if (!init &&
         (!value || value < base || !executable(value - base) || rec.target_rva == value - base))
         return;
@@ -1369,8 +1369,6 @@ void Visitor::elfFacts() {
     dynamicRel(17, 18, 19, 9);  // DT_REL
     dynamicRel(36, 35, 37, 19); // DT_RELR
     dynamicRel(23, 2, tags[20] == 7 ? 9 : 19, tags[20] == 7 ? 4 : tags[20] == 17 ? 9 : 0);
-    if (functionSlots)
-        return;
     for (const auto& s : sections)
         if ((s.flags & 2) && s.name == ".eh_frame")
             elfFrames(s);
@@ -1572,15 +1570,19 @@ void Visitor::run() {
     init(Family::Initializers, "initializer slots",
          pe ? "named CRT arrays and boundary symbols" : "array sizes and DT_INIT");
     init(Family::ExceptionHandlers, pe ? "runtime functions or SafeSEH entries" : "frame records",
-         pe ? "directory size or SafeSEH count" : "CIE and FDE lengths");
+         functionSlots ? "all records; first use of each distinct handler"
+         : pe          ? "directory size or SafeSEH count"
+                       : "CIE and FDE lengths");
     init(Family::Imports, pe ? "import thunks" : "dynamic symbols",
          pe ? "null terminators" : "symbol table size or hash");
     init(Family::DelayImports, "delay thunks", "null terminators");
     init(Family::GuardCf, "Guard CF entries", "GuardCFFunctionCount");
     init(Family::Relocations, pe ? "fixup words" : "relocation entries",
-         pe ? "block sizes" : "table sizes and strides");
+         functionSlots ? "all records; only referenced slots and function entries are reported"
+         : pe          ? "block sizes"
+                       : "table sizes and strides");
     init(Family::DataSlots, "aligned pointer slots",
-         functionSlots ? "file-backed call operand slots without relocations"
+         functionSlots ? "file-backed slots of call operands and tables without relocations"
                        : "file-backed non-executable data extents");
     init(Family::Dependencies, "loader requests",
          pe ? "normal and delay import descriptors" : "DT_NEEDED entries");
@@ -1598,25 +1600,21 @@ void Visitor::run() {
                      none, none, Status::Unsupported);
     } else {
         mappings();
-        if (!functionSlots)
-            entry();
+        entry();
         if (pe) {
             layoutLosses();
             loadConfig();
             peImports(false);
             peImports(true);
-            if (!functionSlots) {
-                peExports();
-                peTls();
-                peHandlers();
-                peRelocations();
-                peInitializers();
-            }
+            peExports();
+            peTls();
+            peHandlers();
+            peRelocations();
+            peInitializers();
         } else {
             elfFacts();
         }
-        if (!functionSlots)
-            initializers();
+        initializers();
         dataSlots();
         if (!pe)
             layoutLosses();
@@ -1629,7 +1627,8 @@ void Visitor::run() {
 } // namespace
 
 Result<void> visit_image_facts(const IBinaryImage& image, Bytes bytes, ImageFactSink& sink,
-                               std::optional<std::span<const U64>> function_slots) {
+                               std::optional<std::span<const U64>> function_slots,
+                               std::function<bool(U64)> function_entry) {
     if (image.format() != Format::PE && image.format() != Format::ELF)
         return make_error("image facts require a PE or ELF file");
     try {
@@ -1637,7 +1636,7 @@ Result<void> visit_image_facts(const IBinaryImage& image, Bytes bytes, ImageFact
             (!std::ranges::is_sorted(*function_slots) ||
              std::ranges::adjacent_find(*function_slots) != function_slots->end()))
             return make_error("expected sorted unique function slots");
-        Visitor(image, bytes, sink, function_slots).run();
+        Visitor(image, bytes, sink, function_slots, std::move(function_entry)).run();
         return {};
     } catch (SinkFailure& failure) {
         return std::unexpected(std::move(failure.error));

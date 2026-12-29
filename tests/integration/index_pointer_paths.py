@@ -120,3 +120,75 @@ def check_forwarding(exe, work):
             called = {name for name, in db.execute("""SELECT n.spelling FROM callback_invocation v
                 JOIN instance i ON i.body_id=v.body_id JOIN name n USING(definition_id) WHERE n.kind='original'""")}
             assert "f5" not in called and {"f0", "f1", "f2"} <= called, (label, called)
+
+
+EVIDENCE = """
+#include <windows.h>
+using Fn = int (*)(int);
+volatile int sink;
+#define KEEP __declspec(noinline)
+extern "C" {
+KEEP int quiet(int x) { sink = x; return x; }
+KEEP int leaf0(int x) { return x + 10; }
+KEEP int leaf1(int x) { return x + 11; }
+KEEP int leaf2(int x) { return x + 12; }
+KEEP int in_unread(int x) { return x + 13; }
+KEEP int only_called(int x) { return x + 14; }
+KEEP int called_too(int x) { return x + 15; }
+KEEP int pushed(Fn f) { return sink = f != nullptr; }
+// An address in an instruction, in a table that is indexed and in one that is not read.
+KEEP int takes() { return pushed(leaf0) + 1; }
+extern Fn const indexed[];
+Fn const indexed[] = {leaf1, leaf2};
+KEEP int picks(unsigned n) { return indexed[n & 1](3) + 1; }
+struct Ops { int id; Fn run; };
+extern Ops unread[];
+Ops unread[] = {{1, in_unread}, {2, called_too}};
+__declspec(dllexport) int exported(int x) { return quiet(x) + 1; }
+void NTAPI on_thread(void*, DWORD, void*) { quiet(7); }
+KEEP int early() { return quiet(9); }
+KEEP int with_handler(int n) { __try { quiet(100 / n); } __except (1) { quiet(2); } return n; }
+KEEP const int* data_address() { static const int text[] = {1, 2}; return text + (sink & 1); }
+int main(int argc, char**) { return takes() + picks(argc) + with_handler(argc) + *data_address() + only_called(argc) + called_too(argc); }
+}
+int started = early();
+#pragma comment(linker, "/include:_tls_used")
+#pragma comment(linker, "/include:unread")
+#pragma comment(linker, "/include:on_thread_entry")
+#pragma const_seg(".CRT$XLB")
+extern "C" const PIMAGE_TLS_CALLBACK on_thread_entry = on_thread;
+#pragma const_seg()
+"""
+
+
+# Functions mode reads what audit mode does about recorded functions, except for
+# data that no instruction or relocation leads to.
+def check_evidence(exe, work):
+    facts = """SELECT u.site,u.kind,b.entry FROM address_use u
+        LEFT JOIN thunk t ON t.image_id=u.image_id AND t.start=u.target
+        JOIN body_entry b ON b.entry=coalesce(t.target,u.target)
+        WHERE u.kind IN ('lea','mov_immediate','relocation')"""
+    taken = {"exported": {"export"}, "leaf0": {"lea"}, "leaf1": {"relocation"}, "leaf2": {"relocation"},
+             "in_unread": {"relocation"}, "called_too": {"relocation"}, "on_thread": {"relocation"}}
+    for opt, link in (("O2", "/incremental:no"), ("Od", "/incremental")):
+        build(work, "evidence", EVIDENCE, opt, link)
+        outs = {m: export(exe, work, "evidence", f"evidence-{opt}-{m}", m) for m in ("functions", "audit")}
+        rows = {}
+        for mode, out in outs.items():
+            with closing(connect(out)) as db:
+                rows[mode] = [set(db.execute(q)) for q in (
+                    facts, "SELECT kind,target FROM root", "SELECT kind,name,body_id FROM function_root")]
+                known = {rva for rva, in db.execute("SELECT entry FROM body_entry UNION SELECT start FROM thunk")}
+                targets = {rva for rva, in db.execute("SELECT target FROM address_use WHERE kind<>'data_slot'")}
+                # A data address or a label inside a function says nothing about a function.
+                assert mode == "audit" or targets <= known, (opt, targets - known)
+        assert rows["functions"] == rows["audit"], (opt, [f ^ a for f, a in zip(rows["functions"], rows["audit"])])
+        assert {"entry", "export", "initializer"} <= {r[0] for r in rows["functions"][2]}, (opt, rows["functions"][2])
+        names = [*taken, "only_called", "data_address"]
+        found = query(exe, outs["functions"], *(dict(question="address-uses-of", name=n) for n in names))
+        for name, uses in zip(names, found):
+            kinds = {r["kind"] for r in uses if r["type"] == "result"}
+            assert taken.get(name, set()) <= kinds and (name in taken) == bool(kinds), (opt, name, uses)
+            assert all(r["evidence_scope"] == "recorded_functions" for r in uses if r["type"] == "result")
+        census, = query(exe, outs["functions"], dict(question="no-other-callers", name="only_called"))
+        assert not census[0]["no_other_callers"] and census[0]["reason"] == "function_scope_only", census

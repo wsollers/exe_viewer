@@ -3,6 +3,7 @@
 #include <peelf/images/common/binary_image.hpp>
 
 #include <cstdint>
+#include <functional>
 #include <optional>
 #include <span>
 #include <string_view>
@@ -142,11 +143,14 @@ struct ImageFactSink {
 
 // Pass the original offline file bytes matching image. RVAs are byte offsets
 // from image.image_base(); a zero RVA is distinct from missing evidence. When
-// function_slots is supplied, visit only dependencies, imports, Guard CF and the sorted,
-// unique pointer slots referenced by function instructions, not general data.
+// function_slots is supplied, do not scan general data: read loader tables, Guard CF
+// and the sorted, unique pointer slots referenced by function instructions. Report
+// a relocated code address at another site only if function_entry accepts it, and
+// each exception handler once instead of once per function.
 [[nodiscard]] Result<void>
 visit_image_facts(const IBinaryImage& image, std::span<const std::uint8_t> bytes,
                   ImageFactSink& sink,
-                  std::optional<std::span<const std::uint64_t>> function_slots = std::nullopt);
+                  std::optional<std::span<const std::uint64_t>> function_slots = std::nullopt,
+                  std::function<bool(std::uint64_t)> function_entry = {});
 
 } // namespace peelf::index

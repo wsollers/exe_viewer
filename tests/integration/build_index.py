@@ -612,7 +612,9 @@ def run(exe, image, companion, root):
         call("query", "--output", functions, codes=(1,))
     (functions / "manifest.json").write_text(json.dumps(graph), encoding="utf-8")
     assert request(functions, question="lookup-source", line=1)[-1]["status"] == "error"
-    assert request(functions, question="address-uses-of", name="main")[-1]["status"] == "error"
+    assert request(functions, question="slots-of-class", class_rva="1000")[-1]["status"] == "error"
+    for row in request(functions, question="roots")[:-1]:
+        assert row["evidence_scope"] == "recorded_functions", row
     assert request(functions, question="walk-functions", name="main", depth=0,
                    direction="callees")[-1]["status"] == "error"
     assert request(functions, question="lookup-function", name="__unrecorded__")[-1]["status"] == "unknown"

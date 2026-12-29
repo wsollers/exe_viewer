@@ -3,6 +3,7 @@
 
 #include "database.hpp"
 
+#include <exception>
 #include <functional>
 #include <future>
 #include <map>
@@ -52,13 +53,15 @@ class Writers {
   private:
     struct Lane {
         std::vector<std::function<void()>> pending;
-        std::future<void> active;
+        std::shared_future<void> active;
         void flush();
     };
     const Options& opts_;
     const Plan& plan_;
     std::vector<std::unique_ptr<Database>> databases_;
     std::vector<Lane> lanes_;
+    // A failed write must stop the export even if a reader reports it as a loss.
+    std::exception_ptr failure_;
 };
 
 void extract(const Options&, const Plan&, Writers&);

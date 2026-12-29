@@ -329,7 +329,7 @@ std::string gap_query(std::string_view question, bool grouped, bool site, bool c
             sql +=
                 " AND family IN ('remaining_records','image','identity','root','entry','exports',"
                 "'tls_callbacks','handlers','initializers','imports','delay_imports','symbols',"
-                "'debug','pdb.proc','thunk','data_slots','transfers')";
+                "'debug','pdb.proc','thunk','data_slots','transfers','function_addresses')";
         else if (question == "call-targets" || question == "pointer-writes" ||
                  question == "virtual-paths" || question == "callback-invocations") {
             sql += " AND family IN "
@@ -1378,11 +1378,12 @@ class FunctionWalk {
           edges_(db, std::string(direction_ == "callers" ? incoming_edges : outgoing_edges) +
                          edge_details) {
         if (exceptions_recorded(db))
-            exceptions_.emplace(db, direction_ == "callers"
-                                        ? "SELECT * FROM exception_transfer WHERE target_body_id=?1 "
-                                          "ORDER BY image_id,function,kind,metadata"
-                                        : "SELECT * FROM exception_transfer WHERE source_body_id=?1 "
-                                          "ORDER BY image_id,handler,kind,metadata");
+            exceptions_.emplace(db,
+                                direction_ == "callers"
+                                    ? "SELECT * FROM exception_transfer WHERE target_body_id=?1 "
+                                      "ORDER BY image_id,function,kind,metadata"
+                                    : "SELECT * FROM exception_transfer WHERE source_body_id=?1 "
+                                      "ORDER BY image_id,handler,kind,metadata");
         while (roots.next())
             enqueue(roots.value("id"));
     }
@@ -1541,9 +1542,15 @@ Plan plan(sqlite3* db, const Fields& fields, bool functions) {
             return symbol_plan(fields);
         return function_plan(fields, question == "walk-functions");
     }
+    if (functions && (question == "address-uses-of" || question == "roots") &&
+        !Statement(db, "SELECT 1 FROM coverage WHERE family='function_addresses' UNION ALL "
+                       "SELECT 1 FROM gap WHERE family='function_addresses'")
+             .next())
+        throw std::invalid_argument("Roots and address uses unavailable in this functions index; "
+                                    "re-export it");
     if (functions &&
-        (question == "address-uses-of" || question == "slots-of-class" || question == "roots" ||
-         question == "lookup-source" || question == "explain-presence" ||
+        (question == "slots-of-class" || question == "lookup-source" ||
+         question == "explain-presence" ||
          ((question == "candidates-for-site" || question == "pointer-writes" ||
            question == "call-targets") &&
           (fields.contains("line") || fields.contains("path") || fields.contains("digest")))))
@@ -1868,6 +1875,9 @@ void run(sqlite3* db, bool functions, QueryInputs& inputs, const Fields& fields,
                        selection.entity == "vtable_slot" || selection.entity == "address_taken") {
                 result +=
                     R"(,"code_provenance":)" + owners.body(rows.optional_text("body_id")).json();
+                if (selection.entity == "root" || selection.entity == "address_taken")
+                    put(result, "evidence_scope",
+                        functions ? "recorded_functions" : "audited_image");
             } else if (selection.entity == "data_variable") {
                 const auto proc = rows.optional_text("procedure_id");
                 const auto owner = proc.empty() ? owners.unit(rows.value("unit_id"))

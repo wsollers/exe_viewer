@@ -9,6 +9,7 @@
 #include <peelf/symbols/index/records.hpp>
 
 #include <map>
+#include <set>
 #include <unordered_map>
 
 namespace peelf::index {
@@ -54,6 +55,7 @@ class FactWriter final : public ImageFactSink, public ClassFactSink, public Call
     bool needs_classes() const { return member_calls_; }
     std::span<const Extent> thunk_ranges() const { return thunk_ranges_; }
     std::span<const std::uint64_t> stub_targets() const { return stub_targets_; }
+    const std::set<std::uint64_t>& root_targets() const { return root_targets_; }
 
   private:
     Writers& writers_;
@@ -77,6 +79,7 @@ class FactWriter final : public ImageFactSink, public ClassFactSink, public Call
     std::unordered_map<std::uint64_t, std::optional<std::uint64_t>> incremental_;
     std::vector<Extent> thunk_ranges_;
     std::vector<std::uint64_t> stub_targets_;
+    std::set<std::uint64_t> root_targets_;
     std::map<std::string, std::optional<std::uint16_t>, std::less<>> primary_slots_;
 
     template <class... Values>

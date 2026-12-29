@@ -1966,7 +1966,7 @@ TEST(IndexTransfers, FunctionScanDistinguishesAliasesOverlapsAndUnresolvedJumps)
     EXPECT_EQ(c.rows[4].kind, "indirect_tail_candidate");
 }
 
-TEST(IndexTransfers, FunctionScanKeepsLoadAndEntryJumpSlotsWithoutAddressUseNoise) {
+TEST(IndexTransfers, FunctionScanKeepsLoadAndEntryJumpSlotsAndAddressOperands) {
     const Bytes bytes{
         0x48, 0x8d, 5,    0,   0, 0, 0, // lea rax,[rip]
         0x4c, 0x8b, 0x1d, 2,   0, 0, 0, // mov r11,[rip+2]
@@ -1978,7 +1978,9 @@ TEST(IndexTransfers, FunctionScanKeepsLoadAndEntryJumpSlotsWithoutAddressUseNois
     const std::array ranges{Extent{0x1000, 0x1013}, Extent{0x1013, 0x101d}};
     Capture c;
     ASSERT_TRUE(c.functions(Image(Architecture::X86_64, bytes.size()), bytes, ranges));
-    EXPECT_TRUE(c.uses.empty());
+    ASSERT_EQ(c.uses.size(), 1u);
+    EXPECT_EQ(c.uses[0].kind, "lea");
+    EXPECT_EQ(c.uses[0].target, 0x1007u);
     ASSERT_EQ(c.rows.size(), 2u);
     EXPECT_EQ(c.rows[0].kind, "indirect_call");
     EXPECT_EQ(c.rows[0].loaded_slot, 0x1010u);

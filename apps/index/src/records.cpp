@@ -829,7 +829,11 @@ void Collector::scan(const IBinaryImage& image, std::span<const std::uint8_t> by
         }
     }
     std::vector<Number> slots;
-    std::set<Number> pending, inspected;
+    std::set<Number> pending;
+    std::map<Number, bool> inspected; // whether the address holds a jump stub
+    Number stubs{};
+    const auto stub_ev =
+        code_ ? evidence("referenced unowned jump entries:capstone-5.0.6") : std::string{};
     const auto probe = [&](Number target) {
         const auto it = std::ranges::upper_bound(covered, target, {}, &Extent::start);
         if ((it == covered.begin() || std::prev(it)->end <= target) && !inspected.contains(target))
@@ -874,6 +878,35 @@ void Collector::scan(const IBinaryImage& image, std::span<const std::uint8_t> by
                        a.source_position, address(a.value), a.displacement, address(a.spill));
         });
     };
+    const auto stub = [&](Number rva) {
+        const auto [seen, fresh] = inspected.try_emplace(rva, false);
+        if (!fresh)
+            return seen->second;
+        const auto row = decode_jump_stub(image, bytes, rva);
+        if (!row)
+            missing("thunk", "stub_decoder_failure", row.error().message);
+        else if (*row) {
+            store(**row, stub_ev);
+            ++stubs;
+            seen->second = true;
+        }
+        return seen->second;
+    };
+    // In functions mode only an address that names a recorded entry, or a jump
+    // stub outside every recorded range, is evidence about a function.
+    const SectionMap executable(image, bytes.size());
+    const auto function_entry = [&](Number target) {
+        const auto at = std::ranges::lower_bound(extents, target, {}, &Extent::start);
+        if (at != extents.end() && at->start == target)
+            return true;
+        const auto range = std::ranges::upper_bound(covered, target, {}, &Extent::start);
+        if ((range != covered.begin() && std::prev(range)->end > target) ||
+            !executable.offset(target, target + 1))
+            return false;
+        return stub(target);
+    };
+    constexpr Number max_table_cells = 65536;
+    std::set<std::tuple<Number, Number, Number>> tables;
     Number sites{}, code_uses{};
     auto partition = extents.begin();
     bool exact_partition = !extents.empty();
@@ -910,6 +943,8 @@ void Collector::scan(const IBinaryImage& image, std::span<const std::uint8_t> by
             });
         },
         [&](const CodeAddressUse& use) {
+            if (code_ && !function_entry(use.target))
+                return;
             facts_.code_use(use.site, use.target, use.kind);
             ++code_uses;
         },
@@ -924,6 +959,20 @@ void Collector::scan(const IBinaryImage& image, std::span<const std::uint8_t> by
                     throw std::runtime_error("inconsistent table source bounds");
                 const auto end = checked_add_u64(*fact.last, 8);
                 const auto cells = 1 + (*fact.last - *fact.base) / *fact.stride;
+                // Read the initial words like those of a plain operand slot.
+                const bool fresh =
+                    code_ && tables.emplace(*fact.base, *fact.last, *fact.stride).second;
+                if (fresh && end && cells <= max_table_cells)
+                    for (Number i = 0; i < cells; ++i)
+                        slots.push_back(*fact.base + i * *fact.stride);
+                else if (fresh)
+                    gap({"data_slots",
+                         {},
+                         "indexed table",
+                         "table_cell_limit",
+                         std::format("Initial words of at most {} cells", max_table_cells),
+                         *fact.base,
+                         end});
                 std::string section;
                 const auto file =
                     end ? readonly_data.offset(*fact.base, *end, &section) : std::nullopt;
@@ -986,20 +1035,26 @@ void Collector::scan(const IBinaryImage& image, std::span<const std::uint8_t> by
         }
         for (auto target : facts_.stub_targets())
             probe(target);
-        Number stubs{};
-        const auto stub_ev = evidence("referenced unowned jump entries:capstone-5.0.6");
-        while (!pending.empty()) {
-            const auto rva = *pending.begin();
-            pending.erase(pending.begin());
-            inspected.insert(rva);
-            const auto row = decode_jump_stub(image, bytes, rva);
-            if (!row)
-                missing("thunk", "stub_decoder_failure", row.error().message);
-            else if (*row) {
-                store(**row, stub_ev);
-                ++stubs;
+        const auto drain = [&] {
+            while (!pending.empty()) {
+                const auto rva = *pending.begin();
+                pending.erase(pending.begin());
+                stub(rva);
             }
-        }
+        };
+        drain();
+        std::ranges::sort(slots);
+        slots.erase(std::unique(slots.begin(), slots.end()), slots.end());
+        // Stubs found below can add an operand slot. Import slots, the only ones
+        // which give such a stub a meaning, are read from the import tables.
+        const auto listed = std::exchange(slots, {});
+        if (const auto visited =
+                visit_image_facts(image, bytes, facts_, std::span(listed), function_entry);
+            !visited)
+            missing("image_facts", "image_facts_unavailable", visited.error().message);
+        for (const auto target : facts_.root_targets())
+            function_entry(target);
+        drain();
         counts({"stub_probes",
                 {},
                 "distinct referenced destinations outside recorded ranges",
@@ -1007,11 +1062,20 @@ void Collector::scan(const IBinaryImage& image, std::span<const std::uint8_t> by
                 inspected.size(),
                 stubs,
                 inspected.size() - stubs});
-        std::ranges::sort(slots);
-        slots.erase(std::unique(slots.begin(), slots.end()), slots.end());
-        if (const auto visited = visit_image_facts(image, bytes, facts_, std::span(slots));
-            !visited)
-            missing("image_facts", "image_facts_unavailable", visited.error().message);
+        if (image.architecture() == Architecture::X86_64 ||
+            image.architecture() == Architecture::X86)
+            counts({"function_addresses",
+                    {},
+                    "static LEA and pointer-sized MOV operands in recorded functions which name a "
+                    "recorded entry or jump stub",
+                    result ? result->instructions : 0,
+                    result ? result->instructions : 0,
+                    code_uses,
+                    0,
+                    !result || result->unread ? 1u : 0u});
+        else
+            missing("function_addresses", "unsupported_address_operands",
+                    "Instruction address materialization for this architecture");
         if (!result)
             return;
     } else {

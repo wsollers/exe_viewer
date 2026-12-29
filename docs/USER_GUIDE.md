@@ -1241,6 +1241,15 @@ Use an edge's `image_id` and `site` in `call-targets` to see all its siblings. F
 
 **Cross a `catch` block.** On x64 PE, a graph walk also shows where an exception can go: rows with `entity:"exception_transfer"` link a function to its catch, cleanup, filter and `__finally` code. They are not calls and do not mean that an exception was thrown. A call after a `switch`, a loop or a `catch` lists each function that some path can supply. `open_flow` in `lookup-function` or on a call marks code with an entry the indexer could not identify; nothing carried into it in a register is reported as exact. See [control flow and exceptions](index/README.md#control-flow-and-exceptions).
 
+**Find entry points and stored addresses.** A functions index answers `roots` and `address-uses-of` too. `roots` lists the image entry, exports, TLS callbacks, initializers and exception handlers. `address-uses-of` shows which instruction, table or relocation holds a function's address. These are leads, not calls. `evidence_scope:"recorded_functions"` means that data nothing refers to was not searched, so zero rows prove nothing. See [entry points and address uses](index/README.md#entry-points-and-address-uses).
+
+```powershell
+@'
+{"request":"entries","scope":"image-1","question":"roots"}
+{"request":"uses","scope":"image-1","question":"address-uses-of","name":"apply"}
+'@ | peelf-index query --output out\guide-graph
+```
+
 **Find code boundaries.** Set `code_owner` on each known image in the build manifest, for example `"application"` for your EXE and `"third_party"` for a supplier DLL. Use [contribution rules](index/README.md#code-ownership-and-physical-calls) for mixed images. Unidentified code stays `unknown`. A statically linked CRT function can be `microsoft_runtime` inside a `pe_exe`.
 
 ```powershell

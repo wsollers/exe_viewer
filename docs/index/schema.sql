@@ -1324,8 +1324,11 @@ CREATE VIEW function_root AS
  SELECT a.image_id,'initializer',a.target,a.body_id,a.site,a.evidence_id,n.spelling,NULL,
         a.raw_target,a.thunk_evidence_id,'initializer_pointer'
  FROM address_taken a JOIN instance i ON i.body_id=a.body_id JOIN name n USING(definition_id)
- WHERE i.kind='standalone' AND a.kind='data_slot' AND n.kind='original'
+ WHERE i.kind='standalone' AND a.kind IN ('data_slot','relocation') AND n.kind='original'
        AND n.spelling LIKE '`dynamic initializer for %'
+       -- The audit reads the same pointer twice, functions mode only its relocation.
+       AND (a.kind='data_slot' OR NOT EXISTS(SELECT 1 FROM address_use u
+            WHERE u.image_id=a.image_id AND u.site=a.site AND u.kind='data_slot'))
  UNION ALL
  SELECT b.image_id,'exception_filter',i.start,i.body_id,NULL,i.evidence_id,n.spelling,NULL,
         i.start,NULL,'compiler_funclet'
