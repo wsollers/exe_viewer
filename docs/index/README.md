@@ -821,8 +821,9 @@ a unique matching static map entry and object owner (`object_line.map_line`).
 `object_input` records the hash check. `object_line` records disambiguated
 lines; `object_entry` corroborates already-exact entry lines. Their union
 `object_attribution` links each match to its instance, symbol index and
-record offsets. A verified file alone does
-not certify every contribution. Unsupported objects (including compiler IR)
+record offsets. `context_source.object_id` names only the object needed
+to disambiguate a line, not a redundant entry witness. A verified file alone
+does not certify every contribution. Unsupported objects (including compiler IR)
 and mismatches are not evidence of removal. A declared object that disagrees
 with its DBI module yields `object_unit_conflict` and cannot resolve a fold
 or supply a removal anchor.

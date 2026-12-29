@@ -933,7 +933,7 @@ CREATE VIEW context_source AS
         s.col,s.end_col,s.column_reason,s.evidence_id,a.attribution,o.object_id
  FROM call_context c JOIN call_source s USING(image_id,site)
  JOIN line_instance a ON a.line_id=s.line_id AND a.instance_id=c.context_id
- LEFT JOIN object_attribution o USING(line_id,instance_id);
+ LEFT JOIN object_line o USING(line_id,instance_id);
 CREATE VIEW context_partition AS
  SELECT c.*,EXISTS(SELECT 1 FROM call_context x WHERE x.image_id=c.image_id AND x.site=c.site
                     AND x.context_id<>c.context_id) AS shared

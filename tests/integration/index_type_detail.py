@@ -509,6 +509,10 @@ extern "C" int main() { return folded_inline(first(3)) + second(4); }
             if label == "correlated":
                 assert db.execute(absent).fetchall() == [
                     ("unused_definition", 4, "not_in_binary", None, "coff_procedure", 1)]
+                # main's entry line is already exact without its COFF corroboration.
+                assert db.execute("""SELECT DISTINCT c.object_id FROM context_source c
+                    JOIN object_entry o ON o.line_id=c.line_id AND o.instance_id=c.context_id
+                    WHERE o.linkage='main'""").fetchall() == [(None,)]
                 inline = """SELECT f.state,f.reason FROM function_state f JOIN name n USING(definition_id)
                             WHERE n.kind='original' AND n.spelling='folded_inline'"""
                 assert db.execute(inline).fetchall() == [("inlined_only", None)]
