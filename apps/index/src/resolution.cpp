@@ -781,18 +781,6 @@ void resolve_calls(Database& db, const Plan& plan) {
         INSERT INTO virtual_set(image_id,identity,byte_offset)
         SELECT DISTINCT image_id,identity,offset FROM receiver_inputs ORDER BY image_id,identity,offset;
 
-        -- Only an unrestricted, single witness with no competing evidence can
-        -- use a shared physical candidate list. Keep all logical witnesses.
-        INSERT INTO virtual_source
-        SELECT s.image_id,s.site,s.type_id,s.operand_site,g.set_id,
-               count(*) OVER (PARTITION BY s.image_id,s.site)=1 AND c.target IS NULL
-               AND NOT EXISTS(SELECT 1 FROM receiver_store x WHERE x.image_id=s.image_id AND x.site=s.site)
-               AND NOT EXISTS(SELECT 1 FROM candidate_record x WHERE x.image_id=s.image_id AND x.site=s.site)
-        FROM receiver_inputs s CROSS JOIN virtual_set g ON g.image_id=s.image_id
-          AND g.identity=s.identity AND g.byte_offset=s.offset
-        CROSS JOIN call_site c ON c.image_id=s.image_id AND c.site=s.site;
-        DROP TABLE temp.receiver_inputs;
-
         CREATE TEMP VIEW receiver_objects AS
         WITH RECURSIVE receivers(set_id,target_image_id,class_rva,offset,subobject,path,complete_only) AS (
           SELECT s.set_id,d.image_id,d.descriptor,s.byte_offset,0,','||d.descriptor||',',0
@@ -812,7 +800,7 @@ void resolve_calls(Database& db, const Plan& plan) {
           SELECT r.set_id,r.target_image_id,b.class_rva,r.offset,r.subobject+b.object_offset,
                  r.path||b.class_rva||',',1
           FROM receivers r CROSS JOIN virtual_base b ON b.image_id=r.target_image_id AND b.base_rva=r.class_rva
-          WHERE instr(r.path,','||b.class_rva||',')=0 AND r.path=','||r.class_rva||','
+          WHERE NOT r.complete_only AND instr(r.path,','||b.class_rva||',')=0
         )
         SELECT set_id,target_image_id,class_rva,offset,subobject FROM receivers;
 
@@ -837,9 +825,43 @@ void resolve_calls(Database& db, const Plan& plan) {
           WHERE g.image_id=p.image_id OR (i.status='matched' AND instr(g.identity,'?A0x')=0)
         )
         SELECT DISTINCT * FROM tables;
+    )sql");
+    limit_receivers(db);
+    db.exec(R"sql(
+        CREATE TEMP TABLE receiver_choice(image_id TEXT, site TEXT, type_id TEXT, operand_site TEXT,
+                                          set_id INTEGER, wide_id INTEGER,
+                                          PRIMARY KEY(image_id,site,type_id,operand_site)) WITHOUT ROWID;
+        INSERT INTO temp.receiver_choice
+        SELECT l.image_id,l.site,l.type_id,l.operand_site,g.set_id,l.set_id
+        FROM temp.receiver_limit l CROSS JOIN virtual_set g ON g.image_id=l.image_id
+          AND g.identity=l.identity AND g.byte_offset=l.byte_offset AND g.enclosing=l.enclosing;
+
+        -- Only an unrestricted, single witness with no competing evidence can
+        -- use a shared physical candidate list. Keep all logical witnesses.
+        INSERT INTO virtual_source
+        SELECT s.image_id,s.site,s.type_id,s.operand_site,coalesce(l.set_id,g.set_id),
+               count(*) OVER (PARTITION BY s.image_id,s.site)=1 AND c.target IS NULL
+               AND NOT EXISTS(SELECT 1 FROM receiver_store x WHERE x.image_id=s.image_id AND x.site=s.site)
+               AND NOT EXISTS(SELECT 1 FROM candidate_record x WHERE x.image_id=s.image_id AND x.site=s.site)
+        FROM receiver_inputs s CROSS JOIN virtual_set g ON g.image_id=s.image_id
+          AND g.identity=s.identity AND g.byte_offset=s.offset AND g.enclosing=''
+        CROSS JOIN call_site c ON c.image_id=s.image_id AND c.site=s.site
+        LEFT JOIN temp.receiver_choice l ON l.image_id=s.image_id AND l.site=s.site
+          AND l.type_id=s.type_id AND l.operand_site=s.operand_site;
         UPDATE virtual_set AS g SET table_count=t.n
           FROM (SELECT set_id,count(DISTINCT table_id) AS n FROM temp.receiver_table GROUP BY set_id) t
           WHERE t.set_id=g.set_id;
+        UPDATE virtual_set AS g SET excluded_tables=w.table_count-g.table_count FROM virtual_set w
+          WHERE g.enclosing<>'' AND w.image_id=g.image_id AND w.identity=g.identity
+            AND w.byte_offset=g.byte_offset AND w.enclosing='';
+
+        -- A set that every site has narrowed has no reader left.
+        DELETE FROM virtual_set WHERE set_id IN (SELECT wide_id FROM temp.receiver_choice)
+          AND set_id NOT IN (SELECT set_id FROM virtual_source);
+        DELETE FROM temp.receiver_table WHERE set_id NOT IN (SELECT set_id FROM virtual_set);
+        DROP TABLE temp.receiver_inputs;
+        DROP TABLE temp.receiver_limit;
+        DROP TABLE temp.receiver_choice;
 
         -- A derived class can inherit an imported function. Its table then
         -- holds a jump through the import slot, which is a possible target

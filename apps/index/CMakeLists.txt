@@ -29,6 +29,7 @@ add_executable(peelf_index
   src/facts.cpp
   src/resolution.cpp
   src/pointer_paths.cpp
+  src/receiver_limits.cpp
   src/code_provenance.cpp
   src/call_description.cpp
   src/query.cpp

@@ -16,6 +16,7 @@
 - `--mode functions` now records entry points and where function addresses are taken, so `roots` and `address-uses-of` work without a full audit. `evidence_scope` shows how much was read. Older functions indexes need a new export.
 - Call queries now show imported functions that a virtual call or stored pointer can reach, even when the build omits their DLL. Each entry in `external_targets` has the module, name or ordinal, table slot and `provider_status`. Add the DLL and PDB to the manifest to continue into its body. Re-export for this evidence.
 - PE imports and `GetProcAddress` lookups now follow export forwarders across supplied modules, by name or ordinal. A missing or unsupported step stays visible, and an ambiguous one is never treated as verified.
+- On Windows x64, a virtual call on the caller's own `this` no longer lists overrides from sibling classes. `receiver_limits` names the declaring and calling class and counts the excluded tables. The call stays open, and a class is excluded only if its RTTI layout contradicts the caller. Re-export for this evidence.
 - Check dependency requests, possible providers and gaps in caller coverage before drawing conclusions about other callers.
 - Relate source definitions to inline copies, folded bodies and split ranges. Supply hashed COFF objects, MSVC link maps and build records to clarify ownership and check removal claims.
 - Inspect image protection declarations, Guard table membership and PDB frame and cookie records alongside variable locations.
@@ -31,5 +32,6 @@ See the [whole-image index quick start](docs/USER_GUIDE.md#144-whole-image-index
 - An x64 argument reloaded after a branch keeps its `stack_load` evidence. `argument_registers` and `stack_argument_paths` distinguish selected pointer values, their selectors and unknown arms from the load itself.
 - A virtual call with both local and imported implementations no longer looks as if it has a single target. `runtime_choice` counts the imported function too. An imported pure-call trap in an abstract class's table sets `pure_virtual_slot` and is not counted.
 - An unresolved virtual call reports `receiver_table_not_recorded` when its class is known but no supplied image has a table for it or a recorded subclass. `receiver_table_not_identified` keeps its other cases. A pointer read from the function's own stack frame reports `local_writes_incomplete`.
+- Windows x64 virtual calls now list overrides in classes that reach the declaring class through a virtual base of one of its derived classes, or that inherit their only virtual-base table.
 - The Lua monitor library now builds with Visual Studio 2026 (MSVC 14.52). The fix does not change the Lua API.
 - Index queries report thunk hops in traversal order. Pointer-flow summaries no longer infer an escape through an unverified pointer return.

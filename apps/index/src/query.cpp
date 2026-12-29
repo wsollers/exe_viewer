@@ -856,6 +856,14 @@ struct CallFlow {
                 WHERE s.image_id=:image_id AND s.site=:site AND g.missing_table
                   AND NOT EXISTS(SELECT 1 FROM receiver_store r WHERE r.image_id=s.image_id AND r.site=s.site)
                 LIMIT 1)sql");
+        if (Statement(db, "SELECT 1 FROM pragma_table_info('virtual_set') WHERE name='enclosing'")
+                .next())
+            limits.emplace(db, R"sql(
+                SELECT s.type_evidence_id,g.identity AS declared_class,g.enclosing AS enclosing_class,
+                       g.table_count,g.excluded_tables
+                FROM virtual_source s JOIN virtual_set g USING(set_id)
+                WHERE s.image_id=:image_id AND s.site=:site AND g.enclosing<>''
+                ORDER BY s.type_evidence_id)sql");
         if (externals_recorded(db))
             pure_slot.emplace(db, R"sql(
                 SELECT 1 FROM virtual_source s JOIN virtual_import v USING(set_id)
@@ -923,6 +931,8 @@ struct CallFlow {
                 summary += missing_table->next() ? R"(,"receiver_table_missing":true)"
                                                  : R"(,"receiver_table_missing":false)";
             }
+            if (limits)
+                limits->append_related(summary, "receiver_limits", row);
             if (pure_slot) {
                 pure_slot->bind_row(row);
                 summary += pure_slot->next() ? R"(,"pure_virtual_slot":true)"
@@ -943,7 +953,7 @@ struct CallFlow {
         EXISTS(SELECT 1 FROM call_site WHERE image_id=:image_id AND site=:site AND import_id IS NOT NULL)
         OR EXISTS(SELECT 1 FROM external_target WHERE image_id=:image_id AND site=:site)))sql";
     Statement proof, choices, pointers, receivers;
-    std::optional<Statement> missing_table, pure_slot, open_flow, externals, boundary;
+    std::optional<Statement> missing_table, limits, pure_slot, open_flow, externals, boundary;
     std::string image, site, summary;
 };
 

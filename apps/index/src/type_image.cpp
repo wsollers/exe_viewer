@@ -440,9 +440,26 @@ std::string dispatch(sqlite3* db, const MatchedPdb& pair, const PdbTypeReader& r
 
 void virtual_bases(Database& db, const MatchedPdb& pair) {
     // A PMD alone does not give a complete-object offset. Match the vbtable's
-    // decorated owner and, for inherited vbptrs, its precise base path.
+    // decorated owner and, for inherited vbptrs, its precise base path. The
+    // name has no path when the class inherits its only vbptr.
     Statement rows(db.get(), R"sql(
-        WITH owners AS (
+        WITH RECURSIVE inherited AS (
+          SELECT d.image_id,d.descriptor,d.descriptor AS parent,0 AS displacement,v.name AS symbol
+          FROM class_descriptor d JOIN vbtable v ON v.image_id=d.image_id
+            AND v.name='??_8'||substr(d.raw_name,5)||'7B@'
+          WHERE d.image_id=?1 AND substr(d.raw_name,1,4) IN ('.?AU','.?AV')
+            AND NOT EXISTS (SELECT 1 FROM class_base b WHERE b.image_id=d.image_id
+                            AND b.class_rva=d.descriptor AND b.virtual)
+          UNION
+          SELECT i.image_id,i.descriptor,b.base_rva,i.displacement+b.object_offset,i.symbol
+          FROM inherited i JOIN class_base b ON b.image_id=i.image_id AND b.class_rva=i.parent
+          WHERE NOT b.virtual AND b.object_offset>=0
+        ), sole AS (
+          SELECT image_id,descriptor,min(parent) AS parent,min(displacement) AS displacement,symbol
+          FROM inherited i WHERE EXISTS (SELECT 1 FROM class_base b WHERE b.image_id=i.image_id
+                                         AND b.class_rva=i.parent AND b.virtual)
+          GROUP BY image_id,descriptor,symbol HAVING count(*)=1
+        ), owners AS (
           SELECT d.image_id,d.descriptor,d.descriptor AS parent,0 AS displacement,
                  '??_8'||substr(d.raw_name,5)||'7B@' AS symbol
           FROM class_descriptor d WHERE d.image_id=?1 AND substr(d.raw_name,1,4) IN ('.?AU','.?AV')
@@ -453,6 +470,7 @@ void virtual_bases(Database& db, const MatchedPdb& pair) {
           JOIN class_descriptor p ON p.image_id=b.image_id AND p.descriptor=b.base_rva
           WHERE b.image_id=?1 AND NOT b.virtual AND b.object_offset>=0
             AND substr(d.raw_name,1,4) IN ('.?AU','.?AV') AND substr(p.raw_name,1,4) IN ('.?AU','.?AV')
+          UNION ALL SELECT * FROM sole
         )
         SELECT o.descriptor,b.base_rva,v.address,o.displacement,b.abi_offset,b.pdisp,b.vdisp,
                v.evidence_id,b.evidence_id

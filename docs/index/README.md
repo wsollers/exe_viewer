@@ -680,6 +680,45 @@ to a set. A set may be empty; it is not a proof. Its `set_id` is local to this
 publication. Never use the raw options as a site's answers: constructor stores
 can restrict them, and different signatures can reach the same slot.
 
+### Narrowing by the calling class
+
+An MSVC site type names the class that **declares** the method. For
+`step()` inside `Left::run`, that is `Base`, which also admits the siblings of
+`Left`. On Windows x64, a second fact can bound the call: the receiver is still
+the pointer that `Left::run` received. `virtual_set.enclosing` then holds the
+calling class, and `excluded_tables` counts the tables left out. `call-targets`
+and the other call queries show the same facts for the site:
+
+```json
+"receiver_limits": [{"type_evidence_id": "image-1:e:42", "declared_class": ".?AUBase@@",
+  "enclosing_class": ".?AULeft@@", "table_count": 8, "excluded_tables": 12}]
+```
+
+The caller can be a member function or a free function whose first parameter
+is a pointer to the class. All of these must hold:
+
+- `receiver_entry` shows that the receiver is unchanged since the entry.
+- The caller has one function type, and its class has one RTTI descriptor and a
+  complete base list. The declared class is at offset 0 in it.
+- Every folded owner of the caller has typed the call. The site then keeps
+  the union of the owners' sets. An owner known only by its linkage name
+  prevents narrowing. One with neither debug information nor a name cannot
+  be seen, here or in the site type.
+- No constructor evidence already selects the tables.
+
+A table is excluded only if its own complete RTTI layout contradicts the
+calling class: that class is not in it, or is there only at other offsets.
+Nothing is excluded because of a missing construction, a Guard
+CF entry, a matching signature or an unknown offset. Tables without RTTI stay.
+So do tables of the calling class's own bases, since an object has those while
+its base constructors and destructors run.
+
+This rests on one assumption: `this` points to an object of the calling class,
+as C++ requires. **The site stays open**, because an unsupplied image can hold
+another derived class. Receivers that were reloaded, reassigned or adjusted to
+another base are not narrowed, nor are calls through a virtual base. ELF
+sites already use the type from DWARF and need no second bound.
+
 `pdb_class`, `pdb_base` and `pdb_vftable` retain type shapes, nonvirtual base
 offsets and table symbols. `pdb_receiver_layout` can establish an
 alternative when a public names the owner and the subobject offset fits but

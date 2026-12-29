@@ -79,7 +79,10 @@ def export(exe, work, stem, name, mode="functions"):
             same.append([db.execute(q).fetchall() for q in (
                 "SELECT site,status,reason,proof_kind FROM call_answer ORDER BY 1",
                 "SELECT site,target,kind FROM pointer_target ORDER BY 1,2,3",
-                "SELECT entry,position,effect FROM parameter_summary ORDER BY 1,2,3")])
+                "SELECT entry,position,effect FROM parameter_summary ORDER BY 1,2,3",
+                "SELECT s.site,s.shared,g.identity,g.enclosing,g.table_count,g.excluded_tables,p.target "
+                "FROM virtual_source s JOIN virtual_set g USING(set_id) LEFT JOIN virtual_path p "
+                "USING(image_id,site) ORDER BY 1,2,3,4,5,6,7")])
     assert same[0] == same[1], name
     return out
 

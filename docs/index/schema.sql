@@ -271,7 +271,10 @@ CREATE TABLE virtual_set(set_id INTEGER PRIMARY KEY, image_id TEXT NOT NULL REFE
                          identity TEXT NOT NULL, byte_offset INTEGER NOT NULL,
                          missing_table INTEGER NOT NULL DEFAULT 0 CHECK(missing_table IN (0,1)),
                          table_count INTEGER NOT NULL DEFAULT 0,
-                         UNIQUE(image_id,identity,byte_offset));
+                         -- The class of the calling function, when its layout rules out some tables.
+                         enclosing TEXT NOT NULL DEFAULT '',
+                         excluded_tables INTEGER NOT NULL DEFAULT 0,
+                         UNIQUE(image_id,identity,byte_offset,enclosing));
 CREATE TABLE virtual_source(image_id TEXT, site TEXT, type_evidence_id TEXT REFERENCES debug_signature,
                             operand_site TEXT, set_id INTEGER NOT NULL REFERENCES virtual_set,
                             shared INTEGER NOT NULL CHECK(shared IN (0,1)),
