@@ -209,6 +209,11 @@ struct Box { int pad; Fn callback; };
 extern "C" {
 int first_cb() { return 1; }
 int second_cb() { return 2; }
+void five(int, int, int, int, int) {}
+void variadic(int, ...) {}
+int after_zero() { Fn f = first_cb; second_cb(); return f(); }
+int after_five() { Fn f = first_cb; five(0, 1, 2, 3, 4); return f(); }
+int after_variadic() { Fn f = first_cb; variadic(0); return f(); }
 Fn identity(Fn f) { return f; }
 Fn typed_identity(Fn f) { return f; }
 Fn held;
@@ -271,6 +276,10 @@ int main() {
                 assert manifest["counts"][table] == db.execute(f"SELECT count(*) FROM {table}").fetchone()[0] > 0
             names = dict(db.execute("""SELECT n.spelling,i.start FROM instance i JOIN name n USING(definition_id)
                                       WHERE i.kind='standalone' AND n.kind='original'"""))
+            for caller in ("after_zero", "after_five", "after_variadic"):
+                local = db.execute("""SELECT o.address FROM indirect_call c JOIN call_operand o USING(image_id,site)
+                    JOIN instance i ON i.body_id=c.caller_body_id WHERE i.start=?""", (names[caller],)).fetchall()
+                assert local == [(names["first_cb"] if caller == "after_zero" else None,)], (caller, local)
             targets = db.execute("""SELECT p.entry,t.target,x.status,x.proof_kind
                 FROM pointer_source p JOIN pointer_target t ON t.source_id=p.evidence_id
                 JOIN call_answer x ON x.image_id=t.image_id AND x.site=t.site

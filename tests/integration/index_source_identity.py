@@ -66,7 +66,9 @@ extern "C" int main(int x, char**) {
 
     with export("original") as db:
         offset, = db.execute("SELECT line_offset FROM object_procedure WHERE procedure_name='spare'").fetchone()
-        left = db.execute("SELECT line_offset FROM object_line WHERE linkage='left_keep'").fetchone()
+        left = db.execute("SELECT line_offset FROM object_entry WHERE linkage='left_keep'").fetchone()
+        assert left and not db.execute("SELECT 1 FROM object_line WHERE linkage='left_keep'").fetchone()
+        assert db.execute("SELECT line_offset FROM object_attribution WHERE linkage='left_keep'").fetchall() == [left]
         headers = db.execute("""SELECT p.procedure_name,p.source_path,s.path
             FROM object_procedure p JOIN definition d ON d.id=p.definition_id
             JOIN source s ON s.id=d.source_id JOIN removal_proof r ON r.definition_id=d.id

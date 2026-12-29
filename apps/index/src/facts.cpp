@@ -3,6 +3,7 @@
 
 #include <peelf/foundation/endian_reader.hpp>
 
+#include <algorithm>
 #include <array>
 #include <format>
 #include <utility>
@@ -425,7 +426,7 @@ std::vector<Formal> layout(const CallSignature& sig, X64Abi abi) {
 }
 } // namespace
 
-void FactWriter::signature(const CallSignature& sig, const std::string& location,
+bool FactWriter::signature(const CallSignature& sig, const std::string& location,
                            const std::string& unit, const std::string& function,
                            const DebugCallSite* site) {
     std::string params = "[";
@@ -462,8 +463,13 @@ void FactWriter::signature(const CallSignature& sig, const std::string& location
         sig.first_pointee_type_id.empty() ? Text{} : Text(sig.first_pointee_type_id),
         sig.implicit_receiver);
     auto rows = layout(sig, abi_);
+    const bool registers = abi_ == X64Abi::windows && sig.convention == "__cdecl" && !sig.pointer &&
+                           !sig.variadic && sig.parameter_count &&
+                           std::ranges::all_of(rows, [](const Formal& row) {
+                               return !row.reason && (row.bank == "gpr" || row.bank == "xmm");
+                           });
     if (rows.empty())
-        return;
+        return registers;
     for (std::size_t i = 0; i < rows.size(); ++i)
         consume_();
     writers_.add(shard, [signature_id, rows = std::move(rows), abi = abi_](Database& db) {
@@ -473,12 +479,43 @@ void FactWriter::signature(const CallSignature& sig, const std::string& location
                    abi == X64Abi::windows ? "windows_x64" : "sysv_x64", row.role, row.formal,
                    row.position, row.bank, row.index, row.width, row.reason);
     });
+    return registers;
+}
+
+void FactWriter::procedure(std::uint64_t entry) {
+    if (abi_ == X64Abi::windows) {
+        const auto [it, unique] = procedures_.try_emplace(entry, Arguments::unknown);
+        if (!unique)
+            it->second = Arguments::ambiguous;
+    }
+}
+
+bool FactWriter::register_only_call(const IBinaryImage& image, std::span<const std::uint8_t> bytes,
+                                    std::uint64_t target) const {
+    if (const auto fn = procedures_.find(target); fn != procedures_.end())
+        return fn->second == Arguments::registers && !incremental_.contains(target);
+    const auto stub = incremental_.find(target);
+    if (stub == incremental_.end() || !stub->second)
+        return false;
+    const auto fn = procedures_.find(*stub->second);
+    if (fn == procedures_.end() || fn->second != Arguments::registers ||
+        incremental_.contains(*stub->second))
+        return false;
+    const auto jump = decode_jump_stub(image, bytes, target);
+    if (!jump)
+        throw std::runtime_error(jump.error().message);
+    return *jump && (*jump)->instruction_size == 5 && (*jump)->target == stub->second;
 }
 
 void FactWriter::function_type(const FunctionType& row) {
     member_calls_ |=
         row.signature.implicit_receiver || !row.signature.first_pointee_unique_name.empty();
-    signature(row.signature, row.locator, row.unit, row.function, nullptr);
+    if (signature(row.signature, row.locator, row.unit, row.function, nullptr) &&
+        row.complete_entry) {
+        const auto fn = procedures_.find(*row.complete_entry);
+        if (fn != procedures_.end() && fn->second == Arguments::unknown)
+            fn->second = Arguments::registers;
+    }
 }
 
 void FactWriter::call_site(const DebugCallSite& row) {
@@ -496,6 +533,12 @@ void FactWriter::compiler_relation(const CompilerRelation& row) {
 }
 
 void FactWriter::thunk(const DebugThunk& row) {
+    if (abi_ == X64Abi::windows && row.kind == "incremental") {
+        const auto target = row.size == 5 ? row.target : std::nullopt;
+        const auto [it, unique] = incremental_.try_emplace(row.start, target);
+        if (!unique && it->second != target)
+            it->second.reset();
+    }
     if (writers_.functions() && row.target)
         stub_targets_.push_back(*row.target);
     if (writers_.functions() && row.size && row.size <= UINT64_MAX - row.start &&

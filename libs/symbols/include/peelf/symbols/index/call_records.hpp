@@ -34,6 +34,8 @@ struct CallSignature {
 struct FunctionType {
     std::string locator, unit, function;
     CallSignature signature;
+    // Physical procedure only, never an inline copy or a partial signature.
+    std::optional<std::uint64_t> complete_entry{};
 };
 
 struct DebugCallSite {

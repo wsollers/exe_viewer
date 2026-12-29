@@ -67,7 +67,7 @@ class X64OperandFlow {
         Rva frame{}, branch{};
         std::map<unsigned, Value> registers;
         std::map<Offset, Value> homes;
-        bool compatible{true};
+        bool compatible{true}, private_homes{true};
     };
     std::array<Value, 16> regs_{};
     std::array<Value, 16> vectors_{};
@@ -172,6 +172,7 @@ class X64OperandFlow {
     void branch(Rva target, Rva site) {
         auto [it, first] = joins_.try_emplace(target);
         auto& path = it->second;
+        path.private_homes &= private_homes_;
         if (first) {
             path.rsp = regs_[4].offset;
             path.frame = frame_;
@@ -722,6 +723,7 @@ class X64OperandFlow {
             if (it != joins_.end() && it->second.compatible && it == joins_.begin()) {
                 regs_[4].offset = it->second.rsp;
                 frame_ = it->second.frame;
+                private_homes_ = it->second.private_homes;
                 if (!skipped)
                     for (const auto& [index, value] : it->second.registers)
                         regs_[index] = value;
@@ -802,7 +804,8 @@ class X64OperandFlow {
         return out;
     }
 
-    void step(const cs_insn& insn, std::optional<Rva> memory) {
+    void step(const cs_insn& insn, std::optional<Rva> memory,
+              const RegisterOnlyCall& register_only) {
         const auto& detail = *insn.detail;
         const auto& x = detail.x86;
         const auto site = insn.address - base_;
@@ -820,10 +823,22 @@ class X64OperandFlow {
                 regs_[6] = {};
                 regs_[7] = {};
             }
-            // Outgoing stack arguments are writable. A Win64 incoming register
-            // home lies above our return address, outside a nested callee's
-            // argument area. Retain it only until the frame may be aliased.
-            std::erase_if(homes_, [&](const auto& h) { return !incoming_home(h.first, h.second); });
+            // A local above shadow space could be a writable outgoing argument.
+            // Keep materialized addresses only with a positive callee ABI bound.
+            const auto rsp = regs_[4].offset;
+            std::optional<bool> bounded;
+            std::erase_if(homes_, [&](const auto& h) {
+                if (incoming_home(h.first, h.second))
+                    return false;
+                if (!private_homes_ || h.first > -8 || h.first < rsp + 32 ||
+                    !h.second.materialized() || h.second.width != 8)
+                    return true;
+                if (!bounded)
+                    bounded = register_only && x.op_count == 1 && dst.type == X86_OP_IMM &&
+                              static_cast<Rva>(dst.imm) >= base_ &&
+                              register_only(static_cast<Rva>(dst.imm) - base_);
+                return !*bounded;
+            });
             regs_[0] = fresh(Source::result);
             regs_[0].definition = site;
             return;

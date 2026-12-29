@@ -48,6 +48,10 @@ CREATE TABLE object_line(line_id TEXT REFERENCES line_span, instance_id TEXT REF
                          object_id TEXT REFERENCES object_input, linkage TEXT, symbol_index INTEGER,
                          procedure_offset TEXT, line_offset TEXT, map_line INTEGER,
                          PRIMARY KEY(line_id,instance_id,object_id,line_offset)) WITHOUT ROWID;
+-- Corroborating an already-exact entry is not a new line disambiguation.
+CREATE TABLE object_entry(line_id TEXT PRIMARY KEY REFERENCES line_span, instance_id TEXT REFERENCES instance,
+                          object_id TEXT REFERENCES object_input, linkage TEXT, symbol_index INTEGER,
+                          procedure_offset TEXT, line_offset TEXT, map_line INTEGER) WITHOUT ROWID;
 CREATE TABLE object_procedure(definition_id TEXT PRIMARY KEY REFERENCES definition,
                               object_id TEXT REFERENCES object_input, symbol_index INTEGER,
                               procedure_offset TEXT, line_offset TEXT, code_size INTEGER,
@@ -316,6 +320,9 @@ CREATE INDEX virtual_sites ON virtual_source(set_id,shared);
 CREATE INDEX source_origins ON pointer_target(source_id);
 CREATE INDEX map_spelling ON map_function(image_id,spelling,entry);
 CREATE INDEX object_instance ON object_line(instance_id,linkage);
+CREATE INDEX object_entry_instance ON object_entry(instance_id,linkage);
+CREATE VIEW object_attribution AS
+ SELECT * FROM object_line UNION ALL SELECT * FROM object_entry;
 -- A complete record census requires an independently framed globals stream
 -- and all DBI modules. A missing count is not the same as a count of zero.
 CREATE VIEW checked_pdb_procedures AS
@@ -926,7 +933,7 @@ CREATE VIEW context_source AS
         s.col,s.end_col,s.column_reason,s.evidence_id,a.attribution,o.object_id
  FROM call_context c JOIN call_source s USING(image_id,site)
  JOIN line_instance a ON a.line_id=s.line_id AND a.instance_id=c.context_id
- LEFT JOIN object_line o USING(line_id,instance_id);
+ LEFT JOIN object_attribution o USING(line_id,instance_id);
 CREATE VIEW context_partition AS
  SELECT c.*,EXISTS(SELECT 1 FROM call_context x WHERE x.image_id=c.image_id AND x.site=c.site
                     AND x.context_id<>c.context_id) AS shared

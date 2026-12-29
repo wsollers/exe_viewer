@@ -394,6 +394,8 @@ void Collector::function(const Function& f) {
         return;
     }
     Text body;
+    if (provider_ == "pdb" && f.kind == "standalone")
+        facts_.procedure(f.start);
     if (f.size && f.kind != "inline") {
         bodies_.push_back({{f.start, f.start + f.size}, ev, provider_});
         body = id_ + ":" + hex(f.start) + ":" + hex(f.start + f.size);
@@ -829,7 +831,8 @@ void Collector::scan(const IBinaryImage& image, std::span<const std::uint8_t> by
                        address(fact.backedge), fact.entry ? "decoder_entry" : "unknown_owner",
                        proof);
             });
-        });
+        },
+        [&](Number target) { return facts_.register_only_call(image, bytes, target); });
     if (!result) {
         missing("transfers", "unsupported_decoder", result.error().message);
         if (!code_)
@@ -1115,7 +1118,7 @@ void associate_declarations(Database& db) {
             OR (d.compiler_id=a.compiler_id AND EXISTS(
                  SELECT 1 FROM instance i WHERE i.definition_id=d.id AND i.attribution='exact'))
             OR (d.compiler_id='' AND EXISTS(
-                 SELECT 1 FROM instance i JOIN object_line o ON o.instance_id=i.id
+                 SELECT 1 FROM instance i JOIN object_attribution o ON o.instance_id=i.id
                  JOIN line_span l ON l.id=o.line_id JOIN name link ON link.definition_id=i.definition_id
                  WHERE i.definition_id=d.id AND i.kind='standalone' AND i.attribution='exact'
                    AND link.kind='linkage' AND link.spelling=o.linkage AND o.linkage=a.compiler_id

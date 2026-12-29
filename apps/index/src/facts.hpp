@@ -9,6 +9,7 @@
 #include <peelf/symbols/index/records.hpp>
 
 #include <map>
+#include <unordered_map>
 
 namespace peelf::index {
 
@@ -42,6 +43,9 @@ class FactWriter final : public ImageFactSink, public ClassFactSink, public Call
     void compiler_relation(const CompilerRelation&) override;
     void thunk(const DebugThunk&) override;
     void set_abi(X64Abi abi) { abi_ = abi; }
+    void procedure(std::uint64_t entry);
+    bool register_only_call(const IBinaryImage&, std::span<const std::uint8_t>,
+                            std::uint64_t) const;
     void code_use(std::uint64_t site, std::uint64_t target, std::string_view kind);
     void protection(const IBinaryImage&, std::span<const std::uint8_t>);
     bool needs_classes() const { return member_calls_; }
@@ -56,6 +60,9 @@ class FactWriter final : public ImageFactSink, public ClassFactSink, public Call
     std::function<void()> consume_;
     bool member_calls_{};
     X64Abi abi_{X64Abi::unsupported};
+    enum class Arguments { unknown, registers, ambiguous };
+    std::unordered_map<std::uint64_t, Arguments> procedures_;
+    std::unordered_map<std::uint64_t, std::optional<std::uint64_t>> incremental_;
     std::vector<Extent> thunk_ranges_;
     std::vector<std::uint64_t> stub_targets_;
     std::map<std::string, std::optional<std::uint16_t>, std::less<>> primary_slots_;
@@ -71,7 +78,7 @@ class FactWriter final : public ImageFactSink, public ClassFactSink, public Call
     }
     unsigned unit_shard(const std::string& unit) const;
     std::optional<std::string> instance(const std::string& function) const;
-    void signature(const CallSignature&, const std::string& locator, const std::string& unit,
+    bool signature(const CallSignature&, const std::string& locator, const std::string& unit,
                    const std::string& function, const DebugCallSite* site);
 };
 } // namespace peelf::index

@@ -399,20 +399,24 @@ void associate_object_lines(Database& db, const Plan& plan) {
                       -length(o.name)-1)='/'||o.name COLLATE NOCASE))<>1);
         DELETE FROM object_line WHERE line_id IN (
             SELECT line_id FROM object_line GROUP BY line_id HAVING count(*)>1);
+        INSERT INTO object_entry
+            SELECT o.* FROM object_line o JOIN line_instance a USING(line_id,instance_id)
+            WHERE a.attribution='exact';
+        DELETE FROM object_line WHERE line_id IN (SELECT line_id FROM object_entry);
         DELETE FROM line_instance AS a WHERE a.attribution='ambiguous' AND EXISTS (
             SELECT 1 FROM object_line o WHERE o.line_id=a.line_id AND o.instance_id<>a.instance_id);
         UPDATE line_instance SET attribution='exact'
             WHERE (line_id,instance_id) IN (SELECT line_id,instance_id FROM object_line);
         WITH identified AS (
             SELECT i.definition_id,l.source_id,l.line,l.col,o.linkage
-            FROM object_line o JOIN instance i ON i.id=o.instance_id
+            FROM object_attribution o JOIN instance i ON i.id=o.instance_id
             JOIN line_span l ON l.id=o.line_id WHERE i.start=l.start
             GROUP BY i.definition_id HAVING count(*)=1
         )
         UPDATE definition AS d SET source_id=p.source_id,line=p.line,col=p.col
             FROM identified p WHERE d.id=p.definition_id AND d.source_id IS NULL AND NOT d.line;
         INSERT INTO name
-            SELECT i.definition_id,'linkage',min(o.linkage) FROM object_line o
+            SELECT i.definition_id,'linkage',min(o.linkage) FROM object_attribution o
             JOIN instance i ON i.id=o.instance_id GROUP BY i.definition_id
             HAVING count(DISTINCT o.linkage)=1 ON CONFLICT DO NOTHING;
     )sql");

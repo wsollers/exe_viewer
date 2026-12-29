@@ -89,7 +89,8 @@ struct Capture {
     std::vector<std::pair<Address, Address>> processed;
 
     auto scan(const Image& image, const Bytes& bytes, std::span<const Extent> ranges = {},
-              decltype(&scan_transfers) scanner = scan_transfers) {
+              decltype(&scan_transfers) scanner = scan_transfers,
+              const peelf::index::RegisterOnlyCall& register_only = {}) {
         return scanner(
             image, bytes, ranges, [&](const Transfer& row) { rows.push_back(row); },
             [&](Address start, Address end, std::string_view reason) {
@@ -97,7 +98,8 @@ struct Capture {
             },
             [&](Address start, Address end) { processed.emplace_back(start, end); },
             [&](const CodeAddressUse& use) { uses.push_back(use); },
-            [&](const peelf::index::PointerFact& fact) { pointers.push_back(fact); });
+            [&](const peelf::index::PointerFact& fact) { pointers.push_back(fact); },
+            register_only);
     }
 
     auto functions(const Image& image, const Bytes& bytes, std::span<const Extent> ranges) {
@@ -535,6 +537,39 @@ TEST(IndexTransfers, OnlyPrivateWin64IncomingHomesSurviveNestedCalls) {
         if (!expose) {
             EXPECT_EQ(reload->source_position, 0u);
             EXPECT_FALSE(input(c.rows[0], "stack", 2));
+        }
+    }
+}
+
+TEST(IndexTransfers, LocalAddressNeedsBoundedDirectCalleeAndPrivateFrameOnEveryPath) {
+    for (bool expose : {false, true}) {
+        for (bool bounded : {false, true}) {
+            Bytes bytes{0x48, 0x83, 0xec, 0x38,             // sub rsp,56
+                        0x48, 0x8d, 0x05, 0x35, 0,    0, 0, // lea rax,[0x1040]
+                        0x48, 0x89, 0x44, 0x24, 0x20,       // save above shadow space
+                        0x48, 0x89, 0x44, 0x24, 0x18,       // save in shadow space
+                        0x74, 0x05};                        // skip one instruction
+            if (expose)
+                bytes.insert(bytes.end(), {0x48, 0x8d, 0x4c, 0x24, 0x20}); // lea rcx,[rsp+32]
+            else
+                bytes.insert(bytes.end(), {0xb9, 1, 0, 0, 0});       // mov ecx,1
+            bytes.insert(bytes.end(), {0xe8, 0x0f, 0, 0, 0,          // call 0x1030
+                                       0x48, 0x8b, 0x4c, 0x24, 0x18, // reload shadow slot
+                                       0xff, 0x54, 0x24, 0x20});     // call [rsp+32]
+            Image image(Architecture::X86_64, bytes.size(), 0x140000000);
+            image.format_ = peelf::Format::PE;
+            Capture c;
+            ASSERT_TRUE(c.scan(image, bytes, {}, scan_transfers,
+                               [&](Address target) { return bounded && target == 0x1030; }));
+            ASSERT_EQ(c.rows.size(), 3u);
+            const auto& call = c.rows.back();
+            ASSERT_EQ(call.kind, "indirect_call");
+            ASSERT_TRUE(call.operand);
+            EXPECT_EQ(call.operand->address,
+                      bounded && !expose ? std::optional<Address>(0x1040) : std::nullopt);
+            const auto* shadow = input(call, "gpr", 0);
+            ASSERT_TRUE(shadow);
+            EXPECT_EQ(shadow->kind, "stack_load");
         }
     }
 }

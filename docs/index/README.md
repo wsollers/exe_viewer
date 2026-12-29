@@ -818,8 +818,10 @@ relocations to one symbol. The PDB must corroborate the unit, name, public
 linkage at that entry, procedure extent, source path and checksum, line, column
 and relative PC. For a local COFF procedure the linkage witness instead requires
 a unique matching static map entry and object owner (`object_line.map_line`).
-`object_input` records the hash check; `object_line` links a matched line and
-instance to the symbol index and record offsets. A verified file alone does
+`object_input` records the hash check. `object_line` records disambiguated
+lines; `object_entry` corroborates already-exact entry lines. Their union
+`object_attribution` links each match to its instance, symbol index and
+record offsets. A verified file alone does
 not certify every contribution. Unsupported objects (including compiler IR)
 and mismatches are not evidence of removal. A declared object that disagrees
 with its DBI module yields `object_unit_conflict` and cannot resolve a fold

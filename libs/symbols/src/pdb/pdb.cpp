@@ -4133,7 +4133,7 @@ class PdbCallVisitor {
     const PdbTypeIndex& types_;
     index::Counts functions_, signatures_, sites_, callers_, callees_, thunks_;
 
-    void signature(std::uint32_t off, std::uint64_t start, std::uint64_t size, std::uint32_t id,
+    bool signature(std::uint32_t off, std::uint64_t start, std::uint64_t size, std::uint32_t id,
                    index::CallSignature& result, std::span<const PdbParameter> locals = {}) {
         ++signatures_.read;
         const auto end = size ? std::optional{start + size} : std::nullopt;
@@ -4141,12 +4141,12 @@ class PdbCallVisitor {
             ++signatures_.skipped;
             scope_.gap(signatures_.family, off, "missing-call-type",
                        "CodeView procedure type or IPI function ID with a type", start, end);
-            return;
+            return false;
         }
         switch (PdbCallDecoder(types_.tpi).read(id, result, locals)) {
         case PdbCallDecoder::Status::Complete:
             ++signatures_.emitted;
-            break;
+            return true;
         case PdbCallDecoder::Status::Unsupported:
             ++signatures_.unsupported;
             scope_.gap(signatures_.family, off, "unresolved-call-type",
@@ -4163,6 +4163,7 @@ class PdbCallVisitor {
                        "Acyclic callable types within signature expansion budget", start, end);
             break;
         }
+        return false;
     }
 
     [[nodiscard]] bool malformed(index::Counts& counts, std::uint32_t off, const char* code) {
@@ -4310,7 +4311,9 @@ class PdbCallVisitor {
                   std::span<const PdbParameter> locals) {
         ++functions_.read;
         index::FunctionType result;
-        signature(off, fn.start, fn.size, type, result.signature, locals);
+        if (signature(off, fn.start, fn.size, type, result.signature, locals) &&
+            fn.kind == "standalone" && fn.size)
+            result.complete_entry = fn.start;
         if (!type) {
             ++functions_.skipped;
             return;

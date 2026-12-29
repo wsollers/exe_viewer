@@ -73,6 +73,9 @@ struct ScanStats {
     std::uint64_t processed{}, unread{}, instructions{};
 };
 
+// Affirmative only for a direct Win64 target RVA known to use no stack arguments.
+using RegisterOnlyCall = std::function<bool(std::uint64_t)>;
+
 // sorted contains distinct extents ordered by start; overlaps are allowed. processed
 // counts decoded bytes and unread counts skipped bytes, including file-backed
 // executable ELF PT_LOAD bytes outside executable sections. Callbacks are synchronous,
@@ -86,7 +89,8 @@ struct ScanStats {
     const std::function<void(std::uint64_t start, std::uint64_t end, std::string_view reason)>& gap,
     const std::function<void(std::uint64_t start, std::uint64_t end)>& processed_range = {},
     const std::function<void(const CodeAddressUse&)>& use = {},
-    const std::function<void(const PointerFact&)>& pointer = {});
+    const std::function<void(const PointerFact&)>& pointer = {},
+    const RegisterOnlyCall& register_only = {});
 
 // Scan only the union of recorded body RVAs, accounting for unmapped portions as
 // gaps. Exact aliases count once; other overlaps retain ambiguous ownership.
@@ -98,7 +102,8 @@ struct ScanStats {
     const std::function<void(std::uint64_t start, std::uint64_t end, std::string_view reason)>& gap,
     const std::function<void(std::uint64_t start, std::uint64_t end)>& processed_range = {},
     const std::function<void(const CodeAddressUse&)>& use = {},
-    const std::function<void(const PointerFact&)>& pointer = {});
+    const std::function<void(const PointerFact&)>& pointer = {},
+    const RegisterOnlyCall& register_only = {});
 
 // For a referenced, unowned destination selected by the caller. Inspect just
 // the instruction at rva, without resynchronizing or claiming coverage. Only
