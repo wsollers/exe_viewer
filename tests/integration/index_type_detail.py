@@ -479,6 +479,10 @@ struct Loc { virtual int go(int x) { sink = 3; return x + 3; } };
 struct Lam { virtual int go(int x) { sink = 4; return x + 4; } };
 struct Ano { virtual int go(int x) { sink = 5; return x + 5; } };
 namespace { struct Hidden : Ano { int go(int x) override { sink = 6; return x + 6; } }; }
+struct Multi { virtual int go(int x) { sink = 9; return x + 9; } };
+namespace { namespace {
+struct Nested : Multi { int go(int x) override { sink = 10; return x + 10; } };
+} }
 template<class F> struct Holder : Lam {
     F f; Holder(F x) : f(x) {} int go(int x) override { return f(x); }
 };
@@ -486,16 +490,17 @@ __declspec(noinline) int call_named(Named* p, int x) { return p->go(x) + 1; }
 __declspec(noinline) int call_local(Loc* p, int x) { return p->go(x) + 2; }
 __declspec(noinline) int call_lambda(Lam* p, int x) { return p->go(x) + 3; }
 __declspec(noinline) int call_anon(Ano* p, int x) { return p->go(x) + 4; }
+__declspec(noinline) int call_nested(Multi* p, int x) { return p->go(x) + 5; }
 template<class F> int with(F f) { Holder<F> h(f); return call_lambda(&h, 1); }
 int local_user() {
     struct Inner : Loc { int go(int x) override { sink = 7; return x + 7; } };
     Inner i; return call_local(&i, 1);
 }
 int main() {
-    Named n; NamedImpl m; Loc l; Lam a; Ano o; Hidden h;
+    Named n; NamedImpl m; Loc l; Lam a; Ano o; Hidden h; Multi u; Nested v;
     int s = call_named(&n, 1) + call_named(&m, 1) + call_local(&l, 1) + local_user();
     return s + call_lambda(&a, 1) + with([](int x) { sink = 8; return x + 8; })
-             + call_anon(&o, 1) + call_anon(&h, 1);
+             + call_anon(&o, 1) + call_anon(&h, 1) + call_nested(&u, 1) + call_nested(&v, 1);
 }
 """, encoding="ascii")
     subprocess.run(["cl", "/nologo", "/Od", "/MTd", "/Z7", "/GS-", "local.cpp",
@@ -515,6 +520,7 @@ int main() {
         for caller, base, derived in (("call_named", "Named", "NamedImpl"),
                                       ("call_lambda", "Lam", "Holder<"),
                                       ("call_anon", "Ano", "Hidden"),
+                                      ("call_nested", "Multi", "Nested"),
                                       ("call_local", "Loc", "Inner")):
             row, _ = site_query(exe, output, "image-1", "callees-of", name=caller, gap_detail="grouped")
             missing = label == "partial" and caller == "call_anon"

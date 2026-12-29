@@ -325,6 +325,24 @@ std::string_view Reader::msvc_name(Address va) {
     const auto name = name_at(va + 2 * width_);
     if (name.size() < 7 || !(name.starts_with(".?AV") || name.starts_with(".?AU")))
         return {};
+    // In .?AUNested@?A0x1234abcd@1@ the type is name 0 and the repeated
+    // anonymous namespace is name 1. Other scopes can change that numbering.
+    constexpr std::string_view backref = "@1@";
+    if (name.ends_with(backref)) {
+        constexpr std::string_view prefix = "@?A0x";
+        constexpr std::string_view identifier =
+            "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz_$0123456789";
+        const auto scope = name.find('@', 4);
+        const auto type = name.substr(4, scope - 4);
+        const auto suffix = name.substr(scope);
+        if (type.empty() || (type.front() >= '0' && type.front() <= '9') ||
+            type.find_first_not_of(identifier) != type.npos || !suffix.starts_with(prefix) ||
+            suffix.size() != prefix.size() + 8 + backref.size() ||
+            suffix.substr(prefix.size(), 8).find_first_not_of("0123456789abcdefABCDEF") !=
+                name.npos)
+            return {};
+        return name;
+    }
     // A function-local class ends in its enclosing function signature,
     // e.g. .?AUInner@?1??local_user@@YAHXZ@. Keep the entire scope.
     if (!name.ends_with("@@")) {

@@ -253,6 +253,43 @@ TEST(IndexClassFacts, MsvcUsesDirectPreorderEdgesAndKeepsSecondaryAndFoldedSlots
     }
 }
 
+TEST(IndexClassFacts, MsvcNestedAnonymousScopeKeepsTheLocatorAndRejectsInvalidBackReferences) {
+    Fixture f(Format::PE);
+    f.u32(0x208, 1);
+    f.ref(0x20c, 0x220);
+    f.ref(0x220, 0x240);
+    f.base(0x240, 0x100, 0);
+    f.locator(0x280, 0x100, 0x200);
+    f.ptr(0x300, f.va(0x280));
+    f.ptr(0x308, f.code());
+    f.ptr(0x310, f.code() + 8);
+    f.fixup(0x308);
+    f.fixup(0x310);
+    constexpr std::string_view name = ".?AUNested@?A0x1234abcd@1@";
+    f.text(0x110, name);
+    Capture result;
+    ASSERT_TRUE(visit_class_facts(f, f.bytes, result));
+    ASSERT_EQ(result.classes.size(), 1u);
+    EXPECT_EQ(result.classes.front().raw_name, name);
+    ASSERT_EQ(result.tables.size(), 1u);
+    EXPECT_EQ(result.tables.front().locator_rva, 0x1280u);
+    EXPECT_EQ(result.tables.front().class_rva, 0x1100u);
+    ASSERT_EQ(result.slots.size(), 2u);
+    EXPECT_EQ(result.slots[1].target_rva, 0x108u);
+
+    for (auto invalid :
+         {".?AUNested@?A0x1234abcg@1@", ".?AUNested@?A0x1234abc@1@", ".?AUNested@?A0x1234abcd@2@",
+          ".?AUNested@More@?A0x1234abcd@1@", ".?AU@?A0x1234abcd@1@", ".?AU1@?A0x1234abcd@1@"}) {
+        SCOPED_TRACE(invalid);
+        f.text(0x110, invalid);
+        Capture rejected;
+        ASSERT_TRUE(visit_class_facts(f, f.bytes, rejected));
+        EXPECT_TRUE(rejected.classes.empty());
+        EXPECT_TRUE(rejected.tables.empty());
+        EXPECT_TRUE(rejected.lost(ClassFactFamily::Vtable, ClassLossKind::Malformed));
+    }
+}
+
 TEST(IndexClassFacts, MsvcAdjacentPublicsDoNotStealThePreviousLastSlotOrRequireRtti) {
     for (bool wide : {false, true}) {
         Fixture f(Format::PE, wide);
