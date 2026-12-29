@@ -23,6 +23,7 @@ the stated inputs. **Unverified** means code exists but that acceptance case has
 | [ABI arguments and pointer flow](#destination-and-argument-evidence) | Checked x64 register, stack, aggregate uncertainty, return, forwarding, callback and store witnesses | Unverified | Not a complete argument list, memory history or lifetime proof |
 | [Control flow and exceptions](#control-flow-and-exceptions) | Checked MSVC x64 Debug and optimized switch fallthrough, C++ and SEH handlers, reassigning loops, catch-body calls and repeated parallel exports | Switches and loops only; landing pads are not read | A permitted transfer is not an observed throw. Unsupported handlers and unreadable jumps keep their function open |
 | [Imported targets](#imported-targets-and-providers) | Checked MSVC x64 Debug and optimized EXE/DLL sets: named, ordinal, delay and forwarded imports, imported virtual slots, and pinned, unpinned, wrong and missing providers | Import targets and providers not recorded | A listed DLL is a possible provider, not the module the loader chose |
+| [Windows DLL provider predictions](#windows-dll-provider-predictions) | [MSVC x64 fixture](../../tests/integration/index_loader.py) covers competing DLLs, search order, incomplete contexts, forwarders, delay loads and proof conflicts | No ELF loader model | Conditional on a declared target, never an observed load |
 | [Pointer paths](#pointer-paths) | Checked MSVC x64 Debug and optimized callbacks through arguments, results, fields, globals and DLL boundaries, with controls for replaced, late, unrelated and uncalled values | Unverified | Candidates only. Not a list of all writers, nor which one was last |
 | [Narrowing by the calling class](#narrowing-by-the-calling-class) | Checked MSVC x64 Debug and optimized sibling, multiple and virtual bases, folded callers, constructors, adjusted receivers, `/GR-` classes and two images | Call sites already carry the DWARF receiver type | Only a complete RTTI layout excludes a table. The call stays open |
 | [Runtime choices](#runtime-choices) | Checked MSVC x64 conditional branches, moves, partial and duplicate targets, table cells, receiver slots and two-way walks | Unverified | Static paths only. Neither a live choice nor an exhaustive path predicate |
@@ -1206,9 +1207,8 @@ The `import_provider` view says how far each import could be followed:
 | `export_not_found` | The module has no such name or ordinal. |
 | `library_not_recorded` | The import names no module. This includes ELF. |
 
-None of them says what the Windows loader selects. Search order, API sets,
-side-by-side redirection and hooks are not modeled. `export_forward` stores each
-forwarder and `export_binding` the result of following it, over at most 32
+These statuses are independent of [Windows DLL provider predictions](#windows-dll-provider-predictions).
+`export_forward` stores each forwarder and `export_binding` the result of following it, over at most 32
 forwarders in listed modules. A longer chain, a cycle or a missing module reaches
 no body: `forwarder_not_resolved`. If two listed modules share a name, both are
 followed and neither is verified. Their bodies are possible targets, but not a
@@ -1228,6 +1228,129 @@ other table is known.
 
 Not covered: ELF, where an import names no library; `GetProcAddress` results that
 are stored before they are called; and functions looked up by ordinal at run time.
+
+### Windows DLL provider predictions
+
+`import-providers` asks which file would supply a **PE import slot** on a
+declared Windows target. It does not run the program, load a DLL, search the
+host's directories or `PATH`, or read its loader state. The model uses the
+supplied images and target facts, not the order of `images` in the manifest.
+It does not predict arbitrary `LoadLibrary` or `GetProcAddress` calls.
+
+For example, suppose `app` imports `work` from `plug.dll`. The build supplies
+two copies, `a` and `b`, both exporting `work`. Pin the EXE and both DLLs with
+their actual `sha256` values in `images`; supply matching PDBs for body detail.
+Add this top-level member to the [build manifest](#build-inventory) before
+exporting in either mode:
+
+```json
+{
+  "loader_contexts": [{
+    "id": "application", "application": "app", "app_type": "unpackaged",
+    "windows_build": 19045, "safe_search": true, "dll_directory": null,
+    "dll_redirection": {"complete": true},
+    "sxs": {"complete": true},
+    "loaded_modules": {"complete": true},
+    "known_dlls": {"complete": true},
+    "application_directory": {"path": "C:\\app", "files": {"plug.dll": "a"}, "complete": true},
+    "system_directory": {"path": "C:\\Windows\\System32", "files": {"plug.dll": "b"}, "complete": true}
+  }]
+}
+```
+
+Send these JSON Lines to `peelf-index query --output DIR`. For the last
+request substitute the actual `site` from `callees-of` in `app`.
+
+```jsonl
+{"request":"which","scope":"app","question":"import-providers","library":"plug.dll","name":"work","context":"application"}
+{"request":"number","scope":"build","question":"import-providers","library":"plug.dll","ordinal":7}
+{"request":"call","scope":"app","question":"call-targets","site":"0000000000001030"}
+```
+
+With ordinary search flags, the first request predicts `provider_image_id:"a"`
+at `stage:"application_directory"`. The system copy is still in `candidates`.
+Omit `sxs` and the answer is `open` with `reason:"sxs_not_declared"`: an
+earlier stage could change the result. Omit `system_directory` instead and
+the earlier hit still stands.
+
+**Declaring the search.** Each context needs a unique `id`, an `application`
+image ID and `app_type` (`unpackaged`, `packaged_desktop` or `uwp`). A listing's
+`path` is a label, never a directory to open. `files` maps ASCII module base
+names (case-insensitive; `.dll` added if no extension) to image IDs. A null
+value means the target has the file but the build does not supply it.
+`{"complete":true}` declares an empty listing. A name missing from a listing
+without `complete:true` is **unknown**, not absent. The search stops at
+such a gap or an undeclared stage, but only if it reaches it. It also stops
+at the first matching file, even if unsupplied, unpinned, incompatible or
+missing the requested export.
+
+1. Check `dll_redirection`, `api_sets` for `api-`/`ext-` contracts, `sxs`
+   (omit for UWP), `loaded_modules` and `known_dlls`. Only `api_sets` and
+   `sxs` accept per-importer overrides such as
+   `"requesters":{"app":{"plug.dll":"a"}}`. A redirection that conflicts
+   with a known DLL stays open.
+2. Search `package_graph` (an ordered array of listings) for packaged apps
+   and for unpackaged apps from Windows build 22000. If the build number
+   could change the outcome, omitting it leaves the answer open. Packaged
+   apps then search `application_directory` and `system_directory` only.
+3. The ordinary unpackaged search starts with `application_directory`.
+   With `dll_directory:null`, `safe_search:true` puts `current_directory`
+   after `system_directory`, `system16_directory` and `windows_directory`;
+   `false` puts it before those three. `dll_directory:""` removes the
+   current directory; a listing replaces it immediately after the application
+   directory. `path` is the final ordered array of listings. Use `[]` for
+   a known-empty array. Do not supply unpackaged-only settings for packaged apps.
+
+The importing PE's `DependentLoadFlags` can restrict ordinary unpackaged
+imports to the application directory (`0x200`), system directory (`0x800`)
+or both. Unreadable or unsupported flags stop the directory search. A delay
+import needs `delay_load` with `standard_helper:true` and
+`search_changes:false`; declare its own `loaded_modules` listing for the
+later search. Startup loads matter too. If competing requests can load
+different copies first, the result can be `open` with `load_order_dependent`.
+
+**Reading the evidence.** Scope by importing image or `build`. Filter by
+`library` (case-insensitive), `name` (exact), `ordinal` (nonnegative integer),
+`import_id` or `context`. Each result describes one import and context:
+
+- `candidates` can include supplied name matches (`module_name`) and declared
+  locations (`declared_location`). The same file can appear under both.
+  Do not infer the search order or selected path from this list. Read
+  `hops` for the selected module and up to 32
+  forwarders, each with its own requester and search. `provider_image_id`
+  names the first file; `target_image_id` owns the final export. A predicted
+  export need not have a unique `body_id`.
+- `status:"predicted"` has `confidence:"inferred"` and
+  `basis:"declared_loader_context"`. It requires verified, hash-pinned PE
+  images of the same machine, an established path to the importer and
+  complete relevant import and export inventories. Read `assumptions`: the context
+  matches the target, no other same-name module loads first, default load
+  policy applies, images and exports are unchanged and the module loads.
+  Compared with `phase:"startup"`, `phase:"delay"` also assumes an unhooked
+  helper and unchanged search state. `import-providers` always reports
+  `runtime_proof:false` and `exhaustive:false`.
+- `status:"open"` gives a `reason`; a known first file can survive a failed
+  forwarder. An importer not established in the process has a null `phase`.
+  Without any contexts, each PE slot has one open row with null `context_id`,
+  `loader_context_not_declared`, name candidates and no hops.
+
+With contexts, `call-targets` adds `loader_predictions` for the site's own
+import and imports reached through `external_targets`. For candidates and
+hops, pass a prediction's `import_id` and `context_id` to `import-providers`
+as `import_id` and `context`. Predictions never remove candidate bodies or
+upgrade a call proof. Even with `a` predicted, the two copies alone leave
+`runtime_choice:false`; an `external_targets` entry for that import still
+has `provider_status:"ambiguous"`. A [program choice](#runtime-choices)
+between a local body and the import is independent of the DLL search.
+A contradiction in any declared context, even at a forwarder, can withdraw
+an otherwise exact `import_binding` proof (`proof_status:"open"`,
+`proof_reason:"loader_context_conflict"`). An undeclared stage alone cannot.
+
+`--capabilities` describes the tool, not an existing index. Check `sqlite_schema`
+for `loader_answer` and `loader_candidate`; `loader_hop` preserves the chain.
+Older publications without `loader_answer` reject `import-providers` and omit
+`loader_predictions` from `call-targets`. New exports without contexts also
+omit that field. Re-export to a fresh directory to add or change contexts.
 
 ### Entry points and address uses
 
@@ -1269,8 +1392,9 @@ selection by source line or digest still need an audit.
 thunks. `dependencies` returns `dependency_provider` rows: every matching manifest
 basename (case-sensitive for ELF), or an explicit missing provider. `file_offset`
 identifies the descriptor or dynamic record in file order. Even a unique, compatible,
-digest-pinned basename is only a candidate. No loader search, automatic discovery
-or assignment of an ELF symbol to the first library takes place. Check the
+digest-pinned basename is only a candidate. `dependencies` does not apply the
+[PE loader model](#windows-dll-provider-predictions), discover files or assign
+an ELF symbol to the first library. Check the
 `dependencies` coverage denominator and gaps before interpreting an empty list.
 
 `caller-inventory` reports physical counts and the first blocking reason per
@@ -1357,6 +1481,8 @@ containing JSON file. `images[]` entries take `id`, `path`, optional `debug`, `s
 `id` (for example `pdb:8`), `path`, digest including algorithm prefix, `compilation`
 (`compiled` or `excluded`), and optional `object` and `library`. `remap` at build level
 maps original prefixes to replacements; the longest match wins and both paths survive.
+The optional top-level [`loader_contexts`](#windows-dll-provider-predictions)
+array describes target processes separately from the files to index.
 
 Audit units can also supply `definitions` on a lowercase `sha256:` source.
 Each entry needs `definition`, `compiler_id` unique in the unit, a positive
@@ -1457,9 +1583,25 @@ operational, not logical identity. Compare **canonical rows,
 query results and logical digests**, not database file bytes. Private staged files, a
 shard receipt or a database without a finished `manifest.json` are not a published index.
 Use a fresh destination for each attempt on a filesystem supporting hard links.
-The producer and up to `min(threads - 1, shards)` SQLite writers overlap. Parsing
-and final merge are sequential. Independent `K/N` processes currently re-read inputs
-and persist only their assigned rows. A thread budget is not a speedup guarantee.
+
+`--threads N` (default 1) shares one budget across image extraction, transfer
+scans and SQLite writers. At most eight writer lanes take up to a third of
+the budget, never more than the active shard count. Up to 16 extraction
+workers handle windows of at most four image/companion pairs totaling at
+most 512 MiB of input; a larger pair runs alone. This is not a memory cap.
+Spare workers can scan transfer batches for the largest pair on supported
+x64 inputs and, in functions mode, x86. Audit splits use decoded entries that no body
+spans. Bounded buffers drain in input order, preserving evidence order and
+logical results. A positive `--max-records` serializes extraction to spend
+one shared allowance in manifest order. Final merge is sequential.
+Independent `K/N` processes re-read inputs and persist only their assigned rows.
+
+Use `--timings phases` on `export` or `merge` for one JSON line per completed
+phase on **stderr**, for example `{"phase":"extract","elapsed_us":1250}`.
+Times are per phase in microseconds, not cumulative or part of the index.
+A full export reports `plan`, `extract`, `finish_shards`, `merge`, `associate`,
+`resolve_calls`, `validate`, `digest`, `publish`, in order. `--shard K/N`
+stops after `finish_shards`; a separate `merge` skips `extract` and `finish_shards`.
 
 `manifest.json` records the producer, inputs, per-shard hashes, logical digest,
 SQLite SHA-256, normalized `counts` and a per-image `coverage` array. Its raw counts
