@@ -839,10 +839,11 @@ selection, **not** just that the proof is open. `choices[].choice_basis` explain
 - `caller_input`: different recorded sites or selected addresses at one site supplying different destinations to the same incoming parameter. Follow `argument_image_id`, `argument_site` and `argument_id` back to `argument_registers` at the supplying call. Compare RVAs within each image, not across clients. Competing writes to shared storage alone cannot establish a last writer or a runtime split.
 - `receiver_slot`: different tables and destinations for **one** signature and operand. `receiver_paths` preserves `type_evidence_id`, `type_instance_id`, load sites, displacement, table, slot, provider, target and available selector/constructor stores. Different folded owners alone, or multiple offsets reaching one body, are not choices.
 
-Two listed modules with the same name are alternative providers, not a choice:
-the loader takes one, whichever branch or object the program uses. If two
-tables, cells or callers lead to the same import, its candidate bodies in both
-copies leave `runtime_choice:false` and `provider_status:"ambiguous"`. A local
+The dispatch check conservatively treats same-named modules across the build
+as alternative providers. It does not decide whether the files can coexist
+or whether different importers select the same copy. If two tables, cells
+or callers lead to the same import, the two copies alone leave
+`runtime_choice:false` and `provider_status:"ambiguous"`. A local
 body next to that import, two different imports, or modules with different names
 can still be a choice. An imported function stored in an object by a caller has
 no link back to that caller, so `caller_input` does not count it.
@@ -1379,16 +1380,19 @@ different copies first, the result can be `open` with `load_order_dependent`.
   Compared with `phase:"startup"`, `phase:"delay"` also assumes an unhooked
   helper and unchanged search state. `import-providers` always reports
   `runtime_proof:false` and `exhaustive:false`.
-- `status:"open"` gives a `reason`; a known first file can survive a failed
-  forwarder. An importer not established in the process has a null `phase`.
+- `status:"open"` gives a `reason`. The first `provider_image_id` can still
+  be known if a forwarder fails or the result is `export_not_recorded`.
+  The index omits data exports, so this reason does not prove the export
+  is absent. An importer not established in the process has a null `phase`.
   Without any contexts, each PE slot has one open row with null `context_id`,
   `loader_context_not_declared`, name candidates and no hops.
 
 With contexts, `call-targets` adds `loader_predictions` for the site's own
 import and imports reached through `external_targets`. For candidates and
 hops, pass a prediction's `import_id` and `context_id` to `import-providers`
-as `import_id` and `context`. Predictions never remove candidate bodies or
-upgrade a call proof. Even with `a` predicted, the two copies alone leave
+as `import_id` and `context`. Predictions never remove candidate bodies,
+redirect `walk-functions` to a differently named host DLL or upgrade a call
+proof. Even with `a` predicted, the two copies alone leave
 `runtime_choice:false`; an `external_targets` entry for that import still
 has `provider_status:"ambiguous"`. A [program choice](#runtime-choices)
 between a local body and the import is independent of the DLL search.
