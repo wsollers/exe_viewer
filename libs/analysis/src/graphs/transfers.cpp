@@ -1065,7 +1065,7 @@ Result<ScanStats> scan(const IBinaryImage& image, std::span<const std::uint8_t> 
     const BodyIndex bodies(sorted, scope);
     std::optional<CodePaths> paths;
     if (const auto abi = x64_abi(image); abi != X64Abi::unsupported)
-        paths.emplace(image, image_bytes, abi == X64Abi::sysv, hints, [&](Address rva) {
+        paths.emplace(image, image_bytes, abi == X64Abi::sysv, sorted, hints, [&](Address rva) {
             return (bodies.starts_at(rva) && !hints.fragments.contains(rva)) ||
                    (image.entry_point() >= image.image_base() &&
                     image.entry_point() - image.image_base() == rva);

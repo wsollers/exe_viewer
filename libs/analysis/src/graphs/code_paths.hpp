@@ -61,7 +61,8 @@ struct HandlerExposure {
 // Control flow that a linear decode cannot know when it reaches an instruction:
 // loops, switch targets, and labels with predecessors outside the visible edges.
 // The first pass keeps branches and written locations of one run at a time, not
-// instructions. A run is code between two resets of the operand flow.
+// instructions. A run is code between two resets of the operand flow. One body can
+// hold several runs, for instance around bytes that do not decode.
 class CodePaths {
     using Rva = std::uint64_t;
     static constexpr std::size_t max_run = 1u << 18;
@@ -89,9 +90,12 @@ class CodePaths {
         std::int64_t offset{};
         unsigned width{};
         bool known{}, sign{};
+        Extent narrow{}; // Byte or word table that chose the entry.
     };
     struct Limit {
         Rva max{}, site{};
+        Extent table{}; // Byte or word table the value came from.
+        Rva base{};     // Token of the base of that table, if it is not known.
     };
     struct Switch {
         Rva site{}, guard{};
@@ -104,9 +108,9 @@ class CodePaths {
     using Entry = std::function<bool(Rva)>;
 
     CodePaths(const IBinaryImage& image, std::span<const std::uint8_t> bytes, bool sysv,
-              const ControlHints& hints, Entry entry)
-        : image_(image), bytes_(bytes), base_(image.image_base()), sysv_(sysv), hints_(hints),
-          entry_(std::move(entry)), labels_(hints.labels), guarded_(hints.guarded) {}
+              std::span<const Extent> bodies, const ControlHints& hints, Entry entry)
+        : image_(image), bytes_(bytes), base_(image.image_base()), sysv_(sysv), bodies_(bodies),
+          hints_(hints), entry_(std::move(entry)), labels_(hints.labels), guarded_(hints.guarded) {}
 
     void visit(const cs_insn& insn, Rva site, bool reset) {
         if (reset || !started_)
@@ -149,15 +153,7 @@ class CodePaths {
                 const auto extent = run(s.site);
                 open_.push_back({extent.start, extent.end, unresolved});
             }
-        // An unresolved jump can enter any part of its function.
-        std::map<Rva, std::string_view> functions;
-        for (const auto& o : open_)
-            functions.emplace(primary(o.start), o.reason);
-        open_.clear();
-        for (const auto& r : runs_)
-            if (const auto it = functions.find(primary(r.start)); it != functions.end())
-                open_.push_back({r.start, r.end, it->second});
-        std::ranges::sort(open_, {}, &OpenFlow::start);
+        open_functions();
         std::ranges::sort(stores_, {}, &HandlerStore::handler);
         std::ranges::sort(exposures_, {}, &HandlerExposure::handler);
     }
@@ -222,10 +218,44 @@ class CodePaths {
                 visit(row);
     }
 
+    // An unresolved jump can enter any part of its function: every run of each
+    // body that contains it, and the separated parts of that function.
+    void open_functions() {
+        std::ranges::sort(open_, {}, &OpenFlow::start);
+        std::map<Rva, std::string_view> functions;
+        for (const auto& o : open_)
+            functions.emplace(primary(o.start), o.reason);
+        for (const auto& body : bodies_) {
+            const auto it = std::ranges::lower_bound(open_, body.start, {}, &OpenFlow::start);
+            if (it != open_.end() && it->start < body.end)
+                functions.emplace(primary(body.start), it->reason);
+            else if (hints_.opaque.contains(body.start))
+                functions.emplace(primary(body.start), "exception_handler");
+        }
+        open_.clear();
+        std::ranges::sort(runs_, {}, &Extent::start);
+        auto body = bodies_.begin();
+        Rva end = 0;
+        std::string_view reason;
+        for (const auto& r : runs_) {
+            for (; body != bodies_.end() && body->start <= r.start; ++body)
+                if (const auto it = functions.find(primary(body->start));
+                    it != functions.end() && body->end > end) {
+                    end = body->end;
+                    reason = it->second;
+                }
+            if (const auto it = functions.find(primary(r.start)); it != functions.end())
+                open_.push_back({r.start, r.end, it->second});
+            else if (r.start < end)
+                open_.push_back({r.start, r.end, reason});
+        }
+    }
+
     const IBinaryImage& image_;
     std::span<const std::uint8_t> bytes_;
     Rva base_{};
     bool sysv_{}, started_{}, overflow_{}, forms_code_{};
+    std::span<const Extent> bodies_;
     const ControlHints& hints_;
     Entry entry_;
     std::vector<Rva> labels_;
@@ -534,7 +564,8 @@ class CodePaths {
 
     // Read one bounded table through [base + index*scale + disp]. The base of
     // an MSVC table is the image itself. An unseen base is accepted as such
-    // only if the same register is later added and every entry is code.
+    // only if the same register is later added and every entry is code. Until a
+    // jump confirms that, no byte of the table is taken for data.
     std::optional<Cell> lookup(const cs_x86_op& op) {
         const auto& mem = op.mem;
         const auto scale = static_cast<unsigned>(mem.scale);
@@ -574,6 +605,10 @@ class CodePaths {
             return {};
         out.rva = *table;
         out.origin = cell(base).token;
+        // Two tables of one switch share their base.
+        if (limit->second.base && (scale < 4 || limit->second.base != out.origin))
+            return {};
+        out.narrow = limit->second.table;
         if (scale < 4) {
             const auto data = read(out.rva, static_cast<std::size_t>(out.count * scale));
             if (data.empty())
@@ -581,9 +616,9 @@ class CodePaths {
             Rva max = 0;
             for (std::size_t i = 0; i < data.size(); i += scale)
                 max = std::max<Rva>(max, scale == 1 ? data[i] : detail::rd16(data, i, false));
-            tables_.push_back({out.rva, out.rva + data.size()});
             auto selected = fresh();
-            limits_[selected.token] = {max, out.guard};
+            limits_[selected.token] = {
+                max, out.guard, {out.rva, out.rva + data.size()}, out.known ? 0 : out.origin};
             return selected;
         }
         return out;
@@ -609,8 +644,11 @@ class CodePaths {
                 return {};
             out.push_back(target);
         }
-        if (!data.empty())
+        if (!data.empty()) {
             tables_.push_back({c.rva, c.rva + data.size()});
+            if (c.narrow.end)
+                tables_.push_back(c.narrow);
+        }
         std::ranges::sort(out);
         out.erase(std::ranges::unique(out).begin(), out.end());
         return out;
@@ -696,7 +734,7 @@ class CodePaths {
         if (insn.id == X86_INS_JA || insn.id == X86_INS_JAE) {
             const bool equal = insn.id == X86_INS_JA;
             if (compare_.token && (equal || compare_.max))
-                limits_[compare_.token] = {compare_.max - (equal ? 0 : 1), compare_.site};
+                limits_[compare_.token] = {compare_.max - (equal ? 0 : 1), compare_.site, {}, 0};
             return;
         }
         const int to = dst.type == X86_OP_REG && x.op_count ? gpr(dst.reg) : -1;
@@ -756,7 +794,7 @@ class CodePaths {
             if (insn.id == X86_INS_AND && to >= 0 && to != 4 && src.type == X86_OP_IMM &&
                 src.imm >= 0 && std::cmp_less(src.imm, max_entries)) {
                 set(to, fresh());
-                limits_[cell(to).token] = {static_cast<Rva>(src.imm), site};
+                limits_[cell(to).token] = {static_cast<Rva>(src.imm), site, {}, 0};
                 return;
             }
             if (insn.id == X86_INS_ADD && to >= 0 && to != 4 && src.type == X86_OP_REG &&

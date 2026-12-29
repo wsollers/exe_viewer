@@ -157,9 +157,10 @@ class Paths {
 
     void run() {
         db_.exec(R"sql(
+            -- Values are possible targets, so an unpinned provider or forwarder will do.
             CREATE TEMP TABLE import_call AS
             SELECT b.image_id,b.site,b.target_image_id,b.target FROM import_binding b
-            WHERE b.verified=1 AND b.body_id IS NOT NULL;
+            WHERE b.body_id IS NOT NULL;
             CREATE INDEX temp.import_call_site ON import_call(image_id,site);
             CREATE INDEX temp.import_call_target ON import_call(target_image_id,target);
 

@@ -149,6 +149,29 @@ def check_static_callers(produce, request, root):
     assert [a["provider_image_id"], b["provider_image_id"]] == ["another", "provider"]
     assert a["reason"] == b["reason"] == "ambiguous_provider"
 
+    # Three functions walk 40,000 words each. The ranges overlap, so together
+    # they hold more cells than the image has words, plus one full table.
+    cells = 40000
+    large = data[:0x400] + bytearray(0x200 + cells * 8)
+    struct.pack_into("<I", large, opt + 56, 0x2000 + 0x1000 * (len(large) // 0x1000 + 1))
+    struct.pack_into("<I", large, opt + 248, 0x90)
+    struct.pack_into("<II", large, opt + 288, 0x200 + cells * 8, 0x2000)
+    struct.pack_into("<I", large, opt + 296, 0x200 + cells * 8)
+    large[0x200:0x290] = b"\xcc" * 0x90
+    large[0x440] = 1
+    for i in range(3):
+        start, table = 0x1000 + 48 * i, 0x2100 + 8 * i
+        code = b"\x48\x8d\x05" + struct.pack("<i", table - start - 7)
+        code += b"\x4c\x8d\x15" + struct.pack("<i", table + cells * 8 - start - 14)
+        # loop: cmp [rax],ecx; je found; add rax,8; cmp rax,r10; jne loop; ret; found: call [rax]; ret
+        code += bytes.fromhex("39 08 74 0a 48 83 c0 08 4c 39 d0 75 f3 c3 ff 10 c3")
+        large[0x200 + 48 * i:0x200 + 48 * i + len(code)] = code
+        struct.pack_into("<III", large, 0x400 + 12 * i, start, start + len(code), 0x2040)
+    with database(publish("table-cells", large, "--mode", "functions")) as db:
+        assert db.execute("SELECT count(*) FROM pointer_extent").fetchone() == (3,)
+        lost = db.execute("SELECT start FROM gap WHERE family='data_slots' AND code='table_cell_limit'").fetchall()
+        assert lost == [("0000000000002110",)], lost
+
 
 def check_msvc_arguments(graph, request):
     with database(graph) as db:

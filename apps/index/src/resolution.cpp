@@ -377,7 +377,8 @@ void assess_receivers(Database& db) {
 
 // Follow each export of a supplied module to a body. A forwarder leads to
 // another module by name, which the build may not supply, may supply twice or
-// may supply unpinned. Only the last export reached can name a body.
+// may supply unpinned. Only the last export reached can name a body. A chain of
+// more than 32 forwarders reaches none.
 void bind_exports(Database& db) {
     db.exec(R"sql(
         CREATE TEMP TABLE provider(name TEXT COLLATE NOCASE, image_id TEXT, machine TEXT, pinned INTEGER,
@@ -403,18 +404,18 @@ void bind_exports(Database& db) {
                e.target,e.body_id,1
         FROM temp.provider p CROSS JOIN temp.exported_body e ON e.image_id=p.image_id;
 
-        -- Each step names one of the recorded forwarders, so a cycle adds no row.
         WITH RECURSIVE chain(module_image_id,source_id,name,ordinal,machine,library,target_name,
-                             target_ordinal,verified) AS (
+                             target_ordinal,verified,depth) AS (
           SELECT p.image_id,f.evidence_id,f.name,f.ordinal,p.machine,f.library,f.target_name,
-                 f.target_ordinal,p.pinned
+                 f.target_ordinal,p.pinned,1
           FROM temp.provider p CROSS JOIN export_forward f ON f.image_id=p.image_id
           UNION
           SELECT c.module_image_id,c.source_id,c.name,c.ordinal,c.machine,f.library,f.target_name,
-                 f.target_ordinal,c.verified AND p.pinned
+                 f.target_ordinal,c.verified AND p.pinned,c.depth+1
           FROM chain c CROSS JOIN temp.provider p ON p.name=c.library AND p.machine=c.machine
           CROSS JOIN export_forward f ON f.image_id=p.image_id
            AND ((c.target_ordinal IS NULL AND f.name=c.target_name) OR f.ordinal=c.target_ordinal)
+          WHERE c.depth<32
         )
         INSERT INTO export_binding
         SELECT c.module_image_id,c.source_id,c.name,c.ordinal,e.image_id,e.export_id,e.raw_target,

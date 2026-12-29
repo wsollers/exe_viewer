@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: BSD-2-Clause
+#include <peelf/analysis/graphs/pe_exceptions.hpp>
 #include <peelf/analysis/graphs/transfers.hpp>
 
 #include <gtest/gtest.h>
@@ -48,6 +49,9 @@ class Image final : public peelf::IBinaryImage {
     }
     Address image_base() const noexcept override { return base_; }
     Address entry_point() const noexcept override { return base_ + 0x1000; }
+    const std::vector<peelf::PeRuntimeFunction>& pe_runtime_functions() const noexcept override {
+        return runtime;
+    }
     const std::vector<peelf::Section>& sections() const noexcept override { return code; }
     const std::vector<peelf::ElfSymbol>& elf_symbols() const noexcept override { return markers; }
     const std::vector<peelf::Segment>& segments() const noexcept override { return loads; }
@@ -61,6 +65,7 @@ class Image final : public peelf::IBinaryImage {
         return {};
     }
     std::vector<peelf::Section> code;
+    std::vector<peelf::PeRuntimeFunction> runtime;
     std::vector<peelf::Segment> loads;
     std::vector<peelf::ElfSymbol> markers;
     peelf::Format format_{peelf::Format::ELF};
@@ -1101,6 +1106,95 @@ TEST(IndexTransfers, UnresolvedJumpKeepsItsFunctionOpen) {
         EXPECT_EQ(stats->open[0].end, end);
         EXPECT_EQ(stats->open[0].reason, "unresolved_switch");
     }
+}
+
+TEST(IndexTransfers, UnresolvedJumpOpensItsFunctionAcrossBytesThatDoNotDecode) {
+    Bytes bytes{0x48, 0x8d, 0x05, 0x39, 0, 0, 0, // lea rax,[1040h]
+                0xff, 0xd0,                      // call rax
+                0xc3,                            // ret
+                0x06,                            // no x64 instruction
+                0x90,                            // nop
+                0xff, 0xe1};                     // jmp rcx
+    const auto end = 0x1000 + bytes.size();
+    const auto image = pe(bytes);
+    Capture c;
+    const auto stats = c.scan(image, bytes, std::array{Extent{0x1000, end}});
+    ASSERT_TRUE(stats);
+    const auto& call = *std::ranges::find(c.rows, "indirect_call", &Transfer::kind);
+    ASSERT_TRUE(call.operand);
+    EXPECT_FALSE(call.operand->address);
+    EXPECT_TRUE(std::ranges::contains(choices(c), std::nullopt));
+    ASSERT_EQ(stats->open.size(), 2u);
+    EXPECT_LE(stats->open[0].start, 0x1007u);
+    EXPECT_GT(stats->open[0].end, 0x1007u);
+    EXPECT_EQ(stats->open[1].end, end);
+
+    // The jump of another function says nothing about this one.
+    Capture apart;
+    const auto two =
+        apart.scan(image, bytes, std::array{Extent{0x1000, 0x100a}, Extent{0x100b, end}});
+    ASSERT_TRUE(two);
+    const auto& alone = *std::ranges::find(apart.rows, "indirect_call", &Transfer::kind);
+    ASSERT_TRUE(alone.operand);
+    EXPECT_EQ(alone.operand->address, 0x1040u);
+    ASSERT_EQ(two->open.size(), 1u);
+    EXPECT_GE(two->open[0].start, 0x100au);
+}
+
+// A byte load that no jump uses can read any object. Its bytes stay code.
+TEST(IndexTransfers, BoundedByteLoadAloneDoesNotMakeCodeData) {
+    Bytes bytes{0x48, 0x8d, 0x1d, 0x39, 0,    0, 0,    // lea rbx,[1040h]
+                0x49, 0x83, 0xf8, 0x20,                // cmp r8,32
+                0x77, 0x09,                            // ja loop
+                0x42, 0x0f, 0xb6, 0x8c, 0x02, 0, 0x10, // movzx ecx,byte [rdx+r8+1000h]
+                0,    0,    0xff, 0xd3,                // loop: call rbx
+                0x48, 0x8d, 0x1d, 0x31, 0,    0, 0,    // lea rbx,[1050h]
+                0xff, 0xce,                            // dec esi
+                0x75, 0xf3,                            // jne loop
+                0xc3};
+    const std::array body{Extent{0x1000, 0x1000 + bytes.size()}};
+    const auto image = pe(bytes);
+    Capture c;
+    ASSERT_TRUE(c.scan(image, bytes, body));
+    EXPECT_EQ(choices(c), (std::vector<std::optional<Address>>{0x1040, 0x1050}));
+}
+
+// FH3 data may be shared by many functions. Each one then runs every action.
+TEST(IndexTransfers, SharedHandlerDataIsBoundedByTheSizeOfTheImage) {
+    const auto read = [](std::uint32_t count) {
+        Bytes bytes(16 * count + 16, 0xcc);
+        const auto here = [&] { return static_cast<std::uint32_t>(0x1000 + bytes.size()); };
+        const auto put = [&](std::initializer_list<std::uint32_t> words) {
+            for (const auto word : words)
+                for (unsigned shift = 0; shift < 32; shift += 8)
+                    bytes.push_back(static_cast<std::uint8_t>(word >> shift));
+        };
+        const auto cleanup = 0x1000 + 16 * count;
+        const auto plain = here();
+        put({1});
+        const auto handled = here();
+        put({9, cleanup, handled + 12, 0x19930522, count, handled + 40, 0, 0, count,
+             handled + 40 + 8 * count});
+        for (std::uint32_t i = 0; i < count; ++i)
+            put({i - 1, cleanup}); // Each state lies inside the one before it.
+        for (std::uint32_t i = 0; i < count; ++i)
+            put({0x1000 + 16 * i, count - 1});
+        Image image(Architecture::X86_64, bytes.size());
+        image.format_ = peelf::Format::PE;
+        for (std::uint32_t i = 0; i < count; ++i)
+            image.runtime.push_back({0x1000 + 16 * i, 0x1010 + 16 * i, i ? plain : handled});
+        return peelf::index::pe_exceptions(image, bytes);
+    };
+    const auto small = read(8);
+    EXPECT_TRUE(small.losses.empty());
+    EXPECT_EQ(small.edges.size(), 64u);
+    const auto large = read(300);
+    ASSERT_FALSE(large.losses.empty());
+    EXPECT_EQ(large.losses[0].function, 0x1000u);
+    for (const auto& loss : large.losses)
+        EXPECT_EQ(loss.reason, "handler_data_limit");
+    EXPECT_TRUE(large.hints.opaque.contains(0x1000));
+    EXPECT_LT(large.edges.size(), 10000u);
 }
 
 TEST(IndexTransfers, SwitchCasesJoinTheCodeTheyFallInto) {

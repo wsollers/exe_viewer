@@ -407,8 +407,9 @@ class Reader {
 
     // The table is sorted by address. Each entry holds until the next one, or
     // until the runtime function that contains it ends.
-    std::map<Rva, std::vector<Span>> state_spans(const FuncInfo& info) const {
-        std::map<Rva, std::vector<Span>> out;
+    using StateSpans = std::map<std::int64_t, Span>;
+    std::map<Rva, StateSpans> state_spans(const FuncInfo& info) const {
+        std::map<Rva, StateSpans> out;
         for (std::size_t i = 0; i < info.states.size(); ++i) {
             const auto& s = info.states[i];
             const auto in = owner(s.ip);
@@ -417,23 +418,27 @@ class Reader {
             auto end = ranges_.at(*in);
             if (i + 1 < info.states.size())
                 end = std::min(end, info.states[i + 1].ip);
-            auto& spans = out[primary(*in)];
-            spans.resize(info.actions.size());
-            spans[static_cast<std::size_t>(s.state)].add({s.ip, end, 1});
+            out[primary(*in)][s.state].add({s.ip, end, 1});
         }
         return out;
     }
 
     void emit(Rva function, const FuncInfo& info, std::string_view provider) {
         // FH3 funclets share the data of their function, so one table can protect
-        // code in several of them.
+        // code in several of them. Few inputs can then describe many edges.
+        constexpr std::uint64_t edge_cost = 32;
         for (auto& [source, spans] : state_spans(info)) {
             for (const auto& t : info.tries) {
                 Span span;
-                if (!budget_.charge(static_cast<std::uint64_t>(t.high - t.low) + 1))
+                std::uint64_t work = 1;
+                for (auto s = spans.lower_bound(t.low); s != spans.end() && s->first <= t.high;
+                     ++s, ++work)
+                    span.add(s->second);
+                if (span.count)
+                    for (const auto& c : t.catches)
+                        work += edge_cost + c.labels.size();
+                if (!budget_.charge(work))
                     return lose(function, 0, "handler_data_limit");
-                for (auto s = t.low; s <= t.high; ++s)
-                    span.add(spans[static_cast<std::size_t>(s)]);
                 if (!span.count)
                     continue;
                 for (const auto& c : t.catches) {
@@ -444,17 +449,18 @@ class Reader {
                 }
             }
             // Leaving a state also leaves every state around it. An outer state
-            // always has a smaller number.
-            for (auto s = info.actions.size(); s-- > 0;) {
-                const auto& action = info.actions[s];
-                if (!spans[s].count)
-                    continue;
+            // always has a smaller number, so adding it leaves it to be visited.
+            for (auto s = spans.end(); s != spans.begin();) {
+                --s;
+                const auto& action = info.actions[static_cast<std::size_t>(s->first)];
+                if (!budget_.charge(edge_cost))
+                    return lose(function, 0, "handler_data_limit");
                 if (action.target)
                     add({source, action.target, action.destructor ? "destructor" : "unwind",
                          provider, action.metadata},
-                        spans[s]);
+                        s->second);
                 if (action.next >= 0)
-                    spans[static_cast<std::size_t>(action.next)].add(spans[s]);
+                    spans[action.next].add(s->second);
             }
         }
         // An action or catch without protected code still runs on this frame if it runs.

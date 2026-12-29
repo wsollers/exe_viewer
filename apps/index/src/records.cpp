@@ -905,7 +905,9 @@ void Collector::scan(const IBinaryImage& image, std::span<const std::uint8_t> by
             return false;
         return stub(target);
     };
+    // Tables that do not overlap have fewer cells than the image has words.
     constexpr Number max_table_cells = 65536;
+    Number table_cells = max_table_cells + bytes.size() / 8;
     std::set<std::tuple<Number, Number, Number>> tables;
     Number sites{}, code_uses{};
     auto partition = extents.begin();
@@ -962,15 +964,18 @@ void Collector::scan(const IBinaryImage& image, std::span<const std::uint8_t> by
                 // Read the initial words like those of a plain operand slot.
                 const bool fresh =
                     code_ && tables.emplace(*fact.base, *fact.last, *fact.stride).second;
-                if (fresh && end && cells <= max_table_cells)
+                if (fresh && end && cells <= std::min(max_table_cells, table_cells)) {
+                    table_cells -= cells;
                     for (Number i = 0; i < cells; ++i)
                         slots.push_back(*fact.base + i * *fact.stride);
-                else if (fresh)
+                } else if (fresh)
                     gap({"data_slots",
                          {},
                          "indexed table",
                          "table_cell_limit",
-                         std::format("Initial words of at most {} cells", max_table_cells),
+                         std::format("Initial words of at most {} cells, and of no more "
+                                     "than the image can hold in all",
+                                     max_table_cells),
                          *fact.base,
                          end});
                 std::string section;

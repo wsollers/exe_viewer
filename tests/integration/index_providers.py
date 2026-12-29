@@ -34,6 +34,7 @@ volatile int sink;
 extern "C" {
 __declspec(noinline) int work(int x) { return x + 50; }
 __declspec(noinline) int delayed(int x) { return x + 51; }
+__declspec(noinline) int run_far(int (*f)(int), int x) { return f(x) + 1; }
 }
 int __stdcall DllMain(void*, unsigned long, void*) { return 1; }
 """
@@ -65,6 +66,10 @@ APP = """
 volatile int sink;
 extern "C" {
 __declspec(dllimport) int forwarded(int x);
+__declspec(dllimport) int run_far(Fn f, int x);
+__declspec(dllimport) int hop0(int x);
+__declspec(dllimport) int hop20(int x);
+__declspec(dllimport) int circle(int x);
 int delayed(int x);
 }
 struct Local : Shared { KEEP int write(int x) override { return x + 20; } };
@@ -74,15 +79,20 @@ KEEP int cb_run(int x) { return x + 30; }
 KEEP int cb_ops(int x) { return x + 31; }
 KEEP int cb_install(int x) { return x + 32; }
 KEEP int cb_unused(int x) { return x + 33; }
+KEEP int cb_far(int x) { return x + 34; }
 KEEP int by_name(int x) { return named(x) + 1; }
 KEEP int by_ordinal(int x) { return numbered(x) + 1; }
 KEEP int by_forward(int x) { return forwarded(x) + 1; }
+KEEP int by_chain(int x) { return hop20(x) + 1; }
+KEEP int by_long_chain(int x) { return hop0(x) + 1; }
+KEEP int by_circle(int x) { return circle(x) + 1; }
 KEEP int by_delay(int x) { return delayed(x) + 1; }
 KEEP int mixed(Shared* s, int x) { return s->write(x) + 1; }
 KEEP int only_import(Shared* s, int x) { return s->close(x) + 1; }
 KEEP int through(Fn f, int x) { return f(x) + 1; }
 KEEP int passes(int x) { return through(named, x) + 1; }
 KEEP int gives(int x) { return run(cb_run, x) + 1; }
+KEEP int gives_far(int x) { return run_far(cb_far, x) + 1; }
 KEEP int gives_ops(int x) { Ops ops; ops.tag = x; ops.op = cb_ops; return run_ops(&ops, x) + 1; }
 KEEP void installs() { install(cb_install); sink = 1; }
 KEEP int from_dll(int x) { return choose(x)(x) + 1; }
@@ -95,7 +105,7 @@ int main(int argc, char**) {
     keeps(cb_unused);
     return by_name(argc) + by_ordinal(argc) + by_forward(argc) + by_delay(argc) + mixed(&local, argc) +
            mixed(&inherit, argc) + only_import(&local, argc) + passes(argc) + gives(argc) + gives_ops(argc) +
-           from_dll(argc) + fire(argc);
+           from_dll(argc) + fire(argc) + gives_far(argc) + by_chain(argc) + by_long_chain(argc) + by_circle(argc);
 }
 """
 
@@ -104,10 +114,19 @@ def build(work, opt):
     (work / "shared.h").write_text(SHARED_H, encoding="ascii")
     common = ["cl", "/nologo", "/std:c++20", "/" + opt, "/Z7", "/GS-", "/MD", "/EHsc", "/w"]
     debug = ["/debug:full", "/opt:noref,noicf"]
+    # hop0 needs 40 forwarders to reach a body, hop20 needs 20.
+    hops = [f"/export:hop{i}=" + (f"shared.hop{i + 1}" if i < 39 else "backend.work") for i in range(40)]
+    # The linker wants an import library for each forwarded name, also for those of the DLL it is about to write.
+    exports = "\n".join(["circle", *(f"hop{i}" for i in range(40))])
+    (work / "hops.def").write_text(f"LIBRARY shared.dll\nEXPORTS\n{exports}\n", encoding="ascii")
+    subprocess.run(["lib", "/nologo", "/machine:x64", "/def:hops.def", "/out:hops.lib"],
+                   cwd=work, check=True, timeout=90)
     for stem, source, link in (
-            ("backend", BACKEND, ["/dll", "/out:backend.dll", "/export:work", "/export:delayed"]),
+            ("backend", BACKEND, ["/dll", "/out:backend.dll", "/export:work", "/export:delayed",
+                                  "/export:run_far"]),
             ("shared", SHARED, ["/dll", "/out:shared.dll", "/export:numbered,@77,NONAME",
-                                "/export:forwarded=backend.work", "backend.lib"]),
+                                "/export:forwarded=backend.work", "/export:run_far=backend.run_far",
+                                "/export:circle=shared.circle", *hops, "backend.lib", "hops.lib"]),
             ("app", APP, ["shared.lib", "backend.lib", "delayimp.lib", "/delayload:backend.dll"])):
         (work / (stem + ".cpp")).write_text(source, encoding="ascii")
         subprocess.run([*common, stem + ".cpp", "/link", *debug, *link], cwd=work, check=True, timeout=90)
@@ -160,19 +179,22 @@ def answers(exe, out):
             JOIN transfer_body t USING(image_id,site) WHERE t.role='caller' ORDER BY 1,2""").fetchall()
     result = {}
     for image, site, body in sites:
-        if image == "backend" or names.get(body) not in WANTED | INSIDE.keys():
+        if names.get(body) not in WANTED | INSIDE.keys():
             continue
         row = query(exe, out, dict(question="call-targets", scope=image, site=site))[0][0]
         if names[body] == "from_dll" and row["requested_import"]:
             continue
         result[names[body]] = row
-    return result, names
+    return result, names, sites
 
 
-WANTED = {"by_name", "by_ordinal", "by_forward", "by_delay", "mixed", "only_import", "through", "from_dll"}
-# Calls in shared.dll of functions that app.exe hands over: as an argument, in an object and through a global.
-INSIDE = {"inner": {"cb_run"}, "run_ops": {"cb_ops"}, "fire": {"cb_install"}}
-BODIES = {"by_name": {"named"}, "by_ordinal": {"numbered"}, "by_forward": {"work"}, "by_delay": {"delayed"},
+WANTED = {"by_name", "by_ordinal", "by_forward", "by_chain", "by_delay", "mixed", "only_import", "through", "from_dll"}
+# Calls in a DLL of functions that app.exe hands over: as an argument, in an object, through a global and as an
+# argument of a function that shared.dll forwards to backend.dll.
+INSIDE = {"inner": {"cb_run"}, "run_ops": {"cb_ops"}, "fire": {"cb_install"}, "run_far": {"cb_far"}}
+# Forwarders that reach no body: too many of them, or a circle.
+ENDLESS = {"by_long_chain", "by_circle"}
+BODIES = {"by_name": {"named"}, "by_ordinal": {"numbered"}, "by_forward": {"work"}, "by_chain": {"work"}, "by_delay": {"delayed"},
           "mixed": {"Local::write", "Shared::write"}, "only_import": {"Shared::close"},
           "through": {"named"}, "from_dll": {"chosen"}, **INSIDE}
 
@@ -181,7 +203,7 @@ def check_images(exe, work, mode):
     states = {"pinned": "bound", "listed": "candidate", "wrong": "unverified", "missing": "unverified", None: "not_supplied"}
     for how, status in states.items():
         out = export(exe, work, f"{mode}-{how}", dict(shared=how, backend=how) if how else {}, mode)
-        rows, names = answers(exe, out)
+        rows, names, sites = answers(exe, out)
         supplied = how in ("pinned", "listed")
         assert rows.keys() == (WANTED | INSIDE.keys() if supplied else WANTED), rows.keys()
         for name, row in rows.items():
@@ -216,6 +238,10 @@ def check_images(exe, work, mode):
                 assert row["proof_status"] == ("exact" if how == "pinned" else "open"), (how, name, row)
             assert row["flow_status"] == ("exact" if how == "pinned" and not carried else "inferred" if bodies
                                           else "external"), (how, name, row["flow_status"])
+        for name in ENDLESS:
+            [site] = [s for s in sites if names.get(s[2]) == name]
+            row = query(exe, out, dict(question="call-targets", scope="app", site=site[1]))[0][0]
+            assert not row["targets"] and row["proof_status"] == "open" and row["requested_import"], (how, name, row)
         # A walk reaches each function once: a body where it is known, the import where it is not.
         if mode == "audit":
             continue

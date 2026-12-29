@@ -24,6 +24,7 @@ the stated inputs. **Unverified** means code exists but that acceptance case has
 | [Control flow and exceptions](#control-flow-and-exceptions) | Checked MSVC x64 Debug and optimized switch fallthrough, C++ and SEH handlers, reassigning loops, catch-body calls and repeated parallel exports | Switches and loops only; landing pads are not read | A permitted transfer is not an observed throw. Unsupported handlers and unreadable jumps keep their function open |
 | [Imported targets](#imported-targets-and-providers) | Checked MSVC x64 Debug and optimized EXE/DLL sets: named, ordinal, delay and forwarded imports, imported virtual slots, and pinned, unpinned, wrong and missing providers | Import targets and providers not recorded | A listed DLL is a possible provider, not the module the loader chose |
 | [Pointer paths](#pointer-paths) | Checked MSVC x64 Debug and optimized callbacks through arguments, results, fields, globals and DLL boundaries, with controls for replaced, late, unrelated and uncalled values | Unverified | Candidates only. Not a list of all writers, nor which one was last |
+| [Narrowing by the calling class](#narrowing-by-the-calling-class) | Checked MSVC x64 Debug and optimized sibling, multiple and virtual bases, folded callers, constructors, adjusted receivers, `/GR-` classes and two images | Call sites already carry the DWARF receiver type | Only a complete RTTI layout excludes a table. The call stays open |
 | [Runtime choices](#runtime-choices) | Checked MSVC x64 conditional branches, moves, partial and duplicate targets, table cells, receiver slots and two-way walks | Unverified | Static paths only. Neither a live choice nor an exhaustive path predicate |
 | [Code owners and call locations](#code-ownership-and-physical-calls) | MSVC x64 mixed contributions, EXE/DLL imports, callbacks, lexical variables and ambiguous bodies | Unverified | Declarations, static evidence and request hints, not authenticated ownership or observed execution |
 | [Frame and cookie evidence](#lazy-pdb-detail-opt-in) | Checked x64 frame layout and variable locations against PDB witnesses | Unverified | Site checks, per-variable protection and runtime enforcement unknown |
@@ -824,7 +825,7 @@ runtime can do:
 
 | Table | Meaning |
 |---|---|
-| `open_flow` | Intervals `start` to `end` with an incoming path that is not known. `unresolved_switch`: an indirect jump in the function has targets that no readable table describes. `exception_handler`: the function has handler data in an unsupported format. |
+| `open_flow` | Intervals `start` to `end` with an incoming path that is not known. `unresolved_switch`: an indirect jump in the function has targets that no readable table describes. It can enter any part of the function, also code on the other side of bytes that do not decode, so all of it is listed. `exception_handler`: the function has handler data in an unsupported format. |
 | `exception_flow` | One row per function, `handler`, `kind` and `metadata` record. `start` and `end` bound the protected code; `range_count` says how many protected ranges lie between them. The `exception_transfer` view adds `source_body_id` and `target_body_id`. |
 
 Inside an `open_flow` interval a register value is a possibility, never a proof.
@@ -874,6 +875,7 @@ Limits:
 
 - A join keeps at most 16 alternatives, then adds an unknown arm. A function keeps at most 4,096 joins with state, 256 stack words at each and 64 protected ranges. Past a limit the value becomes unknown, not exact.
 - Values that a handler can observe are joined at the point where it resumes. Which protected instruction threw is not modeled.
+- FH3 data can be shared by many functions. The number of transfers read from it is limited by the size of the file. Past that limit the function gets the gap `handler_data_limit` and an `exception_handler` interval.
 - ELF landing pads (LSDA) are not read. ELF functions named `*.cold` are treated as parts of a function with unknown input.
 - On ELF, operand flow in an open interval keeps its earlier behavior, but its proofs are withheld in the same way.
 - Indexes exported before this feature have neither table. Queries on them omit the new fields. Re-export to correct old `exact` answers.
@@ -1179,9 +1181,10 @@ The `import_provider` view says how far each import could be followed:
 
 None of them says what the Windows loader selects. Search order, API sets,
 side-by-side redirection and hooks are not modeled. `export_forward` stores each
-forwarder and `export_binding` the result of following it, over any number of
-listed modules. A missing module stops the chain and a cycle reaches no body. If
-two listed modules share a name, both are followed and neither is verified.
+forwarder and `export_binding` the result of following it, over at most 32
+forwarders in listed modules. A longer chain, a cycle or a missing module reaches
+no body: `forwarder_not_resolved`. If two listed modules share a name, both are
+followed and neither is verified.
 
 Values cross too, in both directions. In
 [`index_providers.py`](../../tests/integration/index_providers.py) the EXE passes
@@ -1189,8 +1192,8 @@ Values cross too, in both directions. In
 it. With both files in the manifest, that call inside the DLL lists `cb_run` with
 `kind:"callback"`. A function returned by an export is linked the same way, and so
 is one that an export stores in a global of the DLL. These answers stay open even
-with pinned digests. An unpinned DLL carries values as well; a DLL with the wrong
-digest carries none.
+with pinned digests. An unpinned DLL carries values as well, also through a
+forwarded export; a DLL with the wrong digest carries none.
 
 These are leads. An imported alternative keeps a virtual set open even if every
 other table is known.
@@ -1217,7 +1220,9 @@ A functions index does not search data for values that look like pointers, nor
 padding for code. It also leaves out addresses of data and of labels inside a
 function. A pointer in data with neither a relocation nor a reader is therefore
 missing. An indexed table of more than 65,536 cells reports
-`table_cell_limit` instead of its values. Address operands on other
+`table_cell_limit` instead of its values. So does one that would bring the cells
+of all tables above 65,536 plus one for every 8 bytes of the file, which only
+overlapping tables can do. Address operands on other
 architectures report `unsupported_address_operands`. **Zero rows do not show that
 nothing takes the address.** `no-other-callers` still answers
 `function_scope_only`.
