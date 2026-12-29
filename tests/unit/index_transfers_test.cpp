@@ -659,10 +659,72 @@ TEST(IndexTransfers, PePointerChoicesPreserveDefinitionsNotClobberedRegisters) {
     EXPECT_EQ(c.pointers[1].value, 0x1040u);
     EXPECT_EQ(c.pointers[2].definition, 0x1007u);
     EXPECT_EQ(c.pointers[2].value, 0x1050u);
+    for (unsigned i : {1u, 2u}) {
+        ASSERT_TRUE(c.pointers[i].selector);
+        EXPECT_EQ(c.pointers[i].selector->site, 0x100eu);
+        EXPECT_EQ(c.pointers[i].selector->operation, "cmovne");
+        EXPECT_EQ(c.pointers[i].selector->taken, i == 2);
+    }
     EXPECT_EQ(c.pointers[3].kind, "return_value");
     EXPECT_EQ(c.pointers[3].definition, c.rows.front().site);
     EXPECT_FALSE(c.pointers[3].value);
     EXPECT_FALSE(c.rows.front().operand->address);
+    EXPECT_FALSE(c.rows.front().operand->definition);
+}
+
+TEST(IndexTransfers, PartialSelectionsKeepOnlyTheSupportedArm) {
+    for (const Bytes& path : std::vector<Bytes>{
+             {0x74, 7, 0x48, 0x8d, 5, 0x37, 0, 0, 0},                   // je use; lea rax,A
+             {0x48, 0x8d, 5, 0x39, 0, 0, 0, 0x74, 7,                    // lea rax,A; je use
+              0x48, 0x8b, 5, 0x40, 0, 0, 0},                            // mov rax,[slot]
+             {0x48, 0x8d, 5, 0x39, 0, 0, 0, 0x48, 0x0f, 0x45, 0xc3}}) { // lea rax,A; cmovne rax,rbx
+        auto bytes = path;
+        bytes.insert(bytes.end(), {0xff, 0xd0}); // use: call rax
+        Image image(Architecture::X86_64, bytes.size());
+        image.format_ = peelf::Format::PE;
+        Capture c;
+        ASSERT_TRUE(c.scan(image, bytes));
+        const auto& call = c.rows.back();
+        ASSERT_TRUE(call.operand);
+        EXPECT_FALSE(call.operand->address);
+        EXPECT_FALSE(call.operand->definition);
+        EXPECT_FALSE(call.loaded_slot);
+        ASSERT_EQ(c.pointers.size(), 2u);
+        const auto& unknown = c.pointers[0];
+        const auto& known = c.pointers[1];
+        EXPECT_FALSE(unknown.value);
+        EXPECT_FALSE(unknown.definition);
+        EXPECT_EQ(known.value, 0x1040u);
+        ASSERT_TRUE(known.selector);
+        ASSERT_TRUE(unknown.selector);
+        EXPECT_EQ(known.selector->site, path.front() == 0x74 ? 0x1000u : 0x1007u);
+        EXPECT_EQ(unknown.selector->site, known.selector->site);
+        EXPECT_EQ(known.selector->taken, path.size() == 16);
+        EXPECT_NE(unknown.selector->taken, known.selector->taken);
+    }
+}
+
+TEST(IndexTransfers, ForwardLadderKeepsBothKnownArmsAndTheUnknownDefault) {
+    const Bytes bytes{0x74, 4,                      // je first
+                      0xe3, 11,                     // jrcxz second
+                      0xeb, 16,                     // unknown: jmp use
+                      0x48, 0x8d, 5, 0x33, 0, 0, 0, // first: lea rax,A
+                      0xeb, 7,                      // jmp use
+                      0x48, 0x8d, 5, 0x3a, 0, 0, 0, // second: lea rax,B
+                      0xff, 0xd0};                  // use: call rax
+    Image image(Architecture::X86_64, bytes.size());
+    image.format_ = peelf::Format::PE;
+    Capture c;
+    ASSERT_TRUE(c.scan(image, bytes));
+    ASSERT_EQ(c.pointers.size(), 3u);
+    for (const auto& p : c.pointers) {
+        ASSERT_TRUE(p.selector);
+        EXPECT_EQ(p.selector->taken, p.value.has_value());
+        EXPECT_EQ(p.selector->site, p.value == 0x1040u ? 0x1000u : 0x1002u);
+    }
+    EXPECT_FALSE(c.pointers[0].value);
+    EXPECT_EQ(c.pointers[1].value, 0x1040u);
+    EXPECT_EQ(c.pointers[2].value, 0x1050u);
 }
 
 TEST(IndexTransfers, PePointerSourcesAndWritesKeepArgumentAndIndexEvidence) {

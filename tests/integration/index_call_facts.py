@@ -133,6 +133,8 @@ def check_functions(exe, output, parallel, oracle):
             assert edges[0]["kind"] == "tail" and edges[0]["confidence"] == "candidate"
         elif kind in ("stub", "import", "delay_import"):
             assert edges[0]["import_name"] == expected["target"] and edges[0]["import_id"]
+            assert edges[0]["flow_status"] == "external" and edges[0]["external_boundary"]
+            assert not edges[0]["runtime_choice"]
     selector = dict(body_id=bodies["mutual_a"], direction="callees", depth=100, limit=1)
     first, end = query(exe, output, {"cycle": ("walk-functions", selector)}, paged=True)
     selector["continuation"] = end["cycle"]["continuation"]
@@ -179,6 +181,9 @@ def check_receiver_proof(exe, image, debug, site, scratch):
 
     _, partial = publish("missing-image", [record, dict(id="absent", path="missing.dll")])
     assert partial["status"] == "open" and partial["reason"] and not partial["proof_kind"]
+    assert partial["flow_status"] == "inferred" and partial["runtime_choice"]
+    assert partial["choices"] == [dict(choice_basis="receiver_slot", unknown_arms=None)]
+    assert len({v["body_id"] for v in partial["receiver_paths"]}) == 2
     assert all(c["status"] == "open" and c["reason"] for c in partial["contexts"])
     assert len({d["body_id"] for d in partial["context_destinations"]}) == 2
 
@@ -298,6 +303,7 @@ def check(exe, root, fmt, scratch):
     rows, summaries = query(exe, output, requests)
     answer, = rows["answer"]
     assert answer["status"] == "exact" and answer["reason"] is None
+    assert answer["flow_status"] == "exact" and not answer["runtime_choice"]
     assert answer["proof_kind"] == "direct_operand" and answer["assumptions"] == []
     assert answer["contexts"] and all(c["status"] == "exact" for c in answer["contexts"])
     assert {d["body_id"] for d in answer["context_destinations"]} == {answer["target_body_id"]}
@@ -306,6 +312,7 @@ def check(exe, root, fmt, scratch):
                for r in rows["state"])
     unresolved, = rows["unresolved_answer"]
     assert unresolved["status"] == "open" and unresolved["reason"] and not unresolved["targets"]
+    assert unresolved["flow_status"] == "unresolved" and not unresolved["runtime_choice"]
     census, = rows["census"]
     assert not census["reference_count"] and not census["unknown_owner_count"]
     assert not census["no_other_callers"] and census["reason"] and census["status"] == "unknown"
@@ -322,6 +329,7 @@ def check(exe, root, fmt, scratch):
         elif kind in ("import", "delay_import", "stub"):
             assert row["kind"] == ("import" if kind == "stub" else kind)
             assert row["import_name"] == call["target"] and row["import_id"]
+            assert row["flow_status"] == "external" and row["external_boundary"]
             if kind == "stub":
                 assert row["thunks"][0]["start"] == rva(call["stub_rva"])
         elif kind == "unresolved":
@@ -329,6 +337,7 @@ def check(exe, root, fmt, scratch):
             assert row["target"] is None and not row["targets"]
         elif kind == "pointer":
             assert row["resolution"] == "candidates" and row["target"] is None
+            assert row["flow_status"] == "inferred" and not row["runtime_choice"]
             assert {t["spelling"] for t in row["targets"]} == {"pointer_target"}
             if fmt == "pe":
                 assert len(row["pointer_sources"]) == 1

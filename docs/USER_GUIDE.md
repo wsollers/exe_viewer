@@ -1228,6 +1228,17 @@ The default `audit` scans executable sections. Exit **3** means incomplete evide
 
 `matched` means a query found a record, not that it proved a target. Inspect the operand and `thunks` for evidence. Here `exact` identifies `apply` as the direct destination. The callback is `open`: `compare_keys` is a candidate, but `reason` explains why other inputs cannot be ruled out. `closed` means a complete set under the listed `assumptions`. Count distinct target bodies, not paths or names. Even an exact destination does not prove a tail call or runtime execution.
 
+**Follow a split.** Read `flow_status` first: `exact` identifies a proven destination, `inferred` gives candidate bodies, `external` stops at an unbound import and `unresolved` has no such evidence. A bound import still has `external_boundary:true`. With `runtime_choice:true`, check `choices` for the basis and match `pointer_paths` or `receiver_paths` to `targets` by `body_id`. A path with `path_gap:"unknown_arm"` has no body to follow. The other arm can still be useful. `false` means no supported split was found, not that the result is unique.
+
+For example, walk both levels from `driver` in a functions index:
+
+```powershell
+peelf-index export --mode functions --image "$sample.exe" --debug "$sample.pdb" --output out\guide-graph
+'{"request":"walk","scope":"image-1","question":"walk-functions","name":"driver","direction":"callees","depth":2,"gap_detail":"grouped"}' | peelf-index query --output out\guide-graph
+```
+
+Use an edge's `image_id` and `site` in `call-targets` to see all its siblings. Follow `target_body_id` with another walk using `body_id` in place of `name`. `proof_status` and `proof_reason` describe the strict site answer, not which branch ran. See [runtime choices](index/README.md#runtime-choices) for limits and older indexes.
+
 | Question | What to inspect |
 |---|---|
 | Which override fits? | On x64, `virtual-paths` links receiver types and slot loads to compatible tables and bodies. Check `contexts` in `call-targets` for logical callers sharing an instruction. A compatible slot does not identify the live object. |

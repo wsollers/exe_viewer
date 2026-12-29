@@ -18,12 +18,18 @@
 namespace peelf::index {
 
 // One forward pass alongside the instruction decoder. Tokens denote copies of
-// the same pointer, not a register number, lifetime or type. A forward join
-// keeps address alternatives only when every recorded path has an address.
+// the same pointer, not a register number, lifetime or type. A partial
+// selection is never a single address, even when only one arm is known.
 class X64OperandFlow {
     using Rva = std::uint64_t;
     using Offset = std::int64_t;
-    using Addresses = std::map<Rva, Rva>;
+    using Selector = std::optional<PointerSelector>;
+    struct Arm {
+        std::optional<Rva> address;
+        Selector selector;
+    };
+    // One witness per defining instruction, plus a null key for an unknown arm.
+    using Addresses = std::map<std::optional<Rva>, Arm>;
     enum class Source {
         opaque,
         address,
@@ -67,7 +73,8 @@ class X64OperandFlow {
         Rva frame{}, branch{};
         std::map<unsigned, Value> registers;
         std::map<Offset, Value> homes;
-        bool compatible{true}, private_homes{true};
+        Selector selector;
+        bool compatible{true}, private_homes{true}, merged{};
     };
     std::array<Value, 16> regs_{};
     std::array<Value, 16> vectors_{};
@@ -78,6 +85,7 @@ class X64OperandFlow {
     std::map<Rva, Rva> reads_;
     std::map<Rva, Rva> globals_;
     std::map<Rva, Incoming> joins_;
+    Selector path_;
     struct StackStep {
         Rva start{}, header{}, step{}, stride{};
         Offset offset{};
@@ -112,6 +120,7 @@ class X64OperandFlow {
     }
 
     void forget() {
+        path_.reset();
         homes_.clear();
         addresses_.clear();
         reads_.clear();
@@ -152,18 +161,24 @@ class X64OperandFlow {
         return v;
     }
 
-    Value combine(const Value& a, const Value& b) {
-        if (!a.materialized() || !b.materialized())
+    Value combine(const Value& a, const Value& b, const Selector& first, const Selector& second) {
+        if (!a.materialized() && !b.materialized())
+            return {};
+        if (a.materialized() != b.materialized() && (!first || !second))
             return {};
         if (a.token == b.token && a.definition == b.definition)
             return a;
         auto choices = std::make_shared<Addresses>();
-        for (const auto* value : {&a, &b}) {
-            if (value->choices)
-                choices->insert(value->choices->begin(), value->choices->end());
+        const auto add = [&](const Value& value, Selector arm) {
+            if (value.choices)
+                choices->insert(value.choices->begin(), value.choices->end());
+            else if (value.source == Source::address)
+                choices->emplace(value.definition, Arm{value.address, std::move(arm)});
             else
-                choices->emplace(value->definition, value->address);
-        }
+                choices->emplace(std::nullopt, Arm{{}, std::move(arm)});
+        };
+        add(a, first);
+        add(b, second);
         auto result = fresh(Source::alternatives);
         result.choices = std::move(choices);
         return result;
@@ -177,6 +192,7 @@ class X64OperandFlow {
             path.rsp = regs_[4].offset;
             path.frame = frame_;
             path.branch = site;
+            path.selector = path_;
             for (unsigned i = 0; i < regs_.size(); ++i)
                 if (regs_[i].materialized() || regs_[i].source == Source::loop_seed)
                     path.registers.emplace(i, regs_[i]);
@@ -185,11 +201,27 @@ class X64OperandFlow {
                     path.homes.emplace(offset, v);
         } else {
             path.compatible &= path.rsp == regs_[4].offset && path.frame == frame_;
+            // Keep each predecessor's actual conditional, not the jump to
+            // the join. An else-if ladder can have several different tests.
+            const bool split =
+                path.selector && path_ &&
+                (path.selector->site != path_->site || path.selector->taken != path_->taken);
+            path.merged = true;
+            if (!split)
+                path.selector.reset();
+            if (split) {
+                for (unsigned i = 0; i < regs_.size(); ++i)
+                    if (regs_[i].materialized())
+                        path.registers.try_emplace(i);
+                for (const auto& [offset, v] : homes_)
+                    if (v.materialized())
+                        path.homes.try_emplace(offset);
+            }
             for (auto& [index, v] : path.registers)
-                v = combine(v, regs_[index]);
+                v = combine(v, regs_[index], path.selector, path_);
             for (auto& [offset, v] : path.homes) {
                 const auto home = homes_.find(offset);
-                v = home == homes_.end() ? Value{} : combine(v, home->second);
+                v = combine(v, home == homes_.end() ? Value{} : home->second, path.selector, path_);
             }
         }
     }
@@ -400,9 +432,10 @@ class X64OperandFlow {
         out.definition = value.definition;
         if (value.source == Source::alternatives) {
             out.kind = "selection";
-            for (const auto& [definition, address] : *value.choices) {
+            for (const auto& [definition, arm] : *value.choices) {
                 out.definition = definition;
-                out.value = address;
+                out.value = arm.address;
+                out.selector = arm.selector;
                 report_(out);
             }
             return;
@@ -723,6 +756,8 @@ class X64OperandFlow {
             if (it != joins_.end() && it->second.compatible && it == joins_.begin()) {
                 regs_[4].offset = it->second.rsp;
                 frame_ = it->second.frame;
+                if (!it->second.merged)
+                    path_ = std::move(it->second.selector);
                 private_homes_ = it->second.private_homes;
                 if (!skipped)
                     for (const auto& [index, value] : it->second.registers)
@@ -776,6 +811,9 @@ class X64OperandFlow {
         auto v = x.addr_size == 8 || row.slot || x.operands[0].type == X86_OP_REG
                      ? load(x.operands[0], row.site, row.slot)
                      : Value{};
+        // An adjacent MOV on just the fallthrough arm is not a binding.
+        if (row.loaded_slot && (v.source != Source::storage || v.address != *row.loaded_slot))
+            row.loaded_slot.reset();
         if (guard_ && v.source == Source::storage && v.width == 8 && v.address == *guard_) {
             out.guard_slot = guard_;
             v = reg(X86_REG_RAX);
@@ -798,7 +836,7 @@ class X64OperandFlow {
             out.slot_offset = static_cast<Rva>(v.offset);
         }
         if (v.source != Source::opaque && v.source != Source::frame &&
-            v.source != Source::loop_seed)
+            v.source != Source::loop_seed && v.source != Source::alternatives)
             out.definition = v.definition;
         out.spill = v.spill;
         return out;
@@ -901,7 +939,12 @@ class X64OperandFlow {
         if (x.op_count == 1 && dst.type == X86_OP_IMM && std::cmp_greater(dst.imm, insn.address)) {
             for (unsigned i = 0; i < detail.groups_count; ++i) {
                 if (detail.groups[i] == CS_GRP_JUMP || detail.groups[i] == CS_GRP_BRANCH_RELATIVE) {
+                    const bool conditional = insn.id != X86_INS_JMP && insn.mnemonic[0] == 'j';
+                    if (conditional)
+                        path_ = PointerSelector{site, insn.mnemonic, true};
                     branch(static_cast<Rva>(dst.imm) - base_, site);
+                    if (conditional)
+                        path_->taken = false;
                     break;
                 }
             }
@@ -979,7 +1022,8 @@ class X64OperandFlow {
             if (index >= 0 && index != 4 && dst.size == 8 &&
                 std::string_view(insn.mnemonic).starts_with("cmov")) {
                 auto& v = regs_[static_cast<unsigned>(index)];
-                v = combine(v, load(src, site, memory));
+                v = combine(v, load(src, site, memory), PointerSelector{site, insn.mnemonic, false},
+                            PointerSelector{site, insn.mnemonic, true});
                 return;
             }
             if ((insn.id == X86_INS_ADD || insn.id == X86_INS_SUB) && dst.type == X86_OP_REG &&

@@ -196,13 +196,17 @@ class Statement {
         return found;
     }
 
-    // Reuse detail queries without turning names, ranges and decisions into a Cartesian product.
-    bool append_related(std::string& json, std::string_view key, const Statement& row) {
+    void bind_row(const Statement& row) {
         check(sqlite3_reset(stmt_.get()));
         for (int i = 1; i <= sqlite3_bind_parameter_count(stmt_.get()); ++i) {
             const int col = row.column(sqlite3_bind_parameter_name(stmt_.get(), i) + 1);
             check(sqlite3_bind_value(stmt_.get(), i, sqlite3_column_value(row.stmt_.get(), col)));
         }
+    }
+
+    // Reuse detail queries without turning names, ranges and decisions into a Cartesian product.
+    bool append_related(std::string& json, std::string_view key, const Statement& row) {
+        bind_row(row);
         return append_array(json, key);
     }
 
@@ -662,6 +666,122 @@ Plan lookup_function(bool by_name) {
             "function", " ORDER BY x.image_id,x.definition_id"};
 }
 
+// Count physical choices within one dispatch mechanism. Different signatures at
+// folded code, different names and several witnesses for one cell are not arms.
+constexpr auto site_choices = R"sql(
+    WITH paths AS MATERIALIZED (
+        SELECT p.kind,p.evidence_id AS source_id,p.bound_site,x.cell_count,
+               t.body_id,t.target,u.site AS cell,a.image_id AS argument_image,a.site AS argument_site
+        FROM pointer_fact p
+        LEFT JOIN pointer_extent x ON x.source_id=p.evidence_id
+        LEFT JOIN pointer_target t ON t.image_id=p.image_id AND t.site=p.site AND t.source_id=p.evidence_id
+        LEFT JOIN address_use u ON u.evidence_id=t.origin_id
+        LEFT JOIN pointer_fact a ON a.evidence_id=t.argument_id AND a.kind='address'
+        WHERE p.role='source' AND p.image_id=:image_id AND p.site=:site
+          AND p.kind IN ('selection','table','parameter')
+    ), choices(basis,missing) AS (
+        SELECT 'address_selection',sum(body_id IS NULL) FROM paths WHERE kind='selection'
+        HAVING count(body_id)>0 AND (count(body_id)<count(*) OR
+               (count(DISTINCT target)>1 AND count(DISTINCT body_id)>1))
+        UNION ALL
+        SELECT 'indexed_table',cell_count-count(DISTINCT cell) FROM paths
+        WHERE kind='table' AND bound_site IS NOT NULL AND cell_count>1 AND cell IS NOT NULL
+        GROUP BY source_id,cell_count
+        HAVING count(DISTINCT cell)<cell_count OR
+               (count(DISTINCT cell)>1 AND count(DISTINCT target)>1 AND count(DISTINCT body_id)>1)
+        UNION ALL
+        SELECT 'caller_input',NULL FROM paths WHERE kind='parameter' AND argument_site IS NOT NULL
+        GROUP BY source_id HAVING count(DISTINCT body_id)>1 AND
+            (count(DISTINCT argument_image)>1 OR
+             (count(DISTINCT argument_site)>1 AND count(DISTINCT target)>1))
+        UNION ALL
+        SELECT 'receiver_slot',NULL FROM virtual_target WHERE image_id=:image_id AND site=:site
+        GROUP BY type_evidence_id,operand_site
+        HAVING count(DISTINCT table_evidence_id)>1 AND count(DISTINCT body_id)>1
+           AND (count(DISTINCT target_image_id)>1 OR count(DISTINCT target)>1)
+    )
+    SELECT basis AS choice_basis,max(missing) AS unknown_arms FROM choices
+    GROUP BY basis ORDER BY basis
+)sql";
+
+struct CallFlow {
+    CallFlow(sqlite3* db, bool edge, bool answers, bool arms)
+        : proof(db, std::format(R"sql(
+            SELECT status AS proof_status,reason AS proof_reason,{}
+                   CASE WHEN status='exact' THEN 'exact'
+                        WHEN EXISTS(SELECT 1 FROM call_destination
+                                    WHERE image_id=:image_id AND site=:site) THEN 'inferred'
+                        WHEN :import_id IS NOT NULL THEN 'external'
+                        ELSE 'unresolved' END AS flow_status
+            FROM call_answer WHERE image_id=:image_id AND site=:site)sql",
+                                answers ? "" : "proof_kind,assumptions,")),
+          choices(db, site_choices),
+          pointers(db,
+                   std::format(R"sql(
+            SELECT p.evidence_id AS source_id,p.kind AS source_kind,p.definition,p.value,
+                   p.position,p.displacement,p.base,p.last,p.stride,p.bound_site,x.cell_count,
+                   {} t.origin_id,t.write_id,t.argument_id,t.object_id,t.setter_id,
+                   t.kind,t.raw_target,t.target,b.image_id AS target_image_id,t.body_id,
+                   w.entry AS write_entry,w.site AS write_site,a.image_id AS argument_image_id,
+                   a.site AS argument_site,a.position AS argument_position,u.site AS data_slot,
+                   CASE WHEN p.kind='selection' AND p.value IS NULL THEN 'unknown_arm'
+                        WHEN t.body_id IS NULL THEN 'target_not_identified' END AS path_gap
+            FROM pointer_fact p
+            LEFT JOIN pointer_extent x ON x.source_id=p.evidence_id
+            {} LEFT JOIN pointer_target t ON t.image_id=p.image_id AND t.site=p.site AND t.source_id=p.evidence_id
+            LEFT JOIN body b ON b.id=t.body_id
+            LEFT JOIN pointer_fact w ON w.evidence_id=t.write_id
+            LEFT JOIN pointer_fact a ON a.evidence_id=t.argument_id
+            LEFT JOIN address_use u ON u.evidence_id=t.origin_id
+            WHERE p.role='source' AND p.image_id=:image_id AND p.site=:site
+              AND (t.body_id IS NOT NULL OR p.kind='selection') {}
+            ORDER BY p.evidence_id,t.origin_id,t.body_id,t.write_id,t.argument_id,t.object_id,t.setter_id)sql",
+                               arms ? "s.selector_site,s.operation,s.taken,"
+                                    : "NULL AS selector_site,NULL AS operation,NULL AS taken,",
+                               arms ? "LEFT JOIN pointer_arm s ON s.source_id=p.evidence_id" : "",
+                               edge ? "AND (t.body_id=:target_body_id OR t.body_id IS NULL)" : "")),
+          receivers(db, std::format(R"sql(
+            SELECT v.*,d.instance_id AS type_instance_id,o.vfptr_load,o.slot_load,
+                   r.selector_site,CASE WHEN r.selector_site IS NOT NULL THEN r.taken END AS taken,
+                   r.constructor_site,r.constructor_body,r.store_site
+            FROM virtual_target v CROSS JOIN debug_signature d ON d.evidence_id=v.type_evidence_id
+            CROSS JOIN call_operand o ON o.image_id=v.image_id AND o.site=v.operand_site
+            LEFT JOIN receiver_store r USING(image_id,site,table_evidence_id)
+            WHERE v.image_id=:image_id AND v.site=:site {}
+            ORDER BY v.type_evidence_id,v.operand_site,v.table_evidence_id,v.slot_evidence_id,
+                     v.body_id,v.receiver_offset,r.constructor_site,r.store_site)sql",
+                                    edge ? "AND v.body_id=:target_body_id" : "")) {}
+
+    void append(std::string& json, const Statement& row) {
+        // Edges for one site are consecutive. Make the same choice visible
+        // on every page, but enumerate the fanout only once for the summary.
+        if (image != row.value("image_id") || site != row.value("site")) {
+            image = row.value("image_id");
+            site = row.value("site");
+            proof.bind_row(row);
+            if (!proof.next())
+                throw std::runtime_error("Missing site proof");
+            summary = "{";
+            proof.append_fields(summary);
+            summary += row.is_null("import_id") ? R"(,"external_boundary":false)"
+                                                : R"(,"external_boundary":true)";
+            bool choice = false;
+            if (row.value("resolution") == "candidates")
+                choice = choices.append_related(summary, "choices", row);
+            else
+                summary += R"(,"choices":[])";
+            summary += choice ? R"(,"runtime_choice":true)" : R"(,"runtime_choice":false)";
+        }
+        json += ',';
+        json.append(summary, 1);
+        pointers.append_related(json, "pointer_paths", row);
+        receivers.append_related(json, "receiver_paths", row);
+    }
+
+    Statement proof, choices, pointers, receivers;
+    std::string image, site, summary;
+};
+
 struct CallDetails {
     explicit CallDetails(sqlite3* db, bool edge = false, bool answers = false)
         : callers(db, std::format(R"sql(
@@ -705,6 +825,10 @@ struct CallDetails {
             sources.emplace(db, "SELECT * FROM pointer_source WHERE image_id=:image_id AND "
                                 "site=:site ORDER BY evidence_id");
         }
+        if (Statement(db, "SELECT 1 FROM sqlite_schema WHERE name='virtual_source'").next())
+            flow.emplace(
+                db, edge, answers,
+                Statement(db, "SELECT 1 FROM sqlite_schema WHERE name='pointer_arm'").next());
         if (answers) {
             if (Statement(db, "SELECT 1 FROM sqlite_schema WHERE name='argument_signature'")
                     .next()) {
@@ -765,6 +889,8 @@ struct CallDetails {
         source.append_related(json, "source", row);
         frames.append_related(json, "innermost", row);
         append_thunks(json, row);
+        if (flow)
+            flow->append(json, row);
         if (arguments) {
             arguments->append_related(json, "argument_registers", row);
             sources->append_related(json, "pointer_sources", row);
@@ -784,6 +910,7 @@ struct CallDetails {
     }
 
     Statement callers, targets, aliases, types, source, frames, hop;
+    std::optional<CallFlow> flow;
     std::optional<Statement> arguments, sources, contexts, destinations, lines;
     std::optional<Statement> signatures, inputs, actuals, escapes;
 };

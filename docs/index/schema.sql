@@ -99,6 +99,10 @@ CREATE TABLE pointer_fact(image_id TEXT REFERENCES image, site TEXT, role TEXT, 
                           source_position INTEGER, displacement INTEGER, stride INTEGER,
                           bound_site TEXT, step_site TEXT, backedge TEXT, entry_basis TEXT,
                           evidence_id TEXT PRIMARY KEY REFERENCES evidence) WITHOUT ROWID;
+-- A selection source with a NULL value is an explicit unknown arm, not an
+-- address of zero. The selector is the conditional, not a jump to the join.
+CREATE TABLE pointer_arm(source_id TEXT PRIMARY KEY REFERENCES pointer_fact, selector_site TEXT NOT NULL,
+                         operation TEXT NOT NULL, taken INTEGER NOT NULL CHECK(taken IN (0,1))) WITHOUT ROWID;
 CREATE TABLE pointer_extent(source_id TEXT PRIMARY KEY REFERENCES pointer_fact, section TEXT,
                             file_start TEXT, cell_count INTEGER, reason TEXT) WITHOUT ROWID;
 CREATE TABLE decoded_range(image_id TEXT REFERENCES image, start TEXT, end TEXT, evidence_id TEXT REFERENCES evidence,

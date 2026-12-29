@@ -49,7 +49,7 @@ using Fn = int (*)(int);
 extern "C" __declspec(dllimport) int invoke(Fn, int);
 extern "C" __declspec(dllimport) void* GetModuleHandleA(const char*);
 extern "C" __declspec(dllimport) Fn GetProcAddress(void*, const char*);
-extern "C" __declspec(noinline) int picked(int i) { return i + 3; }
+extern "C" __declspec(noinline) int picked(int i) { return i + PICK; }
 extern "C" int main() {
     int a = invoke(picked, 1);
     Fn b = GetProcAddress(GetModuleHandleA("PROVIDER.dll"), "late");
@@ -60,8 +60,12 @@ extern "C" int main() {
     link = ["/link", "/debug:full", "/incremental:no", "/nodefaultlib", "/opt:noicf"]
     subprocess.run([*build, "/Feprovider.dll", "provider.cpp", *link, "/dll", "/noentry"],
                    cwd=work, check=True, timeout=60)
-    subprocess.run([*build, "client.cpp", "provider.lib", "kernel32.lib", *link,
-                    "/entry:main", "/subsystem:console"], cwd=work, check=True, timeout=60)
+    def client(name, value):
+        subprocess.run([*build, f"/Fe{name}.exe", f"/DPICK={value}", "client.cpp",
+                        "provider.lib", "kernel32.lib", *link, "/entry:main", "/subsystem:console"],
+                       cwd=work, check=True, timeout=60)
+
+    client("client", 3)
     images = [dict(id=p.stem, path=p.name, debug=p.with_suffix(".pdb").name, sha256=digest(p),
                    debug_sha256=digest(p.with_suffix(".pdb")))
               for p in (work / "client.exe", work / "provider.dll")]
@@ -99,6 +103,7 @@ extern "C" int main() {
         assert invoked["source_id"] == registered["source_id"] and invoked["argument_id"] == registered["argument_id"]
         assert (registered["image_id"], registered["site"]) == ("provider", site)
         args, _ = site_query(exe, output, "client", "call-targets", site=registration)
+        assert args["flow_status"] == "exact" and args["external_boundary"] and not args["runtime_choice"]
         assert any(a["argument_id"] == invoked["argument_id"] and a["effect"] == "unknown"
                    for a in args["argument_escapes"])
         assert db.execute("""SELECT m.name,d.name FROM dynamic_binding b
@@ -125,6 +130,13 @@ extern "C" int main() {
         assert tables == [("fixed_call", "closed", "readonly_table", 2, None, 2),
                           ("mutable_call", "open", None, 2, "readonly_extent_not_verified", 2),
                           ("partial_call", "open", None, 2, None, 1)], tables
+        for site, count in db.execute("""SELECT p.site,count(DISTINCT u.site)
+                FROM pointer_source p JOIN pointer_target t ON p.evidence_id=t.source_id
+                JOIN address_use u ON u.evidence_id=t.origin_id WHERE p.kind='table' GROUP BY p.site"""):
+            table, _ = site_query(exe, output, "provider", "call-targets", site=site)
+            assert table["runtime_choice"] and table["flow_status"] == "inferred"
+            assert table["choices"] == [dict(choice_basis="indexed_table", unknown_arms=2-count)]
+            assert len({p["data_slot"] for p in table["pointer_paths"]}) == count
         # Model a second logical owner of the lookup instruction without changing
         # the executable, fixture, publication, or physical answer.
         with closing(sqlite3.connect(":memory:")) as folded:
@@ -145,6 +157,20 @@ extern "C" int main() {
     row, summary = map(json.loads, result.splitlines())
     assert summary["count"] == 1 and row["image_id"] == "provider"
     assert {t["target_image_id"] for t in row["targets"]} == {"client"}
+    assert not row["runtime_choice"]
+
+    # Different clients can have identical registration and callback RVAs.
+    client("other", 4)
+    images.append(dict(id="other", path="other.exe", debug="other.pdb",
+                       sha256=digest(work / "other.exe"), debug_sha256=digest(work / "other.pdb")))
+    linked = export("two-clients")
+    images.pop()
+    called, _ = site_query(exe, linked, "provider", "call-targets", site=invoked["site"])
+    assert called["status"] == "open" and called["flow_status"] == "inferred"
+    assert called["choices"] == [dict(choice_basis="caller_input", unknown_arms=None)]
+    paths = called["pointer_paths"]
+    assert {p["argument_image_id"] for p in paths} == {"client", "other"}
+    assert len({(p["argument_site"], p["target"]) for p in paths}) == 1
 
     images[1]["sha256"] = "0" * 64
     rejected = export("wrong-provider")
@@ -324,8 +350,76 @@ int main() {
                 FROM callback_invocation v JOIN pointer_fact p ON p.evidence_id=v.source_id
                 WHERE p.entry=?""", (names["local_dispatch"],)).fetchall() == [
                     (names["first_cb"], "prior_store", "candidate", 1)]
+            shared, _ = site_query(exe, output, "image-1", "callees-of", name="local_dispatch")
+            assert not shared["runtime_choice"] and shared["proof_status"] == "open"
     assert len(digests) == 1
     check_return_gaps(exe, work, names)
+
+
+def check_choices(exe, work):
+    (work / "choices.cpp").write_text("""
+using Fn = int (*)();
+extern "C" {
+int left_arm() { return 1; }
+int right_arm() { return 2; }
+int choose(int n) { Fn p; if (n) p = left_arm; else p = right_arm; return p(); }
+int mixed(int n, Fn f) { Fn p; if (n) p = left_arm; else p = f; return p(); }
+int same(int n) { Fn p; if (n) p = left_arm; else p = left_arm; return p(); }
+int main() { return 0; }
+}
+""", encoding="ascii")
+    subprocess.run(["cl", "/nologo", "/Od", "/Z7", "/GS-", "/Zl", "choices.cpp", "/link",
+                    "/debug:full", "/incremental:no", "/entry:main", "/subsystem:console",
+                    "/nodefaultlib", "/opt:noref,noicf"], cwd=work, check=True, timeout=60)
+    for mode in ("audit", "functions"):
+        output = work / f"choice-{mode}"
+        assert subprocess.call([exe, "export", "--mode", mode, "--image", work / "choices.exe",
+                                "--debug", work / "choices.pdb", "--output", output,
+                                "--threads", "2", "--shards", "2"], timeout=60) in (0, 3)
+        with closing(sqlite3.connect((output / "index.sqlite").as_uri() + "?mode=ro", uri=True)) as db:
+            assert not db.execute("PRAGMA foreign_key_check").fetchall()
+            assert db.execute("SELECT count(*) FROM pointer_arm").fetchone() == (6,)
+        for name in ("choose", "mixed", "same"):
+            out, _ = site_query(exe, output, "image-1", "callees-of", name=name)
+            row, _ = site_query(exe, output, "image-1", "call-targets", site=out["site"])
+            assert row["runtime_choice"] == out["runtime_choice"] == (name != "same")
+            assert row["flow_status"] == "inferred" and not row["external_boundary"]
+            assert {p["spelling"] for p in row["targets"]} == (
+                {"left_arm", "right_arm"} if name == "choose" else {"left_arm"})
+            paths = row["pointer_paths"]
+            assert paths == out["pointer_paths"] and len(paths) == 2
+            assert {p["taken"] for p in paths} == {0, 1}
+            assert len({p["selector_site"] for p in paths}) == 1
+            assert all(p["selector_site"] and p["operation"].startswith("j") for p in paths)
+            assert {p["source_id"] for p in paths} == {s["evidence_id"] for s in row["pointer_sources"]}
+            if name == "mixed":
+                assert row["status"] == "open" and row["reason"] == "selection_paths_incomplete"
+                assert row["choices"] == [dict(choice_basis="address_selection", unknown_arms=1)]
+                missing, = [p for p in paths if not p["body_id"]]
+                assert missing["path_gap"] == "unknown_arm" and missing["value"] is None
+            elif mode == "audit":
+                assert row["status"] == "closed" and row["proof_kind"] == "address_selection"
+            if mode != "functions":
+                continue
+            walk = dict(name=name, direction="callees", depth=1, limit=1)
+            first, page = site_query(exe, output, "image-1", "walk-functions", **walk)
+            edges = [first]
+            if name == "choose":
+                assert not page["query_complete"]
+                last, page = site_query(exe, output, "image-1", "walk-functions", **walk,
+                                        continuation=page["continuation"])
+                edges.append(last)
+            assert page["query_complete"]
+            assert [e["target_body_id"] for e in edges] == sorted({p["body_id"] for p in paths if p["body_id"]})
+            for edge in edges:
+                assert edge["runtime_choice"] == row["runtime_choice"] and edge["choices"] == row["choices"]
+                assert edge["confidence"] == "candidate" and edge["proof_status"] == row["status"]
+                assert edge["pointer_paths"] == [p for p in paths if p["body_id"] in (None, edge["target_body_id"])]
+        if mode == "functions":
+            back, _ = site_query(exe, output, "image-1", "walk-functions",
+                                 name="right_arm", direction="callers", depth=1)
+            assert back["runtime_choice"] and len(back["pointer_paths"]) == 1
+            assert back["pointer_paths"][0]["body_id"] == back["target_body_id"]
 
 
 def check_virtual_stubs(exe, work):
@@ -456,6 +550,9 @@ extern "C" __declspec(dllexport) int observe(api::Base<int>& p) { return p.run()
         assert not page["query_complete"] and end["query_complete"]
         assert [first["receiver_offset"], last["receiver_offset"]] == [0, 8]
         assert first["class_rva"] is last["class_rva"] is None
+        folded, _ = site_query(exe, output, "image-1", "call-targets", site=site)
+        assert not folded["runtime_choice"] and folded["flow_status"] == "inferred"
+        assert [v["receiver_offset"] for v in folded["receiver_paths"]] == [0, 8]
 
 
 def check_folded_lines(exe, work):
@@ -623,6 +720,7 @@ extern "C" int main() { return folded_inline(first(3)) + second(4); }
 
 def check_pages(exe, work):
     check_linked_calls(exe, work)
+    check_choices(exe, work)
     check_pointer_flow(exe, work)
     check_virtual_stubs(exe, work)
     check_pdb_only_dispatch(exe, work)
@@ -719,6 +817,16 @@ def check(exe, root, work):
                 JOIN instance i ON i.body_id=v.body_id JOIN name n USING(definition_id)
                 WHERE v.site=? AND n.kind='original' ORDER BY n.spelling""", (site,)).fetchall()
             assert [row[0] for row in stored] == sorted(dispatch["targets"]), stored
+            selected, _ = site_query(exe, graph, "image-1", "call-targets", site=site)
+            assert selected["runtime_choice"] == (len(dispatch["targets"]) > 1)
+            if selected["runtime_choice"]:
+                paths = selected["receiver_paths"]
+                assert {v["taken"] for v in paths} == {0, 1}
+                assert all(v["selector_site"] and v["constructor_site"] and v["store_site"]
+                           and v["slot_load"] and v["vfptr_load"] for v in paths)
+            else:
+                fixed, = selected["receiver_paths"]
+                assert fixed["selector_site"] is fixed["taken"] is None
             assert all(byte == loaded == dispatch["slot_offset"] and subobject == 0
                        and spill and store and ctor and unique_name
                        for _, byte, subobject, loaded, spill, store, ctor, unique_name in stored)

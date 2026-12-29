@@ -21,6 +21,7 @@ the stated inputs. **Unverified** means code exists but that acceptance case has
 | Manifest inventory, SHA-256, remaps, disposition evidence | Omission, wrong digest, scoped removal and conflict checked | Unverified | Normalized evidence supplied by the build; no automatic parsing of arbitrary compiler logs |
 | [COFF and map evidence](#scoped-removal) | Checked MSVC x64 external and local folds, inline ownership, pre-link removals, substituted objects and conflicting maps | Unverified | No `/GL` IR or arbitrary map formats. Source-only absence needs an exhaustive pinned disposition |
 | [ABI arguments and pointer flow](#destination-and-argument-evidence) | Checked x64 register, stack, aggregate uncertainty, return, forwarding, callback and store witnesses | Unverified | Not a complete argument list, memory history or lifetime proof |
+| [Runtime choices](#runtime-choices) | Checked MSVC x64 conditional branches, moves, partial and duplicate targets, table cells, receiver slots and two-way walks | Unverified | Static paths only. Neither a live choice nor an exhaustive path predicate |
 | [Frame and cookie evidence](#lazy-pdb-detail-opt-in) | Checked x64 frame layout and variable locations against PDB witnesses | Unverified | Site checks, per-variable protection and runtime enforcement unknown |
 | Whole-image calls, jumps and optimized tails | Verified on 11 x64 instruction witnesses | Unverified | Capstone 5.0.6; [architecture matrix](transfers.md) |
 | [Function graph](#symbol-first-function-graph) | Checked x64 PE boundaries, arguments, cycles, aliases, two-way traversal, CFG and CET; x64 ELF file intervals, SysV register witnesses and GNU properties | Unverified | Recorded extents and selected target evidence only; no general value recovery |
@@ -573,6 +574,65 @@ the disjoint extents of one copy. Its definition position is **not** the
 invocation: `inline_invocation` uses immediate-parent lines covering the extent
 start. Missing and competing positions get instance-scoped gaps. Missing source
 columns stay NULL (`no_columns_in_symbols`); never use row order as a column.
+
+### Runtime choices
+
+`call-targets`, `candidates-for-site`, `callers-of`, `callees-of` and both
+directions of `walk-functions` report the same **physical site** decision.
+It is independent of the existing `status`, `resolution`, `confidence`,
+source attribution and per-context proof. No profiling is involved.
+
+| `flow_status` | What to follow |
+|---|---|
+| `exact` | The strict answer proves a destination. This does not prove the transfer executed or that a tail candidate is a call. |
+| `inferred` | Follow the listed physical bodies as candidates. This includes sets closed under assumptions and open sets with even one known arm. |
+| `external` | An identified import or delay import has no bound body. Inspect `library`, `import_name`, `ordinal`, `import_id` and the provider evidence. |
+| `unresolved` | No bound body or identified import. Keep the operand and `proof_reason`; do not infer absence. |
+
+`external_boundary` marks an identified import even if a provider was found.
+`proof_status` and `proof_reason` mirror `call_answer`; keep `proof_kind` and
+`assumptions` with them. `runtime_choice:true` means static evidence supports
+selection, **not** just that the proof is open. `choices[].choice_basis` explains why:
+
+- `address_selection`: distinct final bodies from local address definitions, or a known destination and an unbound arm. `pointer_arm.source_id` joins `pointer_fact.evidence_id`. `selector_site`, `operation` and `taken` identify a conditional branch or move; `taken=1` means branch taken or move performed. `definition` is the defining instruction, not the selector. A missing value is not address zero.
+- `indexed_table`: a bounded index with distinct destination cells or a known cell and missing bindings. Count distinct `data_slot` values, not the relocation and data scan of the same word. `bound_site`, `base`, `last`, `stride` and `cell_count` describe the lookup.
+- `caller_input`: different recorded argument sites supplying different addresses to the same incoming parameter. Follow `argument_image_id`, `argument_site` and `argument_id`. Compare RVAs within each image, not across clients. Competing writes to shared storage alone cannot establish a last writer or a runtime split.
+- `receiver_slot`: different tables and destinations for **one** signature and operand. `receiver_paths` preserves `type_evidence_id`, `type_instance_id`, load sites, displacement, table, slot, provider, target and available selector/constructor stores. Different folded owners alone, or multiple offsets reaching one body, are not choices.
+
+`choices[].unknown_arms` counts recorded unbound selection witnesses or missing
+table cells, not all possible executions. It is null without a denominator.
+`pointer_paths` retains `source_id`, origin, write and argument witnesses,
+raw and final targets and `body_id`. `path_gap` distinguishes an `unknown_arm`
+from an address whose `target_not_identified` leaves it without a body.
+The graph emits one edge per physical destination. Each edge keeps the
+site-level choice, its own paths and unbound selection witnesses, even when
+siblings are on other pages. No fake body or edge represents an unknown arm.
+Use `call-targets` at the same image and site for all paths and `contexts`.
+`runtime_choice:false` is not proof of a single possible flow.
+
+For example, the MSVC `/Od` `mixed` fixture in
+[`index_type_detail.py`](../../tests/integration/index_type_detail.py) selects a
+local function or a caller-supplied pointer. Previously it had no target. In
+one build, `je` at `0x1072` reaches the unknown arm if taken; fallthrough
+supplies `left_arm` at `0x1000`. The call at `0x108c` now reports `inferred`,
+`runtime_choice:true` and one unknown arm. Strict proof stays `open` with
+`selection_paths_incomplete`. RVAs vary by build; start with `callees-of`:
+
+```jsonl
+{"request":"find","question":"callees-of","scope":"image-1","name":"mixed","gap_detail":"grouped"}
+{"request":"arms","question":"call-targets","scope":"image-1","site":"000000000000108c","gap_detail":"grouped"}
+{"request":"follow","question":"walk-functions","scope":"image-1","name":"mixed","direction":"callees","depth":2,"limit":1,"gap_detail":"grouped"}
+```
+
+The last request needs a functions index. The schema 3 reader can project
+existing pointer and virtual evidence without modifying an older publication
+with `virtual_source`. Selector fields are null where not recorded. Re-export
+to a fresh directory for `pointer_arm` and previously discarded arms. Do not
+merge old and new shards. The forward pass retains one witness per address
+definition and a marker for unknown input, not every nested branch predicate.
+Unrecognized joins, incompatible frames, clobbers, loop headers and decode
+gaps can still lose paths. No change to strict closure, caller completeness,
+execution observations or the separate `unresolved-sites` diagnostic.
 
 ### Destination and argument evidence
 

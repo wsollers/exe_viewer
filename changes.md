@@ -6,6 +6,7 @@
 
 - `peelf-index` exports an offline SQLite index of PE/PDB and ELF/DWARF builds. Query it with JSON Lines to trace callers and callees, follow thunks and inspect direct calls, indirect targets and possible tail calls.
 - On x64, inspect compatible virtual implementations, receiver and argument values, pointer origins, escape evidence and possible callback invocations. Call-site answers distinguish exact destinations, sets closed under stated assumptions and open results.
+- Call queries and graph walks now flag runtime choices and show the evidence for each target. On x64, a known address can survive a branch or conditional move even if the other arm is unknown. `flow_status` describes what you can follow, separately from strict proof.
 - Check dependency requests, possible providers and gaps in caller coverage before drawing conclusions about other callers.
 - Relate source definitions to inline copies, folded bodies and split ranges. Supply hashed COFF objects, MSVC link maps and build records to clarify ownership and check removal claims.
 - Inspect image protection declarations, Guard table membership and PDB frame and cookie records alongside variable locations.

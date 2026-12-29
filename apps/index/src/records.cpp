@@ -830,6 +830,10 @@ void Collector::scan(const IBinaryImage& image, std::span<const std::uint8_t> by
                        fact.stride, address(fact.bound_site), address(fact.step_site),
                        address(fact.backedge), fact.entry ? "decoder_entry" : "unknown_owner",
                        proof);
+                if (fact.selector)
+                    db.run("INSERT INTO pointer_arm VALUES(?,?,?,?)", proof,
+                           hex(fact.selector->site), fact.selector->operation,
+                           fact.selector->taken);
             });
         },
         [&](Number target) { return facts_.register_only_call(image, bytes, target); });

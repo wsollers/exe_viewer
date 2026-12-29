@@ -58,6 +58,12 @@ struct CodeAddressUse {
     std::string kind; // "lea" or "mov_immediate".
 };
 
+struct PointerSelector {
+    std::uint64_t site{};
+    std::string operation;
+    bool taken{}; // Branch taken or conditional move performed.
+};
+
 // An ABI register value is not necessarily a formal parameter. A bounded
 // indexed location includes both endpoints, in byte strides. For a frame
 // location, base identifies the start of the shared stack-coordinate system.
@@ -67,6 +73,7 @@ struct PointerFact {
     std::optional<std::uint64_t> entry, definition, position, base, last, value, source_position;
     std::optional<std::int64_t> offset;
     std::optional<std::uint64_t> stride, bound_site, step_site, backedge;
+    std::optional<PointerSelector> selector;
 };
 
 struct ScanStats {
