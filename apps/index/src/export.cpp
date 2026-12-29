@@ -62,6 +62,7 @@ constexpr std::array tables{"build",
                             "exception_flow",
                             "root",
                             "import_slot",
+                            "export_forward",
                             "dependency",
                             "guard_table",
                             "guard_target",
@@ -93,9 +94,12 @@ constexpr std::array tables{"build",
                             "candidate_record",
                             "caller_totals",
                             "caller_scan",
+                            "export_binding",
                             "virtual_set",
                             "virtual_source",
-                            "virtual_option"};
+                            "virtual_option",
+                            "virtual_import",
+                            "external_candidate"};
 
 fs::path relative_to(const fs::path& file, const std::string& path) {
     if (path.empty())
@@ -344,6 +348,7 @@ void verify_ownership(Database& shard, const Plan& plan, unsigned id, unsigned c
                                   "exception_flow",
                                   "root",
                                   "import_slot",
+                                  "export_forward",
                                   "dependency",
                                   "guard_table",
                                   "guard_target",

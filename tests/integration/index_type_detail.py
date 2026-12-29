@@ -13,6 +13,7 @@ import tempfile
 
 from index_control_flow import check_control_flow
 from index_pointer_paths import check_evidence, check_forwarding
+from index_providers import check_providers
 from index_source_identity import check_source_identity
 from index_spills import check_spills
 
@@ -656,7 +657,7 @@ extern "C" __declspec(dllexport) int observe(api::Base<int>& p) { return p.run()
             LEFT JOIN name n ON n.definition_id=i.definition_id AND n.kind='original'
             WHERE s.identity LIKE '.?AU?$Base@%@api@@' ORDER BY s.image_id,s.identity,n.spelling""").fetchall()
         assert rows == [
-            ("layout", ".?AU?$Base@D@api@@", None, None, None, "open", "receiver_table_not_identified"),
+            ("layout", ".?AU?$Base@D@api@@", None, None, None, "open", "receiver_table_not_recorded"),
             *((image, ".?AU?$Base@H@api@@", "layout", offset, method, "open", "receiver_set_incomplete")
               for image in ("layout", "observer") for offset, method in ((8, "One::run"), (0, "Two::run")))], rows
         # Class/struct tags are not carried by the same vftable public. A
@@ -698,7 +699,11 @@ extern "C" __declspec(dllexport) int observe(api::Base<int>& p) { return p.run()
             assert dest["dispatch_kind"] == "virtual" and dest["slot_location"]
         assert first["class_rva"] is last["class_rva"] is None
         folded, _ = site_query(exe, output, "image-1", "call-targets", site=site)
+        # The abstract class's own table holds the imported pure-call trap,
+        # which is reported but is not an implementation to choose.
         assert not folded["runtime_choice"] and folded["flow_status"] == "inferred"
+        assert folded["pure_virtual_slot"] and not folded["external_targets"], folded
+        assert not folded["external_boundary"] and not folded["external_target_count"], folded
         assert [v["receiver_offset"] for v in folded["receiver_paths"]] == [0, 8]
 
 
@@ -936,6 +941,7 @@ def check_pages(exe, work):
     check_control_flow(exe, work)
     check_forwarding(exe, work)
     check_evidence(exe, work)
+    check_providers(exe, work)
     # Two unrelated, internal types have the same display spelling, not the same identity.
     for unit, count in (("left", 2), ("right", 4)):
         src = ("namespace { struct Duplicate { int data[" + str(count) + "]; }; }\n"

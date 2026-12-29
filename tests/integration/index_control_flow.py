@@ -79,7 +79,7 @@ CLOSED = {"fallthrough", "after_filter", "rotates"}
 
 
 def query(exe, out, *requests):
-    lines = "".join(json.dumps(dict(request=str(i), scope="build", **r)) + "\n" for i, r in enumerate(requests))
+    lines = "".join(json.dumps({"request": str(i), "scope": "build", **r}) + "\n" for i, r in enumerate(requests))
     raw = subprocess.check_output([exe, "query", "--output", out], input=lines.encode(), timeout=60)
     rows = [json.loads(line) for line in raw.splitlines()]
     assert not [r for r in rows if r.get("status") == "error"], rows

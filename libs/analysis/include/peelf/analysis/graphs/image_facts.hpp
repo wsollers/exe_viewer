@@ -65,6 +65,16 @@ struct ImageDependency {
     std::string_view kind;
 };
 
+// An export that names another module's export instead of an address here.
+struct ImageForward {
+    ImageSource source;
+    std::string_view name; // empty for an export by ordinal only
+    std::uint32_t ordinal{};
+    std::string_view library; // as the loader requests it, with an extension
+    std::string_view target_name{};
+    std::optional<std::uint32_t> target_ordinal{};
+};
+
 struct ImageGuardTable {
     ImageSource source;
     std::optional<bool> present{}; // unknown if unreadable or not applicable
@@ -133,6 +143,7 @@ struct ImageFactSink {
     virtual Result<void> root(const ImageRoot&) = 0;
     virtual Result<void> import(const ImageImport&) = 0;
     virtual Result<void> dependency(const ImageDependency&) = 0;
+    virtual Result<void> export_forward(const ImageForward&) = 0;
     virtual Result<void> guard_table(const ImageGuardTable&) = 0;
     virtual Result<void> guard_target(const ImageGuardTarget&) = 0;
     virtual Result<void> relocation(const ImageRelocation&) = 0;

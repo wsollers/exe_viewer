@@ -25,6 +25,7 @@ class FactWriter final : public ImageFactSink, public ClassFactSink, public Call
     Result<void> root(const ImageRoot&) override;
     Result<void> import(const ImageImport&) override;
     Result<void> dependency(const ImageDependency&) override;
+    Result<void> export_forward(const ImageForward&) override;
     Result<void> guard_table(const ImageGuardTable&) override;
     Result<void> guard_target(const ImageGuardTarget&) override;
     Result<void> relocation(const ImageRelocation&) override;

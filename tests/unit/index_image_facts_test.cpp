@@ -152,6 +152,13 @@ struct Capture : ImageFactSink {
     };
     std::vector<Import> imports;
     std::vector<std::pair<std::string, std::string>> dependencies;
+    struct Forward {
+        std::string name, library, target;
+        std::uint32_t ordinal;
+        std::optional<std::uint32_t> target_ordinal;
+        bool operator==(const Forward&) const = default;
+    };
+    std::vector<Forward> forwards;
 
     Result<void> visit(const File& file, std::optional<std::span<const U64>> slots = {},
                        std::function<bool(U64)> entry = {}) {
@@ -172,6 +179,11 @@ struct Capture : ImageFactSink {
     }
     Result<void> dependency(const ImageDependency& d) override {
         dependencies.emplace_back(d.kind, d.library);
+        return {};
+    }
+    Result<void> export_forward(const ImageForward& e) override {
+        forwards.push_back({std::string(e.name), std::string(e.library), std::string(e.target_name),
+                            e.ordinal, e.target_ordinal});
         return {};
     }
     Result<void> guard_table(const ImageGuardTable& t) override {
@@ -388,6 +400,8 @@ TEST(IndexImageFacts, PeRootsAndUsesDistinguishExportsDataAndUnwindRanges) {
     EXPECT_TRUE(c.hasRoot(ImageRootKind::Entry, 0x1010));
     EXPECT_TRUE(c.hasRoot(ImageRootKind::Export, 0x1020));
     EXPECT_EQ(c.names.at(1), "exported");
+    ASSERT_EQ(c.forwards.size(), 1u);
+    EXPECT_EQ(c.forwards[0], (Capture::Forward{"", "other.dll", "alias", 4, {}}));
     EXPECT_TRUE(c.hasRoot(ImageRootKind::TlsCallback, 0x1030));
     EXPECT_TRUE(c.hasRoot(ImageRootKind::ExceptionHandler, 0x1060));
     EXPECT_TRUE(c.hasRoot(ImageRootKind::Initializer, 0x1070));
@@ -399,6 +413,36 @@ TEST(IndexImageFacts, PeRootsAndUsesDistinguishExportsDataAndUnwindRanges) {
     EXPECT_FALSE(c.used(ImageUseKind::DataSlot, 0x2720, 0x1090));
     EXPECT_EQ(c.relocs.size(), 1u);
     EXPECT_EQ(c.counts.at(ImageFamily::Relocations).raw_records, 2u);
+}
+
+TEST(IndexImageFacts, ForwardersKeepTheRequestedModuleAndNameOrOrdinal) {
+    const auto read = [](const char* text) {
+        Pe p;
+        p.dir(0, 0x2400, 0x60);
+        p.put(0x810, 7);
+        p.put(0x814, 1);
+        p.put(0x818, 1);
+        p.put(0x81c, 0x2428);
+        p.put(0x820, 0x242c);
+        p.put(0x824, 0x2430);
+        p.put(0x828, 0x2440);
+        p.put(0x82c, 0x2434);
+        p.str(0x834, "run");
+        p.str(0x840, text);
+        Capture c;
+        EXPECT_TRUE(c.visit(p));
+        return c;
+    };
+    using Forward = Capture::Forward;
+    EXPECT_EQ(read("api.v2.start").forwards,
+              (std::vector<Forward>{{"run", "api.v2", "start", 7, {}}}));
+    EXPECT_EQ(read("core.#12").forwards, (std::vector<Forward>{{"run", "core.dll", "", 7, 12}}));
+    for (const auto* text : {"plain", ".name", "core.", "core.#", "core.#x1", "core.#65536"}) {
+        const auto c = read(text);
+        EXPECT_TRUE(c.forwards.empty()) << text;
+        EXPECT_EQ(c.errors.size(), 1u) << text;
+        EXPECT_TRUE(c.roots.empty() || c.roots[0].first != ImageRootKind::Export) << text;
+    }
 }
 
 TEST(IndexImageFacts, LocatorCandidatesRequireTheSelfRvaButNotSuccessfulClassDecoding) {

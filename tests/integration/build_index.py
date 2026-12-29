@@ -388,7 +388,7 @@ def check_elf_receiver(produce, root):
             WHERE o.slot_offset=0 ORDER BY a.site""").fetchall()
         missing = (None, None, None, "open", "receiver_type_link_unavailable")
         assert rows == [("N3api6WidgetE", 0, f"{body - base:016x}", "open", "receiver_set_incomplete"),
-                        ("N5other6WidgetE", 0, None, "open", "receiver_table_not_identified"),
+                        ("N5other6WidgetE", 0, None, "open", "receiver_table_not_recorded"),
                         missing,
                         ("N3api6WidgetE", 1, f"{body - base:016x}", "open", "receiver_set_incomplete"),
                         missing], rows

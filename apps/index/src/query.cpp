@@ -713,64 +713,96 @@ Plan lookup_function(bool by_name) {
 
 // Count physical choices within one dispatch mechanism. Different signatures at
 // folded code, different names and several witnesses for one cell are not arms.
+// An endpoint is a recorded body or, without one, the imported function itself.
 constexpr auto site_choices = R"sql(
-    WITH paths AS MATERIALIZED (
+    WITH externals AS MATERIALIZED ({}), found AS (
+        SELECT t.source_id,t.origin_id,t.argument_id,t.body_id AS endpoint,b.image_id||':'||t.target AS target
+        FROM pointer_target t JOIN body b ON b.id=t.body_id WHERE t.image_id=:image_id AND t.site=:site
+        UNION ALL
+        SELECT source_id,evidence_id,argument_id,endpoint,endpoint FROM externals WHERE source_id IS NOT NULL
+    ), paths AS MATERIALIZED (
         SELECT p.kind,p.evidence_id AS source_id,p.bound_site,x.cell_count,
-               t.body_id,t.target,u.site AS cell,a.image_id AS argument_image,a.site AS argument_site,
+               t.endpoint,t.target,u.site AS cell,a.image_id AS argument_image,a.site AS argument_site,
                a.kind AS argument_kind
         FROM pointer_fact p
         LEFT JOIN pointer_extent x ON x.source_id=p.evidence_id
-        LEFT JOIN pointer_target t ON t.image_id=p.image_id AND t.site=p.site AND t.source_id=p.evidence_id
+        LEFT JOIN found t ON t.source_id=p.evidence_id
         LEFT JOIN address_use u ON u.evidence_id=t.origin_id
         LEFT JOIN pointer_fact a ON a.evidence_id=t.argument_id AND a.kind IN ('address','selection')
         WHERE p.role='source' AND p.image_id=:image_id AND p.site=:site
           AND p.kind IN ('selection','table','parameter')
+    ), tables AS (
+        SELECT v.type_evidence_id,v.operand_site,v.table_evidence_id,v.body_id AS endpoint,
+               b.image_id||':'||v.target AS target
+        FROM virtual_target v JOIN body b ON b.id=v.body_id WHERE v.image_id=:image_id AND v.site=:site
+        UNION ALL
+        SELECT type_evidence_id,operand_site,table_evidence_id,endpoint,endpoint FROM externals
+        WHERE table_evidence_id IS NOT NULL
     ), choices(basis,missing) AS (
-        SELECT 'address_selection',sum(body_id IS NULL) FROM paths WHERE kind='selection'
-        HAVING count(body_id)>0 AND (count(body_id)<count(*) OR
-               (count(DISTINCT target)>1 AND count(DISTINCT body_id)>1))
+        SELECT 'address_selection',sum(endpoint IS NULL) FROM paths WHERE kind='selection'
+        HAVING count(endpoint)>0 AND (count(endpoint)<count(*) OR
+               (count(DISTINCT target)>1 AND count(DISTINCT endpoint)>1))
         UNION ALL
         SELECT 'indexed_table',cell_count-count(DISTINCT cell) FROM paths
         WHERE kind='table' AND bound_site IS NOT NULL AND cell_count>1 AND cell IS NOT NULL
         GROUP BY source_id,cell_count
         HAVING count(DISTINCT cell)<cell_count OR
-               (count(DISTINCT cell)>1 AND count(DISTINCT target)>1 AND count(DISTINCT body_id)>1)
+               (count(DISTINCT cell)>1 AND count(DISTINCT target)>1 AND count(DISTINCT endpoint)>1)
         UNION ALL
         SELECT 'caller_input',NULL FROM paths WHERE kind='parameter' AND argument_site IS NOT NULL
-        GROUP BY source_id HAVING count(DISTINCT body_id)>1 AND
+        GROUP BY source_id HAVING count(DISTINCT endpoint)>1 AND
             (count(DISTINCT argument_image)>1 OR
              ((count(DISTINCT argument_site)>1 OR max(argument_kind='selection')) AND count(DISTINCT target)>1))
         UNION ALL
-        SELECT 'receiver_slot',NULL FROM virtual_target WHERE image_id=:image_id AND site=:site
-        GROUP BY type_evidence_id,operand_site
-        HAVING count(DISTINCT table_evidence_id)>1 AND count(DISTINCT body_id)>1
-           AND (count(DISTINCT target_image_id)>1 OR count(DISTINCT target)>1)
+        SELECT 'receiver_slot',NULL FROM tables GROUP BY type_evidence_id,operand_site
+        HAVING count(DISTINCT table_evidence_id)>1 AND count(DISTINCT endpoint)>1
+           AND count(DISTINCT target)>1
     )
     SELECT basis AS choice_basis,max(missing) AS unknown_arms FROM choices
     GROUP BY basis ORDER BY basis
 )sql";
 
+// Imported functions that no supplied module gives a body, once per function.
+constexpr auto unbound_externals = R"sql(
+    SELECT x.source_id,x.evidence_id,x.argument_id,x.type_evidence_id,x.operand_site,x.table_evidence_id,
+           lower(coalesce(s.library,''))||'!'||coalesce(nullif(s.name,''),'#'||s.ordinal) AS endpoint
+    FROM external_target x JOIN import_slot s ON s.evidence_id=x.import_id
+    WHERE x.image_id=:image_id AND x.site=:site
+      AND NOT EXISTS(SELECT 1 FROM import_body b WHERE b.import_id=x.import_id)
+)sql";
+constexpr auto no_externals = R"sql(
+    SELECT NULL AS source_id,NULL AS evidence_id,NULL AS argument_id,NULL AS type_evidence_id,
+           NULL AS operand_site,NULL AS table_evidence_id,NULL AS endpoint WHERE 0
+)sql";
+
+bool externals_recorded(sqlite3* db) {
+    return Statement(db, "SELECT 1 FROM sqlite_schema WHERE name='external_target'").next();
+}
+
 struct CallFlow {
     CallFlow(sqlite3* db, bool edge, bool answers, bool arms)
         : proof(db, std::format(R"sql(
-            SELECT status AS proof_status,reason AS proof_reason,{}
+            SELECT status AS proof_status,reason AS proof_reason,{1}
                    CASE WHEN status='exact' THEN 'exact'
                         WHEN EXISTS(SELECT 1 FROM call_destination
                                     WHERE image_id=:image_id AND site=:site) THEN 'inferred'
-                        WHEN :import_id IS NOT NULL THEN 'external'
+                        WHEN {0} THEN 'external'
                         ELSE 'unresolved' END AS flow_status
             FROM call_answer WHERE image_id=:image_id AND site=:site)sql",
+                                externals_recorded(db) ? crosses_import : ":import_id IS NOT NULL",
                                 answers ? "" : "proof_kind,assumptions,")),
-          choices(db, site_choices),
-          pointers(db,
-                   std::format(R"sql(
+          choices(db, std::format(site_choices,
+                                  externals_recorded(db) ? unbound_externals : no_externals)),
+          pointers(
+              db, std::format(
+                      R"sql(
             SELECT p.evidence_id AS source_id,p.kind AS source_kind,p.definition,p.value,
                    p.position,p.displacement,p.base,p.last,p.stride,p.bound_site,x.cell_count,
                    {} t.origin_id,t.write_id,t.argument_id,t.object_id,t.setter_id,
                    t.kind,t.raw_target,t.target,b.image_id AS target_image_id,t.body_id,
                    w.entry AS write_entry,w.site AS write_site,a.image_id AS argument_image_id,
                    a.site AS argument_site,a.position AS argument_position,u.site AS data_slot,
-                   CASE WHEN p.kind='selection' AND p.value IS NULL THEN 'unknown_arm'
+                   CASE WHEN p.kind='selection' AND p.value IS NULL THEN 'unknown_arm'{}
                         WHEN t.body_id IS NULL THEN 'target_not_identified' END AS path_gap
             FROM pointer_fact p
             LEFT JOIN pointer_extent x ON x.source_id=p.evidence_id
@@ -782,10 +814,15 @@ struct CallFlow {
             WHERE p.role='source' AND p.image_id=:image_id AND p.site=:site
               AND (t.body_id IS NOT NULL OR p.kind='selection') {}
             ORDER BY p.evidence_id,t.origin_id,t.body_id,t.write_id,t.argument_id,t.object_id,t.setter_id)sql",
-                               arms ? "s.selector_site,s.operation,s.taken,"
-                                    : "NULL AS selector_site,NULL AS operation,NULL AS taken,",
-                               arms ? "LEFT JOIN pointer_arm s ON s.source_id=p.evidence_id" : "",
-                               edge ? "AND (t.body_id=:target_body_id OR t.body_id IS NULL)" : "")),
+                      arms ? "s.selector_site,s.operation,s.taken,"
+                           : "NULL AS selector_site,NULL AS operation,NULL AS taken,",
+                      externals_recorded(db)
+                          ? " WHEN t.body_id IS NULL AND EXISTS(SELECT 1 FROM external_candidate e "
+                            "WHERE e.image_id=p.image_id AND e.site=p.site AND "
+                            "e.source_id=p.evidence_id) THEN 'external_target'"
+                          : "",
+                      arms ? "LEFT JOIN pointer_arm s ON s.source_id=p.evidence_id" : "",
+                      edge ? "AND (t.body_id=:target_body_id OR t.body_id IS NULL)" : "")),
           receivers(db, std::format(R"sql(
             SELECT v.*,d.instance_id AS type_instance_id,o.vfptr_load,o.slot_load,o.spill,
                    r.selector_site,CASE WHEN r.selector_site IS NOT NULL THEN r.taken END AS taken,
@@ -803,6 +840,36 @@ struct CallFlow {
                 WHERE s.image_id=:image_id AND s.site=:site AND g.missing_table
                   AND NOT EXISTS(SELECT 1 FROM receiver_store r WHERE r.image_id=s.image_id AND r.site=s.site)
                 LIMIT 1)sql");
+        if (externals_recorded(db))
+            pure_slot.emplace(db, R"sql(
+                SELECT 1 FROM virtual_source s JOIN virtual_import v USING(set_id)
+                WHERE s.image_id=:image_id AND s.site=:site AND v.pure_virtual
+                  AND NOT EXISTS(SELECT 1 FROM receiver_store r WHERE r.image_id=s.image_id AND r.site=s.site)
+                LIMIT 1)sql");
+        if (externals_recorded(db))
+            externals.emplace(db, std::format(R"sql(
+                SELECT x.kind,x.import_id,s.image_id AS import_image_id,s.library,s.name AS import_name,
+                       s.ordinal,s.delay_load,s.slot AS iat_slot,x.stub,x.evidence_id,x.source_id,
+                       x.write_id,x.argument_id,x.type_evidence_id,x.operand_site,x.table_image_id,
+                       x.class_rva,x.receiver_offset,x.address_point,x.table_evidence_id,
+                       p.status AS provider_status,b.body_id,b.target_image_id,b.target,b.export_id
+                FROM external_target x JOIN import_slot s ON s.evidence_id=x.import_id
+                JOIN import_provider p ON p.import_id=x.import_id
+                LEFT JOIN import_body b ON b.import_id=x.import_id
+                WHERE x.image_id=:image_id AND x.site=:site {}
+                ORDER BY s.library,s.name,s.ordinal,x.import_id,x.kind,x.evidence_id,x.source_id,
+                         x.type_evidence_id,x.operand_site,x.table_evidence_id,x.receiver_offset,
+                         x.write_id,x.argument_id,b.export_id,b.body_id)sql",
+                                              edge ? R"sql(AND (b.body_id=:target_body_id OR
+                  EXISTS(SELECT 1 FROM import_slot e WHERE e.evidence_id=:external_import_id
+                         AND e.library IS s.library COLLATE NOCASE AND e.name IS s.name
+                         AND e.ordinal IS s.ordinal)))sql"
+                                                   : ""));
+        if (externals)
+            boundary.emplace(db, std::format(R"sql(
+                SELECT (SELECT count(DISTINCT endpoint) FROM ({})) AS functions,
+                       EXISTS(SELECT 1 FROM external_target WHERE image_id=:image_id AND site=:site) AS crossed)sql",
+                                             unbound_externals));
         if (exceptions_recorded(db))
             open_flow.emplace(db, "SELECT start,end,reason,evidence_id FROM open_flow WHERE "
                                   "image_id=:image_id AND start<=:site AND end>:site");
@@ -819,10 +886,18 @@ struct CallFlow {
                 throw std::runtime_error("Missing site proof");
             summary = "{";
             proof.append_fields(summary);
-            summary += row.is_null("import_id") ? R"(,"external_boundary":false)"
-                                                : R"(,"external_boundary":true)";
+            bool crossed = false;
+            if (boundary) {
+                boundary->bind_row(row);
+                boundary->next();
+                crossed = boundary->value("crossed") == "1";
+                summary += R"(,"external_target_count":)";
+                summary += boundary->value("functions");
+            }
+            summary += !row.is_null("import_id") || crossed ? R"(,"external_boundary":true)"
+                                                            : R"(,"external_boundary":false)";
             bool choice = false;
-            if (row.value("resolution") == "candidates")
+            if (row.value("resolution") == "candidates" || crossed)
                 choice = choices.append_related(summary, "choices", row);
             else
                 summary += R"(,"choices":[])";
@@ -832,6 +907,11 @@ struct CallFlow {
                 summary += missing_table->next() ? R"(,"receiver_table_missing":true)"
                                                  : R"(,"receiver_table_missing":false)";
             }
+            if (pure_slot) {
+                pure_slot->bind_row(row);
+                summary += pure_slot->next() ? R"(,"pure_virtual_slot":true)"
+                                             : R"(,"pure_virtual_slot":false)";
+            }
             if (open_flow)
                 open_flow->append_related(summary, "open_flow", row);
         }
@@ -839,10 +919,15 @@ struct CallFlow {
         json.append(summary, 1);
         pointers.append_related(json, "pointer_paths", row, &owners);
         receivers.append_related(json, "receiver_paths", row, &owners);
+        if (externals)
+            externals->append_related(json, "external_targets", row);
     }
 
+    static constexpr auto crosses_import = R"sql((
+        EXISTS(SELECT 1 FROM call_site WHERE image_id=:image_id AND site=:site AND import_id IS NOT NULL)
+        OR EXISTS(SELECT 1 FROM external_target WHERE image_id=:image_id AND site=:site)))sql";
     Statement proof, choices, pointers, receivers;
-    std::optional<Statement> missing_table, open_flow;
+    std::optional<Statement> missing_table, pure_slot, open_flow, externals, boundary;
     std::string image, site, summary;
 };
 
@@ -1244,7 +1329,7 @@ Plan function_plan(const Fields& fields, bool walk) {
     return {selected_bodies(fields), "call", " ORDER BY b.image_id,b.id"};
 }
 
-Plan symbol_plan(const Fields& fields) {
+Plan symbol_plan(sqlite3* db, const Fields& fields) {
     const bool types = text(fields, "question") == "type-detail";
     const bool flow = text(fields, "question") == "value-flow";
     const bool census = text(fields, "question") == "unresolved-sites";
@@ -1298,9 +1383,14 @@ Plan symbol_plan(const Fields& fields) {
             throw std::invalid_argument("Unsupported PDB query field: " + key);
     }
     if (census)
-        return {R"sql(
+        return {std::string(R"sql(
             SELECT c.image_id,c.site,c.resolution,c.transfer_kind,c.evidence_id,c.caller_body_id,
-                   t.resolution AS operand
+                   t.resolution AS operand)sql") +
+                    (externals_recorded(db)
+                         ? ",(SELECT count(DISTINCT import_id) FROM external_target x "
+                           "WHERE x.image_id=c.image_id AND x.site=c.site) AS external_targets"
+                         : "") +
+                    R"sql(
             FROM call c CROSS JOIN transfer t USING(image_id,site)
             WHERE c.image_id=:scope AND c.resolution IN ('unresolved','unresolved_thunk')
         )sql",
@@ -1325,20 +1415,33 @@ Plan symbol_plan(const Fields& fields) {
 
 // Seek only sites for the current body. UNION collapses competing evidence for a
 // physical edge, not different targets. CallDetails retains each evidence record.
+// An imported function without a recorded body has an edge of its own: its body
+// is NULL and external_import_id names one slot that requests it.
 constexpr auto outgoing_edges = R"sql(
 WITH sites AS MATERIALIZED (
     SELECT c.image_id,c.site,c.target FROM transfer_body p
     CROSS JOIN call_site c USING(image_id,site)
     WHERE p.body_id=?1 AND p.role='caller'
-), edges(image_id,site,source_body_id,target_body_id) AS (
-    SELECT s.image_id,s.site,?1,b.body_id FROM sites s
+), externals AS MATERIALIZED (
+    {}
+), edges(image_id,site,source_body_id,target_body_id,external_import_id) AS (
+    SELECT s.image_id,s.site,?1,b.body_id,NULL FROM sites s
       CROSS JOIN body_entry b ON b.image_id=s.image_id AND b.entry=s.target
-    UNION SELECT image_id,site,?1,body_id FROM call_candidate
+    UNION SELECT image_id,site,?1,body_id,NULL FROM call_candidate
       WHERE (image_id,site) IN (SELECT image_id,site FROM sites)
-    UNION SELECT s.image_id,s.site,?1,NULL FROM sites s
+    UNION SELECT image_id,site,?1,NULL,import_id FROM externals
+    UNION SELECT s.image_id,s.site,?1,NULL,NULL FROM sites s
       WHERE NOT EXISTS(SELECT 1 FROM body_entry b WHERE b.image_id=s.image_id AND b.entry=s.target)
         AND NOT EXISTS(SELECT 1 FROM call_candidate c WHERE c.image_id=s.image_id AND c.site=s.site)
+        AND NOT EXISTS(SELECT 1 FROM externals x WHERE x.image_id=s.image_id AND x.site=s.site)
 )
+)sql";
+constexpr auto external_edges = R"sql(
+    SELECT s.image_id,s.site,min(x.import_id) AS import_id
+    FROM sites s CROSS JOIN external_target x ON x.image_id=s.image_id AND x.site=s.site
+    CROSS JOIN import_slot i ON i.evidence_id=x.import_id
+    WHERE NOT EXISTS(SELECT 1 FROM import_body b WHERE b.import_id=x.import_id)
+    GROUP BY s.image_id,s.site,lower(i.library),i.name,i.ordinal
 )sql";
 
 constexpr auto incoming_edges = R"sql(
@@ -1347,19 +1450,22 @@ WITH incoming AS (
     CROSS JOIN call_site c INDEXED BY calls_by_target ON c.image_id=b.image_id AND c.target=r.start
     WHERE b.id=?1
     UNION SELECT image_id,site FROM call_candidate WHERE body_id=?1
-), edges(image_id,site,source_body_id,target_body_id) AS (
-    SELECT i.image_id,i.site,p.body_id,?1 FROM incoming i LEFT JOIN transfer_body p
+), edges(image_id,site,source_body_id,target_body_id,external_import_id) AS (
+    SELECT i.image_id,i.site,p.body_id,?1,NULL FROM incoming i LEFT JOIN transfer_body p
       ON p.image_id=i.image_id AND p.site=i.site AND p.role='caller'
 )
 )sql";
 
 constexpr auto edge_details = R"sql(
 SELECT e.image_id,e.site,e.source_body_id,e.target_body_id,a.file_offset,a.kind,a.target,a.slot,
-       a.first_thunk,a.import_id,a.resolution,a.evidence_id,a.transfer_kind,a.raw_target,
-       a.library,a.import_name,a.ordinal,a.caller_body_id,
+       a.first_thunk,coalesce(a.import_id,e.external_import_id) AS import_id,a.resolution,a.evidence_id,
+       a.transfer_kind,a.raw_target,coalesce(a.library,x.library) AS library,
+       coalesce(a.import_name,x.name) AS import_name,coalesce(a.ordinal,x.ordinal) AS ordinal,
+       a.caller_body_id,e.external_import_id,
        a.target_body_id AS recorded_target_body_id,
        t.base_register,t.index_register,t.displacement,t.loaded_slot,t.resolution AS operand,
-       CASE WHEN e.source_body_id IS NULL OR (e.target_body_id IS NULL AND a.import_id IS NULL)
+       CASE WHEN e.external_import_id IS NOT NULL AND e.source_body_id IS NOT NULL THEN 'candidate'
+            WHEN e.source_body_id IS NULL OR (e.target_body_id IS NULL AND a.import_id IS NULL)
                   OR a.resolution IN ('unresolved','unresolved_thunk','ambiguous_import')
             THEN 'unknown'
             WHEN a.transfer_kind IN ('tail_candidate','indirect_tail_candidate')
@@ -1367,16 +1473,25 @@ SELECT e.image_id,e.site,e.source_body_id,e.target_body_id,a.file_offset,a.kind,
                   OR e.target_body_id IS NOT a.target_body_id THEN 'candidate'
             ELSE 'definite' END AS confidence
 FROM edges e CROSS JOIN call a USING(image_id,site) CROSS JOIN transfer t USING(image_id,site)
-ORDER BY e.image_id,e.site,e.source_body_id,e.target_body_id
+LEFT JOIN import_slot x ON x.evidence_id=e.external_import_id
+ORDER BY e.image_id,e.site,e.source_body_id,e.target_body_id,lower(x.library),x.name,x.ordinal
 )sql";
+
+std::string outgoing(sqlite3* db) {
+    return std::format(outgoing_edges,
+                       externals_recorded(db)
+                           ? external_edges
+                           : "SELECT image_id,site,NULL AS import_id FROM sites WHERE 0") +
+           edge_details;
+}
 
 class FunctionWalk {
   public:
     FunctionWalk(sqlite3* db, const Fields& fields, Statement& roots)
         : direction_(text(fields, "direction")), limit_(*fields.at("depth").as_i64()),
           peer_(direction_ == "callers" ? "source_body_id" : "target_body_id"),
-          edges_(db, std::string(direction_ == "callers" ? incoming_edges : outgoing_edges) +
-                         edge_details) {
+          edges_(db, direction_ == "callers" ? std::string(incoming_edges) + edge_details
+                                             : outgoing(db)) {
         if (exceptions_recorded(db))
             exceptions_.emplace(db,
                                 direction_ == "callers"
@@ -1539,7 +1654,7 @@ Plan plan(sqlite3* db, const Fields& fields, bool functions) {
         if (!functions)
             throw std::invalid_argument("This question requires a functions index");
         if (pdb_query)
-            return symbol_plan(fields);
+            return symbol_plan(db, fields);
         return function_plan(fields, question == "walk-functions");
     }
     if (functions && (question == "address-uses-of" || question == "roots") &&
@@ -1724,7 +1839,8 @@ void append_edges(std::string& json, Statement& edges, const Statement& row, boo
         edges.append_fields(json);
         description.append(json, edges.value("image_id"), edges.value("site"),
                            edges.optional_text("source_body_id"),
-                           edges.optional_text("target_body_id"));
+                           edges.optional_text("target_body_id"), {}, {},
+                           edges.optional_text("external_import_id"));
         json += '}';
     }
     json += ']';
@@ -1828,7 +1944,7 @@ void run(sqlite3* db, bool functions, QueryInputs& inputs, const Fields& fields,
             }
             if (symbols) {
                 incoming.emplace(db, std::string(incoming_edges) + edge_details);
-                outgoing.emplace(db, std::string(outgoing_edges) + edge_details);
+                outgoing.emplace(db, index::outgoing(db));
             }
         } else if (selection.entity == "source" || selection.entity == "definition") {
             details.emplace(db);
@@ -1894,9 +2010,10 @@ void run(sqlite3* db, bool functions, QueryInputs& inputs, const Fields& fields,
                 const auto witness = virtual_path   ? rows.value("slot_evidence_id")
                                      : pointer_path ? rows.optional_text("origin_id")
                                                     : std::string_view{};
-                description->append(result, rows.value("image_id"), rows.value("site"), caller,
-                                    callee, witness,
-                                    virtual_path ? rows.value("target") : std::string_view{});
+                description->append(
+                    result, rows.value("image_id"), rows.value("site"), caller, callee, witness,
+                    virtual_path ? rows.value("target") : std::string_view{},
+                    walk ? rows.optional_text("external_import_id") : std::string_view{});
             }
             std::string_view current;
             if (census) {

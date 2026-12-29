@@ -21,12 +21,13 @@ class CallDescription {
     CallDescription(sqlite3*, CodeProvenance&, Selection);
     void append(std::string&, std::string_view image, std::string_view site,
                 std::string_view caller, std::string_view callee, std::string_view evidence = {},
-                std::string_view target = {});
+                std::string_view target = {}, std::string_view external = {});
 
   private:
     CodeProvenance& owners_;
     Selection selection_;
     Statement site_, destinations_;
+    std::optional<Statement> externals_;
     ImageLocations locations_;
 };
 } // namespace peelf::index

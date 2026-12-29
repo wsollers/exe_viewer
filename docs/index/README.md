@@ -22,6 +22,7 @@ the stated inputs. **Unverified** means code exists but that acceptance case has
 | [COFF and map evidence](#scoped-removal) | Checked MSVC x64 external and local folds, inline ownership, pre-link removals, substituted objects and conflicting maps | Unverified | No `/GL` IR or arbitrary map formats. Source-only absence needs an exhaustive pinned disposition |
 | [ABI arguments and pointer flow](#destination-and-argument-evidence) | Checked x64 register, stack, aggregate uncertainty, return, forwarding, callback and store witnesses | Unverified | Not a complete argument list, memory history or lifetime proof |
 | [Control flow and exceptions](#control-flow-and-exceptions) | Checked MSVC x64 Debug and optimized switch fallthrough, C++ and SEH handlers, reassigning loops, catch-body calls and repeated parallel exports | Switches and loops only; landing pads are not read | A permitted transfer is not an observed throw. Unsupported handlers and unreadable jumps keep their function open |
+| [Imported targets](#imported-targets-and-providers) | Checked MSVC x64 Debug and optimized EXE/DLL sets: named, ordinal, delay and forwarded imports, imported virtual slots, and pinned, unpinned, wrong and missing providers | Import targets and providers not recorded | A listed DLL is a possible provider, not the module the loader chose |
 | [Runtime choices](#runtime-choices) | Checked MSVC x64 conditional branches, moves, partial and duplicate targets, table cells, receiver slots and two-way walks | Unverified | Static paths only. Neither a live choice nor an exhaustive path predicate |
 | [Code owners and call locations](#code-ownership-and-physical-calls) | MSVC x64 mixed contributions, EXE/DLL imports, callbacks, lexical variables and ambiguous bodies | Unverified | Declarations, static evidence and request hints, not authenticated ownership or observed execution |
 | [Frame and cookie evidence](#lazy-pdb-detail-opt-in) | Checked x64 frame layout and variable locations against PDB witnesses | Unverified | Site checks, per-variable protection and runtime enforcement unknown |
@@ -718,10 +719,12 @@ source attribution and per-context proof. No profiling is involved.
 |---|---|
 | `exact` | The strict answer proves a destination. This does not prove the transfer executed or that a tail candidate is a call. |
 | `inferred` | Follow the listed physical bodies as candidates. This includes sets closed under assumptions and open sets with even one known arm. |
-| `external` | An identified import or delay import has no bound body. Inspect `library`, `import_name`, `ordinal`, `import_id` and the provider evidence. |
+| `external` | The only known destinations are imported functions without a bound body. Inspect `library`, `import_name`, `ordinal` and `import_id`, or `external_targets` for a virtual or pointer call. |
 | `unresolved` | No bound body or identified import. Keep the operand and `proof_reason`; do not infer absence. |
 
-`external_boundary` marks an identified import even if a provider was found.
+`external_boundary` marks an identified import even if a provider was found. It
+also covers imports reached through a virtual slot or pointer; see
+[Imported targets and providers](#imported-targets-and-providers).
 `proof_status` and `proof_reason` mirror `call_answer`; keep `proof_kind` and
 `assumptions` with them. `runtime_choice:true` means static evidence supports
 selection, **not** just that the proof is open. `choices[].choice_basis` explains why:
@@ -736,7 +739,8 @@ table cells, not all possible executions. It is null without a denominator.
 `pointer_paths` retains `source_id`, origin, write and argument witnesses,
 raw and final targets and `body_id`. `path_gap` distinguishes an `unknown_arm`
 from an address whose `target_not_identified` leaves it without a body.
-The graph emits one edge per physical destination. Each edge keeps the
+The graph emits one edge per physical destination, including one for each
+imported function without a body. Each edge keeps the
 site-level choice, its own paths and unbound selection witnesses, even when
 siblings are on other pages. No fake body or edge represents an unknown arm.
 Use `call-targets` at the same image and site for all paths and `contexts`.
@@ -919,6 +923,10 @@ For MSVC virtual calls, keep three questions separate:
    supported construction paths. Neither one compatible body nor a closed
    static set identifies the live object or proves that the call ran.
 
+An unresolved site with `reason:"receiver_table_not_recorded"` has a known class,
+but no listed image has a table for it or for a recorded subclass. Add the image
+that defines the class. This is separate from the warning below.
+
 On a fresh export, site and graph edge rows include `receiver_table_missing`.
 True means the selected x64 PE table inventory omitted a relocated, self-identifying
 RTTI table for the applicable hierarchy, provider and subobject, without a
@@ -1034,6 +1042,47 @@ image records, thread registrations, named entry procedures, compiler filter
 funclets and initializer pointers. The latter two are static evidence, not
 proof of registration or execution. Follow their outgoing calls to the user
 filter or constructor.
+
+### Imported targets and providers
+
+A virtual slot, stored pointer or passed address can lead to an import stub
+instead of a body. The result keeps that import as a possible target, whether
+or not its module is in the manifest. On each site and graph edge:
+
+| Field | Meaning |
+|---|---|
+| `external_targets` | One row per witness: `library`, `import_name` or `ordinal`, `delay_load`, `iat_slot`, `stub`, the table or pointer evidence, and `provider_status`. `body_id` and `target` are set only if a provider supplies the body. The same function can appear once per table. |
+| `external_target_count` | Distinct imported functions **without** a body. Bound ones are already in `targets`. Do not add the row count of `external_targets`. |
+| `external_boundary` | At least one known path leaves the image through an import. |
+| `external_import_id` | On an edge, the import it stands for. `target_body_id` is null; no body or RVA is invented. |
+| `pure_virtual_slot` | An abstract class's table holds the imported pure-call trap (`_purecall`). It is not a target or a runtime choice. A statically linked trap is still an ordinary body. |
+
+`unresolved-sites` rows also count `external_targets`. A site with only
+unbound imports keeps `resolution:"unresolved"` and `status:"open"`, with
+`flow_status:"external"`. Its unresolved count does not shrink.
+
+The `import_provider` view says how far each import could be followed:
+
+| `provider_status` | Meaning |
+|---|---|
+| `bound` | One body, and the hashes of both the named module and the body's module match the manifest. |
+| `candidate` | One body, but a hash is not pinned or a step is unverified. |
+| `ambiguous` | Several listed modules have the name, or several bodies fit. |
+| `not_supplied` | The manifest lists no such module. |
+| `unverified` | A listed module is missing, mismatched or for another machine. |
+| `forwarder_not_resolved` | The export forwards to a module or symbol that could not be followed. |
+| `export_body_not_identified` | The export exists but has no recorded body, or is data. |
+| `export_not_found` | The module has no such name or ordinal. |
+| `library_not_recorded` | The import names no module. This includes ELF. |
+
+None of them says what the Windows loader selects. Search order, API sets,
+side-by-side redirection and hooks are not modeled. `export_forward` stores each
+forwarder and `export_binding` the result of following it, over any number of
+listed modules. A missing module stops the chain and a cycle reaches no body. If
+two listed modules share a name, both are followed and neither is verified.
+
+These are leads. An imported alternative keeps a virtual set open even if every
+other table is known.
 
 ### Entry points and address uses
 

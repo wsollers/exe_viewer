@@ -254,14 +254,15 @@ void pointer_targets(Database& db) {
     // adjacent pointer fields belong to the same column of a struct array.
     Statement slots(db.get(), R"sql(
         SELECT p.image_id,p.site,p.evidence_id,p.base,p.stride,u.site,u.evidence_id,
-               u.target,b.entry,b.body_id,CASE WHEN p.kind='table' THEN 'table' ELSE u.kind END
+               u.target,b.entry,b.body_id,CASE WHEN p.kind='table' THEN 'table' ELSE u.kind END,i.import_id
         FROM pointer_fact p CROSS JOIN call_site c USING(image_id,site)
         CROSS JOIN address_use u ON u.image_id=p.image_id AND u.site BETWEEN p.base AND p.last
         LEFT JOIN thunk h ON h.image_id=u.image_id AND h.start=u.target
-        CROSS JOIN body_entry b ON b.image_id=u.image_id AND b.entry=
+        LEFT JOIN body_entry b ON b.image_id=u.image_id AND b.entry=
             CASE WHEN h.start IS NULL THEN u.target ELSE h.target END
+        LEFT JOIN import_stub i ON h.resolution='slot' AND i.image_id=u.image_id AND i.start=u.target
         WHERE p.role='source' AND p.kind IN ('global','table') AND c.resolution='unresolved'
-          AND u.kind IN ('relocation','data_slot')
+          AND u.kind IN ('relocation','data_slot') AND (b.body_id IS NOT NULL OR i.import_id IS NOT NULL)
     )sql");
     while (slots.next()) {
         const auto stride = sqlite3_column_type(slots.get(), 4) == SQLITE_NULL
@@ -272,6 +273,11 @@ void pointer_targets(Database& db) {
         if ((address_value(slots.text(5)) - address_value(slots.text(3))) %
             static_cast<std::uint64_t>(stride))
             continue;
+        if (!slots.text(11).empty()) {
+            db.run("INSERT INTO external_candidate VALUES(?,?,?,?,?,?,NULL,NULL)", slots.text(0),
+                   slots.text(1), slots.text(11), slots.text(10), slots.text(2), slots.text(6));
+            continue;
+        }
         db.run("INSERT INTO pointer_target VALUES(?,?,?,?,NULL,NULL,NULL,NULL,?,?,?,?)",
                slots.text(0), slots.text(1), slots.text(2), slots.text(6), slots.text(7),
                slots.text(8), slots.text(9), slots.text(10));
@@ -279,6 +285,7 @@ void pointer_targets(Database& db) {
     // The rows below are supporting paths, not a claim that every write was
     // found. In particular, a signature by itself cannot create a value path.
     db.exec(R"sql(
+        CREATE TEMP TABLE pointer_origin AS
         WITH RECURSIVE sources AS MATERIALIZED (
             SELECT p.* FROM pointer_fact p JOIN call_site c USING(image_id,site)
             WHERE p.role='source' AND c.resolution='unresolved'
@@ -320,15 +327,31 @@ void pointer_targets(Database& db) {
                OR (SELECT site FROM pointer_fact WHERE evidence_id=o.setter_id)=
                   (SELECT site FROM pointer_fact WHERE evidence_id=e.input_id)
         )
+        SELECT * FROM origins;
+
         INSERT INTO pointer_target
         SELECT p.image_id,p.site,o.source_id,o.origin_id,o.write_id,o.argument_id,
                o.object_id,o.setter_id,f.value,b.entry,b.body_id,p.kind
-        FROM origins o CROSS JOIN pointer_fact f ON f.evidence_id=o.origin_id
+        FROM temp.pointer_origin o CROSS JOIN pointer_fact f ON f.evidence_id=o.origin_id
         CROSS JOIN pointer_fact p ON p.evidence_id=o.source_id
         LEFT JOIN thunk h ON h.image_id=f.image_id AND h.start=f.value
         CROSS JOIN body_entry b ON b.image_id=f.image_id AND b.entry=
             CASE WHEN h.start IS NULL THEN f.value ELSE h.target END
         WHERE f.value IS NOT NULL;
+
+        -- An import is a value like any other, whether its stub's address or
+        -- the contents of its slot are passed on.
+        INSERT INTO external_candidate
+        SELECT DISTINCT p.image_id,p.site,s.import_id,p.kind,o.source_id,o.origin_id,o.write_id,o.argument_id
+        FROM temp.pointer_origin o CROSS JOIN pointer_fact f ON f.evidence_id=o.origin_id
+        CROSS JOIN pointer_fact p ON p.evidence_id=o.source_id
+        CROSS JOIN import_stub s ON s.image_id=f.image_id AND s.start=f.value;
+        DROP TABLE temp.pointer_origin;
+
+        INSERT INTO pointer_target
+        SELECT DISTINCT e.image_id,e.site,e.source_id,e.evidence_id,e.write_id,e.argument_id,NULL,NULL,
+               b.raw_target,b.target,b.body_id,e.kind
+        FROM external_candidate e CROSS JOIN import_body b ON b.import_id=e.import_id;
 
         INSERT INTO pointer_target
         SELECT DISTINCT p.image_id,p.site,p.evidence_id,a.argument_id,NULL,a.argument_id,NULL,NULL,
@@ -391,6 +414,7 @@ void assess_receivers(Database& db) {
           LEFT JOIN slot_record s ON s.evidence_id=v.slot_evidence_id
           LEFT JOIN relocation r ON r.image_id=s.image_id AND r.site=s.slot
           WHERE g.set_id IN (SELECT set_id FROM types)
+            AND NOT EXISTS(SELECT 1 FROM virtual_import x WHERE x.set_id=g.set_id)
           GROUP BY g.set_id
           HAVING count(*)=z.paths AND count(*)=count(DISTINCT l.table_evidence_id)
              AND count(*)=count(v.body_id) AND count(*)=count(r.evidence_id)
@@ -416,6 +440,59 @@ void assess_receivers(Database& db) {
                         ON i.body_id=b.body_id AND i.kind<>'inline'
                         WHERE b.image_id=p.image_id AND b.site=p.site AND b.role='caller')
           AND NOT EXISTS(SELECT 1 FROM temp.open_site o WHERE o.image_id=p.image_id AND o.site=p.site);
+    )sql");
+}
+
+// Follow each export of a supplied module to a body. A forwarder leads to
+// another module by name, which the build may not supply, may supply twice or
+// may supply unpinned. Only the last export reached can name a body.
+void bind_exports(Database& db) {
+    db.exec(R"sql(
+        CREATE TEMP TABLE provider(name TEXT COLLATE NOCASE, image_id TEXT, machine TEXT, pinned INTEGER,
+                                   PRIMARY KEY(name,image_id)) WITHOUT ROWID;
+        INSERT INTO provider
+        SELECT m.name,m.image_id,i.machine,i.sha256 IS i.expected_sha256
+               AND (SELECT count(*) FROM module x WHERE x.name=m.name)=1
+               AND EXISTS(SELECT 1 FROM image_family f WHERE f.image_id=i.id AND f.family='exports'
+                          AND f.status='complete')
+               AND NOT EXISTS(SELECT 1 FROM gap g WHERE g.image_id=i.id AND g.family='remaining_records')
+        FROM module m JOIN image i ON i.id=m.image_id WHERE i.status='matched' AND i.format='PE';
+
+        CREATE TEMP VIEW exported_body AS
+        SELECT r.image_id,r.name,r.ordinal,r.evidence_id AS export_id,r.target AS raw_target,
+               h.evidence_id AS thunk_id,b.entry AS target,b.body_id
+        FROM root r LEFT JOIN thunk h ON h.image_id=r.image_id AND h.start=r.target
+        JOIN body_entry b ON b.image_id=r.image_id
+         AND b.entry=CASE WHEN h.start IS NULL THEN r.target ELSE h.target END
+        WHERE r.kind='export';
+
+        INSERT INTO export_binding
+        SELECT p.image_id,e.export_id,e.name,e.ordinal,e.image_id,e.export_id,e.raw_target,e.thunk_id,
+               e.target,e.body_id,1
+        FROM temp.provider p CROSS JOIN temp.exported_body e ON e.image_id=p.image_id;
+
+        -- Each step names one of the recorded forwarders, so a cycle adds no row.
+        WITH RECURSIVE chain(module_image_id,source_id,name,ordinal,machine,library,target_name,
+                             target_ordinal,verified) AS (
+          SELECT p.image_id,f.evidence_id,f.name,f.ordinal,p.machine,f.library,f.target_name,
+                 f.target_ordinal,p.pinned
+          FROM temp.provider p CROSS JOIN export_forward f ON f.image_id=p.image_id
+          UNION
+          SELECT c.module_image_id,c.source_id,c.name,c.ordinal,c.machine,f.library,f.target_name,
+                 f.target_ordinal,c.verified AND p.pinned
+          FROM chain c CROSS JOIN temp.provider p ON p.name=c.library AND p.machine=c.machine
+          CROSS JOIN export_forward f ON f.image_id=p.image_id
+           AND ((c.target_ordinal IS NULL AND f.name=c.target_name) OR f.ordinal=c.target_ordinal)
+        )
+        INSERT INTO export_binding
+        SELECT c.module_image_id,c.source_id,c.name,c.ordinal,e.image_id,e.export_id,e.raw_target,
+               e.thunk_id,e.target,e.body_id,min(c.verified AND p.pinned)
+        FROM chain c CROSS JOIN temp.provider p ON p.name=c.library AND p.machine=c.machine
+        CROSS JOIN temp.exported_body e ON e.image_id=p.image_id
+         AND ((c.target_ordinal IS NULL AND e.name=c.target_name) OR e.ordinal=c.target_ordinal)
+        GROUP BY c.source_id,e.export_id,e.body_id;
+        DROP VIEW temp.exported_body;
+        DROP TABLE temp.provider;
     )sql");
 }
 
@@ -449,11 +526,11 @@ void assess_calls(Database& db) {
         -- Check the module inventory as well as the surviving candidates. A
         -- missing or mismatched second provider is still a naming collision.
         WITH bindings AS (
-          SELECT i.image_id,i.site,i.target_image_id,i.export_id,'import_binding' AS proof,
+          SELECT i.image_id,i.site,i.target_image_id,i.export_id,i.verified,'import_binding' AS proof,
                  s.library AS module_name,CASE WHEN s.delay_load THEN 'delay_imports' ELSE 'imports' END AS family
           FROM import_binding i JOIN import_slot s ON s.evidence_id=i.import_id
           UNION ALL
-          SELECT d.image_id,d.site,d.target_image_id,d.export_id,'constant_lookup',m.name,'imports'
+          SELECT d.image_id,d.site,d.target_image_id,d.export_id,d.verified,'constant_lookup',m.name,'imports'
           FROM dynamic_binding d JOIN dynamic_lookup m ON m.image_id=d.image_id AND m.site=d.module_site
           JOIN dynamic_lookup l ON l.image_id=d.image_id AND l.site=d.lookup_site
           WHERE m.reason IS NULL AND l.reason IS NULL AND d.module_site<d.lookup_site AND d.lookup_site<d.site
@@ -463,7 +540,7 @@ void assess_calls(Database& db) {
           JOIN image p ON p.id=b.target_image_id AND p.status='matched' AND p.sha256=p.expected_sha256
           JOIN image_family s ON s.image_id=b.image_id AND s.family=b.family AND s.status='complete'
           JOIN image_family e ON e.image_id=b.target_image_id AND e.family='exports' AND e.status='complete'
-          WHERE (SELECT count(*) FROM module m WHERE m.name=b.module_name)=1
+          WHERE b.verified AND (SELECT count(*) FROM module m WHERE m.name=b.module_name)=1
             AND (SELECT count(*) FROM call_candidate t WHERE t.image_id=b.image_id AND t.site=b.site)=1
             AND NOT EXISTS(SELECT 1 FROM gap g WHERE g.family='remaining_records'
                             AND g.image_id IN (b.image_id,b.target_image_id))
@@ -541,13 +618,22 @@ void assess_calls(Database& db) {
              SELECT 1 FROM body_entry b WHERE b.image_id=c.image_id AND b.entry=c.target)
              THEN 'ambiguous_target_body' ELSE 'target_body_not_identified' END
           WHEN EXISTS(SELECT 1 FROM virtual_target v WHERE v.image_id=c.image_id AND v.site=c.site)
+            OR EXISTS(SELECT 1 FROM external_target v WHERE v.image_id=c.image_id AND v.site=c.site
+                      AND v.kind='virtual_slot')
              THEN 'receiver_set_incomplete'
           WHEN first_thunk IS NOT NULL THEN 'thunk_target_not_identified'
           WHEN EXISTS(SELECT 1 FROM call_operand o WHERE o.image_id=c.image_id AND o.site=c.site
                       AND o.slot_offset IS NOT NULL) THEN CASE
              WHEN EXISTS(SELECT 1 FROM image WHERE id=c.image_id AND format='ELF')
                AND NOT EXISTS(SELECT 1 FROM virtual_source s WHERE s.image_id=c.image_id AND s.site=c.site)
-               THEN 'receiver_type_link_unavailable' ELSE 'receiver_table_not_identified' END
+               THEN 'receiver_type_link_unavailable'
+             -- The class is known, but no image here has a table for it or
+             -- for a recorded class derived from it.
+             WHEN EXISTS(SELECT 1 FROM virtual_source s WHERE s.image_id=c.image_id AND s.site=c.site)
+               AND NOT EXISTS(SELECT 1 FROM virtual_source s JOIN virtual_set g USING(set_id)
+                              WHERE s.image_id=c.image_id AND s.site=c.site
+                                AND (g.table_count OR g.missing_table)) THEN 'receiver_table_not_recorded'
+             ELSE 'receiver_table_not_identified' END
           ELSE coalesce((SELECT CASE p.kind
                   WHEN 'parameter' THEN 'parameter_inputs_incomplete'
                   WHEN 'field' THEN 'field_writes_incomplete'
@@ -695,6 +781,7 @@ void resolve_calls(Database& db, const Plan& plan) {
             SELECT 1 FROM call_signature c WHERE c.evidence_id=s.evidence_id);
     )sql");
     record_lookups(db, plan);
+    bind_exports(db);
     record_receivers(db, plan);
     pointer_targets(db);
 
@@ -801,6 +888,7 @@ void resolve_calls(Database& db, const Plan& plan) {
               ON u.image_id=r.target_image_id AND u.class_rva=r.class_rva AND u.object_offset=r.subobject
         );
 
+        CREATE TEMP TABLE receiver_table AS
         WITH tables(set_id,image_id,class_rva,subobject,address_point,table_id,offset) AS (
           SELECT r.set_id,v.image_id,v.class_rva,r.subobject,v.address_point,v.evidence_id,r.offset
           FROM receiver_objects r CROSS JOIN vtable v ON v.image_id=r.target_image_id AND v.class_rva=r.class_rva
@@ -812,18 +900,42 @@ void resolve_calls(Database& db, const Plan& plan) {
           CROSS JOIN image i ON i.id=g.image_id AND i.format='PE' AND i.machine='x86-64'
           CROSS JOIN vtable v ON v.evidence_id=p.table_evidence_id
           WHERE g.image_id=p.image_id OR (i.status='matched' AND instr(g.identity,'?A0x')=0)
-        ), paths AS (
+        )
+        SELECT DISTINCT * FROM tables;
+        UPDATE virtual_set AS g SET table_count=t.n
+          FROM (SELECT set_id,count(DISTINCT table_id) AS n FROM temp.receiver_table GROUP BY set_id) t
+          WHERE t.set_id=g.set_id;
+
+        -- A derived class can inherit an imported function. Its table then
+        -- holds a jump through the import slot, which is a possible target
+        -- even when the build does not supply the module.
+        INSERT INTO virtual_import
+        SELECT DISTINCT r.set_id,r.image_id,r.class_rva,r.subobject,r.address_point,s.target,i.import_id,
+               r.table_id,s.evidence_id,coalesce(m.name IN ('_purecall','__cxa_pure_virtual'),0)
+        FROM temp.receiver_table r CROSS JOIN slot_record s ON s.image_id=r.image_id
+          AND s.address_point=r.address_point AND s.byte_offset=r.offset
+        CROSS JOIN import_stub i ON i.image_id=s.image_id AND i.start=s.target
+        CROSS JOIN import_slot m ON m.evidence_id=i.import_id;
+
+        WITH paths AS (
           SELECT DISTINCT r.set_id,r.image_id,r.class_rva,r.subobject,r.address_point,b.entry,b.body_id,
-                 r.table_id,s.evidence_id AS slot_id
-          FROM tables r CROSS JOIN slot_record s ON s.image_id=r.image_id AND s.address_point=r.address_point
+                 r.table_id,s.evidence_id AS slot_id,NULL AS import_id
+          FROM temp.receiver_table r CROSS JOIN slot_record s ON s.image_id=r.image_id AND s.address_point=r.address_point
             AND s.byte_offset=r.offset
           LEFT JOIN thunk t ON t.image_id=s.image_id AND t.start=s.target
           CROSS JOIN body_entry b ON b.image_id=s.image_id AND b.entry=
             CASE WHEN t.start IS NULL THEN s.target ELSE t.target END
+          UNION ALL
+          SELECT DISTINCT v.set_id,v.target_image_id,v.class_rva,v.receiver_offset,v.address_point,b.target,
+                 b.body_id,v.table_evidence_id,v.slot_evidence_id,v.import_id
+          FROM virtual_import v CROSS JOIN import_body b ON b.import_id=v.import_id
+          WHERE NOT v.pure_virtual
         )
         INSERT INTO virtual_option
-        SELECT *,row_number() OVER (PARTITION BY set_id,slot_id,body_id ORDER BY table_id,subobject)=1
+        SELECT set_id,image_id,class_rva,subobject,address_point,entry,body_id,table_id,slot_id,
+               row_number() OVER (PARTITION BY set_id,slot_id,body_id ORDER BY table_id,subobject)=1,import_id
         FROM paths;
+        DROP TABLE temp.receiver_table;
         DROP VIEW temp.receiver_objects;
 
         INSERT INTO candidate_record

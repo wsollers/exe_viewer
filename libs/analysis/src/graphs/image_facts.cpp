@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <charconv>
 #include <exception>
 #include <iterator>
 #include <limits>
@@ -504,11 +505,40 @@ void Visitor::peExports() {
         loss({f, off}, "truncated export names", "name and ordinal tables", ptrs, names * 4);
     // Name ordinals are 16-bit. Keep only a bounded membership bitmap, not all names.
     std::vector<bool> hasName(std::min<U64>(available, 65536));
+    // The loader splits at the last dot and adds ".dll" to a bare module name.
+    auto forward = [&](const ImageSource& src, U64 at, U64 cell, std::string_view name,
+                       U64 ordinal) {
+        const auto request = text(src, window(at), at);
+        if (budget(f).exhausted())
+            return;
+        const auto dot = request.rfind('.');
+        const auto target = dot == request.npos ? std::string_view{} : request.substr(dot + 1);
+        ImageForward row{src, name, static_cast<std::uint32_t>(ordinal), {}, target, none};
+        bool valid = dot != request.npos && dot != 0 && !target.empty() && ordinal <= UINT32_MAX;
+        if (valid && target.front() == '#') {
+            std::uint32_t number = 0;
+            const auto* last = target.data() + target.size();
+            const auto parsed = std::from_chars(target.data() + 1, last, number);
+            valid = parsed.ec == std::errc{} && parsed.ptr == last && number <= UINT16_MAX;
+            row.target_name = {};
+            row.target_ordinal = number;
+        }
+        if (!valid)
+            return loss(src, "invalid export forwarder", "module.name or module.#ordinal", cell, 4,
+                        1);
+        std::string library(request.substr(0, dot));
+        if (!library.contains('.'))
+            library += ".dll";
+        row.library = library;
+        emit(src, sink.export_forward(row));
+    };
     auto emitExport = [&](U64 index, U64 detail, std::string_view name) {
         const ImageSource src{f, entries.offset + index * 4, detail};
         const U64 value = u32(src.file_offset);
-        if (!value || (value >= d->rva && value - d->rva < d->size))
-            return; // hole or forwarder
+        if (!value)
+            return; // hole
+        if (value >= d->rva && value - d->rva < d->size)
+            return forward(src, value, eat + index * 4, name, first + index);
         if (!region(value) || first + index > UINT32_MAX)
             return loss(src, "invalid export", "mapped RVA and ordinal", eat + index * 4, 4, 1);
         if (region(value)->executable && !executable(value))

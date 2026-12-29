@@ -158,6 +158,13 @@ Result<void> FactWriter::dependency(const ImageDependency& row) {
     return {};
 }
 
+Result<void> FactWriter::export_forward(const ImageForward& row) {
+    write(0, locator(row.source), "INSERT INTO export_forward VALUES(?,?,?,?,?,?,?)",
+          std::string(row.name), row.ordinal, std::string(row.library),
+          std::string(row.target_name), row.target_ordinal);
+    return {};
+}
+
 Result<void> FactWriter::guard_table(const ImageGuardTable& row) {
     write(0, locator(row.source), "INSERT INTO guard_table VALUES(?,?,?,?,?,?)", row.present,
           address(row.table_rva),

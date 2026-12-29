@@ -134,6 +134,19 @@ CREATE TABLE root(image_id TEXT REFERENCES image, kind TEXT, target TEXT, name T
                   evidence_id TEXT PRIMARY KEY REFERENCES evidence) WITHOUT ROWID;
 CREATE TABLE import_slot(image_id TEXT REFERENCES image, slot TEXT, library TEXT, name TEXT,
                          ordinal INTEGER, delay_load INTEGER, evidence_id TEXT PRIMARY KEY REFERENCES evidence) WITHOUT ROWID;
+-- An export that names another module's export instead of an address. An
+-- export by ordinal only has an empty name.
+CREATE TABLE export_forward(image_id TEXT REFERENCES image, name TEXT, ordinal INTEGER, library TEXT,
+                            target_name TEXT, target_ordinal INTEGER,
+                            evidence_id TEXT PRIMARY KEY REFERENCES evidence) WITHOUT ROWID;
+-- The bodies a supplied PE module's exports lead to, through any forwarders.
+-- source_id is the export in the named module and export_id the last one
+-- reached. verified=0 marks a forwarder hop without a pinned, unique provider.
+CREATE TABLE export_binding(module_image_id TEXT NOT NULL REFERENCES image, source_id TEXT NOT NULL REFERENCES evidence,
+                            name TEXT, ordinal INTEGER, target_image_id TEXT NOT NULL REFERENCES image,
+                            export_id TEXT NOT NULL REFERENCES root, raw_target TEXT NOT NULL,
+                            thunk_id TEXT REFERENCES evidence, target TEXT NOT NULL, body_id TEXT NOT NULL REFERENCES body,
+                            verified INTEGER NOT NULL, PRIMARY KEY(source_id,export_id,body_id)) WITHOUT ROWID;
 CREATE TABLE dependency(image_id TEXT REFERENCES image, kind TEXT, library TEXT, file_offset TEXT,
                         evidence_id TEXT PRIMARY KEY REFERENCES evidence) WITHOUT ROWID;
 CREATE TABLE guard_table(image_id TEXT PRIMARY KEY REFERENCES image, present INTEGER, start TEXT,
@@ -227,6 +240,12 @@ CREATE TABLE candidate_record(image_id TEXT, site TEXT, target TEXT, body_id TEX
                             kind TEXT, evidence_id TEXT REFERENCES evidence, type_evidence_id TEXT REFERENCES evidence,
                             PRIMARY KEY(image_id,site,body_id,evidence_id),
                             FOREIGN KEY(image_id,site) REFERENCES call_site) WITHOUT ROWID;
+-- A value that leads to an imported function instead of a recorded body.
+CREATE TABLE external_candidate(image_id TEXT, site TEXT, import_id TEXT REFERENCES import_slot, kind TEXT,
+                                source_id TEXT REFERENCES pointer_fact, evidence_id TEXT REFERENCES evidence,
+                                write_id TEXT REFERENCES pointer_fact, argument_id TEXT REFERENCES pointer_fact,
+                                PRIMARY KEY(image_id,site,import_id,source_id,evidence_id,write_id,argument_id),
+                                FOREIGN KEY(image_id,site) REFERENCES call_site);
 CREATE TABLE caller_totals(body_id TEXT PRIMARY KEY REFERENCES body, reference_count INTEGER,
                            unknown_owner_count INTEGER) WITHOUT ROWID;
 -- One physical pass, independent of logical owners and shared candidate fanout.
@@ -249,6 +268,7 @@ CREATE TABLE receiver_proof(image_id TEXT, site TEXT, context_id TEXT REFERENCES
 CREATE TABLE virtual_set(set_id INTEGER PRIMARY KEY, image_id TEXT NOT NULL REFERENCES image,
                          identity TEXT NOT NULL, byte_offset INTEGER NOT NULL,
                          missing_table INTEGER NOT NULL DEFAULT 0 CHECK(missing_table IN (0,1)),
+                         table_count INTEGER NOT NULL DEFAULT 0,
                          UNIQUE(image_id,identity,byte_offset));
 CREATE TABLE virtual_source(image_id TEXT, site TEXT, type_evidence_id TEXT REFERENCES debug_signature,
                             operand_site TEXT, set_id INTEGER NOT NULL REFERENCES virtual_set,
@@ -261,8 +281,19 @@ CREATE TABLE virtual_option(set_id INTEGER REFERENCES virtual_set, target_image_
                             body_id TEXT REFERENCES body, table_evidence_id TEXT REFERENCES vtable,
                             slot_evidence_id TEXT REFERENCES slot_record,
                             representative INTEGER NOT NULL CHECK(representative IN (0,1)),
+                            -- Set when the slot's import leads to the body of another image.
+                            import_id TEXT REFERENCES import_slot,
                             -- A folded public can describe different subobject displacements.
                             PRIMARY KEY(set_id,table_evidence_id,slot_evidence_id,body_id,receiver_offset)) WITHOUT ROWID;
+-- A slot that jumps through an import. target is the stub in target_image_id.
+-- pure_virtual marks the runtime's trap in an abstract class's own table. It
+-- is kept as evidence but is not a target.
+CREATE TABLE virtual_import(set_id INTEGER REFERENCES virtual_set, target_image_id TEXT REFERENCES image,
+                            class_rva TEXT, receiver_offset INTEGER, address_point TEXT, target TEXT,
+                            import_id TEXT REFERENCES import_slot, table_evidence_id TEXT REFERENCES vtable,
+                            slot_evidence_id TEXT REFERENCES slot_record,
+                            pure_virtual INTEGER NOT NULL CHECK(pure_virtual IN (0,1)),
+                            PRIMARY KEY(set_id,table_evidence_id,slot_evidence_id,receiver_offset)) WITHOUT ROWID;
 CREATE TABLE pointer_target(image_id TEXT, site TEXT, source_id TEXT REFERENCES pointer_fact,
                             origin_id TEXT REFERENCES evidence, write_id TEXT REFERENCES pointer_fact,
                             argument_id TEXT REFERENCES pointer_fact, object_id TEXT REFERENCES pointer_fact,
@@ -321,6 +352,10 @@ CREATE INDEX flow_inputs ON pointer_flow(input_id,kind);
 CREATE INDEX module_name ON module(name);
 CREATE INDEX export_names ON root(image_id,name) WHERE kind='export';
 CREATE INDEX export_ordinals ON root(image_id,ordinal) WHERE kind='export';
+CREATE INDEX forward_names ON export_forward(image_id,name);
+CREATE INDEX forward_ordinals ON export_forward(image_id,ordinal);
+CREATE INDEX binding_names ON export_binding(module_image_id,name);
+CREATE INDEX binding_ordinals ON export_binding(module_image_id,ordinal);
 CREATE INDEX import_calls ON call_site(import_id) WHERE import_id IS NOT NULL;
 CREATE INDEX address_target ON address_use(image_id,target);
 CREATE INDEX exception_handlers ON exception_flow(image_id,handler);
@@ -645,23 +680,51 @@ CREATE VIEW actual_argument AS
       -- A 32-bit GPR write zero-extends a known constant, unlike an 8/16-bit write.
       AND (a.width>=f.width OR (a.bank='gpr' AND a.width=4 AND a.kind='constant'));
 CREATE VIEW linked_export AS
- SELECT m.image_id,m.name AS module_name,i.machine,r.name,r.ordinal,r.target AS raw_target,
-        h.evidence_id AS thunk_id,b.entry AS target,b.body_id,r.evidence_id AS export_id
- FROM module m JOIN image i ON i.id=m.image_id JOIN root r ON r.image_id=m.image_id AND r.kind='export'
- LEFT JOIN thunk h ON h.image_id=r.image_id AND h.start=r.target
- JOIN body_entry b ON b.image_id=r.image_id AND b.entry=CASE WHEN h.start IS NULL THEN r.target ELSE h.target END
- WHERE i.status='matched' AND i.format='PE';
-CREATE VIEW import_binding AS
- SELECT c.image_id,c.site,c.import_id,e.image_id AS target_image_id,e.export_id,e.raw_target,
-        e.thunk_id,e.target,e.body_id
- FROM import_slot s JOIN call_site c ON c.import_id=s.evidence_id
- JOIN image i ON i.id=c.image_id AND i.format='PE' AND i.status='matched'
+ SELECT b.target_image_id AS image_id,m.name AS module_name,i.machine,b.name,b.ordinal,b.raw_target,
+        b.thunk_id,b.target,b.body_id,b.export_id,b.module_image_id,b.source_id,b.verified
+ FROM module m JOIN image i ON i.id=m.image_id JOIN export_binding b ON b.module_image_id=m.image_id;
+CREATE VIEW import_body AS
+ SELECT s.image_id,s.evidence_id AS import_id,e.image_id AS target_image_id,e.export_id,e.raw_target,
+        e.thunk_id,e.target,e.body_id,e.module_image_id,e.source_id,e.verified
+ FROM import_slot s JOIN image i ON i.id=s.image_id AND i.format='PE' AND i.status='matched'
  JOIN linked_export e ON e.module_name=s.library AND e.machine=i.machine AND
       ((s.ordinal IS NULL AND s.name<>'' AND s.name=e.name) OR s.ordinal=e.ordinal);
+CREATE VIEW import_binding AS
+ SELECT c.image_id,c.site,c.import_id,b.target_image_id,b.export_id,b.raw_target,b.thunk_id,b.target,
+        b.body_id,b.module_image_id,b.source_id,b.verified
+ FROM import_body b JOIN call_site c ON c.import_id=b.import_id;
+-- An address that only jumps through one import slot stands for that import.
+CREATE VIEW import_stub AS
+ SELECT t.image_id,t.start,s.evidence_id AS import_id,t.evidence_id
+ FROM thunk t JOIN import_slot s ON s.image_id=t.image_id AND s.slot=t.slot
+ WHERE t.resolution='slot' AND NOT EXISTS(SELECT 1 FROM import_slot x WHERE x.image_id=s.image_id
+                                          AND x.slot=s.slot AND x.evidence_id<>s.evidence_id);
+-- What this build says about the module an import names. A listed file is a
+-- possible provider and not evidence of what the loader selects.
+CREATE VIEW import_provider AS
+ SELECT s.evidence_id AS import_id,s.image_id,
+        CASE WHEN s.library IS NULL OR i.format<>'PE' THEN 'library_not_recorded'
+          WHEN NOT EXISTS(SELECT 1 FROM module m WHERE m.name=s.library) THEN 'not_supplied'
+          WHEN (SELECT count(*) FROM module m WHERE m.name=s.library)>1
+            OR (SELECT count(DISTINCT b.body_id) FROM import_body b WHERE b.import_id=s.evidence_id)>1 THEN 'ambiguous'
+          WHEN EXISTS(SELECT 1 FROM import_body b JOIN image p ON p.id IN (b.module_image_id,b.target_image_id)
+                      WHERE b.import_id=s.evidence_id AND b.verified=1
+                      GROUP BY b.export_id HAVING min(p.sha256 IS p.expected_sha256)) THEN 'bound'
+          WHEN EXISTS(SELECT 1 FROM import_body b WHERE b.import_id=s.evidence_id) THEN 'candidate'
+          WHEN NOT EXISTS(SELECT 1 FROM module m JOIN image p ON p.id=m.image_id WHERE m.name=s.library
+                          AND p.status='matched' AND p.format=i.format AND p.machine=i.machine) THEN 'unverified'
+          WHEN EXISTS(SELECT 1 FROM module m JOIN export_forward f ON f.image_id=m.image_id WHERE m.name=s.library
+                      AND ((s.ordinal IS NULL AND f.name=s.name) OR f.ordinal=s.ordinal)) THEN 'forwarder_not_resolved'
+          WHEN EXISTS(SELECT 1 FROM module m JOIN root r ON r.image_id=m.image_id AND r.kind='export'
+                      WHERE m.name=s.library AND ((s.ordinal IS NULL AND r.name=s.name) OR r.ordinal=s.ordinal))
+            THEN 'export_body_not_identified'
+          ELSE 'export_not_found' END AS status
+ FROM import_slot s JOIN image i ON i.id=s.image_id;
 CREATE VIEW dynamic_binding AS
  SELECT p.image_id,p.site,p.evidence_id AS source_id,d.site AS lookup_site,d.name_id,
         d.handle_id,d.module_site,m.name_id AS module_name_id,e.image_id AS target_image_id,
-        e.export_id,e.raw_target,e.thunk_id,e.target,e.body_id
+        e.export_id,e.raw_target,e.thunk_id,e.target,e.body_id,e.module_image_id,
+        e.source_id AS provider_export_id,e.verified
  FROM pointer_source p JOIN dynamic_lookup d ON d.image_id=p.image_id AND d.site=p.definition
  JOIN dynamic_lookup m ON m.image_id=d.image_id AND m.site=d.module_site
  JOIN image i ON i.id=p.image_id
@@ -781,15 +844,33 @@ CREATE VIEW indirect_call AS
 CREATE VIEW virtual_path AS
  SELECT s.image_id,s.site,s.type_evidence_id,s.operand_site,o.target_image_id,o.class_rva,
         o.receiver_offset,o.address_point,g.byte_offset,o.target,o.body_id,o.table_evidence_id,
-        o.slot_evidence_id,s.shared
+        o.slot_evidence_id,s.shared,o.import_id
  FROM virtual_source s JOIN virtual_set g USING(set_id,image_id) JOIN virtual_option o USING(set_id)
  WHERE s.shared OR NOT EXISTS(SELECT 1 FROM receiver_store x WHERE x.image_id=s.image_id AND x.site=s.site)
     OR EXISTS(SELECT 1 FROM receiver_store x WHERE x.image_id=s.image_id AND x.site=s.site
               AND x.table_evidence_id=o.table_evidence_id);
 CREATE VIEW virtual_target AS
  SELECT image_id,site,type_evidence_id,operand_site,target_image_id,class_rva,
-        receiver_offset,address_point,byte_offset,target,body_id,table_evidence_id,slot_evidence_id
+        receiver_offset,address_point,byte_offset,target,body_id,table_evidence_id,slot_evidence_id,
+        import_id
  FROM virtual_path;
+-- Imported functions a site may reach. evidence_id is the table slot or the
+-- origin of the pointer. image_id is the calling image, while the import
+-- belongs to the image of the class or the value.
+CREATE VIEW external_target AS
+ SELECT s.image_id,s.site,o.import_id,CAST('virtual_slot' AS TEXT) AS kind,o.slot_evidence_id AS evidence_id,
+        s.type_evidence_id,s.operand_site,o.target_image_id AS table_image_id,o.class_rva,o.receiver_offset,
+        o.address_point,o.target AS stub,o.table_evidence_id,CAST(NULL AS TEXT) AS source_id,
+        CAST(NULL AS TEXT) AS write_id,CAST(NULL AS TEXT) AS argument_id
+ FROM virtual_source s JOIN virtual_import o ON o.set_id=s.set_id AND NOT o.pure_virtual
+ WHERE s.shared OR NOT EXISTS(SELECT 1 FROM receiver_store x WHERE x.image_id=s.image_id AND x.site=s.site)
+    OR EXISTS(SELECT 1 FROM receiver_store x WHERE x.image_id=s.image_id AND x.site=s.site
+              AND x.table_evidence_id=o.table_evidence_id)
+ UNION ALL
+ SELECT image_id,site,import_id,kind,evidence_id,CAST(NULL AS TEXT),CAST(NULL AS TEXT),CAST(NULL AS TEXT),
+        CAST(NULL AS TEXT),CAST(NULL AS INTEGER),CAST(NULL AS TEXT),CAST(NULL AS TEXT),CAST(NULL AS TEXT),
+        source_id,write_id,argument_id
+ FROM external_candidate;
 -- Match TEXT affinity in both arms so SQLite can push correlated site probes
 -- into the indexes instead of building the full union for each lookup.
 CREATE VIEW call_candidate AS
@@ -1021,6 +1102,9 @@ CREATE VIEW context_answer AS
              WHEN receiver AND certified THEN NULL
              WHEN receiver AND NOT EXISTS(
                SELECT 1 FROM virtual_target v JOIN debug_signature d ON d.evidence_id=v.type_evidence_id
+               WHERE v.image_id=c.image_id AND v.site=c.site AND d.instance_id=c.context_id)
+              AND NOT EXISTS(
+               SELECT 1 FROM external_target v JOIN debug_signature d ON d.evidence_id=v.type_evidence_id
                WHERE v.image_id=c.image_id AND v.site=c.site AND d.instance_id=c.context_id)
              THEN 'receiver_table_not_identified'
              WHEN receiver THEN 'receiver_set_incomplete' ELSE c.reason END AS reason,

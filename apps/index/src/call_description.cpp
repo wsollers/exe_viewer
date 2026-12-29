@@ -96,7 +96,17 @@ CallDescription::CallDescription(sqlite3* db, CodeProvenance& owners, Selection 
                             .next()
                         ? "t.file_offset"
                         : "NULL")),
-      destinations_(db, destination_query(db, selection)), locations_(db) {}
+      destinations_(db, destination_query(db, selection)), locations_(db) {
+    if (available(db, "external_target"))
+        externals_.emplace(db,
+                           std::format(R"sql(
+            SELECT DISTINCT CASE WHEN x.kind='virtual_slot' THEN 'virtual' ELSE 'pointer' END,
+                   s.image_id,s.slot,s.library,s.name,s.ordinal,i.format
+            FROM external_target x JOIN import_slot s ON s.evidence_id=x.import_id
+            JOIN image i ON i.id=s.image_id
+            WHERE x.image_id=?1 AND x.site=?2 {} ORDER BY 1,2,3)sql",
+                                       selection == Selection::edge ? "AND x.import_id=?3" : ""));
+}
 
 ImageLocations::ImageLocations(sqlite3* db)
     : images_(db, available(db, "image_layout")
@@ -139,7 +149,8 @@ std::string ImageLocations::location(std::string_view image, std::string_view rv
 
 void CallDescription::append(std::string& json, std::string_view image, std::string_view site,
                              std::string_view caller, std::string_view callee,
-                             std::string_view witness, std::string_view entry) {
+                             std::string_view witness, std::string_view entry,
+                             std::string_view external) {
     site_.restart(image);
     site_.bind(2, site);
     if (!site_.next())
@@ -211,18 +222,47 @@ void CallDescription::append(std::string& json, std::string_view image, std::str
             owner.json());
     }
     json += R"(],"requested_import":)";
-    if (imported) {
-        const auto library = site_.text(6);
-        const auto status = !binding ? "unbound" : site_.text(10) == "1" ? "bound" : "candidate";
+    const auto request = [&](Statement& row, int first, std::string_view module,
+                             std::string_view iat, std::string_view status, bool pe) {
+        const auto library = row.text(first);
         json += std::format(
             R"({{"module":{},"name":{},"ordinal":{},"binding":{},"iat_location":{},"code_provenance":{}}})",
-            quote(library), nullable(site_.text(7)),
-            site_.text(8).empty() ? "null" : std::to_string(sqlite3_column_int64(site_.get(), 8)),
-            quote(status), location(image, slot),
-            (site_.text(9) == "PE" ? import_hint(library) : Ownership{}).json());
-    } else {
-        json += "null";
+            quote(library), nullable(row.text(first + 1)),
+            row.text(first + 2).empty()
+                ? "null"
+                : std::to_string(sqlite3_column_int64(row.get(), first + 2)),
+            quote(status), location(module, iat), (pe ? import_hint(library) : Ownership{}).json());
+    };
+    // Imported alternatives of a call through a pointer or a table. An edge
+    // stands for one of them, and the site itself for all.
+    bool requested = false;
+    if (externals_ && !imported && (!external.empty() || selection_ == Selection::site)) {
+        auto& row = *externals_;
+        row.restart(image);
+        row.bind(2, site);
+        if (selection_ == Selection::edge)
+            row.bind(3, external);
+        while (row.next()) {
+            const std::string_view method = row.text(0) == "virtual" ? "virtual" : "pointer";
+            if (!external.empty() && !requested) {
+                request(row, 3, row.text(1), row.text(2), "unbound", row.text(6) == "PE");
+                requested = true;
+                dispatch_kind = method;
+            } else if (!target && (dispatch_kind == "indirect" || dispatch_kind == "unknown")) {
+                dispatch_kind = method;
+            } else if (dispatch_kind != method) {
+                dispatch_kind = "mixed";
+            }
+        }
     }
+    if (imported)
+        request(site_, 6, image, slot,
+                !binding                ? "unbound"
+                : site_.text(10) == "1" ? "bound"
+                                        : "candidate",
+                site_.text(9) == "PE");
+    else if (!requested)
+        json += "null";
     json += std::format(
         R"(,"dispatch_kind":{},"image_relation":{},"destination_location":{},"callee_code_provenance":{})",
         quote(dispatch_kind), quote(relation), destination, target.value_or(Ownership{}).json());
