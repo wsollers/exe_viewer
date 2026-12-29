@@ -1,0 +1,100 @@
+# Offline call graph: seven recommendations, 2026-12-29
+
+**All seven recommendations are implemented. No target listed before was
+lost in the measured index. Calls that wrongly named one `exact` target now
+list each known one.** Everything was built and tested on Windows x64 with MSVC. Linux
+was not run.
+
+Revision: `a255443`. Baseline: `9acae1a`, with `ab72599` (provenance) and
+`405e4cd` (RTTI back-references) merged in.
+
+## What changed
+
+| # | Recommendation | Result | Commit |
+|---|---|---|---|
+| 1 | False exact answers around switches and exceptions | Fallthrough, `catch`, `__except` and `__finally` paths are joined. `exception_transfer` keeps them apart from calls. A function with an unresolved jump is open in full. | `4e6fa00`, `a255443` |
+| 2 | Forwarded callbacks | A parameter passed on unchanged is followed through calls, tail jumps and thunks, on demand. Registration is not shown as a call. | `63d6802` |
+| 3 | Evidence in functions mode | Entry, export, TLS, handler and initializer roots, relocations, table slots and address uses are recorded. `evidence_scope` says how much was read. | `1e02e9c` |
+| 4 | Calls across modules | Imports, delay imports, forwarders and `GetProcAddress` bind to supplied modules. Without one, the module and the name or ordinal stay visible in `external_targets`. | `01a3974`, `a538e13` |
+| 5 | Overbroad virtual dispatch | A call on the caller's own `this` leaves out sibling classes, but only if their complete RTTI contradicts the calling class. | `b0499bc` |
+| 6 | Pointer values from address to call | Fields, globals, registries, returned pointers and callbacks across modules are followed in a bounded solver. Results are possible targets. | `a538e13` |
+| 7 | Convergent control flow | Joins, loops and switch tables are solved to a fixed point. A path that is not known leaves the answer open. | `4e6fa00` |
+
+[The index reference](../index/README.md) describes each field and limit.
+
+## Measured result
+
+The input was a local x64 Debug build of `peelf-index` with its PDB, in
+functions mode. Both indexers read the same two files.
+
+| | Baseline | Now |
+|---|---:|---:|
+| Indirect sites, without import slots | 1,067 | 1,067 |
+| Sites with at least one possible target | 563 | 616 |
+| Sites without one | 504 | 451 |
+| Site and target pairs | 1,178 | 1,367 |
+| Pairs lost | | 0 |
+| Largest set of targets | 43 | 43 |
+
+All these sites stay open. The new pairs are candidates, not proof that a
+call happens. This is one program: other code will differ, and no large
+private build was exported for this work.
+
+The false answers and the narrowing were measured on small synthetic
+programs, compiled with and without optimization. They compare actual
+sites with the functions they can reach, and include near misses: a
+callback that is only registered, an overwritten pointer, a sibling
+override, a module with the wrong digest. Narrowing removed only one
+table from one set in the index above, which has almost no such calls.
+
+**Cost:** the Debug self-index grew by 15%, an optimized image without
+new debug facts by 18%. A Debug indexer took about 7.4 minutes instead of
+5.9. A Release indexer took 113 seconds with one thread and 94 with eight.
+
+## Review
+
+An independent review of `405e4cd..b0499bc` found six problems. All are
+fixed in `a255443`, each with a test that fails on the earlier code.
+
+1. Code before undecodable bytes could keep an exact answer although a
+   later jump in the same function was unresolved.
+2. A bounded byte load that belonged to no switch could mark code as data.
+3. Handler data shared by many functions could take excessive time and memory.
+4. Overlapping indexed tables could record an excessive number of slots.
+5. A long or circular chain of export forwarders had no fixed limit.
+6. A callback through a forwarded export was lost if the module was listed
+   but not pinned.
+
+## Validation
+
+- Full Debug CTest: 1,226 passed, 21 skipped, **1 failed**. The skipped
+  tests need files or a decompiler that this build does not have.
+- The failure is `MonitoringRecordingTest.EveryCutKeepsWholeFramesAndEveryChangeIsSafe`.
+  It replaces one file hundreds of times, and Windows sometimes refuses a
+  replacement. A separate script that only replaces files got the same
+  access error 3 times in 1,500. The test, storage and monitoring code
+  are the same as in the baseline.
+- Release: 225 of 225 index, packaging and architecture tests passed.
+- The native compiler fixtures, the four native oracles and the packaging
+  test passed.
+- One and eight threads produced byte-identical databases: 83 tables,
+  2,901,893 rows. The multi-module and control flow fixtures also compare
+  one and four threads.
+- **Not run:** Linux, CI and large private builds. ELF input was
+  read on Windows only, in unit tests and small packaged examples.
+
+## Remaining limits
+
+- An address inside a stack array exposes the whole frame, because the
+  index does not read the extent of each local.
+- Linux landing pads are not read. Calls there stay open.
+- A receiver that is reloaded, reassigned, adjusted or reached through a
+  virtual base is not narrowed. Neither is a class without RTTI.
+- Narrowing assumes that `this` is a live object of the calling class.
+- Several values stored in one shared place are all listed, but this alone
+  does not set `runtime_choice`.
+- In functions mode, a pointer in data that no recorded instruction or
+  relocation leads to is not found.
+- At most 16 values per join, 32 forwarders and 16,384 nodes per pointer
+  search. Beyond a limit, the site stays open.
+- Older indexes lack the new evidence. Export again to a fresh directory.
