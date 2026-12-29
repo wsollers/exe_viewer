@@ -15,10 +15,6 @@
 
 namespace peelf::index {
 namespace {
-constexpr auto split = schema.find("-- Secondary");
-constexpr auto queries = schema.find("-- Query indexes");
-constexpr auto function_indexes = schema.find("-- Function indexes");
-static_assert(split < queries && queries < function_indexes && function_indexes != schema.npos);
 constexpr std::array tables{"build",
                             "image",
                             "module",
@@ -466,7 +462,7 @@ Writers::Writers(const Options& opts, const Plan& plan)
         begin_output(path);
         auto& db = databases_[i];
         db = std::make_unique<Database>(stage(path) / "data.sqlite", true);
-        db->exec(schema.substr(0, split));
+        db->exec(schema.substr(0, schema_split));
         db->exec("CREATE TABLE shard(id INTEGER PRIMARY KEY,plan TEXT); BEGIN");
         db->run("INSERT INTO shard VALUES(?,?)", i, plan.fingerprint);
     }
@@ -546,11 +542,11 @@ int export_index(const Options& opts) {
     bool complete{};
     {
         Database db(stage(index) / "data.sqlite", true);
-        db.exec(schema.substr(0, split));
+        db.exec(schema.substr(0, schema_split));
         shards = merge(opts, plan, db);
         phase("merge");
         db.exec("BEGIN");
-        db.exec(schema.substr(split, queries - split));
+        db.exec(schema.substr(schema_split, schema_queries - schema_split));
         db.exec(R"sql(
             UPDATE companion AS c SET status=CASE g.code WHEN 'stripped-pdb' THEN 'stripped'
                                                           ELSE 'minimal' END
@@ -558,9 +554,9 @@ int export_index(const Options& opts) {
               AND g.family='pdb.module' AND g.code IN ('stripped-pdb','minimal-pdb');
         )sql");
         associate(db, opts.functions);
-        db.exec(schema.substr(queries, function_indexes - queries));
+        db.exec(schema.substr(schema_queries, schema_function_indexes - schema_queries));
         if (opts.functions)
-            db.exec(schema.substr(function_indexes));
+            db.exec(schema.substr(schema_function_indexes));
         phase("associate");
         resolve_calls(db, plan);
         phase("resolve_calls");

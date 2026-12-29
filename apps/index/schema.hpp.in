@@ -1,7 +1,16 @@
 #pragma once
+#include <cstddef>
 #include <string_view>
 namespace peelf::index {
-inline constexpr std::string_view schema = R"schema(@index_schema@)schema";
+inline const char schema_bytes[] = {
+@index_schema@
+};
+inline constexpr std::string_view schema{schema_bytes, sizeof(schema_bytes)};
+inline constexpr std::size_t schema_split = @schema_split@;
+inline constexpr std::size_t schema_queries = @schema_queries@;
+inline constexpr std::size_t schema_function_indexes = @schema_function_indexes@;
+static_assert(schema_split < schema_queries && schema_queries < schema_function_indexes &&
+              schema_function_indexes < schema.size());
 inline constexpr std::string_view version = "@PEELF_INDEX_VERSION@";
 inline constexpr std::string_view commit = "@index_commit@";
 }

@@ -18,6 +18,15 @@ endif()
 set(schema "${PROJECT_SOURCE_DIR}/docs/index/schema.sql")
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${schema}")
 file(READ "${schema}" index_schema)
+# Match C++ source newline normalization. Adjacent literals still exceed compiler
+# limits, and finding the last marker at compile time can exhaust constexpr steps.
+string(REPLACE "\r\n" "\n" index_schema "${index_schema}")
+string(FIND "${index_schema}" "-- Secondary" schema_split)
+string(FIND "${index_schema}" "-- Query indexes" schema_queries)
+string(FIND "${index_schema}" "-- Function indexes" schema_function_indexes)
+string(HEX "${index_schema}" index_schema)
+string(REGEX REPLACE "(..)" "'\\\\x\\1'," index_schema "${index_schema}")
+string(REPLACE "'\\x0a'," "'\\x0a',\n" index_schema "${index_schema}")
 configure_file(schema.hpp.in schema.hpp @ONLY)
 add_executable(peelf_index
   src/main.cpp

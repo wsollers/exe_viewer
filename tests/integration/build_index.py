@@ -810,7 +810,17 @@ def run(exe, image, companion, root):
     first, one = produce("one")
     assert request(first)[-1]["status"] == "matched"
     assert one["counts"]["transfer"] and one["counts"]["body"] and one["counts"]["definition"]
+    # Shards must fingerprint the entire public SQL, including comments and the
+    # functions-only suffix, with the same bytes on LF and CRLF checkouts.
+    schema = (Path(__file__).resolve().parents[2] / "docs" / "index" / "schema.sql").read_bytes()
+    schema_digest = hashlib.sha256(schema.replace(b"\r\n", b"\n")).hexdigest()
+    [entry] = one["inputs"]
+    plan = (f"v{one['schema_version']}:{one['commit']}:{one['version']}:{len(one['shards'])}:"
+            f"{one['max_records']}:{one['manifest_sha256']}{schema_digest}"
+            f"|{entry['id']}:{entry['sha256']}:{str(bool(companion)).lower()}:{entry['debug_sha256']}")
+    assert one["plan"] == hashlib.sha256(plan.encode()).hexdigest()
     with database(first) as db:
+        assert not db.execute("SELECT 1 FROM sqlite_schema WHERE name='relation_instance'").fetchone()
         site = db.execute("SELECT site FROM call_site ORDER BY site LIMIT 1").fetchone()
         assert site
         targets = db.execute("SELECT DISTINCT body_id FROM call_target WHERE site=?", site).fetchall()
@@ -824,6 +834,8 @@ def run(exe, image, companion, root):
 
     functions, graph = produce("functions", "--mode", "functions")
     assert graph["mode"] == "functions" and graph["plan"] != one["plan"]
+    with database(functions) as db:
+        assert db.execute("SELECT 1 FROM sqlite_schema WHERE name='relation_instance'").fetchone()
     if companion:
         if image.stem == "peelf_callgraph_fixture":
             check_msvc_arguments(functions, request)
