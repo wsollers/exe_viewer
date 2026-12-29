@@ -906,6 +906,7 @@ void resolve_calls(Database& db, const Plan& plan) {
     )sql");
     associate_calls(db);
     assess_calls(db);
+    predict_providers(db, plan.loaders);
 
     db.exec(R"sql(
         INSERT INTO gap

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause
 #pragma once
 
-#include "database.hpp"
+#include "loader.hpp"
 
 #include <exception>
 #include <functional>
@@ -35,6 +35,7 @@ struct Plan {
     std::string id, variant, revision, manifest_digest, fingerprint;
     std::map<std::string, std::string> remaps;
     std::vector<fs::path> paths;
+    std::vector<LoaderContext> loaders;
 };
 
 unsigned owner(std::string_view key, unsigned shards);

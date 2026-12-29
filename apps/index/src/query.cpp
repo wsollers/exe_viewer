@@ -316,6 +316,9 @@ std::string gap_query(std::string_view question, bool grouped, bool site, bool c
         if (question == "dependencies")
             sql += " AND family IN ('remaining_records','image','identity','image_facts',"
                    "'dependencies','imports','delay_imports')";
+        else if (question == "import-providers")
+            sql += " AND family IN ('remaining_records','image','identity','image_facts',"
+                   "'dependencies','imports','delay_imports','exports')";
         else if (question == "function-state")
             sql += R"sql( AND (
                 family IN ('remaining_records','image','identity','symbols','debug','inventory',
@@ -358,6 +361,8 @@ std::string_view needed_evidence(std::string_view entity, const Fields& fields) 
         return "Image and reader inventories for the requested scope";
     if (entity == "dependency")
         return "A recorded loader request; check dependencies coverage for an empty inventory";
+    if (entity == "import_provider")
+        return "A recorded import and declared loader context matching the selector";
     if (entity == "root")
         return "An image entry or registration matching this scope and selector";
     if (entity == "unresolved_site")
@@ -1001,6 +1006,29 @@ struct CallFlow {
     std::string image, site, summary;
 };
 
+bool loader_contexts(sqlite3* db) {
+    return Statement(db, "SELECT 1 FROM sqlite_schema WHERE name='loader_context'").next() &&
+           Statement(db, "SELECT 1 FROM loader_context").next();
+}
+
+struct ProviderDetails {
+    explicit ProviderDetails(sqlite3* db)
+        : candidates(db, R"sql(
+            SELECT * FROM loader_candidate WHERE import_id=:import_id
+              AND (context_id IS NULL OR context_id=:context_id)
+            ORDER BY context_id,stage,position,image_id)sql"),
+          hops(db, "SELECT * FROM loader_hop WHERE context_id=:context_id AND "
+                   "import_id=:import_id ORDER BY hop") {}
+
+    void append(std::string& json, const Statement& row) {
+        json += R"(,"runtime_proof":false,"exhaustive":false)";
+        candidates.append_related(json, "candidates", row);
+        hops.append_related(json, "hops", row);
+    }
+
+    Statement candidates, hops;
+};
+
 struct CallDetails {
     explicit CallDetails(sqlite3* db, bool edge = false, bool answers = false)
         : callers(db, std::format(R"sql(
@@ -1059,6 +1087,13 @@ struct CallDetails {
                 ORDER BY x.target_body_id,x.function,x.kind,x.metadata)sql",
                                             edge ? "AND t.body_id=:source_body_id" : ""));
         if (answers) {
+            if (loader_contexts(db))
+                providers.emplace(db, R"sql(
+                    SELECT * FROM loader_answer WHERE context_id IS NOT NULL AND import_id IN (
+                      SELECT import_id FROM call_site WHERE image_id=:image_id AND site=:site
+                      UNION SELECT import_id FROM external_target
+                      WHERE image_id=:image_id AND site=:site)
+                    ORDER BY import_id,context_id)sql");
             if (Statement(db, "SELECT 1 FROM sqlite_schema WHERE name='argument_signature'")
                     .next()) {
                 signatures.emplace(db, R"sql(
@@ -1140,12 +1175,14 @@ struct CallDetails {
             destinations->append_related(json, "context_destinations", row, &owners);
             lines->append_related(json, "context_sources", row);
         }
+        if (providers)
+            providers->append_related(json, "loader_predictions", row);
     }
 
     Statement callers, targets, aliases, types, source, frames, hop;
     std::optional<CallFlow> flow;
     std::optional<Statement> arguments, stack, sources, contexts, destinations, lines;
-    std::optional<Statement> signatures, inputs, actuals, escapes, handled;
+    std::optional<Statement> signatures, inputs, actuals, escapes, handled, providers;
 };
 
 std::string selected_bodies(const Fields& fields) {
@@ -1698,6 +1735,36 @@ Plan plan(sqlite3* db, const Fields& fields, bool functions) {
     }
     if (question == "callback-invocations" || question == "virtual-paths")
         return path_plan(db, fields, question == "callback-invocations");
+    if (question == "import-providers") {
+        if (!Statement(db, "SELECT 1 FROM sqlite_schema WHERE name='loader_answer'").next())
+            throw std::invalid_argument("Loader model unavailable in this index; re-export it");
+        std::string filters;
+        for (const auto& [key, value] : fields) {
+            if ((key == "limit" && value.as_i64().value_or(0) > 0) || key == "continuation")
+                continue;
+            if (key == "ordinal" && value.as_i64().value_or(-1) >= 0) {
+                filters += " AND ordinal=:ordinal";
+                continue;
+            }
+            if (!value.as_string() || value.as_string()->empty())
+                throw std::invalid_argument("Invalid import selector: " + key);
+            if (key == "request" || key == "question" || key == "scope" ||
+                (key == "gap_detail" && *value.as_string() == "grouped"))
+                continue;
+            if (key == "library")
+                filters += " AND library=:library COLLATE NOCASE";
+            else if (key == "name")
+                filters += " AND name=:name";
+            else if (key == "import_id")
+                filters += " AND import_id=:import_id";
+            else if (key == "context")
+                filters += " AND context_id=:context";
+            else
+                throw std::invalid_argument("Unsupported field: " + key);
+        }
+        return {"SELECT * FROM loader_answer WHERE (:scope='build' OR image_id=:scope)" + filters,
+                "import_provider", " ORDER BY image_id,import_id,context_id"};
+    }
     if (question == "lookup-variable") {
         if (!Statement(db, "SELECT 1 FROM sqlite_schema WHERE name='data_variable'").next())
             throw std::invalid_argument("Data variables unavailable in this index; re-export it");
@@ -1986,6 +2053,7 @@ void run(sqlite3* db, bool functions, QueryInputs& inputs, const Fields& fields,
         std::optional<Details> details;
         std::optional<FunctionDetails> function_details;
         std::optional<CallDetails> call_details;
+        std::optional<ProviderDetails> provider_details;
         std::optional<FunctionWalk> walk;
         std::optional<Statement> incoming, outgoing;
         CodeProvenance owners(db);
@@ -2023,6 +2091,8 @@ void run(sqlite3* db, bool functions, QueryInputs& inputs, const Fields& fields,
             details.emplace(db);
         } else if (selection.entity == "function") {
             function_details.emplace(db);
+        } else if (selection.entity == "import_provider") {
+            provider_details.emplace(db);
         } else if (selection.entity == "call") {
             call_details.emplace(db, walking, text(fields, "question") == "call-targets");
             if (walking)
@@ -2154,6 +2224,8 @@ void run(sqlite3* db, bool functions, QueryInputs& inputs, const Fields& fields,
                 }
                 if (function_details)
                     function_details->append(result, rows, owners);
+                if (provider_details)
+                    provider_details->append(result, rows);
                 if (call_details && !exception)
                     call_details->append(result, rows, owners);
             }
