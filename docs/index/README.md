@@ -248,7 +248,7 @@ respectively. Missing or conflicting declarations stay unknown; inapplicable fie
 are marked separately. Neither flags nor table membership prove that a particular
 site was checked, that enforcement is active or that a function is protected from ROP.
 
-The producer scans the union of recorded function ranges, including available PE
+By default the producer scans the union of recorded function ranges, including available PE
 unwind extents and sized ELF functions. It probes selected jump stubs, static pointer
 slots and, for typed virtual calls, symbol-backed tables (MSVC vftable publics,
 module data symbols or sized ELF groups). Stripped tables and unresolved dynamic targets can be missed.
@@ -260,6 +260,56 @@ address-use or class inventory, comparisons and observations. `verify-build`,
 `no-other-callers`, `callers-of`, `callees-of` and exact-PC
 `candidates-for-site`, `call-targets`, `pointer-writes`, `virtual-paths` and
 `callback-invocations` remain available within the function scope.
+
+### Metadata-only PE providers
+
+Use `--mode functions` with a mixed manifest when you need to follow calls
+**into** a DLL but not through its implementation. `images[].extraction`
+defaults to `"full"`. Only PE images in functions mode accept `"metadata"`;
+an audit or an ELF provider with that setting is rejected. For example,
+save this as `providers.json` alongside the files. Add actual `sha256` and
+`debug_sha256` pins to each entry when checking bindings.
+
+```json
+{"id":"providers","variant":"O2","revision":"one","images":[
+  {"id":"app","path":"app.exe","debug":"app.pdb"},
+  {"id":"shared","path":"shared.dll","debug":"shared.pdb","extraction":"metadata"},
+  {"id":"backend","path":"backend.dll","debug":"backend.pdb","extraction":"metadata"}
+]}
+```
+
+```powershell
+peelf-index export --mode functions --manifest providers.json --output out\providers
+'{"request":"entries","scope":"build","question":"roots","kind":"entry"}' | peelf-index query --output out\providers
+```
+
+The EXE gets the normal function scan. For both DLLs the indexer still checks
+image and companion identity and reads available symbols, function ranges,
+unwind records, roots, normal and delay imports, exports, forwarders,
+dependencies, RTTI and virtual tables. It skips the DLLs' function bodies,
+so calls inside them, instruction-derived address uses and data slots found
+by scanning their code are missing. For example, the client can follow
+`shared.dll!forwarded` to `backend.dll!work`, but identifying `choose` in
+`shared.dll` does not reveal the function pointer it returns.
+
+On x86 and x64 the indexer can still decode jump stubs outside recorded
+ranges. It probes at most **4,096 distinct candidate addresses per metadata
+image**, shared across export, virtual table and thunk targets and their
+direct jump chains. This limits probes, not the number of exports recorded.
+In `family_status`, compare `read` with `emitted` for `stub_probes`.
+A `provider_probe_limit` gap can also appear in an importing client's
+`call-targets` summary. It warns about the provider as a whole, not which
+site or target, if any, was affected.
+
+A mixed export publishes a queryable but incomplete index **(exit 3)**.
+`manifest.json` reports `finished:true`, `complete:false` and marks the
+affected `inputs` with `extraction:"metadata"`. The `gap` table records
+`provider_metadata_only`: recorded function bytes count as skipped, not
+decoded, and transfer, call, address and caller coverage is incomplete.
+Check [each result's scope](#entry-points-and-address-uses)
+before interpreting an empty list. To scan the DLLs too, remove `extraction`
+or set it to `"full"` and export again to a fresh directory. This restores
+the normal functions scope, not a whole-image audit or a guarantee of completeness.
 
 ### Code ownership and physical calls
 
@@ -1360,12 +1410,14 @@ lists where the address of a function is taken: an x86 or x64 `lea` or `mov`, an
 indexed or directly read data slot, a relocated pointer, an export or an unwind
 handler. Neither is a call. They are leads for finding one.
 
-Both work in `audit` and `functions` mode. Read `evidence_scope` on each result:
+Both work in `audit` and `functions` mode. Read `evidence_scope` on each result;
+it follows `image_id` even when `scope` is `build`:
 
 | `evidence_scope` | What was read |
 |---|---|
 | `audited_image` | Every file-backed executable byte and the image tables. |
 | `recorded_functions` | Code in recorded function ranges, image tables, relocated pointers to a recorded entry or jump stub, and data slots or indexed tables which that code reads. |
+| `provider_metadata` | [PE provider metadata](#metadata-only-pe-providers), including roots and relocations to recorded entries, without a function-body scan. |
 
 A functions index does not search data for values that look like pointers, nor
 padding for code. It also leaves out addresses of data and of labels inside a
@@ -1476,7 +1528,8 @@ the indexer receives neither the oracle nor a compiler listing.
 
 Build inputs and the output map use UTF-8 JSON. Relative paths resolve against the
 containing JSON file. `images[]` entries take `id`, `path`, optional `debug`, `sha256`,
-`debug_sha256`, `identity`, `objects`, `link_map`, `units`, `decisions` and
+`debug_sha256`, `identity`, [`extraction`](#metadata-only-pe-providers),
+`objects`, `link_map`, `units`, `decisions` and
 [ownership declarations](#code-ownership-and-physical-calls) (`code_owner`, `code_owners`). A unit supplies the reader's
 `id` (for example `pdb:8`), `path`, digest including algorithm prefix, `compilation`
 (`compiled` or `excluded`), and optional `object` and `library`. `remap` at build level
@@ -1589,9 +1642,10 @@ scans and SQLite writers. At most eight writer lanes take up to a third of
 the budget, never more than the active shard count. Up to 16 extraction
 workers handle windows of at most four image/companion pairs totaling at
 most 512 MiB of input; a larger pair runs alone. This is not a memory cap.
-Spare workers can scan transfer batches for the largest pair on supported
-x64 inputs and, in functions mode, x86. Audit splits use decoded entries that no body
-spans. Bounded buffers drain in input order, preserving evidence order and
+The largest **full** image/companion pair in each window gets the spare
+transfer workers, even if a metadata-only pair is larger. Parallel transfer
+scans support x64 and, in functions mode, x86. Audit splits use decoded
+entries that no body spans. Bounded buffers drain in input order, preserving evidence order and
 logical results. A positive `--max-records` serializes extraction to spend
 one shared allowance in manifest order. Final merge is sequential.
 Independent `K/N` processes re-read inputs and persist only their assigned rows.

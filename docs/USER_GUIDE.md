@@ -1243,6 +1243,8 @@ Use an edge's `image_id` and `site` in `call-targets` to see all its siblings. F
 
 **Follow a call into a DLL.** `external_targets` lists imported functions that a virtual call or pointer can reach, with the module, name or ordinal, and `provider_status`. You see them even if the DLL is not in the build. To continue into its code, add the DLL and its PDB to the manifest with both hashes and export again. Forwarded exports are followed through every module you supply. `bound` and `candidate` link to a body; the other values say where the chain stopped. While one alternative has no body, the top-level `destination_location` is null: read each entry in `destinations` instead. A listed DLL is a possible provider, not proof of what Windows loads. See [imported targets and providers](index/README.md#imported-targets-and-providers).
 
+**Stop at the DLL boundary.** With `--mode functions`, set `"extraction":"metadata"` on a PE provider in a [mixed manifest](index/README.md#metadata-only-pe-providers). Leave it off the client. You can still follow imports, forwarders and virtual slots into the DLL, but its function bodies are not scanned. Expect exit **3** and `provider_metadata_only` gaps. A `provider_probe_limit` warning on a client query concerns the DLL's jump-stub probes, not necessarily that call. Remove `extraction` or set it to `"full"` and export to a fresh directory to trace calls inside the DLL.
+
 **Which copy of a DLL would Windows use?** Pin the images and declare `loader_contexts` in the build manifest. The indexer never runs the target or searches the host for DLLs. In the [example context](index/README.md#windows-dll-provider-predictions), `app` imports `work` from `plug.dll`:
 
 ```powershell
@@ -1256,7 +1258,7 @@ Read `hops` to see why the application copy wins over the system copy. `predicte
 
 **Cross a `catch` block.** On x64 PE, a graph walk also shows where an exception can go: rows with `entity:"exception_transfer"` link a function to its catch, cleanup, filter and `__finally` code. They are not calls and do not mean that an exception was thrown. A call after a `switch`, a loop or a `catch` lists each function that some path can supply. `open_flow` in `lookup-function` or on a call marks code with an entry the indexer could not identify; nothing carried into it in a register is reported as exact. See [control flow and exceptions](index/README.md#control-flow-and-exceptions).
 
-**Find entry points and stored addresses.** A functions index answers `roots` and `address-uses-of` too. `roots` lists the image entry, exports, TLS callbacks, initializers and exception handlers. `address-uses-of` shows which instruction, table or relocation holds a function's address. These are leads, not calls. `evidence_scope:"recorded_functions"` means that data nothing refers to was not searched, so zero rows prove nothing. See [entry points and address uses](index/README.md#entry-points-and-address-uses).
+**Find entry points and stored addresses.** A functions index answers `roots` and `address-uses-of` too. `roots` lists the image entry, exports, TLS callbacks, initializers and exception handlers. `address-uses-of` shows which instruction, table or relocation holds a function's address. These are leads, not calls. Check `evidence_scope` per image: `recorded_functions` covers recorded ranges, while `provider_metadata` omits the function scan. Neither searches all data, so zero rows prove nothing. See [entry points and address uses](index/README.md#entry-points-and-address-uses).
 
 ```powershell
 @'
