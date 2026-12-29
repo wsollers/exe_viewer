@@ -285,6 +285,7 @@ CREATE INDEX body_sites ON transfer_body(body_id,role);
 CREATE INDEX imports_by_slot ON import_slot(image_id,slot) WHERE slot IS NOT NULL;
 CREATE INDEX address_site ON address_use(image_id,site);
 CREATE INDEX pointer_sites ON pointer_fact(image_id,site,position) WHERE role='argument';
+CREATE INDEX pointer_stack_sites ON pointer_fact(image_id,site,position) WHERE role='stack_argument';
 CREATE INDEX pointer_locations ON pointer_fact(image_id,kind,base) WHERE role='write';
 CREATE INDEX pointer_homes ON pointer_fact(image_id,base,displacement,site) WHERE kind='frame';
 CREATE INDEX pointer_fields ON pointer_fact(image_id,entry,position,displacement) WHERE role='write' AND kind='field';
@@ -527,9 +528,18 @@ CREATE VIEW call_argument AS
                     AND s.position=f.position AND c.kind IN ('direct','indirect') AND c.import_id IS NULL
                     AND s.effect IN ('stored_in_image','written_through_parameter','return_register')
                   ORDER BY CASE s.effect WHEN 'stored_in_image' THEN 1 WHEN 'written_through_parameter' THEN 2
-                                         ELSE 3 END LIMIT 1),'unknown') AS escape_status
+                                         ELSE 3 END LIMIT 1),'unknown') AS escape_status,
+        a.selector_site,a.operation,a.taken
  FROM pointer_fact f
+ LEFT JOIN pointer_arm a ON a.source_id=f.evidence_id
  JOIN call_site c USING(image_id,site) WHERE f.role='argument';
+-- A selected address copied to an outgoing stack location may be a local.
+-- Keep it separate from register forwarding and parameter escape summaries.
+CREATE VIEW stack_argument AS
+ SELECT f.image_id,f.site,f.position AS location_index,f.definition,f.value,f.evidence_id,
+        a.selector_site,a.operation,a.taken
+ FROM pointer_fact f JOIN call_site c USING(image_id,site)
+ LEFT JOIN pointer_arm a ON a.source_id=f.evidence_id WHERE f.role='stack_argument';
 -- escape_status on call_argument is a single display label. Keep every
 -- witness here, including forwarding alone and calls without a summary.
 -- An image store is evidence of retention at that store, not lifetime proof.

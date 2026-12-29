@@ -1239,10 +1239,14 @@ peelf-index export --mode functions --image "$sample.exe" --debug "$sample.pdb" 
 
 Use an edge's `image_id` and `site` in `call-targets` to see all its siblings. Follow `target_body_id` with another walk using `body_id` in place of `name`. `proof_status` and `proof_reason` describe the strict site answer, not which branch ran. See [runtime choices](index/README.md#runtime-choices) for limits and older indexes.
 
+**Check a saved virtual call.** On Windows x64, `receiver_paths` can show a `slot_load` and a later `spill` even when an argument call intervened or the receiver was reloaded from a global or field. The saved target supports candidates, not proof that the object stayed unchanged. MSVC functions exports also use alternate PDB publics and module data symbols for local classes, anonymous namespaces and lambda-based implementations.
+
+`receiver_table_missing:true` on a site or graph edge warns that an applicable x64 PE virtual table was independently identified but omitted. It does not supply another target. False does not guarantee completeness, especially without RTTI or relocations. Older indexes omit this field. **Re-export to a fresh directory** for the new evidence, warnings and argument paths.
+
 | Question | What to inspect |
 |---|---|
 | Which override fits? | On x64, `virtual-paths` links receiver types and slot loads to compatible tables and bodies. Check `contexts` in `call-targets` for logical callers sharing an instruction. A compatible slot does not identify the live object. |
-| What was passed? | Compare `argument_signatures` with `abi_inputs` and `actual_arguments` for Windows x64 or System V AMD64, including the implicit object when recorded. A formal parameter is not a recovered value. |
+| What was passed? | Compare `argument_signatures` with `abi_inputs` and `actual_arguments` for Windows x64 or System V AMD64. A `stack_load` can be unconditional even when the value varies. Check `argument_registers` and `stack_argument_paths` for `selector_site`, `taken` and each `value`. A null selection value is an unknown arm. See the [examples](index/README.md#destination-and-argument-evidence). |
 | Where did a pointer go? | `pointer-writes` traces possible origins. `argument_escapes` separates forwarding, return, writes through parameters and image stores. A store does not prove lifetime. Query `callback-invocations` by `registration_site` or invocation `site`; registration alone is not execution. |
 | Which modules might supply a function? | `dependencies` lists PE imports, delay imports and ELF `DT_NEEDED` requests. Matching providers are candidates, not observed loader choices. |
 | Who else can call this body? | In `callers-of`, `scope` selects the callee; callers may come from other listed images. `caller-inventory` shows blockers. `no-other-callers` applies only to static body entries in a fully covered, pinned x64 PE audit under stated assumptions. Neither zero rows nor `unknown` proves absence. |

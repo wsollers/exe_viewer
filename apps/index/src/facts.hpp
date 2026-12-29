@@ -46,8 +46,9 @@ class FactWriter final : public ImageFactSink, public ClassFactSink, public Call
     void thunk(const DebugThunk&) override;
     void set_abi(X64Abi abi) { abi_ = abi; }
     void procedure(std::uint64_t entry);
-    bool register_only_call(const IBinaryImage&, std::span<const std::uint8_t>,
-                            std::uint64_t) const;
+    Win64CallBounds call_bounds(const IBinaryImage&, std::span<const std::uint8_t>,
+                                std::uint64_t entry, std::uint64_t site,
+                                std::optional<std::uint64_t> target) const;
     void code_use(std::uint64_t site, std::uint64_t target, std::string_view kind);
     void protection(const IBinaryImage&, std::span<const std::uint8_t>);
     bool needs_classes() const { return member_calls_; }
@@ -62,8 +63,13 @@ class FactWriter final : public ImageFactSink, public ClassFactSink, public Call
     std::function<void()> consume_;
     bool member_calls_{};
     X64Abi abi_{X64Abi::unsupported};
-    enum class Arguments { unknown, registers, ambiguous };
-    std::unordered_map<std::uint64_t, Arguments> procedures_;
+    struct Procedure {
+        bool ambiguous{}, registers{};
+        std::optional<std::uint32_t> outgoing;
+        std::optional<Win64Frame> frame;
+    };
+    std::unordered_map<std::uint64_t, Procedure> procedures_;
+    std::unordered_map<std::uint64_t, std::optional<std::uint32_t>> site_bounds_;
     std::unordered_map<std::uint64_t, std::optional<std::uint64_t>> incremental_;
     std::vector<Extent> thunk_ranges_;
     std::vector<std::uint64_t> stub_targets_;

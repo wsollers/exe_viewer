@@ -376,6 +376,16 @@ Scalar scalar_type(std::string_view type, bool sysv) {
     return {};
 }
 
+std::optional<std::uint32_t> outgoing_area(const CallSignature& sig) {
+    if (sig.convention != "__cdecl" || sig.variadic || !sig.parameter_count ||
+        *sig.parameter_count > UINT16_MAX || sig.parameters.size() != *sig.parameter_count)
+        return {};
+    // Standard Win64 passes aggregates that do not fit one slot indirectly.
+    // Reserve a possible hidden result pointer; this is not a formal layout.
+    const bool result = sig.return_type != "void" && !scalar_type(sig.return_type, false).width;
+    return 8u * std::max(4u, *sig.parameter_count + sig.has_object + result);
+}
+
 // A type spelling alone cannot decide aggregate classification, including
 // whether the return uses a hidden pointer. Do not shift later parameters.
 struct Formal {
@@ -490,43 +500,75 @@ bool FactWriter::signature(const CallSignature& sig, const std::string& location
 
 void FactWriter::procedure(std::uint64_t entry) {
     if (abi_ == X64Abi::windows) {
-        const auto [it, unique] = procedures_.try_emplace(entry, Arguments::unknown);
+        const auto [it, unique] = procedures_.try_emplace(entry);
         if (!unique)
-            it->second = Arguments::ambiguous;
+            it->second.ambiguous = true;
     }
 }
 
-bool FactWriter::register_only_call(const IBinaryImage& image, std::span<const std::uint8_t> bytes,
-                                    std::uint64_t target) const {
-    if (const auto fn = procedures_.find(target); fn != procedures_.end())
-        return fn->second == Arguments::registers && !incremental_.contains(target);
-    const auto stub = incremental_.find(target);
-    if (stub == incremental_.end() || !stub->second)
-        return false;
-    const auto fn = procedures_.find(*stub->second);
-    if (fn == procedures_.end() || fn->second != Arguments::registers ||
-        incremental_.contains(*stub->second))
-        return false;
-    const auto jump = decode_jump_stub(image, bytes, target);
-    if (!jump)
-        throw std::runtime_error(jump.error().message);
-    return *jump && (*jump)->instruction_size == 5 && (*jump)->target == stub->second;
+Win64CallBounds FactWriter::call_bounds(const IBinaryImage& image,
+                                        std::span<const std::uint8_t> bytes, std::uint64_t entry,
+                                        std::uint64_t site,
+                                        std::optional<std::uint64_t> target) const {
+    Win64CallBounds bounds;
+    const auto owner = procedures_.find(entry);
+    if (owner != procedures_.end() && !owner->second.ambiguous && owner->second.frame) {
+        const auto& frame = *owner->second.frame;
+        bounds.frame_bytes = frame.bytes;
+        if (frame.first_local && *frame.first_local >= 32)
+            bounds.outgoing_bytes = frame.first_local;
+    }
+    const auto local = site_bounds_.find(site);
+    if (local != site_bounds_.end() && local->second)
+        bounds.outgoing_bytes = local->second;
+    if (!target)
+        return bounds;
+    if (const auto stub = incremental_.find(*target); stub != incremental_.end()) {
+        if (procedures_.contains(*target) || !stub->second || incremental_.contains(*stub->second))
+            return bounds;
+        const auto jump = decode_jump_stub(image, bytes, *target);
+        if (!jump)
+            throw std::runtime_error(jump.error().message);
+        if (!*jump || (*jump)->instruction_size != 5 || (*jump)->target != stub->second)
+            return bounds;
+        target = stub->second;
+    }
+    const auto fn = procedures_.find(*target);
+    if (fn != procedures_.end() && !fn->second.ambiguous) {
+        bounds.register_only =
+            fn->second.registers && (local == site_bounds_.end() || local->second == 32);
+        if (fn->second.outgoing) {
+            bounds.outgoing_bytes = fn->second.outgoing;
+            if (local != site_bounds_.end() && local->second)
+                bounds.outgoing_bytes = std::max(*local->second, *fn->second.outgoing);
+        }
+    }
+    return bounds;
 }
 
 void FactWriter::function_type(const FunctionType& row) {
     member_calls_ |=
         row.signature.implicit_receiver || !row.signature.first_pointee_unique_name.empty();
-    if (signature(row.signature, row.locator, row.unit, row.function, nullptr) &&
-        row.complete_entry) {
+    const bool registers = signature(row.signature, row.locator, row.unit, row.function, nullptr);
+    if (row.complete_entry) {
         const auto fn = procedures_.find(*row.complete_entry);
-        if (fn != procedures_.end() && fn->second == Arguments::unknown)
-            fn->second = Arguments::registers;
+        if (fn != procedures_.end() && !fn->second.ambiguous) {
+            fn->second.registers = registers;
+            fn->second.outgoing = outgoing_area(row.signature);
+            fn->second.frame = row.frame;
+        }
     }
 }
 
 void FactWriter::call_site(const DebugCallSite& row) {
     member_calls_ |= row.signature.member;
     signature(row.signature, row.locator, row.unit, row.function, &row);
+    if (abi_ == X64Abi::windows && row.site) {
+        const auto bound = row.complete_signature ? outgoing_area(row.signature) : std::nullopt;
+        const auto [it, unique] = site_bounds_.try_emplace(*row.site, bound);
+        if (!unique && it->second != bound)
+            it->second.reset();
+    }
 }
 
 void FactWriter::compiler_relation(const CompilerRelation& row) {

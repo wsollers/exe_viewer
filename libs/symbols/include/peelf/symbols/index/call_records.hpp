@@ -31,11 +31,19 @@ struct CallSignature {
     bool implicit_receiver{}; // Unadjusted object pointer is the first ABI input.
 };
 
+// Fixed RSP frame only. The first named local bounds the outgoing argument
+// area from above; absence of locals does not imply register-only calls.
+struct Win64Frame {
+    std::uint32_t bytes{};
+    std::optional<std::uint32_t> first_local;
+};
+
 struct FunctionType {
     std::string locator, unit, function;
     CallSignature signature;
     // Physical procedure only, never an inline copy or a partial signature.
     std::optional<std::uint64_t> complete_entry{};
+    std::optional<Win64Frame> frame{};
 };
 
 struct DebugCallSite {
@@ -44,6 +52,7 @@ struct DebugCallSite {
     CallSignature signature;
     std::string origin;
     std::optional<bool> tail;
+    bool complete_signature{};
 };
 
 // Compiler relationships do not establish an instruction address or a direct edge.

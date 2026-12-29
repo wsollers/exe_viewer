@@ -836,7 +836,9 @@ void Collector::scan(const IBinaryImage& image, std::span<const std::uint8_t> by
                            fact.selector->taken);
             });
         },
-        [&](Number target) { return facts_.register_only_call(image, bytes, target); });
+        [&](Number entry, Number site, std::optional<Number> target) {
+            return facts_.call_bounds(image, bytes, entry, site, target);
+        });
     if (!result) {
         missing("transfers", "unsupported_decoder", result.error().message);
         if (!code_)

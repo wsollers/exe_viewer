@@ -243,8 +243,8 @@ site was checked, that enforcement is active or that a function is protected fro
 
 The producer scans the union of recorded function ranges, including available PE
 unwind extents and sized ELF functions. It probes selected jump stubs, static pointer
-slots and, for typed virtual calls, symbol-backed tables (MSVC vftable publics or
-sized ELF groups). Stripped tables and unresolved dynamic targets can be missed.
+slots and, for typed virtual calls, symbol-backed tables (MSVC vftable publics,
+module data symbols or sized ELF groups). Stripped tables and unresolved dynamic targets can be missed.
 `function_bytes` measures only the requested union; code outside it is not covered.
 `unscanned` describes losses within that scope. No full line-span, general address-use,
 root or linker-disposition audit is produced. Use `audit` for source-line queries,
@@ -537,6 +537,17 @@ pointer type is recorded separately from the class of a member function.
 records a specific complete-object displacement and the signed `vbtable` entry
 used to establish it. Do not reuse that offset for a different complete object.
 
+On Windows x64, `receiver_paths` includes the `vfptr_load`, `slot_load` and
+`spill` instruction RVAs. A private store need not invalidate a matching global
+or field read. A saved slot can survive an intervening argument call when a
+fixed allocation and a bounded outgoing area put it outside shadow space and
+stack arguments. The bound uses a complete Win64 signature or the first named
+RSP local in a matched fixed PDB frame. A probed allocation requires a matching
+frame size. Overlap, escape, an unbounded write, a join or a loop can discard
+the chain. A receiver reload from the same location is **not** evidence that
+the object or memory stayed unchanged. The saved target supports candidates
+from the site type, not an incoming `receiver_entry` binding or an exact edge.
+
 Schema 3 stores equivalent layout searches once. `virtual_set` keys a search by
 **calling image, decorated identity and slot byte offset**. `virtual_option`
 retains provider image, concrete class, subobject displacement, table, slot,
@@ -546,7 +557,7 @@ publication. Never use the raw options as a site's answers: constructor stores
 can restrict them, and different signatures can reach the same slot.
 
 `pdb_class`, `pdb_base` and `pdb_vftable` retain type shapes, nonvirtual base
-offsets and decorated data publics. `pdb_receiver_layout` can establish an
+offsets and table symbols. `pdb_receiver_layout` can establish an
 alternative when a public names the owner and the subobject offset fits but
 RTTI is absent (`class_rva` is NULL). This does not close the receiver set.
 Multiple displacements can share one folded table, slot and physical body.
@@ -596,7 +607,7 @@ selection, **not** just that the proof is open. `choices[].choice_basis` explain
 
 - `address_selection`: distinct final bodies from local address definitions, or a known destination and an unbound arm. `pointer_arm.source_id` joins `pointer_fact.evidence_id`. `selector_site`, `operation` and `taken` identify a conditional branch or move; `taken=1` means branch taken or move performed. `definition` is the defining instruction, not the selector. A missing value is not address zero.
 - `indexed_table`: a bounded index with distinct destination cells or a known cell and missing bindings. Count distinct `data_slot` values, not the relocation and data scan of the same word. `bound_site`, `base`, `last`, `stride` and `cell_count` describe the lookup.
-- `caller_input`: different recorded argument sites supplying different addresses to the same incoming parameter. Follow `argument_image_id`, `argument_site` and `argument_id`. Compare RVAs within each image, not across clients. Competing writes to shared storage alone cannot establish a last writer or a runtime split.
+- `caller_input`: different recorded sites or selected addresses at one site supplying different destinations to the same incoming parameter. Follow `argument_image_id`, `argument_site` and `argument_id` back to `argument_registers` at the supplying call. Compare RVAs within each image, not across clients. Competing writes to shared storage alone cannot establish a last writer or a runtime split.
 - `receiver_slot`: different tables and destinations for **one** signature and operand. `receiver_paths` preserves `type_evidence_id`, `type_instance_id`, load sites, displacement, table, slot, provider, target and available selector/constructor stores. Different folded owners alone, or multiple offsets reaching one body, are not choices.
 
 `choices[].unknown_arms` counts recorded unbound selection witnesses or missing
@@ -673,8 +684,10 @@ the physical union stays open because another context lacks evidence.
 
 For MSVC virtual calls, keep three questions separate:
 
-1. **Which tables are present?** `??_7` PDB data publics identify address
-   points. `vtable.locator` and `class_descriptor` link them to image RTTI.
+1. **Which tables are present?** `??_7` and `??_S` PDB data publics and
+   `S_LDATA32`/`S_GDATA32` module vftable records identify address points,
+   including anonymous, lambda-related and function-local types. A display
+   name alone cannot bind a class. `vtable.locator` and `class_descriptor` link them to image RTTI.
    `class_base` is an RTTI hierarchy, not an exhaustive copy of PDB type records.
    A prefix of relocated slot words does not prove the size of the table.
 2. **Which implementations fit this call?** A matching receiver value, vfptr
@@ -686,6 +699,16 @@ For MSVC virtual calls, keep three questions separate:
    supported construction paths. Neither one compatible body nor a closed
    static set identifies the live object or proves that the call ran.
 
+On a fresh export, site and graph edge rows include `receiver_table_missing`.
+True means the selected x64 PE table inventory omitted a relocated, self-identifying
+RTTI table for the applicable hierarchy, provider and subobject, without a
+`receiver_store` restriction. `unlisted_vtable` records omission witnesses;
+`virtual_set.missing_table` marks the affected layout searches. Neither supplies
+slots or bodies. False is **not** completeness: missing relocations, `/GR-`,
+unmapped or untyped receivers and missing final bodies can all go unflagged.
+Older indexes omit the warning. Re-export into a new directory for these fields,
+expanded table discovery, saved targets and argument paths; do not reuse old shards.
+
 For `call-targets`, read these fields separately:
 
 | JSONL array | Relation and interpretation |
@@ -694,13 +717,30 @@ For `call-targets`, read these fields separately:
 | `argument_signatures` | `argument_signature` prefers site evidence, otherwise a direct unthunked standalone callee. Competing signatures survive. `argument_gap:"missing_signature"` differs from a recorded `parameter_count:0` (zero explicit formals). |
 | `actual_arguments` | `actual_argument` joins `abi_formal` by `(signature_id,ordinal)` to available inputs. `formal_position` is zero-based and can be NULL for object, possible result, variadic or unknown roles. An unknown aggregate ABI prevents guessing later positions. Missing reaching values carry reasons. |
 | `argument_escapes` | `argument_escape`: all recorded effects and witnesses, including forwarding and unknowns, not just one display label. |
+| `argument_registers` | `call_argument`: a `selection` can have several rows at one `position`. `selector_site`, `operation` and `taken` describe the branch or move. Match `evidence_id` to a downstream `argument_id`. |
+| `stack_argument_paths` | `stack_argument`: selected pointers copied to a stack location. Match `location_index` to `abi_inputs` with `bank:"stack"`, not to register positions. A conditional move can supply arms without a `stack_load`. A location can also be a local. |
+
+For example, in the [spill fixture](../../tests/integration/index_spills.py)
+`partial` calls `apply` with either `left` or a supplied pointer. The direct
+call stays exact. Its `stack_load` row names the unconditional reload, not one
+chosen value. The separate arms identify the defining instructions and addresses
+where known; a null selection value marks an unknown arm. `stacked` passes the
+selection in the fifth Win64 slot (stack index 0). Find the call with `callees-of`,
+then use its `site` in `call-targets` for the signature and ABI details.
+
+```jsonl
+{"request":"saved","scope":"image-1","question":"callees-of","name":"by_call","gap_detail":"grouped"}
+{"request":"argument","scope":"image-1","question":"callees-of","name":"partial","gap_detail":"grouped"}
+{"request":"stack","scope":"image-1","question":"callees-of","name":"stacked","gap_detail":"grouped"}
+```
 
 Static members need not have an object argument. `implicit_receiver` is the
 stronger evidence for an unadjusted incoming receiver. A qualified DWARF
 identity or compatible pointer parameter can support an ELF alternative when
 the decoder independently preserves the receiver. A naked display name cannot.
 
-**Argument numbering differs between interfaces.** In schema 3, `pointer_fact`
+**Argument numbering differs between interfaces.** Except for `role='stack_argument'`
+(zero-based stack bank index), schema 3 `pointer_fact`
 and its `call_argument`, `pointer_source`, `pointer_write`, `parameter_flow`
 and `callback_argument` projections use **zero-based integer register positions**:
 

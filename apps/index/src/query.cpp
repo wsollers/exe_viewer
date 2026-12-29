@@ -671,12 +671,13 @@ Plan lookup_function(bool by_name) {
 constexpr auto site_choices = R"sql(
     WITH paths AS MATERIALIZED (
         SELECT p.kind,p.evidence_id AS source_id,p.bound_site,x.cell_count,
-               t.body_id,t.target,u.site AS cell,a.image_id AS argument_image,a.site AS argument_site
+               t.body_id,t.target,u.site AS cell,a.image_id AS argument_image,a.site AS argument_site,
+               a.kind AS argument_kind
         FROM pointer_fact p
         LEFT JOIN pointer_extent x ON x.source_id=p.evidence_id
         LEFT JOIN pointer_target t ON t.image_id=p.image_id AND t.site=p.site AND t.source_id=p.evidence_id
         LEFT JOIN address_use u ON u.evidence_id=t.origin_id
-        LEFT JOIN pointer_fact a ON a.evidence_id=t.argument_id AND a.kind='address'
+        LEFT JOIN pointer_fact a ON a.evidence_id=t.argument_id AND a.kind IN ('address','selection')
         WHERE p.role='source' AND p.image_id=:image_id AND p.site=:site
           AND p.kind IN ('selection','table','parameter')
     ), choices(basis,missing) AS (
@@ -693,7 +694,7 @@ constexpr auto site_choices = R"sql(
         SELECT 'caller_input',NULL FROM paths WHERE kind='parameter' AND argument_site IS NOT NULL
         GROUP BY source_id HAVING count(DISTINCT body_id)>1 AND
             (count(DISTINCT argument_image)>1 OR
-             (count(DISTINCT argument_site)>1 AND count(DISTINCT target)>1))
+             ((count(DISTINCT argument_site)>1 OR max(argument_kind='selection')) AND count(DISTINCT target)>1))
         UNION ALL
         SELECT 'receiver_slot',NULL FROM virtual_target WHERE image_id=:image_id AND site=:site
         GROUP BY type_evidence_id,operand_site
@@ -741,7 +742,7 @@ struct CallFlow {
                                arms ? "LEFT JOIN pointer_arm s ON s.source_id=p.evidence_id" : "",
                                edge ? "AND (t.body_id=:target_body_id OR t.body_id IS NULL)" : "")),
           receivers(db, std::format(R"sql(
-            SELECT v.*,d.instance_id AS type_instance_id,o.vfptr_load,o.slot_load,
+            SELECT v.*,d.instance_id AS type_instance_id,o.vfptr_load,o.slot_load,o.spill,
                    r.selector_site,CASE WHEN r.selector_site IS NOT NULL THEN r.taken END AS taken,
                    r.constructor_site,r.constructor_body,r.store_site
             FROM virtual_target v CROSS JOIN debug_signature d ON d.evidence_id=v.type_evidence_id
@@ -835,6 +836,9 @@ struct CallDetails {
         if (available.next()) {
             arguments.emplace(db, "SELECT * FROM call_argument WHERE image_id=:image_id AND "
                                   "site=:site ORDER BY position,evidence_id");
+            if (Statement(db, "SELECT 1 FROM sqlite_schema WHERE name='stack_argument'").next())
+                stack.emplace(db, "SELECT * FROM stack_argument WHERE image_id=:image_id AND "
+                                  "site=:site ORDER BY location_index,evidence_id");
             sources.emplace(db, "SELECT * FROM pointer_source WHERE image_id=:image_id AND "
                                 "site=:site ORDER BY evidence_id");
         }
@@ -906,6 +910,8 @@ struct CallDetails {
             flow->append(json, row);
         if (arguments) {
             arguments->append_related(json, "argument_registers", row);
+            if (stack)
+                stack->append_related(json, "stack_argument_paths", row);
             sources->append_related(json, "pointer_sources", row);
         }
         if (signatures) {
@@ -924,7 +930,7 @@ struct CallDetails {
 
     Statement callers, targets, aliases, types, source, frames, hop;
     std::optional<CallFlow> flow;
-    std::optional<Statement> arguments, sources, contexts, destinations, lines;
+    std::optional<Statement> arguments, stack, sources, contexts, destinations, lines;
     std::optional<Statement> signatures, inputs, actuals, escapes;
 };
 

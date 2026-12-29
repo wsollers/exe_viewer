@@ -706,7 +706,7 @@ struct Scanner {
     const ProcessedRange& processed_range;
     const Use& use;
     const Pointer& pointer;
-    const RegisterOnlyCall& register_only;
+    const CallBounds& bounds;
     Scope scope;
     const Address base = image.image_base();
     const TargetLayout layout = TargetLayout::from_image(image);
@@ -929,7 +929,7 @@ struct Scanner {
                     memory = x86_memory_rva(insn[0], x.operands[1].mem, base);
                 else if (x.op_count == 2 && x.operands[0].type == X86_OP_MEM)
                     memory = x86_memory_rva(insn[0], x.operands[0].mem, base);
-                operands->step(insn[0], memory, register_only);
+                operands->step(insn[0], memory, bounds);
             }
             // Keep just this instruction, never propagating across even a NOP or a control.
             if (decoder->arch == CS_ARCH_X86)
@@ -970,7 +970,7 @@ struct Scanner {
 Result<ScanStats> scan(const IBinaryImage& image, std::span<const std::uint8_t> image_bytes,
                        std::span<const Extent> sorted, const Emit& emit, const Gap& gap,
                        const ProcessedRange& processed_range, const Use& use,
-                       const Pointer& pointer, const RegisterOnlyCall& register_only, Scope scope) {
+                       const Pointer& pointer, const CallBounds& bounds, Scope scope) {
     if (!emit || !gap)
         return make_error("Missing transfer scan callback");
     if (!std::ranges::is_sorted(sorted, {}, &Extent::start) ||
@@ -1031,8 +1031,8 @@ Result<ScanStats> scan(const IBinaryImage& image, std::span<const std::uint8_t> 
     // when the effective section or the reason for an uncovered interval changes.
     std::ranges::sort(boundaries, {}, &Boundary::va);
     const BodyIndex bodies(sorted, scope);
-    Scanner scanner{image,           image_bytes, bodies,  emit,          gap,
-                    processed_range, use,         pointer, register_only, scope};
+    Scanner scanner{image,           image_bytes, bodies,  emit,   gap,
+                    processed_range, use,         pointer, bounds, scope};
     std::set<const Section*> active;
     std::ptrdiff_t present{}, truncated{};
     struct Source {
@@ -1107,8 +1107,8 @@ Result<ScanStats> scan_transfers(const IBinaryImage& image,
                                  std::span<const std::uint8_t> image_bytes,
                                  std::span<const Extent> sorted, const Emit& emit, const Gap& gap,
                                  const ProcessedRange& processed_range, const Use& use,
-                                 const Pointer& pointer, const RegisterOnlyCall& register_only) {
-    return scan(image, image_bytes, sorted, emit, gap, processed_range, use, pointer, register_only,
+                                 const Pointer& pointer, const CallBounds& bounds) {
+    return scan(image, image_bytes, sorted, emit, gap, processed_range, use, pointer, bounds,
                 Scope::image);
 }
 
@@ -1117,8 +1117,8 @@ Result<ScanStats> scan_function_transfers(const IBinaryImage& image,
                                           std::span<const Extent> sorted, const Emit& emit,
                                           const Gap& gap, const ProcessedRange& processed_range,
                                           const Use&, const Pointer& pointer,
-                                          const RegisterOnlyCall& register_only) {
-    return scan(image, image_bytes, sorted, emit, gap, processed_range, {}, pointer, register_only,
+                                          const CallBounds& bounds) {
+    return scan(image, image_bytes, sorted, emit, gap, processed_range, {}, pointer, bounds,
                 Scope::functions);
 }
 

@@ -4197,7 +4197,7 @@ class PdbCallVisitor {
         if (site.function.empty())
             scope_.gap(sites_.family, off, "missing-call-owner",
                        "Enclosing CodeView function scope covering the site", *rva, *rva + 1u);
-        signature(off, *rva, 1u, load_u32_le(data, 8u), site.signature);
+        site.complete_signature = signature(off, *rva, 1u, load_u32_le(data, 8u), site.signature);
         types_.calls->call_site(site);
         ++sites_.emitted;
         return true;
@@ -4308,7 +4308,8 @@ class PdbCallVisitor {
           thunks_(scope.counts("pdb.thunk", "CodeView S_THUNK32 and S_TRAMPOLINE records")) {}
 
     void function(const index::Function& fn, std::uint32_t off, std::uint32_t type,
-                  std::span<const PdbParameter> locals) {
+                  std::span<const PdbParameter> locals,
+                  std::optional<index::Win64Frame> frame = {}) {
         ++functions_.read;
         index::FunctionType result;
         if (signature(off, fn.start, fn.size, type, result.signature, locals) &&
@@ -4321,6 +4322,7 @@ class PdbCallVisitor {
         result.locator = fn.locator + ":type";
         result.unit = fn.unit;
         result.function = fn.locator;
+        result.frame = frame;
         types_.calls->function_type(result);
         ++functions_.emitted;
     }
@@ -4386,11 +4388,14 @@ class PdbSymbolVisitor {
 
     // Look ahead once per validated scope, not once per disjoint inline extent.
     // Only the main walk counts records. Skip nested scopes by their checked ends.
-    [[nodiscard]] std::vector<PdbParameter> parameters(const PdbOwner& owner,
-                                                       std::uint32_t pos) const {
+    [[nodiscard]] std::vector<PdbParameter>
+    parameters(const PdbOwner& owner, std::uint32_t pos,
+               std::optional<index::Win64Frame>* layout = nullptr) const {
         std::vector<PdbParameter> result;
         std::vector<PdbParameter> homes;
         std::optional<std::uint32_t> frame;
+        std::optional<std::uint32_t> first_local;
+        bool saw_frame = false;
         const bool x64 = !owner.inlinee && addresses_.image.architecture() == Architecture::X86_64;
         std::vector<std::uint8_t> scratch;
         detail::ParseBudget work{kIndexSignatureBytes};
@@ -4419,8 +4424,9 @@ class PdbSymbolVisitor {
                 return {};
             if (x64 && kind == kSFrameProc) {
                 const auto data = msf_.window(module_.stream, pos + 4u, length - 2u, scratch);
-                if (data.size() < 26u || frame)
+                if (data.size() < 26u || saw_frame)
                     return {};
+                saw_frame = true;
                 const auto flags = load_u32_le(data, 22u);
                 if ((flags & 1u) == 0 && ((flags >> 16u) & 3u) == 1u)
                     frame = load_u32_le(data, 0u);
@@ -4431,6 +4437,9 @@ class PdbSymbolVisitor {
                 if (data.size() < 11u)
                     return {};
                 const auto off = load_u32_le(data, 0u);
+                if (load_u16_le(data, 8u) == 335u && off < *frame &&
+                    (!first_local || off < *first_local))
+                    first_local = off;
                 if (load_u16_le(data, 8u) == 335u && off > *frame && off <= INT32_MAX) {
                     const auto delta = off - *frame;
                     if (delta % 8u || !work.charge(sizeof(PdbParameter)))
@@ -4460,6 +4469,8 @@ class PdbSymbolVisitor {
             }
             pos = next;
         }
+        if (layout && frame && pos == owner.end)
+            *layout = index::Win64Frame{*frame, first_local};
         if (result.empty() && !homes.empty()) {
             std::ranges::sort(homes, {}, &PdbParameter::home_slot);
             for (std::size_t i = 0; i < homes.size(); ++i)
@@ -4724,9 +4735,10 @@ class PdbSymbolVisitor {
             const auto id = load_u32_le(data, 24u);
             const auto type = fn.compiler_id.empty() ? id : types_.ipi.function(id).type;
             std::vector<PdbParameter> locals;
-            if (type && !owners_.empty())
-                locals = parameters(owners_.back(), next);
-            calls_->function(fn, off, type, locals);
+            std::optional<index::Win64Frame> frame;
+            if (type && !owners_.empty() && owners_.back().record == off)
+                locals = parameters(owners_.back(), next, &frame);
+            calls_->function(fn, off, type, locals, frame);
         }
     }
 

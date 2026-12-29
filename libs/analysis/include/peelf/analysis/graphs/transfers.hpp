@@ -80,8 +80,14 @@ struct ScanStats {
     std::uint64_t processed{}, unread{}, instructions{};
 };
 
-// Affirmative only for a direct Win64 target RVA known to use no stack arguments.
-using RegisterOnlyCall = std::function<bool(std::uint64_t)>;
+// Byte bounds from the caller's RSP at the call, including shadow space.
+// Only a verified direct register-only callee can preserve address bindings.
+struct Win64CallBounds {
+    std::optional<std::uint32_t> frame_bytes, outgoing_bytes;
+    bool register_only{};
+};
+using CallBounds = std::function<Win64CallBounds(std::uint64_t entry, std::uint64_t site,
+                                                 std::optional<std::uint64_t> target)>;
 
 // sorted contains distinct extents ordered by start; overlaps are allowed. processed
 // counts decoded bytes and unread counts skipped bytes, including file-backed
@@ -96,8 +102,7 @@ using RegisterOnlyCall = std::function<bool(std::uint64_t)>;
     const std::function<void(std::uint64_t start, std::uint64_t end, std::string_view reason)>& gap,
     const std::function<void(std::uint64_t start, std::uint64_t end)>& processed_range = {},
     const std::function<void(const CodeAddressUse&)>& use = {},
-    const std::function<void(const PointerFact&)>& pointer = {},
-    const RegisterOnlyCall& register_only = {});
+    const std::function<void(const PointerFact&)>& pointer = {}, const CallBounds& bounds = {});
 
 // Scan only the union of recorded body RVAs, accounting for unmapped portions as
 // gaps. Exact aliases count once; other overlaps retain ambiguous ownership.
@@ -109,8 +114,7 @@ using RegisterOnlyCall = std::function<bool(std::uint64_t)>;
     const std::function<void(std::uint64_t start, std::uint64_t end, std::string_view reason)>& gap,
     const std::function<void(std::uint64_t start, std::uint64_t end)>& processed_range = {},
     const std::function<void(const CodeAddressUse&)>& use = {},
-    const std::function<void(const PointerFact&)>& pointer = {},
-    const RegisterOnlyCall& register_only = {});
+    const std::function<void(const PointerFact&)>& pointer = {}, const CallBounds& bounds = {});
 
 // For a referenced, unowned destination selected by the caller. Inspect just
 // the instruction at rva, without resynchronizing or claiming coverage. Only

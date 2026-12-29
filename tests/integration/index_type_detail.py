@@ -12,6 +12,7 @@ import sys
 import tempfile
 
 from index_source_identity import check_source_identity
+from index_spills import check_spills
 
 
 def digest(path):
@@ -524,6 +525,9 @@ int main() {
             assert f"{base}::go" in names and len(names) == (1 if missing else 2), names
             assert any(derived in n and n.endswith("::go") for n in names) is not missing, names
             assert len({v["table_evidence_id"] for v in row["receiver_paths"]}) == len(names)
+            edge, _ = site_query(exe, output, "image-1", "walk-functions", name=caller,
+                                 direction="callees", depth=1, limit=1, gap_detail="grouped")
+            assert edge["site"] == row["site"] and edge["receiver_table_missing"] is missing
             if missing:
                 answer, _ = site_query(exe, output, "image-1", "call-targets", site=row["site"])
                 assert answer["receiver_table_missing"] and answer["status"] == "open"
@@ -792,6 +796,7 @@ def check_pages(exe, work):
     check_pdb_only_dispatch(exe, work)
     check_folded_lines(exe, work)
     check_source_identity(exe, work)
+    check_spills(exe, work)
     # Two unrelated, internal types have the same display spelling, not the same identity.
     for unit, count in (("left", 2), ("right", 4)):
         src = ("namespace { struct Duplicate { int data[" + str(count) + "]; }; }\n"
