@@ -281,8 +281,11 @@ CREATE TABLE virtual_source(image_id TEXT, site TEXT, type_evidence_id TEXT REFE
                             PRIMARY KEY(image_id,site,type_evidence_id,operand_site),
                             FOREIGN KEY(image_id,site) REFERENCES call_site,
                             FOREIGN KEY(image_id,operand_site) REFERENCES call_operand) WITHOUT ROWID;
-CREATE TABLE virtual_option(set_id INTEGER REFERENCES virtual_set, target_image_id TEXT REFERENCES image,
-                            class_rva TEXT, receiver_offset INTEGER, address_point TEXT, target TEXT,
+-- class_rva and address_point belong to table_image_id, target and body_id to
+-- target_image_id. The two differ when the slot's import is bound.
+CREATE TABLE virtual_option(set_id INTEGER REFERENCES virtual_set, table_image_id TEXT REFERENCES image,
+                            class_rva TEXT, receiver_offset INTEGER, address_point TEXT,
+                            target_image_id TEXT REFERENCES image, target TEXT,
                             body_id TEXT REFERENCES body, table_evidence_id TEXT REFERENCES vtable,
                             slot_evidence_id TEXT REFERENCES slot_record,
                             representative INTEGER NOT NULL CHECK(representative IN (0,1)),
@@ -290,11 +293,11 @@ CREATE TABLE virtual_option(set_id INTEGER REFERENCES virtual_set, target_image_
                             import_id TEXT REFERENCES import_slot,
                             -- A folded public can describe different subobject displacements.
                             PRIMARY KEY(set_id,table_evidence_id,slot_evidence_id,body_id,receiver_offset)) WITHOUT ROWID;
--- A slot that jumps through an import. target is the stub in target_image_id.
+-- A slot that jumps through an import. stub is the jump in table_image_id.
 -- pure_virtual marks the runtime's trap in an abstract class's own table. It
 -- is kept as evidence but is not a target.
-CREATE TABLE virtual_import(set_id INTEGER REFERENCES virtual_set, target_image_id TEXT REFERENCES image,
-                            class_rva TEXT, receiver_offset INTEGER, address_point TEXT, target TEXT,
+CREATE TABLE virtual_import(set_id INTEGER REFERENCES virtual_set, table_image_id TEXT REFERENCES image,
+                            class_rva TEXT, receiver_offset INTEGER, address_point TEXT, stub TEXT,
                             import_id TEXT REFERENCES import_slot, table_evidence_id TEXT REFERENCES vtable,
                             slot_evidence_id TEXT REFERENCES slot_record,
                             pure_virtual INTEGER NOT NULL CHECK(pure_virtual IN (0,1)),
@@ -769,10 +772,10 @@ CREATE VIEW callback_invocation AS
  SELECT t.image_id,t.site,t.source_id,t.origin_id,t.body_id,t.raw_target,t.target,t.kind,
         t.argument_id,t.write_id,t.object_id,t.setter_id,
         coalesce(a.image_id,w.image_id) AS registration_image_id,
-        coalesce(a.site,w.site) AS registration_site,a.position,w.site AS write_site,
-        p.definition AS definition,'candidate' AS confidence,
+        coalesce(a.site,w.site) AS registration_site,a.position,w.image_id AS write_image_id,
+        w.site AS write_site,p.definition AS definition,'candidate' AS confidence,
         CASE WHEN w.evidence_id IS NULL THEN 'parameter_call'
-             WHEN w.entry=p.entry THEN 'prior_store' ELSE 'shared_storage' END AS basis
+             WHEN w.image_id=p.image_id AND w.entry=p.entry THEN 'prior_store' ELSE 'shared_storage' END AS basis
  FROM pointer_target t JOIN pointer_fact p ON p.evidence_id=t.source_id
  JOIN transfer i ON i.image_id=t.image_id AND i.site=t.site AND i.kind='indirect_call'
  LEFT JOIN pointer_fact a ON a.evidence_id=t.argument_id
@@ -780,7 +783,8 @@ CREATE VIEW callback_invocation AS
  WHERE t.kind<>'field_writer' AND (
        (p.kind IN ('parameter','return_value','field','pointee','result_field','frame')
         AND a.role='argument' AND t.kind<>'dynamic_lookup')
-    OR (w.role='write' AND (w.entry IS NOT p.entry OR w.site<coalesce(p.definition,p.site))));
+    OR (w.role='write' AND (w.image_id<>p.image_id OR w.entry IS NOT p.entry
+                            OR w.site<coalesce(p.definition,p.site))));
 CREATE VIEW function_range AS
  SELECT r.body_id,b.image_id,r.section,r.start,r.end,r.size,r.file_start,r.file_end,
         b.evidence_id,b.origin,b.certainty
@@ -853,7 +857,7 @@ CREATE VIEW indirect_call AS
 CREATE VIEW virtual_path AS
  SELECT s.image_id,s.site,s.type_evidence_id,s.operand_site,o.target_image_id,o.class_rva,
         o.receiver_offset,o.address_point,g.byte_offset,o.target,o.body_id,o.table_evidence_id,
-        o.slot_evidence_id,s.shared,o.import_id
+        o.slot_evidence_id,s.shared,o.import_id,o.table_image_id
  FROM virtual_source s JOIN virtual_set g USING(set_id,image_id) JOIN virtual_option o USING(set_id)
  WHERE s.shared OR NOT EXISTS(SELECT 1 FROM receiver_store x WHERE x.image_id=s.image_id AND x.site=s.site)
     OR EXISTS(SELECT 1 FROM receiver_store x WHERE x.image_id=s.image_id AND x.site=s.site
@@ -861,15 +865,15 @@ CREATE VIEW virtual_path AS
 CREATE VIEW virtual_target AS
  SELECT image_id,site,type_evidence_id,operand_site,target_image_id,class_rva,
         receiver_offset,address_point,byte_offset,target,body_id,table_evidence_id,slot_evidence_id,
-        import_id
+        import_id,table_image_id
  FROM virtual_path;
 -- Imported functions a site may reach. evidence_id is the table slot or the
 -- origin of the pointer. image_id is the calling image, while the import
 -- belongs to the image of the class or the value.
 CREATE VIEW external_target AS
  SELECT s.image_id,s.site,o.import_id,CAST('virtual_slot' AS TEXT) AS kind,o.slot_evidence_id AS evidence_id,
-        s.type_evidence_id,s.operand_site,o.target_image_id AS table_image_id,o.class_rva,o.receiver_offset,
-        o.address_point,o.target AS stub,o.table_evidence_id,CAST(NULL AS TEXT) AS source_id,
+        s.type_evidence_id,s.operand_site,o.table_image_id,o.class_rva,o.receiver_offset,
+        o.address_point,o.stub,o.table_evidence_id,CAST(NULL AS TEXT) AS source_id,
         CAST(NULL AS TEXT) AS write_id,CAST(NULL AS TEXT) AS argument_id
  FROM virtual_source s JOIN virtual_import o ON o.set_id=s.set_id AND NOT o.pure_virtual
  WHERE s.shared OR NOT EXISTS(SELECT 1 FROM receiver_store x WHERE x.image_id=s.image_id AND x.site=s.site)
@@ -1072,7 +1076,7 @@ CREATE VIEW call_context AS
 CREATE VIEW context_virtual_target AS
  SELECT v.image_id,v.site,c.context_id,c.owner_id,v.type_evidence_id,v.operand_site,
         v.target_image_id,v.class_rva,v.receiver_offset,v.address_point,v.byte_offset,
-        v.target,v.body_id,v.table_evidence_id,v.slot_evidence_id
+        v.target,v.body_id,v.table_evidence_id,v.slot_evidence_id,v.table_image_id
  FROM virtual_target v JOIN debug_signature d ON d.evidence_id=v.type_evidence_id
        AND d.image_id=v.image_id
  JOIN call_context c ON c.image_id=v.image_id AND c.site=v.site AND c.context_id=d.instance_id;

@@ -160,9 +160,12 @@ class X64OperandFlow {
     } comparison_;
     struct Deferred {
         PointerFact fact;
-        Rva increment, exit;
+        Rva increment, exit, end;
     };
     std::vector<Deferred> pending_;
+    // The stack cursors of open loops, by the increment that ends an iteration.
+    // Any other write to its word ends the claim about every later iteration.
+    std::map<Rva, Offset> walks_;
     // Stores of other values to the frame matter only if a callee receives the
     // address of their object, or a call later reads the word itself.
     struct Held {
@@ -572,6 +575,7 @@ class X64OperandFlow {
         const auto& x = insn.detail->x86;
         const auto& dst = x.operands[0];
         const auto& src = x.operands[1];
+        report_walks(site);
         if (insn.id == X86_INS_CMP && x.op_count == 2 && dst.size == 8 && src.type == X86_OP_REG) {
             const auto end = reg(src.reg);
             if (dst.type == X86_OP_REG &&
@@ -629,18 +633,27 @@ class X64OperandFlow {
             cursor.from = cmp.end;
             cursor.sequence = std::make_shared<Sequence>(Sequence{
                 increment_.stride, increment_.step, cmp.site, 0, increment_.start, target});
+            walks_[increment_.start] = cmp.home;
             increment_ = {};
         } else if (insn.id == X86_INS_JMP && target < site) {
-            for (auto& p : pending_) {
-                if (target == p.increment && site < p.exit) {
+            for (auto& p : pending_)
+                if (target == p.increment && site < p.exit && !p.fact.backedge)
                     p.fact.backedge = site;
-                    report_(p.fact);
-                }
-            }
-            std::erase_if(pending_, [&](const Deferred& p) {
-                return target == p.increment || site >= p.exit;
-            });
+            report_walks(site + insn.size);
+            std::erase_if(pending_, [&](const Deferred& p) { return site >= p.exit; });
         }
+    }
+
+    // Code after an early backedge can still change the cursor, so a walk is
+    // reported only once the whole loop has been seen.
+    void report_walks(Rva site) {
+        std::erase_if(pending_, [&](const Deferred& p) {
+            if (!p.fact.backedge || site <= p.end)
+                return false;
+            if (walks_.contains(p.increment))
+                report_(p.fact);
+            return true;
+        });
     }
 
     bool indexed(const x86_op_mem& mem, Value& v) {
@@ -939,8 +952,9 @@ class X64OperandFlow {
                 if (seq.step)
                     out.step_site = seq.step;
                 if (seq.increment) {
-                    if (site < seq.exit)
-                        pending_.push_back({out, seq.increment, seq.exit});
+                    const auto loops = paths_.loops(seq.increment, seq.increment + 1);
+                    if (site < seq.exit && !loops.empty())
+                        pending_.push_back({out, seq.increment, seq.exit, loops.front().end});
                     return;
                 }
                 if (seq.backedge)
@@ -1184,7 +1198,7 @@ class X64OperandFlow {
 
     void store(const cs_x86_op& to, Value value, Rva site) {
         const auto p = reg(to.mem.base);
-        if (p.source != Source::frame || to.mem.index || to.mem.segment) {
+        if (p.source != Source::frame || to.mem.index || to.mem.segment || !to.size) {
             reads_.clear();
             global_origins_.clear();
             if (to.mem.base != X86_REG_RIP || to.mem.segment || to.mem.index) {
@@ -1195,9 +1209,20 @@ class X64OperandFlow {
                 saved_slots_.clear();
                 receiver_homes_.clear();
             }
+            if (p.source == Source::frame) {
+                // An index can select any word of the frame, whether or not its
+                // address was formed. What a word held stays only possible.
+                walks_.clear();
+                for (auto& [offset, v] : homes_)
+                    v = possible(v);
+                std::erase_if(homes_, [](const auto& h) { return !h.second.token; });
+            }
             return;
         }
         const auto offset = p.offset + to.mem.disp;
+        std::erase_if(walks_, [&](const auto& w) {
+            return w.second < offset + to.size && offset < w.second + 8;
+        });
         // Frame accesses use homes_, never the non-frame read cache. A store
         // to a private temporary cannot change a global or object field.
         const auto relative = offset - regs_[4].offset;
@@ -1379,6 +1404,7 @@ class X64OperandFlow {
             joins_.clear();
             guarded_.clear();
             pending_.clear();
+            walks_.clear();
             held_.clear();
             written_.clear();
             passed_.reset();
@@ -1528,8 +1554,14 @@ class X64OperandFlow {
             }
             // The cursor or bound of a table walk names data, and its word is
             // above the area a callee owns. Only an exposed one can change.
+            // An indexed store into the frame can change it as well.
+            bool spans = (loop.spans >> 4) & 1u;
+            for (unsigned i = 0; i < regs_.size(); ++i)
+                spans |= ((loop.spans >> i) & 1u) &&
+                         (before[i].source == Source::frame || (killed(i) && loop.exposes));
             const auto walks = [&](Offset offset, const Value& v) {
-                return (v.source == Source::advanced ||
+                return !spans &&
+                       (v.source == Source::advanced ||
                         (v.source == Source::address && !paths_.code(v.address))) &&
                        offset - rsp >= 32 && !exposed(offset - rsp, 8);
             };
@@ -1766,7 +1798,7 @@ class X64OperandFlow {
             return;
         }
         if (insn.id == X86_INS_SYSCALL || insn.id == X86_INS_SYSENTER || insn.id == X86_INS_LCALL ||
-            insn.id == X86_INS_VZEROALL) {
+            insn.id == X86_INS_VZEROALL || insn.id == X86_INS_ENTER || x64_hidden_store(insn)) {
             forget();
             return;
         }
@@ -1935,14 +1967,17 @@ class X64OperandFlow {
         };
         for (unsigned i = 0; i < detail.regs_write_count; ++i)
             kill(detail.regs_write[i]);
+        if (x64_hidden_rax(insn))
+            kill(X86_REG_RAX);
         for (unsigned i = 0; i < x.op_count; ++i) {
             const auto& op = x.operands[i];
-            if (!(op.access & CS_AC_WRITE))
-                continue;
-            if (op.type == X86_OP_REG)
+            if (op.type == X86_OP_REG && (op.access & CS_AC_WRITE))
                 kill(op.reg);
-            else if (op.type == X86_OP_MEM)
-                store(op, {}, site);
+            else if (const auto size = x64_written(insn, i)) {
+                auto word = op;
+                word.size = static_cast<std::uint8_t>(*size);
+                store(word, {}, site);
+            }
         }
     }
 };

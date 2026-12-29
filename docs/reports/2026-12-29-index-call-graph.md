@@ -5,7 +5,8 @@ lost in the measured index. Calls that wrongly named one `exact` target now
 list each known one.** Everything was built and tested on Windows x64 with MSVC. Linux
 was not run.
 
-Revision: `a255443`. Baseline: `9acae1a`, with `ab72599` (provenance) and
+Revision: `a255443`, with the review fixes of the commit that adds this line.
+Baseline: `9acae1a`, with `ab72599` (provenance) and
 `405e4cd` (RTTI back-references) merged in.
 
 ## What changed
@@ -65,16 +66,41 @@ fixed in `a255443`, each with a test that fails on the earlier code.
 6. A callback through a forwarded export was lost if the module was listed
    but not pinned.
 
+The integration review of `f2cfd69` found seven more. All are fixed, each
+with a test that fails on `f2cfd69`.
+
+1. An indexed store such as `[rsp+rdx*8+32]` left a saved pointer in place, so
+   a call could be `exact` for a value that the store may have replaced. Vector
+   and other stores that the decoder reports as reads had the same effect.
+2. A switch counted as resolved after a check of only part of its index, or of
+   flags that a later instruction had changed.
+3. A virtual slot in the EXE that leads into a DLL gave the body the table's
+   module. The table and the body now each keep their own.
+4. The top-level destination named the one local body although another
+   alternative was an import without a body. It is now null.
+5. Callback queries compared addresses in different modules. Rows now have
+   `write_image_id`, and order counts only inside one function.
+6. Unwind data that could not be read was not listed if the image had no
+   recognized handler.
+7. Two supplied DLLs with the same name made one import look like a
+   `runtime_choice`. This affected virtual slots, indexed tables and callbacks.
+
+Correcting the switch check opened two more functions in an optimized image.
+None of its 63,351 answers and 36,384 targets changed. The self-index
+kept all 1,367 pairs and the same runtime choices.
+
 ## Validation
 
-- Full Debug CTest: 1,226 passed, 21 skipped, **1 failed**. The skipped
-  tests need files or a decompiler that this build does not have.
-- The failure is `MonitoringRecordingTest.EveryCutKeepsWholeFramesAndEveryChangeIsSafe`.
-  It replaces one file hundreds of times, and Windows sometimes refuses a
-  replacement. A separate script that only replaces files got the same
-  access error 3 times in 1,500. The test, storage and monitoring code
-  are the same as in the baseline.
-- Release: 225 of 225 index, packaging and architecture tests passed.
+- Full Debug CTest after the corrections: 1,233 passed, 21 skipped, none
+  failed. The skipped tests need files or a decompiler that this build does
+  not have.
+- The run of `f2cfd69` had **1 failure**,
+  `MonitoringRecordingTest.EveryCutKeepsWholeFramesAndEveryChangeIsSafe`. It
+  replaces one file hundreds of times, and Windows sometimes refuses a
+  replacement. A separate script that only replaces files got the same access
+  error 3 times in 1,500. That code is the same as in the baseline, and the
+  test passed in the later run. It can fail again.
+- Release: 231 of 231 index, packaging and architecture tests passed.
 - The native compiler fixtures, the four native oracles and the packaging
   test passed.
 - One and eight threads produced byte-identical databases: 83 tables,
@@ -85,6 +111,8 @@ fixed in `a255443`, each with a test that fails on the earlier code.
 
 ## Remaining limits
 
+- A switch stays open if its bound needs an earlier sign check, or if its index
+  is extended separately on several paths.
 - An address inside a stack array exposes the whole frame, because the
   index does not read the extent of each local.
 - Linux landing pads are not read. Calls there stay open.

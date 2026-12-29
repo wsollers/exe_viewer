@@ -775,7 +775,7 @@ ControlHints Collector::control_flow(const IBinaryImage& image,
         return hints;
     }
     auto flow = pe_exceptions(image, bytes);
-    if (!flow.functions)
+    if (!flow.functions && flow.losses.empty())
         return std::move(flow.hints);
     const auto ev = evidence("x64 unwind and language handler data");
     for (const auto& edge : flow.edges) {
@@ -787,23 +787,29 @@ ControlHints Collector::control_flow(const IBinaryImage& image,
                    edge.ranges, ev);
         });
     }
-    std::set<Number> lost;
+    std::set<Number> lost, handled;
     for (const auto& loss : flow.losses) {
         lost.insert(loss.function);
+        if (loss.handled)
+            handled.insert(loss.function);
         gap({"exception_flow",
              {},
-             "language handler data",
+             loss.handled ? "language handler data" : "unwind data",
              std::string(loss.reason),
-             "C++ FH3 or FH4 function info, a C scope table or a stack cookie record",
+             loss.handled ? "C++ FH3 or FH4 function info, a C scope table or a stack cookie record"
+                          : "unwind data of version 1 or 2 and a readable chain to its function",
              loss.function,
              loss.function});
     }
+    // Unwind data that cannot be read may name a handler, so the total is then unknown.
+    const auto total =
+        handled.size() == lost.size() ? std::optional<Number>(flow.functions) : std::nullopt;
     counts({"exception_flow",
             {},
             "x64 runtime functions with a language handler",
+            total,
             flow.functions,
-            flow.functions,
-            flow.functions - std::min<Number>(flow.functions, lost.size()),
+            flow.functions - std::min<Number>(flow.functions, handled.size()),
             0,
             lost.size()});
     return std::move(flow.hints);

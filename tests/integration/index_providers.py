@@ -137,15 +137,16 @@ def digest(path):
 
 
 # providers: name -> "pinned", "listed" (no digest), "wrong" (another digest) or "missing".
-def export(exe, work, name, providers, mode="functions"):
+# files: provider name -> its DLL, where that is not <name>.dll in the work directory.
+def export(exe, work, name, providers, mode="functions", files={}):
     images = []
     for stem, how in {"app": "pinned", **providers}.items():
-        path = work / (stem + (".exe" if stem == "app" else ".dll"))
+        path = files.get(stem, work / (stem + (".exe" if stem == "app" else ".dll")))
         row = dict(id=stem, path=str(work / "absent" / path.name if how == "missing" else path),
-                   debug=str(work / (stem + ".pdb")))
+                   debug=str(path.with_suffix(".pdb")))
         if how in ("pinned", "wrong"):
             row |= dict(sha256=digest(path) if how == "pinned" else "0" * 64,
-                        debug_sha256=digest(work / (stem + ".pdb")))
+                        debug_sha256=digest(path.with_suffix(".pdb")))
         images.append(row)
     manifest = work / (name + ".json")
     manifest.write_text(json.dumps(dict(id="providers", variant="pe", revision="one", images=images)))
@@ -238,6 +239,7 @@ def check_images(exe, work, mode):
                 assert row["proof_status"] == ("exact" if how == "pinned" else "open"), (how, name, row)
             assert row["flow_status"] == ("exact" if how == "pinned" and not carried else "inferred" if bodies
                                           else "external"), (how, name, row["flow_status"])
+        check_locations(exe, out, rows, supplied)
         for name in ENDLESS:
             [site] = [s for s in sites if names.get(s[2]) == name]
             row = query(exe, out, dict(question="call-targets", scope="app", site=site[1]))[0][0]
@@ -249,6 +251,248 @@ def check_images(exe, work, mode):
         ends = sorted(names[e["target_body_id"]] if e["target_body_id"] else e["requested_import"]["module"]
                       for e in edges if e["type"] == "result")
         assert ends == (["Local::write", "Shared::write"] if supplied else ["Local::write", "shared.dll"]), (how, ends)
+        # An edge stands for one alternative and keeps its own destination.
+        for edge in edges:
+            if edge["type"] == "result" and edge["target_body_id"]:
+                image = edge["target_body_id"].split(":")[0]
+                assert edge["destination_location"]["image_id"] == image, edge
+                assert edge["image_relation"] == ("same_image" if image == "app" else "cross_image"), edge
+                assert all(e["slot_location"]["image_id"] in e["evidence_id"].split(":") for e in edge["destinations"]), edge
+
+
+# Each witness address belongs to its own file: the table, its slot and the jump to the import to one, the body to another.
+def check_locations(exe, out, rows, supplied):
+    text = lambda place: place and (place["image_id"], place["rva"], place["section"])
+    with closing(sqlite3.connect(out / "index.sqlite")) as db:
+        views = ("virtual_option", "virtual_path", "virtual_target", "context_virtual_target")
+        for view in views:
+            assert not db.execute(f"""SELECT * FROM {view} v WHERE NOT EXISTS(SELECT 1 FROM body_entry b
+                WHERE b.body_id=v.body_id AND b.image_id=v.target_image_id AND b.entry=v.target)""").fetchall(), view
+        for view in views:
+            assert not db.execute(f"""SELECT * FROM {view} v WHERE NOT EXISTS(SELECT 1 FROM vtable t
+                WHERE t.evidence_id=v.table_evidence_id AND t.image_id=v.table_image_id
+                AND t.address_point=v.address_point)""").fetchall(), view
+        assert not db.execute("""SELECT * FROM context_destination d JOIN body b ON b.id=d.body_id
+            WHERE d.target_image_id<>b.image_id""").fetchall()
+        split = db.execute("""SELECT table_image_id,target_image_id FROM virtual_target WHERE image_id='app'
+            AND table_image_id<>target_image_id""").fetchall()
+        assert set(split) == ({("app", "shared")} if supplied else set())
+        slots = {row[0]: row[1:] for row in db.execute("SELECT evidence_id,image_id,slot,target FROM slot_record")}
+    for name in ("mixed", "only_import"):
+        row = rows[name]
+        assert len(row["destinations"]) == (3 if supplied else name == "mixed"), (name, row["destinations"])
+        bound = 0
+        for end in row["destinations"]:
+            image, slot, stub = slots[end["evidence_id"]]
+            place = end["destination_location"]
+            assert place["image_id"] == end["body_id"].split(":")[0] and place["section"] == ".text", end
+            assert text(end["slot_location"]) == (image, slot, ".rdata"), end
+            assert text(end["slot_target_location"]) == (image, stub, ".text"), end
+            assert end["image_relation"] == ("same_image" if place["image_id"] == "app" else "cross_image"), end
+            bound += image != place["image_id"]
+        assert bound == (supplied and (1 if name == "mixed" else 2)), (name, row["destinations"])
+        # The tables of the receiver paths are those of the destinations, each with the image it is in.
+        assert {(p["slot_evidence_id"], p["table_image_id"], p["target_image_id"], p["target"])
+                for p in row["receiver_paths"]} == {
+            (e["evidence_id"], e["slot_location"]["image_id"], e["destination_location"]["image_id"],
+             e["destination_location"]["rva"]) for e in row["destinations"]}, (name, row["receiver_paths"])
+        paths = query(exe, out, dict(question="virtual-paths", scope="app", site=row["site"]))[0]
+        assert len(paths) == len(row["destinations"]), (name, paths)
+        for path in paths:
+            [end] = path["destinations"]
+            assert end in row["destinations"] and path["destination_location"] == end["destination_location"], path
+            assert (path["table_image_id"], path["target_image_id"]) == (
+                end["slot_location"]["image_id"], end["destination_location"]["image_id"]), path
+        # The summary names a destination only if it is the only alternative.
+        if name == "mixed":
+            assert row["destination_location"] is None, row["destination_location"]
+            assert row["image_relation"] == ("mixed" if supplied else "unknown"), row["image_relation"]
+            assert row["callee_code_provenance"]["category"] == "unknown", row["callee_code_provenance"]
+        elif supplied:
+            assert row["destination_location"] == row["destinations"][0]["destination_location"], row
+            assert row["image_relation"] == "cross_image", row
+        else:
+            assert row["destination_location"] is None and row["image_relation"] == "unknown", row
+
+
+SAME_ENTRY = """
+using Fn = int (*)(int);
+struct Ops { int tag; Fn op; };
+volatile int sink;
+#define KEEP __declspec(noinline)
+#define PAD sink = 1; sink = 2; sink = 3; sink = 4; sink = 5; sink = 6; sink = 7; sink = 8;
+extern "C" {
+#ifdef DLL
+__declspec(dllexport) KEEP int reads(Ops* ops, int x) { PAD return ops->op(x) + 1; }
+#else
+__declspec(dllimport) int reads(Ops* ops, int x);
+KEEP int hands_over(int x) { return x + 2; }
+// The store of one build is at a lower address than the call in the DLL, the other at a higher one.
+KEEP int writes(int x) {
+#ifdef LATE
+    PAD PAD PAD
+#endif
+    Ops ops; ops.tag = x; ops.op = hands_over; return reads(&ops, x) + 1;
+}
+int main(int argc, char**) { return writes(argc); }
+#endif
+}
+#ifdef DLL
+int __stdcall DllMain(void*, unsigned long, void*) { return 1; }
+#endif
+"""
+
+
+# The order of two addresses means nothing if they are in different files, also when both functions start at the same RVA.
+def check_same_entry(exe, work, opt):
+    (work / "same.cpp").write_text(SAME_ENTRY, encoding="ascii")
+    for late in (False, True):
+        for stem, first, define, link in (
+                ("shared", "reads", ["/DDLL"], ["/dll", "/out:shared.dll", "/implib:same.lib"]),
+                ("app", "writes", ["/DLATE"] * late, ["/out:app.exe", "same.lib"])):
+            (work / "order.txt").write_text(first + "\n", encoding="ascii")
+            subprocess.run(["cl", "/nologo", "/std:c++20", "/" + opt, "/Gy", "/Z7", "/GS-", "/MD", "/EHsc", "/w", *define,
+                            "same.cpp", f"/Fo{stem}.obj", "/link", "/debug:full", "/incremental:no", "/opt:noref,noicf",
+                            "/order:@order.txt", f"/pdb:{stem}.pdb", *link], cwd=work, check=True, timeout=90)
+        out = export(exe, work, f"same-{late}", dict(shared="pinned"))
+        with closing(sqlite3.connect(out / "index.sqlite")) as db:
+            names = dict(db.execute(NAMES))
+            entry = {names[body]: rva for body, rva in db.execute("SELECT body_id,entry FROM body_entry") if body in names}
+            assert entry["reads"] == entry["writes"], entry
+            [(site, write)] = db.execute("""SELECT DISTINCT p.site,w.site FROM pointer_target t
+                JOIN pointer_fact p ON p.evidence_id=t.source_id JOIN pointer_fact w ON w.evidence_id=t.write_id
+                WHERE p.image_id='shared' AND w.image_id='app'""").fetchall()
+            assert (write > site) == late, (late, write, site)
+        rows = query(exe, out, dict(question="callback-invocations", scope="shared", site=site),
+                     dict(question="callback-invocations", scope="app", registration_site=write),
+                     dict(question="call-targets", scope="shared", site=site),
+                     dict(question="pointer-writes", scope="shared", site=site))
+        # Both ends of the link find the same rows.
+        assert rows[0] and [r | dict(request="1", scope="app") for r in rows[0]] == rows[1], (late, rows)
+        for row in rows[0]:
+            assert (names[row["body_id"]], row["basis"], row["write_image_id"], row["write_site"]) == (
+                "hands_over", "shared_storage", "app", write), (late, row)
+        for row in (*rows[2][0]["pointer_paths"], *rows[3]):
+            assert (row["write_image_id"], row["write_site"]) == ("app", write), row
+        assert spellings(rows[2][0]) == {"hands_over"} and rows[2][0]["proof_status"] == "open", rows[2]
+
+
+COPIES_H = """
+#define KEEP __declspec(noinline)
+struct API Plain { virtual int g(int x); int tag; };
+struct API Changed { virtual int g(int x); int tag; };
+struct Root { virtual int g(int x) = 0; int tag; };
+struct API Left : Root { int g(int x) override; };
+struct API Right : Root { int g(int x) override; };
+extern "C" { int one(int x); int two(int x); API int three(int x); }
+"""
+
+COPIES_DLL = """
+#define API __declspec(dllexport)
+#include "copies.h"
+KEEP int Plain::g(int x) { return x + 1; }
+KEEP int Changed::g(int x) { return x + 2; }
+KEEP int Left::g(int x) { return x + 3; }
+KEEP int Right::g(int x) { return x + 4; }
+extern "C" {
+KEEP int one(int x) { return x + 5; }
+KEEP int two(int x) { return x + 6; }
+KEEP int three(int x) { return x + 7; }
+}
+int __stdcall DllMain(void*, unsigned long, void*) { return 1; }
+"""
+
+COPIES_APP = """
+#define API __declspec(dllimport)
+#include "copies.h"
+using Fn = int (*)(int);
+struct Ops { int tag; Fn op; };
+volatile int sink;
+struct PlainA : Plain {}; struct PlainB : Plain {};
+struct ChangedA : Changed {}; struct ChangedB : Changed { KEEP int g(int x) override { return x + 20; } };
+struct LeftA : Left {}; struct RightA : Right {};
+extern "C" {
+KEEP int own(int x) { return x + 30; }
+extern const Fn cells_same[2] = {one, one};
+extern const Fn cells_two[2] = {one, two};
+extern const Fn cells_own[2] = {one, own};
+KEEP int slot_same(Plain* p, int x) { return p->g(x) + 1; }
+KEEP int slot_own(Changed* p, int x) { return p->g(x) + 2; }
+KEEP int slot_two(Root* p, int x) { return p->g(x) + 3; }
+KEEP int table_same(int x) { return cells_same[x & 1](x) + 4; }
+KEEP int table_two(int x) { return cells_two[x & 1](x) + 5; }
+KEEP int table_own(int x) { return cells_own[x & 1](x) + 6; }
+KEEP int input_same(Fn f, int x) { return f(x) + 7; }
+KEEP int input_two(Fn f, int x) { return f(x) + 8; }
+KEEP int input_own(Fn f, int x) { return f(x) + 9; }
+KEEP int input_load(Fn f, int x) { return f(x) + 11; }
+KEEP int field_same(Ops* p, int x) { return p->op(x) + 10; }
+KEEP int first(int x) {
+    Ops ops; ops.tag = x; ops.op = one;
+    return input_same(one, x) + input_two(one, x) + input_own(one, x) + input_load(three, x) + field_same(&ops, x);
+}
+KEEP int second(int x) {
+    Ops ops; ops.tag = x; ops.op = one;
+    return input_same(one, x) + input_two(two, x) + input_own(own, x) + input_load(own, x) + field_same(&ops, x);
+}
+}
+PlainA plain_a; PlainB plain_b; ChangedA changed_a; ChangedB changed_b; LeftA left; RightA right;
+int main(int c, char**) {
+    return slot_same(c > 1 ? static_cast<Plain*>(&plain_a) : &plain_b, c) + first(c) + second(c) +
+           slot_own(c > 1 ? static_cast<Changed*>(&changed_a) : &changed_b, c) + table_same(c) + table_two(c) +
+           slot_two(c > 1 ? static_cast<Root*>(&left) : &right, c) + table_own(c);
+}
+"""
+
+# Site -> what selects the arm, the imported functions among the arms and whether the program has a choice.
+COPIES = {"slot_same": ("receiver_slot", {"Plain::g"}, False), "slot_own": ("receiver_slot", {"Changed::g"}, True),
+          "slot_two": ("receiver_slot", {"Left::g", "Right::g"}, True),
+          "table_same": ("indexed_table", {"one"}, False), "table_two": ("indexed_table", {"one", "two"}, True),
+          "table_own": ("indexed_table", {"one"}, True),
+          "input_same": ("caller_input", {"one"}, False), "input_two": ("caller_input", {"one", "two"}, True),
+          "input_own": ("caller_input", {"one"}, True),
+          "input_load": ("caller_input", {"three"}, True), "field_same": ("caller_input", {"one"}, False)}
+
+
+# Two listed files of one name are two possible providers. The loader takes one of them, so they are not a choice that the
+# program makes. Files of different names can both be loaded.
+def check_copies(exe, work, opt):
+    (work / "copies.h").write_text(COPIES_H, encoding="ascii")
+    (work / "lib.cpp").write_text(COPIES_DLL, encoding="ascii")
+    (work / "app.cpp").write_text(COPIES_APP, encoding="ascii")
+    common = ["cl", "/nologo", "/std:c++20", "/" + opt, "/Z7", "/GS-", "/MD", "/EHsc", "/w"]
+    debug = ["/debug:full", "/incremental:no", "/opt:noref,noicf"]
+    subprocess.run([*common, "lib.cpp", "/link", *debug, "/dll", "/out:lib.dll", "/export:one", "/export:two"],
+                   cwd=work, check=True, timeout=90)
+    subprocess.run([*common, "app.cpp", "/link", *debug, "/out:app.exe", "lib.lib"], cwd=work, check=True, timeout=90)
+    files = {"first": work / "first" / "lib.dll", "second": work / "second" / "lib.dll", "other": work / "other" / "other.dll"}
+    for path in files.values():
+        path.parent.mkdir()
+        for suffix in (".dll", ".pdb"):
+            path.with_suffix(suffix).write_bytes((work / "lib").with_suffix(suffix).read_bytes())
+    for name, supplied in (("none", ()), ("one", ("first",)), ("two", ("first", "second")), ("other", ("first", "other"))):
+        out = export(exe, work, "copies-" + name, dict.fromkeys(supplied, "pinned"), files=files)
+        with closing(sqlite3.connect(out / "index.sqlite")) as db:
+            names = dict(db.execute(NAMES))
+            sites = {names.get(body): site for site, body in db.execute(
+                """SELECT c.site,t.body_id FROM call_site c JOIN transfer_body t USING(image_id,site)
+                   WHERE t.role='caller' AND c.image_id='app' AND c.kind IN ('indirect','tail_indirect')""")}
+        providers = {i for i in supplied if i != "other"}
+        status = {"none": "not_supplied", "two": "ambiguous"}.get(name, "bound")
+        for caller, (basis, imported, choice) in COPIES.items():
+            row = query(exe, out, dict(question="call-targets", scope="app", site=sites[caller]))[0][0]
+            where = (name, opt, caller, row)
+            # Two differently named files can both be loaded, each with its own objects of the class.
+            choice = choice or (name == "other" and basis == "receiver_slot")
+            assert row["runtime_choice"] == choice, where
+            assert row["choices"] == [dict(choice_basis=basis, unknown_arms=0 if basis == "indexed_table" else None)] * choice, where
+            assert row["proof_status"] == "open" and row["external_boundary"], where
+            # What is no choice still shows every candidate and says that the provider is not known.
+            outside = row["external_targets"]
+            assert {x["provider_status"] for x in outside} == {status}, where
+            assert {(x["target_image_id"], names.get(x["body_id"])) for x in outside} == (
+                {(i, n) for i in providers for n in imported} if providers else {(None, None)}), where
+            assert {t["target_image_id"] for t in row["targets"]} >= providers, where
 
 
 def check_providers(exe, work):
@@ -258,3 +502,9 @@ def check_providers(exe, work):
         build(path, opt)
         for mode in ("functions", "audit"):
             check_images(exe, path, mode)
+        same = path / "same"
+        same.mkdir()
+        check_same_entry(exe, same, opt)
+        copies = path / "copies"
+        copies.mkdir()
+        check_copies(exe, copies, opt)

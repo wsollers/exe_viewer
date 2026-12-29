@@ -122,7 +122,41 @@ def check_damaged(exe, work, index):
         assert db.execute("SELECT status FROM call_answer WHERE site=?", (site,)).fetchall() == [("open",)]
 
 
+# Unreadable unwind data is a loss of its own. It must show in an image where no function has a known handler.
+def check_unread_unwind(exe, work):
+    (work / "flat.c").write_text("""
+        __declspec(noinline) int f0(void) { return 10; }
+        int entry(int (*fn)(void)) { fn = f0; return fn() + 1; }""", encoding="ascii")
+    subprocess.run(["cl", "/nologo", "/Od", "/Z7", "/GS-", "flat.c", "/link", "/debug:full", "/incremental:no",
+                    "/nodefaultlib", "/entry:entry", "/subsystem:console"], cwd=work, check=True, timeout=60)
+    pe = (work / "flat.exe").read_bytes()
+    optional = struct.unpack_from("<I", pe, 0x3c)[0] + 24
+    table, size = struct.unpack_from("<II", pe, optional + 112 + 3 * 8)
+    assert size == 12
+    start, end, info = struct.unpack_from("<III", pe, file_offset(pe, table))
+    at = file_offset(pe, info)
+    codes = (pe[at + 2] + 1) // 2 * 4
+    chained = bytes([pe[at] | 4 << 3]) + pe[at + 1:at + 4 + codes] + b"\xff" * 12
+    for name, data, code in (("read", b"", None), ("version", bytes([pe[at] & 0xf8 | 7]), "unsupported_unwind_data"),
+                             ("chain", chained, "invalid_chained_unwind")):
+        (work / f"flat-{name}.exe").write_bytes(pe[:at] + data + pe[at + len(data):])
+        out = work / ("flat-" + name)
+        assert subprocess.call([exe, "export", "--mode", "functions", "--image", work / f"flat-{name}.exe",
+                                "--debug", work / "flat.pdb", "--output", out], timeout=120) in (0, 3)
+        with closing(sqlite3.connect((out / "index.sqlite").as_uri() + "?mode=ro", uri=True)) as db:
+            place = f"{start:016x}"
+            assert db.execute("SELECT code,start FROM gap WHERE family='exception_flow'").fetchall() == (
+                [(code, place)] if code else []), name
+            # How many functions have a handler is not known then, and the family is not complete.
+            assert db.execute("""SELECT expected,read,emitted,skipped,complete FROM coverage
+                WHERE family='exception_flow'""").fetchall() == ([(None, 0, 0, 1, 0)] if code else []), name
+            assert db.execute("SELECT start,reason FROM open_flow").fetchall() == (
+                [(place, "exception_handler")] if code else []), name
+            assert db.execute("SELECT status FROM call_answer").fetchall() == [("open" if code else "exact",)], name
+
+
 def check_control_flow(exe, work):
+    check_unread_unwind(exe, work)
     (work / "paths.cpp").write_text(SOURCE, encoding="ascii")
     # The last build uses the older C++ handler format.
     for opt, extra in (("O2", ()), ("Od", ()), ("Od", ("/d2FH4-",))):

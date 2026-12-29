@@ -714,19 +714,29 @@ Plan lookup_function(bool by_name) {
 // Count physical choices within one dispatch mechanism. Different signatures at
 // folded code, different names and several witnesses for one cell are not arms.
 // An endpoint is a recorded body or, without one, the imported function itself.
+// Two arms are a choice only if one set of files can supply both. Listed files
+// with the same name are alternatives for each other: their bodies for one
+// import say that the provider is not known, not that the program selects one.
 constexpr auto site_choices = R"sql(
-    WITH externals AS MATERIALIZED ({}), found AS (
+    WITH imported AS MATERIALIZED ({}), rivals AS MATERIALIZED (
+        SELECT x.image_id AS one,y.image_id AS other
+        FROM module x JOIN module y ON y.name=x.name AND y.image_id<>x.image_id
+    ), found AS (
         -- An argument behind a store belongs to a caller of the writer.
         SELECT t.source_id,t.origin_id,coalesce(t.object_id,CASE WHEN t.write_id IS NULL THEN t.argument_id END)
-                 AS argument_id,t.body_id AS endpoint,b.image_id||':'||t.target AS target
-        FROM pointer_target t JOIN body b ON b.id=t.body_id WHERE t.image_id=:image_id AND t.site=:site
+                 AS argument_id,t.body_id AS endpoint,b.image_id||':'||t.target AS target,
+               b.image_id AS body_image,o.image_id AS origin_image,m.module_image,m.asked
+        FROM pointer_target t JOIN body b ON b.id=t.body_id LEFT JOIN evidence o ON o.id=t.origin_id
+        LEFT JOIN imported m ON m.source_id=t.source_id AND m.evidence_id=t.origin_id AND m.body_id=t.body_id
+            AND m.write_id IS t.write_id AND m.argument_id IS t.argument_id
+        WHERE t.image_id=:image_id AND t.site=:site
         UNION ALL
-        SELECT source_id,evidence_id,CASE WHEN write_id IS NULL THEN argument_id END,endpoint,endpoint
-        FROM externals WHERE source_id IS NOT NULL
+        SELECT source_id,evidence_id,CASE WHEN write_id IS NULL THEN argument_id END,asked,asked,NULL,NULL,NULL,asked
+        FROM imported WHERE source_id IS NOT NULL AND body_id IS NULL
     ), paths AS MATERIALIZED (
         SELECT p.kind,p.evidence_id AS source_id,p.bound_site,x.cell_count,
                t.endpoint,t.target,u.site AS cell,a.image_id AS argument_image,a.site AS argument_site,
-               a.kind AS argument_kind
+               a.kind AS argument_kind,t.body_image,t.origin_image,t.module_image,t.asked
         FROM pointer_fact p
         LEFT JOIN pointer_extent x ON x.source_id=p.evidence_id
         LEFT JOIN found t ON t.source_id=p.evidence_id
@@ -736,42 +746,78 @@ constexpr auto site_choices = R"sql(
           AND p.kind IN ('selection','table','parameter','field')
     ), inputs AS (
         -- A caller that can supply several destinations does not select one.
-        SELECT source_id,min(endpoint) AS endpoint,min(target) AS target FROM paths
-        WHERE kind IN ('parameter','field') AND argument_site IS NOT NULL AND endpoint IS NOT NULL
-        GROUP BY source_id,argument_image,argument_site
-        HAVING count(DISTINCT endpoint)=1
-    ), tables AS (
-        SELECT v.type_evidence_id,v.operand_site,v.table_evidence_id,v.body_id AS endpoint,
-               b.image_id||':'||v.target AS target
-        FROM virtual_target v JOIN body b ON b.id=v.body_id WHERE v.image_id=:image_id AND v.site=:site
+        -- Several bodies for the one import it passes are not several.
+        SELECT p.* FROM paths p JOIN (
+            SELECT source_id,argument_image,argument_site FROM paths
+            WHERE kind IN ('parameter','field') AND argument_site IS NOT NULL AND endpoint IS NOT NULL
+            GROUP BY source_id,argument_image,argument_site HAVING count(DISTINCT coalesce(asked,endpoint))=1
+        ) USING(source_id,argument_image,argument_site)
+        WHERE p.kind IN ('parameter','field') AND p.endpoint IS NOT NULL
+    ), tables AS MATERIALIZED (
+        SELECT v.type_evidence_id||'|'||v.operand_site AS source_id,v.table_evidence_id,v.body_id AS endpoint,
+               b.image_id||':'||v.target AS target,b.image_id AS body_image,t.image_id AS table_image,
+               m.module_image,m.asked
+        FROM virtual_target v JOIN body b ON b.id=v.body_id JOIN vtable t ON t.evidence_id=v.table_evidence_id
+        LEFT JOIN imported m ON m.table_evidence_id=v.table_evidence_id AND m.body_id=v.body_id
+            AND m.type_evidence_id=v.type_evidence_id AND m.operand_site=v.operand_site
+        WHERE v.image_id=:image_id AND v.site=:site
         UNION ALL
-        SELECT type_evidence_id,operand_site,table_evidence_id,endpoint,endpoint FROM externals
-        WHERE table_evidence_id IS NOT NULL
+        SELECT m.type_evidence_id||'|'||m.operand_site,m.table_evidence_id,m.asked,m.asked,NULL,t.image_id,NULL,m.asked
+        FROM imported m JOIN vtable t ON t.evidence_id=m.table_evidence_id WHERE m.body_id IS NULL
+    ), arms(kind,source_id,endpoint,target,asked,file1,file2,file3,file4) AS MATERIALIZED (
+        SELECT DISTINCT kind,CASE WHEN kind<>'selection' THEN source_id ELSE '' END,endpoint,target,asked,
+               body_image,origin_image,module_image,argument_image
+        FROM paths WHERE endpoint IS NOT NULL AND (kind IN ('selection','table') OR
+                         (kind='parameter' AND argument_kind IN ('address','selection')))
+        UNION ALL
+        SELECT DISTINCT 'input',source_id,endpoint,target,asked,body_image,origin_image,module_image,argument_image
+        FROM inputs
+        UNION ALL
+        SELECT DISTINCT 'virtual',source_id,endpoint,target,asked,body_image,table_image,module_image,NULL FROM tables
+    ), pairs AS MATERIALIZED (
+        SELECT DISTINCT x.kind,x.source_id FROM arms x WHERE EXISTS(
+            SELECT 1 FROM arms y WHERE y.kind=x.kind AND y.source_id=x.source_id
+              AND y.endpoint<>x.endpoint AND y.target<>x.target AND (x.asked=y.asked) IS NOT 1
+              AND NOT EXISTS(SELECT 1 FROM rivals r WHERE r.one IN (x.file1,x.file2,x.file3,x.file4)
+                             AND r.other IN (y.file1,y.file2,y.file3,y.file4)))
     ), choices(basis,missing) AS (
         SELECT 'address_selection',sum(endpoint IS NULL) FROM paths WHERE kind='selection'
-        HAVING count(endpoint)>0 AND (count(endpoint)<count(*) OR
-               (count(DISTINCT target)>1 AND count(DISTINCT endpoint)>1))
+        HAVING count(endpoint)>0 AND (count(endpoint)<count(*) OR EXISTS(SELECT 1 FROM pairs WHERE kind='selection'))
         UNION ALL
-        SELECT 'indexed_table',cell_count-count(DISTINCT cell) FROM paths
+        SELECT 'indexed_table',cell_count-count(DISTINCT cell) FROM paths p
         WHERE kind='table' AND bound_site IS NOT NULL AND cell_count>1 AND cell IS NOT NULL
         GROUP BY source_id,cell_count
-        HAVING count(DISTINCT cell)<cell_count OR
-               (count(DISTINCT cell)>1 AND count(DISTINCT target)>1 AND count(DISTINCT endpoint)>1)
+        HAVING count(DISTINCT cell)<cell_count OR (count(DISTINCT cell)>1 AND
+               EXISTS(SELECT 1 FROM pairs x WHERE x.kind='table' AND x.source_id=p.source_id))
         UNION ALL
-        SELECT 'caller_input',NULL FROM paths WHERE kind='parameter' AND argument_kind IN ('address','selection')
-        GROUP BY source_id HAVING count(DISTINCT endpoint)>1 AND
-            (count(DISTINCT argument_image)>1 OR
-             ((count(DISTINCT argument_site)>1 OR max(argument_kind='selection')) AND count(DISTINCT target)>1))
+        SELECT 'caller_input',NULL FROM paths p WHERE kind='parameter' AND argument_kind IN ('address','selection')
+        GROUP BY source_id HAVING (count(DISTINCT argument_image)>1 OR count(DISTINCT argument_site)>1 OR
+                                   max(argument_kind='selection')) AND
+            EXISTS(SELECT 1 FROM pairs x WHERE x.kind='parameter' AND x.source_id=p.source_id)
         UNION ALL
-        SELECT 'caller_input',NULL FROM inputs GROUP BY source_id
-        HAVING count(DISTINCT endpoint)>1 AND count(DISTINCT target)>1
+        SELECT 'caller_input',NULL FROM pairs WHERE kind='input'
         UNION ALL
-        SELECT 'receiver_slot',NULL FROM tables GROUP BY type_evidence_id,operand_site
-        HAVING count(DISTINCT table_evidence_id)>1 AND count(DISTINCT endpoint)>1
-           AND count(DISTINCT target)>1
+        SELECT 'receiver_slot',NULL FROM tables t GROUP BY source_id
+        HAVING count(DISTINCT table_evidence_id)>1 AND
+            EXISTS(SELECT 1 FROM pairs x WHERE x.kind='virtual' AND x.source_id=t.source_id)
     )
     SELECT basis AS choice_basis,max(missing) AS unknown_arms FROM choices
     GROUP BY basis ORDER BY basis
+)sql";
+
+// Each import that a site can reach and the bodies its providers give it. Two
+// slots that name the same function ask for the same thing.
+constexpr auto imported_arms = R"sql(
+    SELECT x.source_id,x.evidence_id,x.write_id,x.argument_id,x.type_evidence_id,x.operand_site,x.table_evidence_id,
+           lower(coalesce(s.library,''))||'!'||coalesce(nullif(s.name,''),'#'||s.ordinal) AS asked,
+           b.body_id,b.module_image_id AS module_image
+    FROM external_target x JOIN import_slot s ON s.evidence_id=x.import_id
+    LEFT JOIN import_body b ON b.import_id=x.import_id
+    WHERE x.image_id=:image_id AND x.site=:site
+)sql";
+constexpr auto no_imported_arms = R"sql(
+    SELECT NULL AS source_id,NULL AS evidence_id,NULL AS write_id,NULL AS argument_id,NULL AS type_evidence_id,
+           NULL AS operand_site,NULL AS table_evidence_id,NULL AS asked,NULL AS body_id,NULL AS module_image WHERE 0
 )sql";
 
 // Imported functions that no supplied module gives a body, once per function.
@@ -781,10 +827,6 @@ constexpr auto unbound_externals = R"sql(
     FROM external_target x JOIN import_slot s ON s.evidence_id=x.import_id
     WHERE x.image_id=:image_id AND x.site=:site
       AND NOT EXISTS(SELECT 1 FROM import_body b WHERE b.import_id=x.import_id)
-)sql";
-constexpr auto no_externals = R"sql(
-    SELECT NULL AS source_id,NULL AS evidence_id,NULL AS write_id,NULL AS argument_id,NULL AS type_evidence_id,
-           NULL AS operand_site,NULL AS table_evidence_id,NULL AS endpoint WHERE 0
 )sql";
 
 bool externals_recorded(sqlite3* db) {
@@ -804,7 +846,7 @@ struct CallFlow {
                                 externals_recorded(db) ? crosses_import : ":import_id IS NOT NULL",
                                 answers ? "" : "proof_kind,assumptions,")),
           choices(db, std::format(site_choices,
-                                  externals_recorded(db) ? unbound_externals : no_externals)),
+                                  externals_recorded(db) ? imported_arms : no_imported_arms)),
           pointers(
               db, std::format(
                       R"sql(
@@ -812,10 +854,12 @@ struct CallFlow {
                    p.position,p.displacement,p.base,p.last,p.stride,p.bound_site,x.cell_count,
                    {} t.origin_id,t.write_id,t.argument_id,t.object_id,t.setter_id,
                    t.kind,t.raw_target,t.target,b.image_id AS target_image_id,t.body_id,
-                   w.entry AS write_entry,w.site AS write_site,a.image_id AS argument_image_id,
+                   w.image_id AS write_image_id,w.entry AS write_entry,w.site AS write_site,
+                   a.image_id AS argument_image_id,
                    a.site AS argument_site,a.position AS argument_position,
                    o.image_id AS object_image_id,o.site AS object_site,o.position AS object_position,
-                   n.image_id AS setter_image_id,n.site AS setter_site,u.site AS data_slot,
+                   n.image_id AS setter_image_id,n.site AS setter_site,
+                   u.image_id AS data_slot_image_id,u.site AS data_slot,
                    CASE WHEN p.kind='selection' AND p.value IS NULL THEN 'unknown_arm'{}
                         WHEN t.body_id IS NULL THEN 'target_not_identified' END AS path_gap
             FROM pointer_fact p
@@ -1178,9 +1222,12 @@ Plan call_plan(const Fields& fields, std::string_view question, bool extents = f
     } else if (writes) {
         sql = std::format(
             R"sql(SELECT a.*,t.raw_target,t.target,t.body_id,t.origin_id,t.write_id,t.argument_id,
-                          t.object_id,t.setter_id,w.site AS write_site,w.kind AS write_kind,
-                          w.source_position AS written_parameter,r.site AS argument_site,
-                          r.position AS argument_position,u.site AS data_slot,{}
+                          t.object_id,t.setter_id,w.image_id AS write_image_id,
+                          w.site AS write_site,w.kind AS write_kind,
+                          w.source_position AS written_parameter,
+                          r.image_id AS argument_image_id,r.site AS argument_site,
+                          r.position AS argument_position,u.image_id AS data_slot_image_id,
+                          u.site AS data_slot,{}
                           CASE WHEN t.body_id IS NULL THEN 'unknown' ELSE 'matched' END AS status,
                           CASE WHEN t.body_id IS NULL THEN 'no_supported_value_path'
                                {}

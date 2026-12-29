@@ -876,21 +876,22 @@ void resolve_calls(Database& db, const Plan& plan) {
         CROSS JOIN import_slot m ON m.evidence_id=i.import_id;
 
         WITH paths AS (
-          SELECT DISTINCT r.set_id,r.image_id,r.class_rva,r.subobject,r.address_point,b.entry,b.body_id,
-                 r.table_id,s.evidence_id AS slot_id,NULL AS import_id
+          SELECT DISTINCT r.set_id,r.image_id AS table_image_id,r.class_rva,r.subobject,r.address_point,
+                 b.image_id AS target_image_id,b.entry,b.body_id,r.table_id,s.evidence_id AS slot_id,NULL AS import_id
           FROM temp.receiver_table r CROSS JOIN slot_record s ON s.image_id=r.image_id AND s.address_point=r.address_point
             AND s.byte_offset=r.offset
           LEFT JOIN thunk t ON t.image_id=s.image_id AND t.start=s.target
           CROSS JOIN body_entry b ON b.image_id=s.image_id AND b.entry=
             CASE WHEN t.start IS NULL THEN s.target ELSE t.target END
           UNION ALL
-          SELECT DISTINCT v.set_id,v.target_image_id,v.class_rva,v.receiver_offset,v.address_point,b.target,
-                 b.body_id,v.table_evidence_id,v.slot_evidence_id,v.import_id
+          SELECT DISTINCT v.set_id,v.table_image_id,v.class_rva,v.receiver_offset,v.address_point,
+                 b.target_image_id,b.target,b.body_id,v.table_evidence_id,v.slot_evidence_id,v.import_id
           FROM virtual_import v CROSS JOIN import_body b ON b.import_id=v.import_id
           WHERE NOT v.pure_virtual
         )
         INSERT INTO virtual_option
-        SELECT set_id,image_id,class_rva,subobject,address_point,entry,body_id,table_id,slot_id,
+        SELECT set_id,table_image_id,class_rva,subobject,address_point,target_image_id,entry,body_id,
+               table_id,slot_id,
                row_number() OVER (PARTITION BY set_id,slot_id,body_id ORDER BY table_id,subobject)=1,import_id
         FROM paths;
         DROP TABLE temp.receiver_table;
