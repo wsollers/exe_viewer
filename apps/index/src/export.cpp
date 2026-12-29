@@ -177,6 +177,14 @@ Plan make_plan(const Options& opts) {
             image.expected = field(row, "sha256");
             image.expected_debug = field(row, "debug_sha256");
             image.identity = field(row, "identity");
+            if (find_field(row, "extraction")) {
+                const auto extraction = field(row, "extraction", true);
+                if (extraction != "full" && extraction != "metadata")
+                    throw std::runtime_error("expected image extraction full or metadata");
+                image.metadata = extraction == "metadata";
+                if (image.metadata && !opts.functions)
+                    throw std::runtime_error("metadata extraction requires --mode functions");
+            }
             image.records = row;
             validate_owners(row);
             plan.images.push_back(std::move(image));
@@ -581,8 +589,9 @@ int export_index(const Options& opts) {
     for (const auto& input : plan.images) {
         if (inputs.size() > 1)
             inputs += ',';
-        inputs += std::format(R"({{"id":{},"sha256":"{}","debug_sha256":"{}"}})", quote(input.id),
-                              input.digest, input.debug_digest);
+        inputs += std::format(R"({{"id":{},"sha256":"{}","debug_sha256":"{}"{}}})", quote(input.id),
+                              input.digest, input.debug_digest,
+                              input.metadata ? R"(,"extraction":"metadata")" : "");
     }
     install(index);
     const auto scope =

@@ -14,13 +14,24 @@
 
 namespace peelf::index {
 
+struct StubProbes {
+    bool metadata, limited{};
+    std::vector<Extent> covered;
+    std::set<std::uint64_t> pending;
+    std::map<std::uint64_t, bool> inspected; // whether the address holds a jump stub
+
+    explicit StubProbes(bool bounded) : metadata(bounded) {}
+    bool owned(std::uint64_t target) const;
+    void offer(std::uint64_t target);
+};
+
 class FactWriter final : public ImageFactSink, public ClassFactSink, public CallRecordSink {
   public:
-    FactWriter(ImageWriter& writers, std::string image, Sink& sink,
+    FactWriter(ImageWriter& writers, std::string image, Sink& sink, bool metadata,
                std::function<std::string(std::string, unsigned)> evidence,
                std::function<void()> consume)
         : writers_(writers), image_(std::move(image)), sink_(sink), evidence_(std::move(evidence)),
-          consume_(std::move(consume)) {}
+          consume_(std::move(consume)), probes_(metadata) {}
 
     Result<void> root(const ImageRoot&) override;
     Result<void> import(const ImageImport&) override;
@@ -54,6 +65,7 @@ class FactWriter final : public ImageFactSink, public ClassFactSink, public Call
     void code_use(std::uint64_t site, std::uint64_t target, std::string_view kind);
     void protection(const IBinaryImage&, std::span<const std::uint8_t>);
     bool needs_classes() const { return member_calls_; }
+    StubProbes& probes() { return probes_; }
     std::span<const Extent> thunk_ranges() const { return thunk_ranges_; }
     std::span<const std::uint64_t> stub_targets() const { return stub_targets_; }
     const std::set<std::uint64_t>& root_targets() const { return root_targets_; }
@@ -64,6 +76,7 @@ class FactWriter final : public ImageFactSink, public ClassFactSink, public Call
     Sink& sink_;
     std::function<std::string(std::string, unsigned)> evidence_;
     std::function<void()> consume_;
+    StubProbes probes_;
     bool member_calls_{};
     X64Abi abi_{X64Abi::unsupported};
     struct Procedure {
@@ -81,6 +94,7 @@ class FactWriter final : public ImageFactSink, public ClassFactSink, public Call
     std::vector<Extent> thunk_ranges_;
     std::vector<std::uint64_t> stub_targets_;
     std::set<std::uint64_t> root_targets_;
+    void stub_target(std::uint64_t target);
     std::map<std::string, std::optional<std::uint16_t>, std::less<>> primary_slots_;
 
     template <class... Values>

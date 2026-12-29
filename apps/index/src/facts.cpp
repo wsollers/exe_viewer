@@ -105,6 +105,28 @@ FeatureBits gnu_x86_properties(const IBinaryImage& image) {
 }
 } // namespace
 
+bool StubProbes::owned(std::uint64_t target) const {
+    const auto it = std::ranges::upper_bound(covered, target, {}, &Extent::start);
+    return it != covered.begin() && std::prev(it)->end > target;
+}
+
+void StubProbes::offer(std::uint64_t target) {
+    if (owned(target) || inspected.contains(target))
+        return;
+    if (metadata && inspected.size() + pending.size() >= max_provider_probes) {
+        limited |= !pending.contains(target);
+        return;
+    }
+    pending.insert(target);
+}
+
+void FactWriter::stub_target(std::uint64_t target) {
+    if (probes_.metadata)
+        probes_.offer(target);
+    else if (writers_.functions())
+        stub_targets_.push_back(target);
+}
+
 void FactWriter::protection(const IBinaryImage& image, std::span<const std::uint8_t> bytes) {
     const bool x86 =
         image.architecture() == Architecture::X86 || image.architecture() == Architecture::X86_64;
@@ -138,7 +160,10 @@ void FactWriter::protection(const IBinaryImage& image, std::span<const std::uint
 Result<void> FactWriter::root(const ImageRoot& row) {
     constexpr std::array kinds{"entry", "export", "tls_callback", "initializer",
                                "exception_handler"};
-    root_targets_.insert(row.target_rva);
+    if (!probes_.metadata)
+        root_targets_.insert(row.target_rva);
+    else if (row.kind == ImageRootKind::Export)
+        probes_.offer(row.target_rva);
     write(0, locator(row.source), "INSERT INTO root VALUES(?,?,?,?,?,?)",
           std::string(kinds.at(std::to_underlying(row.kind))), hex(row.target_rva),
           std::string(row.name), row.ordinal);
@@ -215,7 +240,22 @@ Result<void> FactWriter::loss(const ImageLoss& row) {
     return {};
 }
 
-Result<void> FactWriter::coverage(const ImageCoverage& row) {
+Result<void> FactWriter::coverage(const ImageCoverage& source) {
+    auto row = source;
+    if (probes_.metadata && row.family == ImageFamily::DataSlots) {
+        if (row.status == ImageStatus::Empty || row.status == ImageStatus::Complete)
+            row.status = ImageStatus::Missing;
+        row.expected_records.reset();
+        row.derivation = "provider instructions not scanned";
+        ++row.losses;
+        sink_.gap({"data_slots",
+                   {},
+                   "provider scope",
+                   "provider_metadata_only",
+                   "Full extraction for code-referenced slots",
+                   {},
+                   {}});
+    }
     constexpr std::array names{"missing",     "empty",     "complete",
                                "unsupported", "malformed", "budget"};
     const std::string state(names.at(std::to_underlying(row.status)));
@@ -295,8 +335,8 @@ Result<void> FactWriter::on_vtable(const VtableFact& row) {
 }
 
 Result<void> FactWriter::on_slot(const VtableSlotFact& row) {
-    if (writers_.functions() && row.target_rva)
-        stub_targets_.push_back(*row.target_rva);
+    if (row.target_rva)
+        stub_target(*row.target_rva);
     write(0, locator(row.record), "INSERT INTO slot_record VALUES(?,?,?,?,?,?,?,?,?,?,?)",
           hex(row.vtable_rva), row.slot_index, hex(row.record.begin_rva),
           row.record.begin_rva - row.vtable_rva, hex(row.raw_value), address(row.target_rva),
@@ -603,8 +643,8 @@ void FactWriter::thunk(const DebugThunk& row) {
         if (!unique && it->second != target)
             it->second.reset();
     }
-    if (writers_.functions() && row.target)
-        stub_targets_.push_back(*row.target);
+    if (row.target)
+        stub_target(*row.target);
     if (writers_.functions() && row.size && row.size <= UINT64_MAX - row.start &&
         row.kind != "incremental" && row.kind != "branch-island")
         thunk_ranges_.push_back({row.start, row.start + row.size});

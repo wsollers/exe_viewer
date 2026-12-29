@@ -21,6 +21,9 @@ int run(const std::vector<std::string>& args) {
         std::cout
             << R"({"schema_version":)" << schema_version
             << R"(,"modes":["audit","functions"],)"
+               R"("provider-metadata":{"version":1,"mode":"functions","format":"PE","manifest":"images[].extraction","max_stub_probes":)"
+            << max_provider_probes
+            << "},"
                R"("code-provenance":{"version":1,"categories":["application","windows_os","microsoft_runtime","third_party","unknown"],)"
                R"("manifest":["code_owner","code_owners"],"runtime_proof":false},)"
                R"("call-endpoints":{"version":1,"dispatch":true,"coordinates":"image-relative-byte-rva-hex16"},)"
@@ -66,6 +69,8 @@ int run(const std::vector<std::string>& args) {
                "    [--mode audit|functions] [--threads N] [--shards N] [--output-map JSON] "
                "[--shard K/N] "
                "[--max-records N] [--timings phases] (JSONL to stderr)\n"
+               "    functions manifest: images[].extraction = full (default) or metadata\n"
+               "    metadata: PE providers only, no instruction coverage; bounded jump probes\n"
                "peelf-index query --output DIR [--image PE --debug PDB] < requests.jsonl\n"
                "    lookup-variable: indexed PDB data by name or rva (16 hex RVA)\n"
                "    symbol-detail: opt-in functions query; exact pair required, no value flow\n"

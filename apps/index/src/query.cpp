@@ -305,14 +305,23 @@ FROM image m JOIN build b ON m.build_id=b.id LEFT JOIN companion c ON c.image_id
 WHERE :scope='build' OR m.id=:scope ORDER BY m.id
 )sql";
 
-std::string gap_query(std::string_view question, bool grouped, bool site, bool caller_view) {
+std::string gap_query(sqlite3* db, std::string_view question, bool grouped, bool site,
+                      bool caller_view) {
     std::string sql = grouped ? "SELECT image_id,scope,family,code,needed,count(*) AS occurrences,"
                                 "min(id) AS example_gap_id "
                               : "SELECT * ";
     if (caller_view) {
         sql += "FROM caller_gap";
     } else {
-        sql += "FROM gap WHERE (?1='build' OR image_id IS NULL OR image_id=?1)";
+        sql += "FROM gap WHERE (?1='build' OR image_id IS NULL OR image_id=?1";
+        // A provider whose stub was not inspected need not have an import_body.
+        if ((question == "call-targets" || question == "candidates-for-site" ||
+             question == "pointer-writes" || question == "callees-of" ||
+             question == "walk-functions") &&
+            Statement(db, "SELECT 1 FROM sqlite_schema WHERE name='dependency_provider'").next())
+            sql += " OR (family='stub_probes' AND code='provider_probe_limit' AND image_id IN "
+                   "(SELECT provider_image_id FROM dependency_provider WHERE image_id=?1))";
+        sql += ')';
         if (question == "dependencies")
             sql += " AND family IN ('remaining_records','image','identity','image_facts',"
                    "'dependencies','imports','delay_imports')";
@@ -329,15 +338,16 @@ std::string gap_query(std::string_view question, bool grouped, bool site, bool c
             sql +=
                 " AND family IN ('remaining_records','image','identity','root','entry','exports',"
                 "'tls_callbacks','handlers','initializers','imports','delay_imports','symbols',"
-                "'debug','pdb.proc','thunk','data_slots','transfers','function_addresses')";
+                "'debug','pdb.proc','thunk','stub_probes','data_slots','transfers',"
+                "'function_addresses')";
         else if (question == "call-targets" || question == "pointer-writes" ||
                  question == "virtual-paths" || question == "callback-invocations") {
-            sql += " AND family IN "
-                   "('remaining_records','image','identity','symbols','debug','transfers',"
-                   "'call','indirect_call','imports','delay_imports','exports','pdb.signature',"
-                   "'pdb.tpi','pdb.class','pdb.thunk','rtti','lines','inline','thunk','class',"
-                   "'class_base','vtable','vtable_slot','data_"
-                   "slots','exception_flow')";
+            sql +=
+                " AND family IN "
+                "('remaining_records','image','identity','symbols','debug','transfers',"
+                "'call','indirect_call','imports','delay_imports','exports','pdb.signature',"
+                "'pdb.tpi','pdb.class','pdb.thunk','rtti','lines','inline','thunk','class',"
+                "'class_base','vtable','vtable_slot','data_slots','exception_flow','stub_probes')";
             if (site)
                 sql += " AND (start IS NULL OR (start<=?2 AND (end>?2 OR (end IS NULL AND "
                        "start=?2))))";
@@ -1988,6 +1998,13 @@ void run(sqlite3* db, bool functions, QueryInputs& inputs, const Fields& fields,
         std::optional<CallDetails> call_details;
         std::optional<FunctionWalk> walk;
         std::optional<Statement> incoming, outgoing;
+        std::optional<Statement> provider_scope;
+        std::string scope_image;
+        std::string_view evidence_scope = "audited_image";
+        if (functions && (selection.entity == "root" || selection.entity == "address_taken"))
+            provider_scope.emplace(db,
+                                   "SELECT 1 FROM gap WHERE image_id=?1 AND "
+                                   "family='function_addresses' AND code='provider_metadata_only'");
         CodeProvenance owners(db);
         using CallSelection = CallDescription::Selection;
         const bool virtual_path = selection.entity == "virtual_path";
@@ -2064,9 +2081,16 @@ void run(sqlite3* db, bool functions, QueryInputs& inputs, const Fields& fields,
                        selection.entity == "vtable_slot" || selection.entity == "address_taken") {
                 result +=
                     R"(,"code_provenance":)" + owners.body(rows.optional_text("body_id")).json();
-                if (selection.entity == "root" || selection.entity == "address_taken")
-                    put(result, "evidence_scope",
-                        functions ? "recorded_functions" : "audited_image");
+                if (selection.entity == "root" || selection.entity == "address_taken") {
+                    // Both result orders group by image, even at build scope.
+                    if (provider_scope && scope_image != rows.value("image_id")) {
+                        scope_image = rows.value("image_id");
+                        provider_scope->restart(scope_image);
+                        evidence_scope =
+                            provider_scope->next() ? "provider_metadata" : "recorded_functions";
+                    }
+                    put(result, "evidence_scope", evidence_scope);
+                }
             } else if (selection.entity == "data_variable") {
                 const auto proc = rows.optional_text("procedure_id");
                 const auto owner = proc.empty() ? owners.unit(rows.value("unit_id"))
@@ -2202,7 +2226,7 @@ void run(sqlite3* db, bool functions, QueryInputs& inputs, const Fields& fields,
     const bool caller_view =
         incoming && Statement(db, "SELECT 1 FROM sqlite_schema WHERE name='caller_gap'").next();
     Statement losses(
-        db, gap_query(question, text(fields, "gap_detail") == "grouped", site, caller_view));
+        db, gap_query(db, question, text(fields, "gap_detail") == "grouped", site, caller_view));
     if (!caller_view)
         losses.bind(1, incoming || scope.empty() || question == "callback-invocations" ||
                                question == "virtual-paths"

@@ -28,6 +28,7 @@ struct Input {
     std::map<std::string, std::string> artifacts;
     std::vector<PinnedInput> objects;
     std::optional<PinnedInput> link_map;
+    bool metadata{};
 };
 
 struct Plan {

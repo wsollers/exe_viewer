@@ -1289,7 +1289,7 @@ CREATE VIEW caller_gap AS
    'inventory','vtable','vtable_slot','class','class_base','pdb.proc','pdb.symbol','pdb.module',
    'delay_imports','identity','image','image_facts','entry','tls_callbacks','initializers','handlers',
    'relocations','data_slots','guard_cf','guard_target','dependencies','caller_inventory',
-   'code_addresses','caller_partition','function_ranges','rtti','unscanned');
+   'code_addresses','caller_partition','function_ranges','rtti','unscanned','stub_probes');
 -- The narrow closed case is about static entries in the pinned images, not
 -- runtime reachability or an exhaustive set of source-level names. Positive
 -- denominators are mandatory even when all the corresponding tables are empty.

@@ -85,6 +85,8 @@ def check_static_callers(produce, request, root):
 
     complete = publish("static", data, "--timings", "phases")
     check_bulk_lookups(complete)
+    entry, _ = request(complete, question="roots", kind="entry")
+    assert entry["evidence_scope"] == "audited_image"
     row = census(complete)
     assert row["no_other_callers"] and row["reference_count"] == 1, row
     assert row["proof_scope"] == "pinned_static_body_entries" and "ordinary_returns" in row["assumptions"]
@@ -171,6 +173,114 @@ def check_static_callers(produce, request, root):
         assert db.execute("SELECT count(*) FROM pointer_extent").fetchone() == (3,)
         lost = db.execute("SELECT start FROM gap WHERE family='data_slots' AND code='table_cell_limit'").fetchall()
         assert lost == [("0000000000002110",)], lost
+
+
+def check_provider_metadata(call, produce, request, root, elf):
+    capabilities = json.loads(call("--capabilities", codes=(0,)).stdout)["provider-metadata"]
+    limit = capabilities["max_stub_probes"]
+    assert limit == 4096
+    manifest = root / "metadata.json"
+    provider = dict(id="provider", path="static.exe", extraction="metadata")
+    consumer = dict(id="image-1", path="dependency.exe")
+
+    def write(row):
+        manifest.write_text(json.dumps(dict(id="metadata", variant="pe", revision="one",
+                                            images=[consumer, row])), encoding="utf-8")
+
+    for label, row, mode, reason in (
+            ("audit", provider, "audit", "requires --mode functions"),
+            ("unknown", dict(provider, extraction="fast"), "functions", "expected image extraction"),
+            ("elf", dict(provider, path=str(elf)), "functions", "requires a PE provider")):
+        write(row)
+        out = root / ("invalid-provider-" + label)
+        result = call("export", "--manifest", manifest, "--mode", mode, "--threads", "4",
+                      "--output", out, codes=(1,))
+        assert reason in result.stderr and not (out / "manifest.json").exists(), result.stderr
+
+    def publish(name, row):
+        write(row)
+        return produce("provider-" + name, "--mode", "functions", "--threads", "4",
+                       inputs=["--manifest", manifest])
+
+    full, default = publish("default", dict(id="provider", path="static.exe"))
+    explicit, named = publish("full", dict(provider, extraction="full"))
+    # The manifest digest is itself build evidence, so it changes between these two plans.
+    for key in ("inputs", "coverage", "counts", "gaps"):
+        assert named[key] == default[key], key
+    with database(full) as a, database(explicit) as b:
+        assert b.execute("SELECT 1 FROM call_site WHERE image_id='provider'").fetchone()
+        sql = "SELECT * FROM transfer ORDER BY image_id,site"
+        assert a.execute(sql).fetchall() == b.execute(sql).fetchall()
+    partial, quick = publish("partial", provider)
+    assert quick["plan"] != named["plan"] and not quick["complete"]
+    dep, _ = request(partial, question="dependencies")
+    assert dep["provider_image_id"] == "provider"
+    with database(partial) as db:
+        assert not db.execute("SELECT 1 FROM transfer WHERE image_id='provider'").fetchone()
+        assert db.execute("SELECT reason FROM unscanned WHERE image_id='provider'").fetchall() == [
+            ("provider_metadata_only",)]
+        assert db.execute("SELECT read FROM coverage WHERE family='stub_probes' AND image_id='provider'").fetchone() == (0,)
+    wrong, _ = publish("wrong", dict(provider, sha256="0" * 64))
+    with database(wrong) as db:
+        assert db.execute("SELECT status FROM image WHERE id='provider'").fetchone() == ("mismatched",)
+        assert not db.execute("SELECT 1 FROM root WHERE image_id='provider'").fetchone()
+
+    # Add a third section of unowned exported entries. The first and the
+    # over-limit last each jump to a recorded body. Only the first is probed.
+    data = bytearray((root / "static.exe").read_bytes())
+    data.extend(bytes(0x5400 - len(data)) + b"\xc3" * 0x2000)
+    opt = 0x58
+    struct.pack_into("<H", data, 0x46, 3)
+    struct.pack_into("<I", data, opt + 56, 0x9000)
+    struct.pack_into("<II", data, opt + 112, 0x2100, 40)
+    struct.pack_into("<III", data, opt + 288, 0x5000, 0x2000, 0x5000)
+    struct.pack_into("<8sIIII12xI", data, opt + 320, b".stubs", 0x2000, 0x7000, 0x2000, 0x5400, 0x60000020)
+    struct.pack_into("<IIII", data, 0x510, 1, limit + 2, 0, 0x2140)
+    entries = [0x1000, 0x7000, *range(0x7005, 0x7005 + limit)]
+    for i, rva in enumerate(entries):
+        struct.pack_into("<I", data, 0x540 + i * 4, rva)
+    for rva in (entries[1], entries[-1]):
+        struct.pack_into("<Bi", data, 0x5400 + rva - 0x7000, 0xe9, 0x1006 - rva - 5)
+    (root / "stubs.dll").write_bytes(data)
+    # Both images export the same RVA. The caller imports the omitted stub by ordinal.
+    client = bytearray((root / "dependency.exe").read_bytes())
+    client[0x4c0:0x4cb] = b"stubs.dll\0\0"
+    struct.pack_into("<I", client, 0x480, 0x20a8)
+    for slot in (0x4a8, 0x4e0):
+        struct.pack_into("<Q", client, slot, (1 << 63) | len(entries))
+    client[0x200:0x206] = b"\xff\x15" + struct.pack("<i", 0x20e0 - 0x1006)
+    struct.pack_into("<II", client, opt + 112, 0x2100, 40)
+    struct.pack_into("<IIII", client, 0x510, 1, 1, 0, 0x2140)
+    struct.pack_into("<I", client, 0x540, 0x1000)
+    consumer["path"] = "client.exe"
+    (root / "client.exe").write_bytes(client)
+    limited, _ = publish("limit", dict(provider, path="stubs.dll"))
+    with database(limited) as db:
+        assert db.execute("""SELECT read, emitted, complete FROM family_status
+            WHERE image_id='provider' AND family='stub_probes'""").fetchone() == (limit, 1, 0)
+        assert db.execute("SELECT 1 FROM gap WHERE image_id='provider' AND code='provider_probe_limit'").fetchone()
+        assert db.execute("""SELECT site,target FROM transfer WHERE image_id='provider'""").fetchall() == [
+            ("0000000000007000", "0000000000001006")]
+        assert db.execute("""SELECT ordinal,target FROM export_binding
+            WHERE module_image_id='provider' AND thunk_id IS NOT NULL""").fetchall() == [
+            (2, "0000000000001006")]
+        assert db.execute("SELECT count(*) FROM root WHERE image_id='provider' AND kind='export'").fetchone() == (limit + 2,)
+    start = "0000000000001000"
+    for selectors in (dict(question="roots", kind="entry"), dict(question="address-uses-of", rva=start)):
+        *rows, summary = request(limited, scope="build", **selectors)
+        assert {(r["image_id"], r["evidence_scope"]) for r in rows} == {
+            ("image-1", "recorded_functions"), ("provider", "provider_metadata")}
+        assert any(g["code"] == "provider_probe_limit" for g in summary["gaps"])
+    for selectors in (dict(question="call-targets", scope="build", site=start),
+                      dict(question="call-targets", scope="image-1", site=start),
+                      dict(question="call-targets", scope="provider", site=start),
+                      dict(question="caller-inventory"), dict(question="no-other-callers", rva=start)):
+        *rows, summary = request(limited, gap_detail="grouped", **selectors)
+        assert summary["status"] != "error", summary
+        assert [(g["image_id"], g["occurrences"]) for g in summary["gaps"]
+                if g["code"] == "provider_probe_limit"] == [("provider", 1)]
+        if selectors.get("scope") in ("build", "image-1"):
+            assert rows[0]["requested_import"]["ordinal"] == len(entries) and not rows[0]["targets"]
 
 
 def check_msvc_arguments(graph, request):
@@ -934,6 +1044,7 @@ def run(exe, image, companion, root):
     # Exercise an ELF pair on Windows as well as Linux.
     fixtures = Path(__file__).resolve().parents[2] / "bin-matrix"
     base = fixtures / "elf-linux-x86_64-64-le-callgraph"
+    check_provider_metadata(call, produce, request, root, base.with_suffix(".elf"))
     elf, _ = produce("elf", inputs=["--image", base.with_suffix(".elf"),
                                     "--debug", base.with_suffix(".debug")])
     assert request(elf)[-1]["status"] == "matched"
