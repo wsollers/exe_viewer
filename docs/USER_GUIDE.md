@@ -1217,6 +1217,8 @@ PE debug evidence requires a matching PDB (GUID and age). For embedded DWARF use
 
 The default `audit` scans executable sections. Exit **3** means incomplete evidence here. If `manifest.json` says `finished:true`, you can still query `index.sqlite`. Check identity, coverage and gaps. Each JSON Lines request ends with a `summary`; repeat the request with its `continuation` for another page. `query_complete` does not imply complete build coverage.
 
+For larger builds, `--threads 8` shares up to eight workers across images, transfer scans and shard writes. It does not require eight shards. Add `--timings phases` to `export` or `merge` to see [per-phase times](index/README.md#determinism-failure-and-scale-gates) in microseconds as JSON Lines on stderr.
+
 **Compare a direct call and its callback.** The first site is in `driver`; the second is inside `apply`. For other builds, copy `site` from `callees-of`: the instruction's image-relative byte offset in 16 lowercase hex digits. `image-1` is the single-image scope.
 
 ```powershell
@@ -1241,9 +1243,22 @@ Use an edge's `image_id` and `site` in `call-targets` to see all its siblings. F
 
 **Follow a call into a DLL.** `external_targets` lists imported functions that a virtual call or pointer can reach, with the module, name or ordinal, and `provider_status`. You see them even if the DLL is not in the build. To continue into its code, add the DLL and its PDB to the manifest with both hashes and export again. Forwarded exports are followed through every module you supply. `bound` and `candidate` link to a body; the other values say where the chain stopped. While one alternative has no body, the top-level `destination_location` is null: read each entry in `destinations` instead. A listed DLL is a possible provider, not proof of what Windows loads. See [imported targets and providers](index/README.md#imported-targets-and-providers).
 
+**Stop at the DLL boundary.** With `--mode functions`, set `"extraction":"metadata"` on a PE provider in a [mixed manifest](index/README.md#metadata-only-pe-providers). Leave it off the client. You can still follow imports, forwarders and virtual slots into the DLL, but its function bodies are not scanned. Expect exit **3** and `provider_metadata_only` gaps. A `provider_probe_limit` warning on a client query concerns the DLL's jump-stub probes, not necessarily that call. Remove `extraction` or set it to `"full"` and export to a fresh directory to trace calls inside the DLL.
+
+**Which copy of a DLL would Windows use?** Pin the images and declare `loader_contexts` in the build manifest. The indexer never runs the target or searches the host for DLLs. In the [example context](index/README.md#windows-dll-provider-predictions), `app` imports `work` from `plug.dll`:
+
+```powershell
+peelf-index export --mode functions --manifest build.json --output out\guide-dll
+'{"request":"which","scope":"app","question":"import-providers","library":"plug.dll","name":"work","context":"application"}' | peelf-index query --output out\guide-dll
+```
+
+Read `hops` to see why the application copy wins over the system copy. `predicted` depends on the listed `assumptions`; `open` gives the stopping reason. An omitted search stage is unknown, not empty. Without contexts, omit the `context` filter to see name candidates only.
+
+`call-targets` shows `loader_predictions` when contexts were supplied. Two copies of one DLL alone do not set `runtime_choice`. A prediction never proves a call target, but a contradiction can reopen a proof with `loader_context_conflict`. Re-export to a fresh directory to use `import-providers` on an older build or change the target facts.
+
 **Cross a `catch` block.** On x64 PE, a graph walk also shows where an exception can go: rows with `entity:"exception_transfer"` link a function to its catch, cleanup, filter and `__finally` code. They are not calls and do not mean that an exception was thrown. A call after a `switch`, a loop or a `catch` lists each function that some path can supply. `open_flow` in `lookup-function` or on a call marks code with an entry the indexer could not identify; nothing carried into it in a register is reported as exact. See [control flow and exceptions](index/README.md#control-flow-and-exceptions).
 
-**Find entry points and stored addresses.** A functions index answers `roots` and `address-uses-of` too. `roots` lists the image entry, exports, TLS callbacks, initializers and exception handlers. `address-uses-of` shows which instruction, table or relocation holds a function's address. These are leads, not calls. `evidence_scope:"recorded_functions"` means that data nothing refers to was not searched, so zero rows prove nothing. See [entry points and address uses](index/README.md#entry-points-and-address-uses).
+**Find entry points and stored addresses.** A functions index answers `roots` and `address-uses-of` too. `roots` lists the image entry, exports, TLS callbacks, initializers and exception handlers. `address-uses-of` shows which instruction, table or relocation holds a function's address. These are leads, not calls. Check `evidence_scope` per image: `recorded_functions` covers recorded ranges, while `provider_metadata` omits the function scan. Neither searches all data, so zero rows prove nothing. See [entry points and address uses](index/README.md#entry-points-and-address-uses).
 
 ```powershell
 @'
@@ -1277,7 +1292,7 @@ For a parameter, send `{"request":"arg","scope":"image-1","question":"symbol-det
 | Which override fits? | On x64, `virtual-paths` links receiver types and slot loads to compatible tables and bodies. Check `contexts` in `call-targets` for logical callers sharing an instruction. A compatible slot does not identify the live object. |
 | What was passed? | Compare `argument_signatures` with `abi_inputs` and `actual_arguments` for Windows x64 or System V AMD64. A `stack_load` can be unconditional even when the value varies. Check `argument_registers` and `stack_argument_paths` for `selector_site`, `taken` and each `value`. A null selection value is an unknown arm. See the [examples](index/README.md#destination-and-argument-evidence). |
 | Where did a pointer go? | `pointer-writes` traces possible origins. `argument_escapes` separates forwarding, return, writes through parameters and image stores. A store does not prove lifetime. Query `callback-invocations` by `registration_site` or invocation `site`; registration alone is not execution. The write can be in another module, so read `write_site` with `write_image_id`. `kind:"field_writer"` in `pointer_paths` is a function stored in the same field of the same class, perhaps in another object. [Pointer paths](index/README.md#pointer-paths) explains the steps and their limits. |
-| Which modules might supply a function? | `dependencies` lists PE imports, delay imports and ELF `DT_NEEDED` requests. Matching providers are candidates, not observed loader choices. |
+| Which modules might supply a function? | `dependencies` lists PE imports, delay imports and ELF `DT_NEEDED` requests by library. Use `import-providers` for a PE import by name or ordinal and its conditional prediction per target. |
 | Who else can call this body? | In `callers-of`, `scope` selects the callee; callers may come from other listed images. `caller-inventory` shows blockers. `no-other-callers` applies only to static body entries in a fully covered, pinned x64 PE audit under stated assumptions. Neither zero rows nor `unknown` proves absence. |
 | Was a function removed? | `function-state` distinguishes inline-only definitions, folded bodies and split ranges. `no_body_found` is not removal. For `explain-presence`, supply `context`, `compiler_id` and source `digest`. `absent_in_scope` requires affirmative [removal evidence](index/README.md#scoped-removal) in every expected image. |
 
