@@ -11,6 +11,7 @@
 - On Windows x64, `receiver_table_missing` warns when an independently identified virtual table is missing from a site's applicable set. A false flag does not certify completeness.
 - On Windows x64, graph walks cross exception handling: `exception_transfer` rows link a function to its catch, cleanup, filter and `__finally` code, separately from calls. `lookup-function` and call results show handlers and code with unknown entries. Linux landing pads are not read.
 - On x64, call targets now follow pointer values through readable switch tables, loops and, on Windows, exception handlers. Each path can add a candidate; unknown paths stay visible.
+- On x64, callbacks are now traced through functions that pass a parameter on unchanged, over any number of calls, tail jumps and incremental-link thunks. The call then lists the functions its callers supplied. Registering a callback is still not shown as calling it.
 - Check dependency requests, possible providers and gaps in caller coverage before drawing conclusions about other callers.
 - Relate source definitions to inline copies, folded bodies and split ranges. Supply hashed COFF objects, MSVC link maps and build records to clarify ownership and check removal claims.
 - Inspect image protection declarations, Guard table membership and PDB frame and cookie records alongside variable locations.

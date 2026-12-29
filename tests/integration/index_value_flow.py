@@ -37,7 +37,7 @@ def check(exe, root, work):
     def snapshot():
         return {p.name: digest(p) for p in graph.iterdir() if p.is_file()}
 
-    def query(fields, inputs=pair, error=False):
+    def query(fields, inputs=pair, error=False, graph=graph, empty=False):
         request = dict(request="check", scope="image-1", question="value-flow",
                        gap_detail="grouped") | fields
         raw = subprocess.check_output([exe, "query", "--output", graph, *inputs],
@@ -48,15 +48,21 @@ def check(exe, root, work):
             assert not rows and end["status"] == "error" and not end["query_complete"], end
             return
         assert end["query_complete"] and end["status"] != "error", end
+        if empty:
+            assert not rows, rows
+            return
         result, = rows
         return result
 
     before = snapshot()
     saved = dict(name="flow_receive", local="saved")
     ordinary = query(dict(saved, question="symbol-detail"))
-    edge, = ordinary["structural_calls"]["outgoing"]
+    edges = ordinary["structural_calls"]["outgoing"]
     site = rva(calls["flow_receive"]["rva"])
-    assert edge["site"] == site and edge["resolution"] == "unresolved"
+    # flow_forward passes RCX on unchanged. The site has both functions its known callers supply.
+    assert {(e["site"], e["resolution"], e["confidence"]) for e in edges} == {(site, "candidates", "candidate")}
+    assert [e["destination_location"]["rva"] for e in edges] == [
+        rva(functions[name]["start_rva"]) for name in ("flow_alpha", "flow_beta")]
     assert ordinary["provenance"]["assignment"]["status"] == "unknown"
     landing = query(saved)
     assert landing == query(saved)
@@ -83,9 +89,20 @@ def check(exe, root, work):
 
     pointers = paths(landing)
     census = dict(question="unresolved-sites")
-    operand = query(census)
-    assert operand["site"] == site and operand["local"] == "saved"
-    assert operand["paths"] == landing["paths"] and operand["dispatch"]["status"] == "unknown"
+    query(census, empty=True)  # Candidate-only sites are not unresolved.
+    # Without the callers that supply an address, the same site has no candidate.
+    subprocess.run(["link", "/nologo", "/WX", "/Brepro", "/debug:full", "/incremental:no",
+                    "/opt:ref,noicf", "/entry:flow_unknown", "/subsystem:console", "/nodefaultlib",
+                    f"/out:{work / 'open.exe'}", root / "work-pe" / "flow.obj"], check=True)
+    alone, opened = ["--image", work / "open.exe", "--debug", work / "open.pdb"], work / "open"
+    rc = subprocess.call([exe, "export", "--mode", "functions", "--output", opened, *alone])
+    assert rc in (0, 3)
+    operand = query(census, alone, graph=opened)
+    known = query(saved, alone, graph=opened)
+    assert operand["local"] == "saved" and operand["dispatch"]["status"] == "unknown"
+    assert operand["paths"] == known["paths"] and len(known["paths"]) == 1
+    assert [h["name"] for h in known["paths"][0]["hops"]] == ["flow_unknown", "flow_forward", "flow_receive"]
+    assert known["paths"][0]["target_status"] == "unknown"
     assert operand["resolution"] == "unresolved" and operand["status"] == "unknown"
     query(dict(census, local="saved"), error=True)
     query(dict(census, scope="build"), error=True)

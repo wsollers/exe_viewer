@@ -67,7 +67,8 @@ FLOW_ORACLE = ("tests/fixtures/value_flow/build.py", "tests/fixtures/value_flow/
 TYPE_ORACLE = ("tests/fixtures/type_detail/README.md", "tests/fixtures/type_detail/build.py",
                "tests/fixtures/type_detail/types.cpp", "tests/fixtures/type_detail/read_types.cpp",
                "tests/integration/index_type_detail.py", "tests/integration/index_source_identity.py",
-               "tests/integration/index_spills.py", "tests/integration/index_control_flow.py")
+               "tests/integration/index_spills.py", "tests/integration/index_control_flow.py",
+               "tests/integration/index_pointer_paths.py")
 # The x64 oracle records register-indirect witnesses. The scanner reports
 # addressing evidence, not a proof that a jump implements a tail call.
 WITNESSES = {

@@ -833,6 +833,34 @@ Limits:
 - On ELF, operand flow in an open interval keeps its earlier behavior, but its proofs are withheld in the same way.
 - Indexes exported before this feature have neither table. Queries on them omit the new fields. Re-export to correct old `exact` answers.
 
+### Pointer paths
+
+`pointer_target` connects an indirect call to the place where a function's
+address was taken. `pointer_flow` holds the single steps, and `parameter_summary`
+what a function does with a pointer it receives. Every path is a candidate:
+finding one caller or writer never shows that there is no other.
+
+**Forwarding.** A function can pass a parameter on in the register it arrived
+in, without an instruction that mentions it. `abi_input` shows this as
+`kind:"incoming"` with `source_position` equal to `location_index`. The indexer
+adds such a step to `pointer_fact` only where it matters: a function further
+down calls the parameter or stores it, or the caller uses the pointer that the
+callee returns. It follows as many steps as needed, through `jmp` tail
+transfers and incremental-link thunks. The `evidence.method` of these rows is
+`abi_input`. An object pointer that is only passed along gets no row, so a
+missing row is not a claim about the argument.
+
+In [`index_pointer_paths.py`](../../tests/integration/index_pointer_paths.py)
+`first` passes `f0` through `hop3`, `hop2` and `hop1` to `invoked`, which calls
+it. `call-targets` for the call in `invoked` lists `f0` and `f1`, sets
+`runtime_choice` and stays open. In `replaced` the parameter is overwritten
+before it is passed on, so only the new value is listed. A value truncated to
+32 bits is not followed. A function that receives a pointer without calling it
+is a registration at most, and never appears in `callback-invocations`.
+
+Limits: register arguments only, not those passed on the stack; full 64-bit
+copies only; the site must belong to exactly one function range.
+
 ### Destination and argument evidence
 
 `call_answer` has one row per physical `(image_id,site)`. `exact` identifies

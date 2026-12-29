@@ -107,7 +107,70 @@ void stubs(Database& db, std::string_view image) {
     }
 }
 
+// The decoder leaves a formal that is still in its own register to abi_input.
+// Publish such a forward only where a callee uses the value, or where the
+// caller uses the returned one. Most forwarded objects never need a row.
+void forwarded_inputs(Database& db) {
+    db.exec(R"sql(
+        CREATE TEMP VIEW unchanged_input AS
+        SELECT a.image_id,a.site,a.location_index AS position,a.definition,
+               (SELECT CASE WHEN count(*)=1 THEN min(b.entry) END
+                FROM transfer_body p CROSS JOIN body_entry b USING(body_id)
+                WHERE p.image_id=a.image_id AND p.site=a.site AND p.role='caller'
+                  AND b.entry<=a.site AND a.site<b.end) AS entry
+        FROM abi_input a WHERE a.bank='gpr' AND a.kind='incoming' AND a.source_bank='gpr'
+          AND a.source_position=a.location_index AND a.width=8;
+
+        CREATE TEMP TABLE forwarded AS
+        WITH RECURSIVE wanted(image_id,entry,position) AS (
+            SELECT p.image_id,p.entry,coalesce(p.source_position,p.position)
+            FROM pointer_source p JOIN transfer t USING(image_id,site)
+            WHERE p.entry_basis='decoder_entry' AND t.kind IN ('indirect_call','indirect_tail_candidate')
+              AND (p.kind='parameter' OR (p.kind='selection' AND p.source_position IS NOT NULL))
+            UNION
+            SELECT image_id,entry,source_position FROM parameter_flow
+            WHERE entry_basis='decoder_entry' AND use_kind IN ('written_through_parameter','stored_in_image')
+            UNION
+            SELECT a.image_id,a.entry,a.position
+            FROM wanted w CROSS JOIN call_site c INDEXED BY calls_by_target
+                 ON c.image_id=w.image_id AND c.target=w.entry
+            CROSS JOIN unchanged_input a ON a.image_id=c.image_id AND a.site=c.site AND a.position=w.position
+            WHERE c.import_id IS NULL AND a.entry IS NOT NULL
+            UNION
+            SELECT a.image_id,a.entry,a.source_position
+            FROM wanted w CROSS JOIN call_site c INDEXED BY calls_by_target
+                 ON c.image_id=w.image_id AND c.target=w.entry
+            CROSS JOIN pointer_fact a ON a.image_id=c.image_id AND a.site=c.site
+                 AND a.role='argument' AND a.position=w.position
+            WHERE c.import_id IS NULL AND a.entry_basis='decoder_entry' AND a.source_position IS NOT NULL
+        ), sites(image_id,site,position) AS (
+            SELECT c.image_id,c.site,w.position
+            FROM wanted w CROSS JOIN call_site c INDEXED BY calls_by_target
+                 ON c.image_id=w.image_id AND c.target=w.entry WHERE c.import_id IS NULL
+            UNION
+            SELECT c.image_id,c.site,r.source_position
+            FROM pointer_fact u CROSS JOIN call_site c ON c.image_id=u.image_id AND c.site=u.definition
+            CROSS JOIN pointer_return r ON r.image_id=c.image_id AND r.entry=c.target
+            WHERE u.kind='return_value' AND c.import_id IS NULL AND r.kind='parameter'
+        )
+        SELECT a.*,a.image_id||':e:forward:'||a.site||':'||a.position AS id,t.evidence_id AS source
+        FROM sites s CROSS JOIN unchanged_input a USING(image_id,site,position)
+        CROSS JOIN transfer t USING(image_id,site) WHERE a.entry IS NOT NULL;
+
+        INSERT INTO evidence
+        SELECT f.id,e.image_id,e.digest,e.format,'pointer:argument:'||f.site,'abi_input'
+        FROM forwarded f JOIN evidence e ON e.id=f.source;
+        INSERT INTO pointer_fact(image_id,site,role,kind,entry,definition,position,source_position,
+                                 entry_basis,evidence_id)
+        SELECT image_id,site,'argument','parameter',entry,definition,position,position,'decoder_entry',id
+        FROM forwarded;
+        DROP TABLE temp.forwarded;
+        DROP VIEW temp.unchanged_input;
+    )sql");
+}
+
 void pointer_flow(Database& db) {
+    forwarded_inputs(db);
     // A return is a substitution at one call, not a shared slot connecting
     // all callers of an identity function. Keep the actual return witness.
     db.exec(R"sql(
@@ -129,9 +192,10 @@ void pointer_flow(Database& db) {
             SELECT evidence_id,source_position FROM parameter_flow
             WHERE entry_basis='decoder_entry' AND use_kind<>'unknown' AND kind<>'return_value'
             UNION
-            SELECT p.evidence_id,p.position FROM pointer_source p
+            SELECT p.evidence_id,coalesce(p.source_position,p.position) FROM pointer_source p
             JOIN transfer t USING(image_id,site)
-            WHERE p.entry_basis='decoder_entry' AND p.kind='parameter'
+            WHERE p.entry_basis='decoder_entry'
+              AND (p.kind='parameter' OR (p.kind='selection' AND p.source_position IS NOT NULL))
               AND t.kind IN ('indirect_call','indirect_tail_candidate')
             UNION
             SELECT e.use_id,i.position FROM inputs i CROSS JOIN pointer_flow e
