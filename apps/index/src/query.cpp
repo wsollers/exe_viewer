@@ -17,6 +17,7 @@
 #include <memory>
 #include <optional>
 #include <ostream>
+#include <set>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -305,13 +306,27 @@ FROM image m JOIN build b ON m.build_id=b.id LEFT JOIN companion c ON c.image_id
 WHERE :scope='build' OR m.id=:scope ORDER BY m.id
 )sql";
 
+// The families that can hide a target of a call.
+constexpr auto call_families =
+    "('remaining_records','image','identity','symbols','debug','transfers','call','indirect_call',"
+    "'imports','delay_imports','exports','pdb.signature','pdb.tpi','pdb.class','pdb.thunk','rtti',"
+    "'lines','inline','thunk','class','class_base','vtable','vtable_slot','data_slots',"
+    "'exception_flow','pointer_paths','stub_probes')";
+
+// The gaps that can hide a caller. The view belongs to the index, and one from an older version
+// can hold pointer_paths or stub_probes gaps that its own view does not list.
+constexpr std::string_view caller_gaps =
+    "family IN ('pointer_paths','stub_probes') OR EXISTS(SELECT 1 FROM caller_gap c WHERE "
+    "c.id=gap.id)";
+
+// Elsewhere is a condition for the gaps to add from images outside the scope.
 std::string gap_query(sqlite3* db, std::string_view question, bool grouped, bool site,
-                      bool caller_view) {
+                      bool caller_view, std::string_view elsewhere) {
     std::string sql = grouped ? "SELECT image_id,scope,family,code,needed,count(*) AS occurrences,"
                                 "min(id) AS example_gap_id "
                               : "SELECT * ";
     if (caller_view) {
-        sql += "FROM caller_gap";
+        sql += std::format("FROM gap WHERE ({})", caller_gaps);
     } else {
         sql += "FROM gap WHERE (?1='build' OR image_id IS NULL OR image_id=?1";
         // A provider whose stub was not inspected need not have an import_body.
@@ -321,6 +336,8 @@ std::string gap_query(sqlite3* db, std::string_view question, bool grouped, bool
             Statement(db, "SELECT 1 FROM sqlite_schema WHERE name='dependency_provider'").next())
             sql += " OR (family='stub_probes' AND code='provider_probe_limit' AND image_id IN "
                    "(SELECT provider_image_id FROM dependency_provider WHERE image_id=?1))";
+        if (!elsewhere.empty())
+            sql += std::format(" OR ({})", elsewhere);
         sql += ')';
         if (question == "dependencies")
             sql += " AND family IN ('remaining_records','image','identity','image_facts',"
@@ -342,12 +359,7 @@ std::string gap_query(sqlite3* db, std::string_view question, bool grouped, bool
                 "'function_addresses')";
         else if (question == "call-targets" || question == "pointer-writes" ||
                  question == "virtual-paths" || question == "callback-invocations") {
-            sql +=
-                " AND family IN "
-                "('remaining_records','image','identity','symbols','debug','transfers',"
-                "'call','indirect_call','imports','delay_imports','exports','pdb.signature',"
-                "'pdb.tpi','pdb.class','pdb.thunk','rtti','lines','inline','thunk','class',"
-                "'class_base','vtable','vtable_slot','data_slots','exception_flow','stub_probes')";
+            sql += std::format(" AND family IN {}", call_families);
             if (site)
                 sql += " AND (start IS NULL OR (start<=?2 AND (end>?2 OR (end IS NULL AND "
                        "start=?2))))";
@@ -1574,7 +1586,8 @@ class FunctionWalk {
         : direction_(text(fields, "direction")), limit_(*fields.at("depth").as_i64()),
           peer_(direction_ == "callers" ? "source_body_id" : "target_body_id"),
           edges_(db, direction_ == "callers" ? std::string(incoming_edges) + edge_details
-                                             : outgoing(db)) {
+                                             : outgoing(db)),
+          image_(db, "SELECT image_id FROM body WHERE id=?1") {
         if (exceptions_recorded(db))
             exceptions_.emplace(db,
                                 direction_ == "callers"
@@ -1600,6 +1613,9 @@ class FunctionWalk {
             frontier_.pop_front();
             exception_ = false;
             edges_.restart(*body_);
+            image_.restart(*body_);
+            if (image_.next())
+                images_.emplace(image_.value("image_id"));
         }
         if (!row().is_null(peer_))
             enqueue(row().value(peer_));
@@ -1609,6 +1625,8 @@ class FunctionWalk {
     Statement& row() { return exception_ ? *exceptions_ : edges_; }
     // The row is a transfer by the exception runtime, not a call.
     bool exception() const { return exception_; }
+    // Where the calls of a body were looked up so far, including a body that has none.
+    const std::set<std::string>& images() const { return images_; }
 
     void append(std::string& json, bool summary, bool complete = true) const {
         put(json, "direction", direction_);
@@ -1639,6 +1657,8 @@ class FunctionWalk {
     std::string_view peer_;
     Statement edges_;
     std::optional<Statement> exceptions_;
+    Statement image_;
+    std::set<std::string> images_;
     const std::string* body_{};
     bool exception_{};
     std::int64_t depth_{};
@@ -1970,6 +1990,7 @@ void run(sqlite3* db, bool functions, QueryInputs& inputs, const Fields& fields,
     std::string_view missing_entity;
     std::int64_t count{};
     bool complete = false;
+    std::set<std::string> walked;
     try {
         if (input_error) {
             throw std::invalid_argument(input_error);
@@ -2188,8 +2209,11 @@ void run(sqlite3* db, bool functions, QueryInputs& inputs, const Fields& fields,
             }
             ++count;
         }
-        if (walk)
+        if (walk) {
             walk->append(summary, true, complete);
+            if (text(fields, "direction") != "callers")
+                walked = walk->images();
+        }
         if (count == 0) {
             missing_entity = selection.entity;
         } else if (text(fields, "question") == "explain-presence" && status != "present" &&
@@ -2223,10 +2247,23 @@ void run(sqlite3* db, bool functions, QueryInputs& inputs, const Fields& fields,
     // The selector scopes the destination; missing callers can be in any image.
     const bool incoming = question == "no-other-callers" || question == "callers-of" ||
                           question == "caller-inventory";
-    const bool caller_view =
-        incoming && Statement(db, "SELECT 1 FROM sqlite_schema WHERE name='caller_gap'").next();
-    Statement losses(
-        db, gap_query(db, question, text(fields, "gap_detail") == "grouped", site, caller_view));
+    const bool viewed = Statement(db, "SELECT 1 FROM sqlite_schema WHERE name='caller_gap'").next();
+    const bool caller_view = incoming && viewed;
+    // The same holds for the callers in a walk or beside a symbol. A walk along the calls misses
+    // only what is lost in the images that it reached.
+    std::string elsewhere;
+    if (question == "symbol-detail" ||
+        (question == "walk-functions" && text(fields, "direction") == "callers")) {
+        elsewhere = "family='exception_flow' OR ";
+        elsewhere += viewed ? std::string(caller_gaps) : std::format("family IN {}", call_families);
+    } else if (!walked.empty()) {
+        elsewhere = std::format("family IN {} AND image_id IN (", call_families);
+        for (std::size_t i = 0; i != walked.size(); ++i)
+            elsewhere += std::format("{}?{}", i == 0 ? "" : ",", i + 3);
+        elsewhere += ')';
+    }
+    Statement losses(db, gap_query(db, question, text(fields, "gap_detail") == "grouped", site,
+                                   caller_view, elsewhere));
     if (!caller_view)
         losses.bind(1, incoming || scope.empty() || question == "callback-invocations" ||
                                question == "virtual-paths"
@@ -2234,6 +2271,8 @@ void run(sqlite3* db, bool functions, QueryInputs& inputs, const Fields& fields,
                            : scope);
     if (site)
         losses.bind(2, text(fields, "site"));
+    for (int at = 3; const auto& image : walked)
+        losses.bind(at++, image);
     put(summary, "status", status.empty() ? "unknown" : status);
     member(summary, "count");
     summary += std::to_string(count);

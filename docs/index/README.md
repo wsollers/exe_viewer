@@ -231,7 +231,13 @@ Compiler relations without an exact PC are not turned into instruction edges.
 the same chain backwards. It expands each body once in breadth-first order,
 retains recursion and repeated sites, and reports `depth_limit_reached` separately
 from result pagination. On x64 PE it also crosses
-[exception transfers](#control-flow-and-exceptions), as rows of their own. Use positive `depth` and an optional positive `limit`;
+[exception transfers](#control-flow-and-exceptions), as rows of their own. The
+walk also crosses into other supplied images, and its `gaps` follow it. Beside
+every gap of the scoped image they list the losses that can hide a call: for
+`callers` in any image, for `callees` in the images whose calls the pages so far
+looked up. `symbol-detail`, which lists incoming calls, uses the rule for
+`callers`. A stored `pointer_path_limit` is listed for indexes from earlier
+versions too. Use positive `depth` and an optional positive `limit`;
 resume an incomplete page with its `continuation` and the same request. Inspect
 `confidence` per edge: `definite` is a static binding, `candidate` includes tails,
 ambiguous ownership and pointer or virtual alternatives, and `unknown` preserves
@@ -986,7 +992,7 @@ frame.
 
 Limits:
 
-- For one call, the search visits at most 16,384 places, remembers eight nested calls and follows four further loads. If it stops early, the gap `pointer_path_limit` in the family `pointer_paths` names the call. Older nested calls are forgotten rather than guessed, which can add candidates but not remove them.
+- For one call, the search visits at most 16,384 places, remembers eight nested calls and follows four further loads. If it stops early, the gap `pointer_path_limit` in the family `pointer_paths` names the call: targets may be missing. `call-targets` and `pointer-writes` list it for that site only; `callback-invocations`, incoming queries and `caller-inventory` list it as well, because any function could be the missing target. Older nested calls are forgotten rather than guessed, which can add candidates but not remove them.
 - Objects on the heap are known only by the call that returned them. Containers, lists and pointers computed from an index are not followed.
 - A store through a pointer that a getter returned is found only with `field_writer` evidence. A store through two pointers, as in `p->q->cb = f`, is not found.
 - For an object reached through a parameter, every earlier store counts. Which one was last is not decided.
