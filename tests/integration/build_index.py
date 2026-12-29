@@ -282,6 +282,56 @@ def check_provider_metadata(call, produce, request, root, elf):
         if selectors.get("scope") in ("build", "image-1"):
             assert rows[0]["requested_import"]["ordinal"] == len(entries) and not rows[0]["targets"]
 
+    # outer -> client -> proxy!#1 -> ... -> stubs!#4098 (no body).
+    # The next ordinal needs 33 hops; another goes to an unrelated capped DLL.
+    proxy = bytearray((root / "static.exe").read_bytes()) + bytearray(0x400)
+    struct.pack_into("<II", proxy, opt + 288, 0x600, 0x2000)
+    struct.pack_into("<I", proxy, opt + 296, 0x600)
+    struct.pack_into("<II", proxy, opt + 112, 0x2100, 0x500)
+    hops = ["proxy.next", *(f"proxy.#{i}" for i in range(3, 33)),
+            f"stubs.#{len(entries)}", "proxy.#1", f"noise.#{len(entries)}", "proxy.#35"]
+    struct.pack_into("<IIIIII", proxy, 0x510, 1, len(hops), 1, 0x2140, 0x21e0, 0x21e4)
+    struct.pack_into("<IH5s", proxy, 0x5e0, 0x21e6, 1, b"next")
+    for i, hop in enumerate(hops):
+        struct.pack_into("<I", proxy, 0x540 + 4 * i, 0x2200 + 16 * i)
+        struct.pack_into("<16s", proxy, 0x600 + 16 * i, hop.encode("ascii"))
+    (root / "proxy.dll").write_bytes(proxy)
+    (root / "noise.dll").write_bytes(data)
+
+    def importing(file, library, ordinal):
+        image = client.copy()
+        struct.pack_into("<16s", image, 0x4c0, library.encode("ascii"))
+        for slot in (0x4a8, 0x4e0):
+            struct.pack_into("<Q", image, slot, (1 << 63) | ordinal)
+        (root / file).write_bytes(image)
+        return dict(id=Path(file).stem, path=file, sha256=hashlib.sha256(image).hexdigest())
+
+    images = [importing("outer.exe", "client.exe", 1), importing("client.exe", "proxy.dll", 1),
+              importing("long.exe", "proxy.dll", 33), importing("cycle.exe", "proxy.dll", 35),
+              dict(id="proxy", path="proxy.dll", extraction="metadata"),
+              dict(provider, path="stubs.dll"), dict(provider, id="noise", path="noise.dll")]
+    manifest.write_text(json.dumps(dict(id="chain", variant="pe", revision="one", images=images)), encoding="utf-8")
+    chain, _ = produce("provider-chain", "--mode", "functions", "--threads", "4", inputs=["--manifest", manifest])
+    with database(chain) as db:
+        assert set(db.execute("SELECT image_id FROM gap WHERE code='provider_probe_limit'")) == {("provider",), ("noise",)}
+        assert not db.execute("SELECT 1 FROM import_body WHERE image_id='client'").fetchone()
+        body, = db.execute("SELECT body_id FROM body_entry WHERE image_id='outer' AND entry=?", (start,)).fetchone()
+    walk = dict(question="walk-functions", direction="callees", scope="outer", body_id=body)
+    for query, expected in (
+            (dict(question="call-targets", scope="client", site=start), ["provider"]),
+            (dict(question="candidates-for-site", scope="client", site=start), ["provider"]),
+            (dict(question="pointer-writes", scope="client", site=start), ["provider"]),
+            (dict(question="call-targets", scope="client", site="0000000000001006"), []),
+            (dict(question="call-targets", scope="long", site=start), []),
+            (dict(question="call-targets", scope="cycle", site=start), []),
+            (dict(walk, depth=1), []), (dict(walk, depth=2), ["provider"])):
+        for options in ({}, {"gap_detail": "grouped"}):
+            *rows, summary = request(chain, **query, **options)
+            assert summary["status"] != "error", summary
+            if "depth" in query:
+                assert [r["image_id"] for r in rows] == ["outer", "client"][:query["depth"]]
+            assert [g["image_id"] for g in summary["gaps"] if g["code"] == "provider_probe_limit"] == expected, query
+
 
 def check_msvc_arguments(graph, request):
     with database(graph) as db:

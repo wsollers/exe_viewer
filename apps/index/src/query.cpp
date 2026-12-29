@@ -320,8 +320,8 @@ constexpr std::string_view caller_gaps =
     "c.id=gap.id)";
 
 // Elsewhere is a condition for the gaps to add from images outside the scope.
-std::string gap_query(sqlite3* db, std::string_view question, bool grouped, bool site,
-                      bool caller_view, std::string_view elsewhere) {
+std::string gap_query(std::string_view question, bool grouped, bool site, bool caller_view,
+                      std::string_view elsewhere) {
     std::string sql = grouped ? "SELECT image_id,scope,family,code,needed,count(*) AS occurrences,"
                                 "min(id) AS example_gap_id "
                               : "SELECT * ";
@@ -329,13 +329,6 @@ std::string gap_query(sqlite3* db, std::string_view question, bool grouped, bool
         sql += std::format("FROM gap WHERE ({})", caller_gaps);
     } else {
         sql += "FROM gap WHERE (?1='build' OR image_id IS NULL OR image_id=?1";
-        // A provider whose stub was not inspected need not have an import_body.
-        if ((question == "call-targets" || question == "candidates-for-site" ||
-             question == "pointer-writes" || question == "callees-of" ||
-             question == "walk-functions") &&
-            Statement(db, "SELECT 1 FROM sqlite_schema WHERE name='dependency_provider'").next())
-            sql += " OR (family='stub_probes' AND code='provider_probe_limit' AND image_id IN "
-                   "(SELECT provider_image_id FROM dependency_provider WHERE image_id=?1))";
         if (!elsewhere.empty())
             sql += std::format(" OR ({})", elsewhere);
         sql += ')';
@@ -1918,8 +1911,47 @@ std::int64_t resume(const Fields& fields, std::string_view digest) {
     return offset;
 }
 
+// Avoid preparing the forwarder search for every site in a normal index.
+bool has_probe_limits(sqlite3* db) {
+    return externals_recorded(db) &&
+           Statement(db, "SELECT 1 FROM sqlite_schema WHERE name='export_forward'").next() &&
+           Statement(db, R"sql(SELECT 1 FROM image i CROSS JOIN gap g
+                          ON g.image_id=i.id AND g.family='stub_probes'
+                          WHERE g.code='provider_probe_limit' LIMIT 1)sql")
+               .next();
+}
+
+// Unlike import_body, this follows a requested export even if its last jump
+// stub was not inspected. Match bind_exports' machine, name/ordinal and hop bound.
+std::string probe_gaps(std::string_view requesters, bool site) {
+    const std::string imports = site ? R"sql(s.evidence_id IN (
+        SELECT import_id FROM call_site WHERE image_id=?1 AND site=?2
+        UNION SELECT import_id FROM external_target WHERE image_id=?1 AND site=?2))sql"
+                                     : std::format("s.image_id IN ({})", requesters);
+    return std::format(R"sql(family='stub_probes' AND code='provider_probe_limit' AND image_id IN (
+        WITH RECURSIVE chain(provider,machine,name,ordinal,depth) AS (
+          SELECT m.image_id,i.machine,s.name,s.ordinal,0
+          FROM import_slot s CROSS JOIN image i ON i.id=s.image_id
+          CROSS JOIN module m ON m.name=s.library
+          CROSS JOIN image p ON p.id=m.image_id AND p.machine=i.machine
+          WHERE {} AND i.format='PE' AND p.format='PE' AND p.status='matched'
+          UNION
+          SELECT m.image_id,c.machine,f.target_name,f.target_ordinal,c.depth+1
+          FROM chain c CROSS JOIN export_forward f
+            ON (c.ordinal IS NULL AND f.image_id=c.provider AND f.name=c.name)
+            OR (f.image_id=c.provider AND f.ordinal=c.ordinal)
+          CROSS JOIN module m ON m.name=f.library
+          CROSS JOIN image p ON p.id=m.image_id AND p.machine=c.machine
+          WHERE c.depth<32 AND p.format='PE' AND p.status='matched'
+        )
+        SELECT provider FROM chain
+    ))sql",
+                       imports);
+}
+
 struct QueryInputs {
     const Options& options;
+    bool probe_limits;
     std::optional<MatchedPdb> symbols;
     std::optional<PdbTypeReader> types;
 };
@@ -2251,25 +2283,34 @@ void run(sqlite3* db, bool functions, QueryInputs& inputs, const Fields& fields,
     const bool caller_view = incoming && viewed;
     // The same holds for the callers in a walk or beside a symbol. A walk along the calls misses
     // only what is lost in the images that it reached.
-    std::string elsewhere;
+    std::string elsewhere, requesters;
+    bool probe_site = false;
     if (question == "symbol-detail" ||
         (question == "walk-functions" && text(fields, "direction") == "callers")) {
         elsewhere = "family='exception_flow' OR ";
         elsewhere += viewed ? std::string(caller_gaps) : std::format("family IN {}", call_families);
     } else if (!walked.empty()) {
-        elsewhere = std::format("family IN {} AND image_id IN (", call_families);
         for (std::size_t i = 0; i != walked.size(); ++i)
-            elsewhere += std::format("{}?{}", i == 0 ? "" : ",", i + 3);
-        elsewhere += ')';
+            requesters += std::format("{}?{}", i == 0 ? "" : ",", i + 3);
+        elsewhere = std::format("family IN {} AND image_id IN ({})", call_families, requesters);
+    } else if (question == "call-targets" || question == "candidates-for-site" ||
+               question == "pointer-writes" || question == "callees-of") {
+        requesters = "?1";
     }
-    Statement losses(db, gap_query(db, question, text(fields, "gap_detail") == "grouped", site,
+    if (inputs.probe_limits && scope != "build" && !requesters.empty()) {
+        probe_site = !text(fields, "site").empty();
+        if (!elsewhere.empty())
+            elsewhere += " OR ";
+        elsewhere += probe_gaps(requesters, probe_site);
+    }
+    Statement losses(db, gap_query(question, text(fields, "gap_detail") == "grouped", site,
                                    caller_view, elsewhere));
     if (!caller_view)
         losses.bind(1, incoming || scope.empty() || question == "callback-invocations" ||
                                question == "virtual-paths"
                            ? "build"
                            : scope);
-    if (site)
+    if (site || probe_site)
         losses.bind(2, text(fields, "site"));
     for (int at = 3; const auto& image : walked)
         losses.bind(at++, image);
@@ -2290,7 +2331,7 @@ void run(sqlite3* db, bool functions, QueryInputs& inputs, const Fields& fields,
 
 void query(sqlite3* db, std::string_view logical_digest, bool functions, const Options& options,
            std::istream& input, std::ostream& output) {
-    QueryInputs inputs{options, {}, {}};
+    QueryInputs inputs{options, functions && has_probe_limits(db), {}, {}};
     constexpr std::streamsize max_request = 1024 * 1024;
     std::string buffer(max_request + 1, '\0');
     while (input) {
