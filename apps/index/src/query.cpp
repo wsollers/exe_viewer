@@ -337,7 +337,7 @@ std::string gap_query(std::string_view question, bool grouped, bool site, bool c
                    "'call','indirect_call','imports','delay_imports','exports','pdb.signature',"
                    "'pdb.tpi','pdb.class','pdb.thunk','rtti','lines','inline','thunk','class',"
                    "'class_base','vtable','vtable_slot','data_"
-                   "slots','exception_flow')";
+                   "slots','exception_flow','pointer_paths')";
             if (site)
                 sql += " AND (start IS NULL OR (start<=?2 AND (end>?2 OR (end IS NULL AND "
                        "start=?2))))";

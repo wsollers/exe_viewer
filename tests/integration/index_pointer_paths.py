@@ -2,6 +2,7 @@
 """Native MSVC pointer paths, from an address to the call that uses it. The images are never run."""
 
 from contextlib import closing
+import json
 import sqlite3
 import subprocess
 
@@ -291,3 +292,70 @@ def check_stored(exe, work):
             called = {name for name, in db.execute("""SELECT n.spelling FROM callback_invocation v
                 JOIN instance i ON i.body_id=v.body_id JOIN name n USING(definition_id) WHERE n.kind='original'""")}
         assert {"f0", "f1", "f2", "f3", "f6"} <= called and "f5" not in called, (opt, called)
+
+
+DEEP = """
+using Fn = int (*)(int);
+volatile int sink;
+#define KEEP __declspec(noinline)
+struct Node { Node* next; Fn fn; };
+extern "C" {
+KEEP int f0(int x) { return x + 10; }
+KEEP int f1(int x) { return x + 11; }
+KEEP int quiet(int x) { sink = x; return x; }
+// The value for the far call is five loads away from the start, one more than the search follows.
+KEEP int far_call(Fn f, int x) { return f(x) + 1; }
+KEEP int far1(Node* n, int x) { return far_call(n->fn, x) + 1; }
+KEEP int far2(Node* n, int x) { return far1(n->next, x) + 1; }
+KEEP int far3(Node* n, int x) { return far2(n->next, x) + 1; }
+KEEP int far4(Node* n, int x) { return far3(n->next, x) + 1; }
+KEEP int far5(Node* n, int x) { return far4(n->next, x) + 1; }
+KEEP int near_call(Fn f, int x) { return f(x) + 1; }
+KEEP int near1(Node* n, int x) { return near_call(n->fn, x) + 1; }
+KEEP int near2(Node* n, int x) { return near1(n->next, x) + 1; }
+}
+Node nodes[6];
+int main(int argc, char**) {
+    for (int i = 0; i < 5; ++i) { nodes[i].next = &nodes[i + 1]; nodes[i].fn = f1; }
+    nodes[5].fn = f1; quiet(argc);
+    return far_call(f0, argc) + far5(nodes, argc) + near_call(f0, argc) + near2(nodes, argc);
+}
+"""
+
+
+# A search that stops at its limit says so wherever its answer is shown.
+def check_limits(exe, work):
+    for opt in ("O2", "Od"):
+        build(work, "deep", DEEP, opt, "/incremental:no")
+        out = export(exe, work, "deep", f"deep-{opt}")
+        rows = answers(exe, out, ["far_call", "near_call"])
+        (far,), (near,) = rows["far_call"], rows["near_call"]
+        for row in (far, near):
+            assert "f0" in spellings(row) and row["proof_status"] == "open", (opt, row)
+        with closing(connect(out)) as db:
+            image, = db.execute("SELECT id FROM image").fetchone()
+        limit = ("pointer_paths", "pointer_path_limit")
+        at = {far["site"]: True, near["site"]: False}
+        asked = [(dict(question=q, site=site), shown) for q in ("call-targets", "pointer-writes")
+                 for site, shown in at.items()]
+        asked += [(dict(question="callback-invocations", scope=image, site=far["site"]), True),
+                  (dict(question="callers-of", scope=image, name="f1"), True),
+                  (dict(question="no-other-callers", scope=image, name="f1"), True),
+                  (dict(question="caller-inventory"), True),
+                  (dict(question="walk-functions", scope=image, name="f1", direction="callers", depth=2,
+                        limit=9), True)]
+        for request, shown in asked:
+            for detail in ({}, {"gap_detail": "grouped"}):
+                summary = summarize(exe, out, {**request, **detail})
+                found = [g for g in summary["gaps"] if (g["family"], g["code"]) == limit]
+                assert bool(found) == shown, (opt, request, detail, summary["gaps"])
+                assert detail or {g["start"] for g in found} <= {far["site"]}, (opt, request, found)
+                assert not detail or [g["occurrences"] for g in found] == [1] * shown, (opt, request, found)
+
+
+def summarize(exe, out, request):
+    line = json.dumps({"request": "limit", "scope": "build", **request}) + "\n"
+    raw = subprocess.check_output([exe, "query", "--output", out], input=line.encode(), timeout=60)
+    summary = json.loads(raw.splitlines()[-1])
+    assert summary["type"] == "summary" and summary["status"] != "error", summary
+    return summary

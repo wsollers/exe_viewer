@@ -986,7 +986,7 @@ frame.
 
 Limits:
 
-- For one call, the search visits at most 16,384 places, remembers eight nested calls and follows four further loads. If it stops early, the gap `pointer_path_limit` in the family `pointer_paths` names the call. Older nested calls are forgotten rather than guessed, which can add candidates but not remove them.
+- For one call, the search visits at most 16,384 places, remembers eight nested calls and follows four further loads. If it stops early, the gap `pointer_path_limit` in the family `pointer_paths` names the call: targets may be missing. `call-targets` and `pointer-writes` list it for that site only; `callback-invocations`, incoming queries and `caller-inventory` list it as well, because any function could be the missing target. Older nested calls are forgotten rather than guessed, which can add candidates but not remove them.
 - Objects on the heap are known only by the call that returned them. Containers, lists and pointers computed from an index are not followed.
 - A store through a pointer that a getter returned is found only with `field_writer` evidence. A store through two pointers, as in `p->q->cb = f`, is not found.
 - For an object reached through a parameter, every earlier store counts. Which one was last is not decided.

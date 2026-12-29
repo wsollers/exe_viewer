@@ -85,6 +85,10 @@ with a test that fails on `f2cfd69`.
 7. Two supplied DLLs with the same name made one import look like a
    `runtime_choice`. This affected virtual slots, indexed tables and callbacks.
 
+A separate commit then made one more loss visible. The search for pointer
+values recorded the gap `pointer_path_limit` when it stopped early, but call,
+callback and caller queries left it out. They now list it.
+
 Correcting the switch check opened two more functions in an optimized image.
 None of its 63,351 answers and 36,384 targets changed. The self-index
 kept all 1,367 pairs and the same runtime choices.
