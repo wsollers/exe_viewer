@@ -762,9 +762,14 @@ calling class, and `excluded_tables` counts the tables left out. `call-targets`
 and the other call queries show the same facts for the site:
 
 ```json
-"receiver_limits": [{"type_evidence_id": "image-1:e:42", "declared_class": ".?AUBase@@",
-  "enclosing_class": ".?AULeft@@", "table_count": 8, "excluded_tables": 12}]
+{"receiver_limits": [{"type_evidence_id": "image-1:e:42", "declared_class": ".?AUBase@@",
+  "enclosing_class": ".?AULeft@@", "table_count": 8, "excluded_tables": 12}]}
 ```
+
+`table_count` counts distinct tables kept, not distinct implementations. In
+the [receiver fixture](../../tests/integration/index_receiver_limits.py),
+`Left::run` can still reach the inherited `Base::step` and the override in
+`Behind`, where `Left` is the second base. It does not list `Right::step`.
 
 The caller can be a member function or a free function whose first parameter
 is a pointer to the class. All of these must hold:
@@ -1028,9 +1033,19 @@ nothing. It needs matching decorated class names from the PDB for `this` or the
 first parameter, in one image. It never counts as a callback invocation or as a
 runtime choice. Fields at the same offset of another class do not match.
 
-`runtime_choice` needs more than two values. Two callers that each pass their own
-object give `caller_input`. Two stores to one global do not: they show
-what the word can hold, not that a call uses both.
+Two possible values alone do not establish `runtime_choice`. Two callers that
+each pass their own object can give `caller_input`. Two stores to one global
+do not: they show what the word can hold, not that a call uses both.
+
+For a fixed word in image memory, the search considers table bases no farther
+back than the widest recorded table span (`last - base`) in that image. A write
+matches only if the word falls on its stride and is no later than `last`.
+In the optimized [pointer fixture](../../tests/integration/index_pointer_paths.py),
+`put_wide` can write `f2` to any of slots 0 through 3 and `put_narrow` can
+write `f3` to slot 0 or 1.
+`fire_both` reads slot 1 and lists both candidates; `fire_last` reads slot 3
+and lists only `f2`. `fire_outside` reads slot 4 and gets neither. These fixed
+reads have `kind:"global"` on any paths found and stay open.
 
 In the same file, `check_stored` has a case for each rule. `any_box` is called
 from `box0` and `box1` with different objects and lists `f0` and `f1` as a

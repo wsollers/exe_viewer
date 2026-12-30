@@ -30,6 +30,8 @@ See the [whole-image index quick start](docs/USER_GUIDE.md#144-whole-image-index
 
 ### Fixed
 
+- Fixed `peelf-index` build issues with libc++ 18 and MSVC 2022. The ordered export queue no longer requires `std::move_only_function`.
+- When resolving a call through a fixed table slot, `peelf-index` skips writes to tables too far away to cover that slot. This reduces lookup work without changing which writes qualify or their evidence order.
 - Calls after a `switch` fallthrough, `catch`, `__except` or reassigning loop could be reported as `exact` or `closed` with only one of their possible targets. They now list each known target and stay open unless every path is known. A switch whose index is only partly checked, such as `cl` for `rcx`, also stays open. Re-export to a fresh directory to correct older indexes.
 - Windows x64 virtual calls can now recover a target saved in a private stack slot across argument calls, and match receiver reloads from globals and fields. An intervening call that can overwrite a function pointer through its enclosing struct invalidates that evidence. A mutable receiver reload needs independent member-call evidence. These are candidates, not exact bindings. The saved target also survives a branch in the arguments, as in `p->f(a ? b : c)`.
 - On x64, a function pointer saved on the stack is no longer reported as the `exact` target after a write that can replace it, such as an indexed store or a 16-byte vector store. Re-export to correct older indexes.
