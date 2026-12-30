@@ -28,6 +28,20 @@ std::optional<std::string> address(std::optional<std::uint64_t> n) {
     return n ? std::optional(hex(*n)) : std::nullopt;
 }
 
+storage::ByteLease mapped(const fs::path& path, std::string_view expected) {
+    auto input = storage::map_file(path);
+    if (!input)
+        throw std::invalid_argument(input.error().message);
+    if (sha256_hex(input->bytes()) != expected)
+        throw std::invalid_argument("input changed after work plan was frozen (SHA-256 mismatch)");
+    return std::move(*input);
+}
+
+Result<std::unique_ptr<IBinaryImage>> parse_mapping(const storage::ByteLease& data) {
+    return parse_shared_image({std::make_shared<storage::ByteLease>(data), data.data()},
+                              data.size());
+}
+
 namespace {
 using Number = std::uint64_t;
 using Text = std::optional<std::string>;
@@ -41,20 +55,6 @@ std::string match(IdentityVerdict verdict) {
     if (verdict == IdentityVerdict::Verified)
         return "matched";
     return verdict == IdentityVerdict::Mismatched ? "mismatched" : "unknown";
-}
-
-storage::ByteLease mapped(const fs::path& path, std::string_view expected) {
-    auto input = storage::map_file(path);
-    if (!input)
-        throw std::invalid_argument(input.error().message);
-    if (sha256_hex(input->bytes()) != expected)
-        throw std::invalid_argument("input changed after work plan was frozen (SHA-256 mismatch)");
-    return std::move(*input);
-}
-
-Result<std::unique_ptr<IBinaryImage>> parse_mapping(const storage::ByteLease& data) {
-    return parse_shared_image({std::make_shared<storage::ByteLease>(data), data.data()},
-                              data.size());
 }
 
 struct BudgetStop {};
@@ -260,11 +260,11 @@ Companion verify_debug(const Input& in, const IBinaryImage& image) {
 
 class Collector final : public Sink {
   public:
-    Collector(const Plan& plan, const Input& input, ImageWriter& writers, Number& remaining,
-              Number limit)
+    Collector(const Plan& plan, const Input& input, const ExportRequests& requests,
+              ImageWriter& writers, Number& remaining, Number limit)
         : plan_(plan), input_(input), out_(writers), remaining_(remaining), limit_(limit),
           id_(input.id), digest_(input.digest), facts_(
-                                                    out_, id_, *this, input.metadata,
+                                                    out_, id_, *this, input.metadata, requests,
                                                     [this](std::string locator, unsigned shard) {
                                                         return evidence(std::move(locator), shard);
                                                     },
@@ -837,7 +837,6 @@ void Collector::scan(const IBinaryImage& image, std::span<const std::uint8_t> by
         }
     }
     std::vector<Number> slots;
-    auto& pending = probes.pending;
     auto& inspected = probes.inspected;
     Number stubs{};
     const auto stub_ev =
@@ -854,7 +853,7 @@ void Collector::scan(const IBinaryImage& image, std::span<const std::uint8_t> by
             if (t.operand && t.operand->storage)
                 slots.push_back(*t.operand->storage);
             if (t.target)
-                probes.offer(*t.target);
+                probes.follow(*t.target);
         }
         const auto shard = static_cast<unsigned>((t.site >> 16) % out_.count());
         for (std::size_t i = 0; i < t.inputs.size(); ++i)
@@ -894,11 +893,8 @@ void Collector::scan(const IBinaryImage& image, std::span<const std::uint8_t> by
         return seen->second;
     };
     const auto drain = [&] {
-        while (!pending.empty()) {
-            const auto rva = *pending.begin();
-            pending.erase(pending.begin());
-            stub(rva);
-        }
+        while (const auto rva = probes.next())
+            stub(*rva);
     };
     const auto recorded_entry = [&](Number target) {
         return std::ranges::binary_search(extents, target, {}, &Extent::start);
@@ -922,7 +918,7 @@ void Collector::scan(const IBinaryImage& image, std::span<const std::uint8_t> by
         missing("function_addresses", reason, needed);
         // PDB thunk hints arrive before body ranges. Drop owned hints before
         // admitting exports and table slots, without buffering either inventory.
-        std::erase_if(pending, [&](Number target) { return probes.owned(target); });
+        std::erase_if(probes.pending, [&](Number target) { return probes.owned(target); });
         if (const auto visited =
                 visit_image_facts(image, bytes, facts_, std::span<const Number>{}, recorded_entry);
             !visited)
@@ -939,6 +935,7 @@ void Collector::scan(const IBinaryImage& image, std::span<const std::uint8_t> by
         }
         // Probe only selected entry points and their direct jump chains, never
         // every code pointer in the relocation directory or a recorded body.
+        // Exports that the supplied images request come first.
         drain();
         counts({"transfers", {}, "unavailable", {}, 0, stubs});
         if (probes.limited)
@@ -1214,8 +1211,7 @@ void Collector::run() {
             status = (image->format() == Format::PE || image->format() == Format::ELF)
                          ? "matched"
                          : "unsupported";
-            if ((!in.expected.empty() && in.expected != in.digest) ||
-                (!in.identity.empty() && in.identity != identity))
+            if (!in.matches(identity))
                 status = "mismatched";
             if (status == "matched")
                 debug = verify_debug(in, *image);
@@ -1478,6 +1474,7 @@ void extract(const Options& opts, const Plan& plan, Writers& out) {
         for (const auto& [from, to] : plan.remaps)
             db.run("INSERT INTO remap VALUES(?,?)", from, to);
     });
+    const auto requests = export_requests(plan);
     // A capped build spends one record allowance in manifest order. Otherwise
     // admit only a small window of mapped inputs, isolating oversized pairs.
     constexpr std::uintmax_t window = 512u << 20;
@@ -1503,8 +1500,10 @@ void extract(const Options& opts, const Plan& plan, Writers& out) {
         OrderedStream::run(count, count, [&](std::size_t index, OrderedStream& stream) {
             ImageWriter writer{out, stream, index == largest ? workers - count + 1 : 1};
             Number unlimited{};
-            Collector(plan, images[index], writer, opts.max_records ? remaining : unlimited,
-                      opts.max_records)
+            const auto& in = images[index];
+            const auto position = static_cast<std::size_t>(&in - plan.images.data());
+            Collector(plan, in, requests[position], writer,
+                      opts.max_records ? remaining : unlimited, opts.max_records)
                 .run();
         });
         images = images.subspan(count);

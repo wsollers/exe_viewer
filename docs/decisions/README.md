@@ -6,6 +6,7 @@ One short file per decision that later work must respect. Open only the one your
 |---|---|
 | Whole-image build evidence: static attribution and observations are independent | [Index design](../index/README.md#data-flow-and-evidence) |
 | Offline DLL provider predictions are separate from program dispatch and do not establish call proofs | [Windows DLL provider predictions](../index/README.md#windows-dll-provider-predictions) |
+| Metadata-only providers: probe imported exports first, keep the limit | [2026-12-30](2026-12-30-imported-exports-first.md) |
 | Decompiler engine: bundle Ghidra's, not Rizin | [2026-12-24](2026-12-24-ghidra-engine-over-rizin.md) |
 | Symbol downloads: only on request, through `curl` | [2026-12-24](2026-12-24-symbol-downloads-on-request.md) |
 | Process sampling: one foundation for all monitoring | [2026-12-24](2026-12-24-one-process-sampling-foundation.md) |

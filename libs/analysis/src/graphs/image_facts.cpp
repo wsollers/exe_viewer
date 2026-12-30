@@ -1654,6 +1654,31 @@ void Visitor::run() {
             accept(sink.coverage(c));
 }
 
+struct LinkSink final : ImageFactSink {
+    const std::function<void(const ImageImport&)>& on_import;
+    const std::function<void(const ImageForward&)>& on_forward;
+
+    LinkSink(const std::function<void(const ImageImport&)>& imports,
+             const std::function<void(const ImageForward&)>& forwards)
+        : on_import(imports), on_forward(forwards) {}
+    Result<void> import(const ImageImport& row) override {
+        on_import(row);
+        return {};
+    }
+    Result<void> export_forward(const ImageForward& row) override {
+        on_forward(row);
+        return {};
+    }
+    Result<void> root(const ImageRoot&) override { return {}; }
+    Result<void> dependency(const ImageDependency&) override { return {}; }
+    Result<void> guard_table(const ImageGuardTable&) override { return {}; }
+    Result<void> guard_target(const ImageGuardTarget&) override { return {}; }
+    Result<void> relocation(const ImageRelocation&) override { return {}; }
+    Result<void> address_use(const ImageAddressUse&) override { return {}; }
+    Result<void> loss(const ImageLoss&) override { return {}; }
+    Result<void> coverage(const ImageCoverage&) override { return {}; }
+};
+
 } // namespace
 
 Result<void> visit_image_facts(const IBinaryImage& image, Bytes bytes, ImageFactSink& sink,
@@ -1672,6 +1697,24 @@ Result<void> visit_image_facts(const IBinaryImage& image, Bytes bytes, ImageFact
         return std::unexpected(std::move(failure.error));
     } catch (const std::exception& error) {
         return make_error(std::string("image facts: ") + error.what());
+    }
+}
+
+Result<void> visit_pe_links(const IBinaryImage& image, Bytes bytes,
+                            const std::function<void(const ImageImport&)>& on_import,
+                            const std::function<void(const ImageForward&)>& on_forward) {
+    if (image.format() != Format::PE)
+        return make_error("image links require a PE file");
+    try {
+        LinkSink sink(on_import, on_forward);
+        Visitor visitor(image, bytes, sink, std::nullopt, {});
+        visitor.mappings();
+        visitor.peImports(false);
+        visitor.peImports(true);
+        visitor.peExports();
+        return {};
+    } catch (const std::exception& error) {
+        return make_error(std::string("image links: ") + error.what());
     }
 }
 

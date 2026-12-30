@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <map>
 #include <string>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -494,6 +495,55 @@ TEST(IndexImageFacts, SharedThunkTableKeepsNormalDelayAndOrdinalIdentity) {
     EXPECT_EQ(c.imports[3].slot, 0x23c8u);
     EXPECT_EQ(c.imports[0].source.file_offset, c.imports[2].source.file_offset);
     EXPECT_NE(c.imports[0].source.detail, c.imports[2].source.detail);
+}
+
+TEST(IndexImageFacts, LinksMatchTheImportsAndForwardersOfTheFullVisit) {
+    Pe p;
+    p.dir(0, 0x2400, 0x60);
+    p.put(0x810, 7);
+    p.put(0x814, 1);
+    p.put(0x818, 1);
+    p.put(0x81c, 0x2428);
+    p.put(0x820, 0x242c);
+    p.put(0x824, 0x2430);
+    p.put(0x828, 0x2440);
+    p.put(0x82c, 0x2434);
+    p.str(0x834, "run");
+    p.str(0x840, "core.#12");
+    p.dir(1, 0x2200, 40);
+    p.put(0x600, 0x22a0);
+    p.put(0x60c, 0x2280);
+    p.put(0x610, 0x22c0);
+    p.str(0x680, "sample.dll");
+    p.put(0x6a0, 0x22e0, 8);
+    p.put(0x6a8, 0x8000000000000007ULL, 8);
+    p.str(0x6e2, "named");
+    p.dir(13, 0x2300, 64);
+    p.put(0x700, 1);
+    p.put(0x704, 0x2280);
+    p.put(0x70c, 0x23c0);
+    p.put(0x710, 0x22a0);
+    Capture full, links;
+    ASSERT_TRUE(full.visit(p));
+    const auto image = peelf::parse_image(p.b);
+    ASSERT_TRUE(image);
+    ASSERT_TRUE(visit_pe_links(
+        **image, p.b, [&](const ImageImport& row) { EXPECT_TRUE(links.import(row)); },
+        [&](const ImageForward& row) { EXPECT_TRUE(links.export_forward(row)); }));
+    const auto text = [](const Capture& c) {
+        std::vector<std::tuple<std::string, std::string, std::optional<U64>, bool>> rows;
+        for (const auto& i : c.imports)
+            rows.emplace_back(i.library, i.name, i.ordinal, i.delayed);
+        return rows;
+    };
+    EXPECT_EQ(full.imports.size(), 4u);
+    EXPECT_EQ(text(links), text(full));
+    EXPECT_EQ(full.forwards.size(), 1u);
+    EXPECT_EQ(links.forwards, full.forwards);
+    Elf elf;
+    const auto other = peelf::parse_image(elf.b);
+    ASSERT_TRUE(other);
+    EXPECT_FALSE(visit_pe_links(**other, elf.b, [](const auto&) {}, [](const auto&) {}));
 }
 
 TEST(IndexImageFacts, StreamsBeyondTheParserImportCache) {

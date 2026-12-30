@@ -3,10 +3,15 @@
 
 #include "loader.hpp"
 
+#include <peelf/foundation/error.hpp>
+#include <peelf/storage/bytes.hpp>
+
 #include <exception>
 #include <functional>
 #include <future>
 #include <map>
+#include <memory>
+#include <string_view>
 
 namespace peelf {
 class IBinaryImage;
@@ -15,6 +20,11 @@ class IBinaryImage;
 namespace peelf::index {
 std::string hex(std::uint64_t);
 std::optional<std::string> address(std::optional<std::uint64_t>);
+
+// Map a planned input. Throws if it cannot be read or no longer has the digest
+// that the plan recorded.
+storage::ByteLease mapped(const fs::path&, std::string_view expected);
+Result<std::unique_ptr<IBinaryImage>> parse_mapping(const storage::ByteLease&);
 
 struct PinnedInput {
     fs::path path;
@@ -29,6 +39,12 @@ struct Input {
     std::vector<PinnedInput> objects;
     std::optional<PinnedInput> link_map;
     bool metadata{};
+
+    // Whether the file agrees with the pins that the manifest gives.
+    bool matches(std::string_view actual) const {
+        return (expected.empty() || expected == digest) &&
+               (identity.empty() || identity == actual);
+    }
 };
 
 struct Plan {
