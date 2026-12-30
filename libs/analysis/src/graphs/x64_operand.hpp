@@ -1594,7 +1594,9 @@ class X64OperandFlow {
             // The frame offsets a register can hold on the paths into the loop.
             const auto entered = [&](unsigned i) {
                 std::vector<Offset> out;
-                if (i == 4 || (reached_ && before[i].source == Source::frame))
+                if (i == 4) // The jumps into the loop can have restored it.
+                    out.push_back(rsp);
+                else if (reached_ && before[i].source == Source::frame)
                     out.push_back(before[i].offset);
                 for (auto it = first; i != 4 && it != last; ++it)
                     if (const auto v = at(it->second.registers, i); v.source == Source::frame)

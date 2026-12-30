@@ -950,6 +950,93 @@ TEST(IndexTransfers, IndexedFrameAddressLeavesATypedSavedSlotPossible) {
     }
 }
 
+// The first round can start at the bottom of the loop, and a later round can
+// start with an address that the bottom formed.
+TEST(IndexTransfers, FrameAddressOfALaterRoundReachesTheSavedSlot) {
+    const auto scan = [](const Bytes& entry, bool below, const Bytes& before, const Bytes& after) {
+        Bytes bytes{0x48, 0x83, 0xec, 0x68}; // sub rsp,104
+        const auto add = [&](const Bytes& more) {
+            bytes.insert(bytes.end(), more.begin(), more.end());
+        };
+        add(entry);
+        if (below)
+            add({0xeb, 0}); // jmp to the bottom
+        const auto header = bytes.size();
+        add({0x48, 0x8b, 0x4c, 0x24, 0x38,          // loop: load receiver
+             0x48, 0x8b, 0x01, 0x48, 0x8b, 0x40, 8, // vfptr, slot 1
+             0x48, 0x89, 0x44, 0x24, 0x28});        // save it at +40
+        add(before);
+        add({0xff, 0xd2,                     // call rdx
+             0x48, 0x8b, 0x4c, 0x24, 0x38}); // reload receiver
+        const auto site = 0x1000 + bytes.size();
+        add({0xff, 0x54, 0x24, 0x28});
+        if (below)
+            bytes[header - 1] = static_cast<std::uint8_t>(bytes.size() - header);
+        add(after);
+        add({0x75, static_cast<std::uint8_t>(header - bytes.size() - 2)}); // jne loop
+        Image image(Architecture::X86_64, bytes.size());
+        image.format_ = peelf::Format::PE;
+        Capture c;
+        EXPECT_TRUE(
+            c.scan(image, bytes, {}, scan_transfers, [&](Address, Address, std::optional<Address>) {
+                return Win64CallBounds{104, 40, false, true};
+            }));
+        const auto row =
+            std::ranges::find_if(c.rows, [&](const auto& r) { return r.site == site; });
+        EXPECT_NE(row, c.rows.end());
+        return row->operand && row->operand->slot_offset == 8u && !row->operand->receiver_entry;
+    };
+    const auto lea = [](std::uint8_t to, std::uint8_t offset) { // lea to,[rsp+offset]
+        return Bytes{0x48, 0x8d, static_cast<std::uint8_t>(0x44 | to << 3), 0x24, offset};
+    };
+    const auto join = [](std::initializer_list<Bytes> parts) {
+        Bytes out;
+        for (const auto& part : parts)
+            out.insert(out.end(), part.begin(), part.end());
+        return out;
+    };
+    constexpr std::uint8_t rcx = 1, rbx = 3, rsi = 6;
+    const Bytes call{0xff, 0xd2};
+    for (const bool below : {false, true}) {
+        EXPECT_FALSE(scan({}, below, {}, join({lea(rcx, 40), call})));
+        EXPECT_FALSE(scan({}, below, {}, join({lea(rcx, 44), call})));
+        EXPECT_TRUE(scan({}, below, {}, join({lea(rcx, 64), call})));
+        EXPECT_TRUE(scan({}, below, {}, join({lea(rcx, 48), call})));
+    }
+    const Bytes down_24{0x48, 0x8d, 0x4b, 0xe8};    // lea rcx,[rbx-24]
+    const Bytes from_rsi{0x48, 0x8d, 0x5e, 0xf0};   // lea rbx,[rsi-16]
+    const Bytes step{0x48, 0x83, 0xeb, 8};          // sub rbx,8
+    const Bytes skip{0x74, 5};                      // je over one lea
+    const Bytes pass{0x48, 0x89, 0xd9, 0xff, 0xd2}; // mov rcx,rbx; call rdx
+    const auto rbx_80 = lea(rbx, 80);
+    for (const bool below : {false, true}) {
+        // The first round forms +56. Only a later one forms +40.
+        EXPECT_FALSE(scan(rbx_80, below, down_24, lea(rbx, 64)));
+        EXPECT_FALSE(scan(rbx_80, below, down_24, lea(rbx, 68)));
+        EXPECT_FALSE(scan(rbx_80, below, down_24, join({lea(rbx, 96), skip, lea(rbx, 64)})));
+        EXPECT_FALSE(scan(join({rbx_80, lea(rsi, 80)}), below, down_24, from_rsi));
+        // rcx=rsi-12, then rsi=rbx-12: the address takes two rounds.
+        const auto late = [&](std::uint8_t offset) {
+            return scan(join({rbx_80, lea(rsi, 80)}), below, {0x48, 0x8d, 0x4e, 0xf4},
+                        join({{0x48, 0x8d, 0x73, 0xf4}, lea(rbx, offset)}));
+        };
+        EXPECT_FALSE(late(64));
+        EXPECT_TRUE(late(72));
+        EXPECT_TRUE(scan(rbx_80, below, down_24, {}));
+        EXPECT_TRUE(scan(rbx_80, below, down_24, lea(rbx, 72)));
+        EXPECT_TRUE(scan(rbx_80, below, down_24, lea(rbx, 88)));
+        EXPECT_TRUE(scan(join({rbx_80, lea(rsi, 96)}), below, down_24, from_rsi));
+        // A walk of unknown length leaves the slot possible, as an index does.
+        EXPECT_TRUE(scan(lea(rbx, 64), below, {}, join({step, pass})));
+    }
+    // More addresses than the scan follows can include the slot.
+    const auto many = [&](std::uint8_t last) {
+        return join({lea(rbx, 72), skip, lea(rbx, 80), skip, lea(rbx, 88), skip, lea(rbx, 96), skip,
+                     lea(rbx, last)});
+    };
+    EXPECT_FALSE(scan(rbx_80, false, down_24, many(64)));
+}
+
 TEST(IndexTransfers, IndexedFrameAddressLeavesAReceiverReadTwicePossible) {
     const auto scan = [](bool typed, bool deep, const Bytes& between, const Bytes& after) {
         const Bytes receiver = deep ? Bytes{0x48, 0x8b, 0x43, 0x10,  // mov rax,[rbx+16]

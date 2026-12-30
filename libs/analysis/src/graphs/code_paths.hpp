@@ -241,38 +241,75 @@ class CodePaths {
     };
     // What a register can hold inside a loop: values that registers had at its
     // start, each at a known distance, or at an unknown one for a loose base.
+    // A base with too many known distances can be anywhere.
     struct Origins {
-        std::array<std::pair<int, std::int64_t>, 4> known{};
+        struct Known {
+            int base{};
+            std::int64_t distance{};
+            // Where it was last formed from a register that the loop never
+            // changes, and the first label that a later round took it to since.
+            Rva formed{}, carried{~Rva{}};
+        };
+        std::array<Known, 4> known{};
         unsigned count{};
-        std::uint16_t bases{}, loose{};
+        std::uint16_t bases{}, loose{}, anywhere{};
 
-        void add(int base, std::int64_t distance) {
-            const auto bit = static_cast<std::uint16_t>(1u << base);
+        // True if this adds a value, or a fresher source of one.
+        bool add(const Known& value) {
+            const auto bit = static_cast<std::uint16_t>(1u << value.base);
             const auto end = known.begin() + count;
             bases |= bit;
-            if (std::find(known.begin(), end, std::pair{base, distance}) != end)
-                return;
-            if (count < known.size())
-                known[count++] = {base, distance};
-            else
-                loose |= bit;
+            const auto it = std::find_if(known.begin(), end, [&](const Known& k) {
+                return k.base == value.base && k.distance == value.distance;
+            });
+            if (it != end) {
+                const bool fresher = it->formed < value.formed || it->carried < value.carried;
+                it->formed = std::max(it->formed, value.formed);
+                it->carried = std::max(it->carried, value.carried);
+                return fresher;
+            }
+            if (count < known.size()) {
+                known[count++] = value;
+                return true;
+            }
+            const bool grown = !(anywhere & bit);
+            loose |= bit;
+            anywhere |= bit;
+            return grown;
         }
         void add(const Origins& other) {
             for (unsigned i = 0; i < other.count; ++i)
-                add(other.known[i].first, other.known[i].second);
+                add(other.known[i]);
             bases |= other.bases;
             loose |= other.loose;
+            anywhere |= other.anywhere;
         }
-        // An earlier label sees the value again after any number of rounds.
-        bool repeat(const Origins& other) {
+        // An earlier label sees the value again after any number of rounds. One
+        // that this round formed, or that this register did not have, keeps its
+        // distance. One that moved in the round can be anywhere further on.
+        bool repeat(const Origins& other, Rva label) {
+            bool grown = false;
             auto more = other.loose;
-            for (unsigned i = 0; i < other.count; ++i)
-                if (const auto end = known.begin() + count;
-                    std::find(known.begin(), end, other.known[i]) == end)
-                    more |= static_cast<std::uint16_t>(1u << other.known[i].first);
-            const bool grown = (more & ~loose) != 0;
+            for (unsigned i = 0; i < other.count; ++i) {
+                auto value = other.known[i];
+                const auto end = known.begin() + count;
+                const auto same = [&](const Known& k) { return k.base == value.base; };
+                const auto held = [&](const Known& k) {
+                    return same(k) && k.distance == value.distance;
+                };
+                const bool moved = (value.carried <= label || value.formed < label) &&
+                                   std::any_of(known.begin(), end, same);
+                if (moved && std::none_of(known.begin(), end, held)) {
+                    more |= static_cast<std::uint16_t>(1u << value.base);
+                } else if (!moved) {
+                    value.carried = std::min(value.carried, label);
+                    grown |= add(value);
+                }
+            }
+            grown |= (more & ~loose) != 0 || (other.anywhere & ~anywhere) != 0;
             bases |= more;
             loose |= more;
+            anywhere |= other.anywhere;
             return grown;
         }
     };
@@ -850,7 +887,7 @@ class CodePaths {
         std::vector<Edge> leaves;
         std::map<Rva, Held> labels;
         for (auto i = 0u; i < 16; ++i)
-            labels[loop.header][i].add(static_cast<int>(i), 0);
+            labels[loop.header][i].add(Origins::Known{static_cast<int>(i), 0});
         for (auto e = std::ranges::lower_bound(edges_, loop.header, {}, &Edge::target); e != last;
              ++e)
             if (e->site >= loop.header && e->site <= loop.end) {
@@ -883,7 +920,7 @@ class CodePaths {
                             if (leave->target > leave->site)
                                 held[i].add(now[i]);
                             else
-                                again |= held[i].repeat(now[i]);
+                                again |= held[i].repeat(now[i], leave->target);
                         ++leave;
                     } else if (halt < site) {
                         now = {};
@@ -902,14 +939,23 @@ class CodePaths {
                 Origins next;
                 if (it->to >= 0) {
                     next = now[static_cast<unsigned>(it->from)];
-                    for (unsigned i = 0; i < next.count; ++i)
-                        next.known[i].second += it->distance;
+                    const bool fixed = it->from == 4 || !((loop.registers >> it->from) & 1u);
+                    for (unsigned i = 0; i < next.count; ++i) {
+                        auto& value = next.known[i];
+                        value.distance += it->distance;
+                        if (fixed) {
+                            value.formed = it->site;
+                            value.carried = ~Rva{};
+                        }
+                    }
                 }
                 for (unsigned i = 0; it->forms && i < next.count; ++i)
-                    if (formed.insert(next.known[i]).second) {
+                    if (const auto [base, distance] =
+                            std::pair{next.known[i].base, next.known[i].distance};
+                        formed.emplace(base, distance).second) {
                         if (loop.frames.size() == max_stores)
                             return false;
-                        loop.frames.push_back({next.known[i].first, next.known[i].second, 0});
+                        loop.frames.push_back({base, distance, 0});
                     }
                 if (it->indexed) {
                     if (it->index >= 0) {
@@ -919,10 +965,13 @@ class CodePaths {
                         next.bases |= bases;
                     }
                     next.loose = next.bases;
+                    next.anywhere = 0;
                     next.count = 0;
                 }
-                if (it->forms)
+                if (it->forms) {
                     loop.indexes |= next.loose;
+                    loop.scales |= next.anywhere;
+                }
                 for (unsigned i = 0; i < now.size(); ++i)
                     if (i != 4 && ((it->registers >> i) & 1u))
                         now[i] = {};
