@@ -741,8 +741,16 @@ exposed stack home can also identify a location without identifying the
 same object. To recover a candidate despite such uncertainty, the indirect
 call must use the saved word directly in a matching frame, with a unique,
 complete PDB member-call signature that records a receiver, not a function
-pointer. Taking the address of the saved word itself, an overlapping write
-or an unbounded store can invalidate the chain even then.
+pointer. This does not prove the saved value survived or narrow the receiver
+set. An overlapping write, an indexed store that could reach the word, or
+exposing the whole frame to a callee discards this evidence.
+
+On Win64, adding or subtracting a constant from a tracked frame address
+exposes the word it reaches, including in loops. For a target saved at
+`rsp + 40`, moving a pointer from `rsp + 64` back by 24 bytes and passing it
+to a helper exposes the target itself; moving it back by 8 does not. Look
+for `kind:"frame_address"` in `abi_inputs`, not a load of the word. Tracking
+does not cover `cmov`, `xchg` or a join of different frame addresses.
 
 For example, in the [spill fixture](../../tests/integration/index_spills.py)
 `Runner::several` calls `task->one(help(help(help(i))))` in a loop that also
@@ -777,23 +785,34 @@ byte offsets separate:
 | `receiver_paths[].receiver_offset` | The start of the particular complete object whose table was found. |
 | `receiver_paths[].byte_offset` | The address point of that table, not the object or the stack. |
 
-In `index_receiver_places.py`, `D` inherits from `A` and `B`. `D::b0` calls
-`b1` at byte offset 8 in the table for `B`, which starts 16 bytes into `D`.
-The lookup includes `D::b1` and matching overrides, not `D::a1` at byte offset
-8 in the primary table. A derived class can contain two copies of `D`; both
-positions can contribute. A virtual base can move, so the index uses each
-complete object's layout rather than assuming a fixed displacement.
-PDB-only layouts can supply fixed nonvirtual positions, not virtual-base
-displacements. Missing or contradictory evidence can leave the call open
-without a target. An adjusted lookup never substitutes the primary table,
-uses [caller narrowing](#narrowing-by-the-calling-class) or establishes a
+In `index_receiver_places.py`, `D` inherits from `A` and `B`. The `B`
+subobject starts 16 bytes into `D`. `D::b0` calls `b1` at byte offset 8
+in that subobject's table. The fixture lists `D::b1`, `D2::b1`, `D3::b1`
+and `Y1::b1`, not `D::a1` at byte offset 8 in the primary table.
+
+The index locates the subobject separately in each complete class. Distinct
+copies of a nonvirtual base can contribute at different offsets. A virtual
+base can move, so its position needs the complete object's layout. Without
+RTTI (`/GR-`), PDB records can establish only fixed nonvirtual positions.
+Duplicate class descriptions, repeated placements at the same offset,
+cycles, out-of-bounds bases or conflicting layouts can leave a class
+unresolved with `subobject_not_identified`. Other classes can still contribute.
+
+A CodeView site type with no recorded adjustment selects no table. Neither
+does one that contradicts a known offset within the caller's object, even
+if the record says zero. The signature can still appear in `site_types`.
+The decoder does not follow a receiver adjustment made by `add rcx, imm`;
+virtual-base calls can also lack a recovered slot under `/Od`. An adjusted
+lookup never falls back to the primary table, uses
+[caller narrowing](#narrowing-by-the-calling-class) or establishes a
 `receiver_tables` proof.
 
-In schema 3, `debug_signature.receiver_adjustment` is nullable and appears in
-`function_type` and `site_type`. `virtual_set.adjustment` uses zero for a
-search without a recorded adjustment. Earlier schema 3 publications still
-answer call queries but omit the new field. Re-export into a fresh directory
-to recompute the calls; querying an old index does not correct its targets.
+`debug_signature.receiver_adjustment` appears in `function_type` and
+`site_type`. It is null for DWARF; ELF lookup is unchanged. The manifest
+schema version and SQLite `user_version` remain 3, but the new columns and
+`virtual_set` key change logical digests. Earlier schema 3 publications
+still answer call queries but omit the new field. Re-export with fresh
+shards into a new directory; querying an old index does not correct its targets.
 
 ### Narrowing by the calling class
 
@@ -1214,8 +1233,10 @@ then use its `site` in `call-targets` for the signature and ABI details.
 {"request":"stack","scope":"image-1","question":"callees-of","name":"stacked","gap_detail":"grouped"}
 ```
 
-Static members need not have an object argument. `implicit_receiver` is the
-stronger evidence for an unadjusted incoming receiver. A qualified DWARF
+Static members need not have an object argument. For CodeView, `implicit_receiver`
+identifies an unadjusted receiver. A nonzero
+[`receiver_adjustment`](#adjusted-receivers) also records an object argument,
+but leaves `implicit_receiver` false. A qualified DWARF
 identity or compatible pointer parameter can support an ELF alternative when
 the decoder independently preserves the receiver. A naked display name cannot.
 
