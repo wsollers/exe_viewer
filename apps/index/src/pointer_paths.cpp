@@ -188,21 +188,23 @@ class Paths {
             CREATE INDEX temp.object_entries ON object_parameter(image_id,entry,position);
         )sql");
         struct Source {
-            Id image{};
+            Id image{}, kind{};
             std::string site;
             Node node;
         };
         std::vector<Source> sources;
         {
             Statement rows(db_.get(),
-                           std::format("SELECT {},f.image_id,f.last,f.stride FROM pointer_source f "
+                           std::format("SELECT {},f.image_id,f.last,f.stride FROM pointer_fact f "
                                        "JOIN call_site c USING(image_id,site) "
-                                       "WHERE c.resolution='unresolved' ORDER BY f.evidence_id",
+                                       "WHERE f.role='source' AND c.resolution='unresolved' "
+                                       "ORDER BY f.evidence_id",
                                        columns));
             while (rows.next()) {
                 const auto image = names_.of(rows.text(16));
-                auto& source = sources.emplace_back(image, std::string(rows.text(12)));
                 const auto kind = rows.text(0);
+                auto& source =
+                    sources.emplace_back(image, names_.of(kind), std::string(rows.text(12)));
                 if (kind == "table") {
                     source.node.place = {Kind::table, image, rva(rows, 4), integer(rows, 18),
                                          rva(rows, 17)};
@@ -219,7 +221,7 @@ class Paths {
         }
         for (const auto& source : sources)
             if (source.node.place.kind != Kind::none)
-                solve(source.image, source.site, source.node);
+                solve(source.image, source.site, source.node, names_.at(source.kind));
         statements_.clear();
         db_.exec("DROP TABLE temp.import_call; DROP TABLE temp.object_parameter;");
     }
@@ -245,6 +247,7 @@ class Paths {
     std::vector<Frame> frames_;
     std::map<std::tuple<Id, Site, bool>, Id> contexts_;
     std::map<Key, std::vector<Value>> arguments_, stores_, results_, words_;
+    std::map<Id, std::optional<Number>> table_spans_;
     std::map<Key, std::vector<Site>> callers_;
     std::map<Key, std::vector<Function>> callees_;
     std::map<Key, std::vector<Passed>> passes_, objects_;
@@ -330,9 +333,15 @@ class Paths {
         return out;
     }
 
-    std::vector<Value> collect(Statement& rows, Id image, std::string_view role) {
+    std::vector<Value> collect(Statement& rows, Id image, std::string_view role,
+                               std::optional<Number> table_word = {}) {
         std::vector<Value> out;
         while (rows.next()) {
+            if (table_word) {
+                const auto stride = integer(rows, 16);
+                if (stride <= 0 || (*table_word - rva(rows, 4)) % static_cast<Number>(stride))
+                    continue;
+            }
             auto value =
                 parse(rows, image, role == "write" ? "loaded" : rows.text(0), role == "argument");
             if (value.place.kind == Kind::none)
@@ -719,6 +728,23 @@ class Paths {
                       });
     }
 
+    // Table writes are fixed before the search. A table covering a word cannot
+    // start farther back than the widest span in that image.
+    std::optional<Number> table_span(Id id) {
+        auto [it, fresh] = table_spans_.try_emplace(id);
+        if (fresh) {
+            auto& rows = query("SELECT base,last FROM pointer_fact INDEXED BY pointer_locations "
+                               "WHERE image_id=? AND role='write' AND kind='table'",
+                               image(id));
+            while (rows.next()) {
+                const auto base = rva(rows, 0), last = rva(rows, 1);
+                if (last >= base)
+                    it->second = std::max(it->second.value_or(0), last - base);
+            }
+        }
+        return it->second;
+    }
+
     void slot(const Node& node, bool initial) {
         const Site at{node.place.image, node.place.at};
         const auto& name = image(at.image);
@@ -755,13 +781,17 @@ class Paths {
                  static const auto single =
                      facts("INDEXED BY pointer_locations WHERE f.role='write' AND f.image_id=? "
                            "AND f.kind='global' AND f.base=? ORDER BY f.evidence_id");
-                 static const auto indexed =
-                     facts("INDEXED BY pointer_locations WHERE f.role='write' AND f.image_id=?1 "
-                           "AND f.kind='table' AND f.base<=?2 AND f.last>=?2 "
-                           "ORDER BY f.evidence_id");
                  auto out = collect(query(single, name, word), at.image, "write");
-                 auto cells = collect(query(indexed, name, word), at.image, "write");
-                 std::erase_if(cells, [&](const Value& v) { return !strides(v, at.at); });
+                 const auto span = table_span(at.image);
+                 if (!span)
+                     return out;
+                 static const auto indexed = std::format(
+                     "SELECT {},f.stride FROM pointer_fact f INDEXED BY pointer_locations "
+                     "WHERE f.role='write' AND f.image_id=?1 AND f.kind='table' "
+                     "AND f.base BETWEEN ?3 AND ?2 AND f.last>=?2 ORDER BY f.evidence_id",
+                     columns);
+                 auto& rows = query(indexed, name, word, hex(at.at - std::min(at.at, *span)));
+                 auto cells = collect(rows, at.image, "write", at.at);
                  out.insert(out.end(), cells.begin(), cells.end());
                  return out;
              }))
@@ -814,15 +844,6 @@ class Paths {
             if (writes_at({at.image, object.site}, object, offset))
                 for (const auto& passed : arguments({at.image, object.site}, object.position))
                     setter(base, {at.image, object.site}, object.position, offset, passed.evidence);
-    }
-
-    bool strides(const Value& value, Number word) {
-        auto& row = query("SELECT base,stride FROM pointer_fact WHERE evidence_id=?",
-                          names_.at(value.evidence));
-        if (!row.next())
-            return false;
-        const auto stride = integer(row, 1);
-        return stride > 0 && (word - rva(row, 0)) % static_cast<Number>(stride) == 0;
     }
 
     void table(const Node& node) {
@@ -1089,7 +1110,7 @@ class Paths {
         search();
     }
 
-    void solve(Id image_id, const std::string& site, const Node& root) {
+    void solve(Id image_id, const std::string& site, const Node& root, std::string_view kind) {
         const auto trim = [](auto&... caches) {
             ((caches.size() > max_cached ? caches.clear() : void()), ...);
         };
@@ -1104,8 +1125,7 @@ class Paths {
         image_ = image_id;
         site_ = site;
         source_ = root.origin;
-        auto& row = query("SELECT kind FROM pointer_fact WHERE evidence_id=?", names_.at(source_));
-        kind_ = row.next() ? std::string(row.text(0)) : std::string{};
+        kind_ = kind;
         add(root);
         search();
         if (emitted_.empty() && !limited_)

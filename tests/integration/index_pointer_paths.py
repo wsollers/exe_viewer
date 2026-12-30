@@ -234,6 +234,13 @@ Fn hook;
 KEEP void set_hook(Fn f) { hook = f; }
 KEEP int fire_hook(int x) { return hook(x) + 1; }
 KEEP void hooks(int x) { set_hook(f0); if (x) set_hook(f1); sink = x; }
+// A fixed read can see every indexed write covering its word, including the last word.
+Fn slots[5];
+KEEP void put_wide(unsigned i) { slots[i & 3] = f2; }
+KEEP void put_narrow(unsigned i) { slots[i & 1] = f3; }
+KEEP int fire_both(int x) { return slots[1](x) + 1; }
+KEEP int fire_last(int x) { return slots[3](x) + 1; }
+KEEP int fire_outside(int x) { return slots[4](x) + 1; }
 // Stored, and never called.
 Box forgotten;
 KEEP void remember(Fn f) { forgotten.fn = f; }
@@ -281,12 +288,21 @@ def check_stored(exe, work):
     for opt in ("O2", "Od"):
         build(work, "stored", STORED, opt, "/incremental:no")
         out = export(exe, work, "stored", f"stored-{opt}")
-        found = answers(exe, out, [*TRACKED, "branch_arg"])
-        for name, (bodies, choice, kind) in TRACKED.items():
+        tracked = TRACKED.copy()
+        # Only /O2 emits direct global reads for the constant array indices.
+        if opt == "O2":
+            tracked["fire_both"] = ({"f2", "f3"}, False, "global")
+            tracked["fire_last"] = ({"f2"}, False, "global")
+        found = answers(exe, out, [*tracked, "branch_arg", "fire_outside"])
+        for name, (bodies, choice, kind) in tracked.items():
             row, = [r for r in found[name] if not r["requested_import"]]
             assert spellings(row) == bodies, (opt, name, row)
             assert row["proof_status"] == "open" and row["runtime_choice"] == choice, (opt, name, row)
             assert {p["kind"] for p in row["pointer_paths"]} == {kind}, (opt, name, row["pointer_paths"])
+        row, = found["fire_outside"]
+        assert not row["targets"] and not row["pointer_paths"], (opt, row)
+        if opt == "O2":
+            assert row["reason"] == "global_writes_incomplete", row
         row, = found["branch_arg"]
         assert spellings(row) == {"Base::stop", "Derived::stop"} and row["proof_status"] == "open", (opt, row)
         # Storing a function is not calling it, and neither is knowing who writes to such a field.
