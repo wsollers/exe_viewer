@@ -826,14 +826,24 @@ constexpr auto site_choices = R"sql(
 )sql";
 
 // Each import that a site can reach and the bodies its providers give it. Two
-// slots that name the same function ask for the same thing.
+// slots that name the same function ask for the same thing. SQLite computes a view
+// of several tables in full when it is the right side of a LEFT JOIN, so look up
+// the bodies of this site's imports first.
 constexpr auto imported_arms = R"sql(
-    SELECT x.source_id,x.evidence_id,x.write_id,x.argument_id,x.type_evidence_id,x.operand_site,x.table_evidence_id,
-           lower(coalesce(s.library,''))||'!'||coalesce(nullif(s.name,''),'#'||s.ordinal) AS asked,
-           b.body_id,b.module_image_id AS module_image
-    FROM external_target x JOIN import_slot s ON s.evidence_id=x.import_id
-    LEFT JOIN import_body b ON b.import_id=x.import_id
-    WHERE x.image_id=:image_id AND x.site=:site
+    WITH targets AS MATERIALIZED (
+        SELECT x.source_id,x.evidence_id,x.write_id,x.argument_id,x.type_evidence_id,x.operand_site,
+               x.table_evidence_id,x.import_id,
+               lower(coalesce(s.library,''))||'!'||coalesce(nullif(s.name,''),'#'||s.ordinal) AS asked
+        FROM external_target x JOIN import_slot s ON s.evidence_id=x.import_id
+        WHERE x.image_id=:image_id AND x.site=:site
+    ), bound AS MATERIALIZED (
+        SELECT b.import_id,b.body_id,b.module_image_id
+        FROM (SELECT DISTINCT import_id FROM targets) t
+        CROSS JOIN import_body b ON b.import_id=t.import_id
+    )
+    SELECT x.source_id,x.evidence_id,x.write_id,x.argument_id,x.type_evidence_id,x.operand_site,
+           x.table_evidence_id,x.asked,b.body_id,b.module_image_id AS module_image
+    FROM targets x LEFT JOIN bound b ON b.import_id=x.import_id
 )sql";
 constexpr auto no_imported_arms = R"sql(
     SELECT NULL AS source_id,NULL AS evidence_id,NULL AS write_id,NULL AS argument_id,NULL AS type_evidence_id,
@@ -934,24 +944,36 @@ struct CallFlow {
                 WHERE s.image_id=:image_id AND s.site=:site AND v.pure_virtual
                   AND NOT EXISTS(SELECT 1 FROM receiver_store r WHERE r.image_id=s.image_id AND r.site=s.site)
                 LIMIT 1)sql");
+        // A walk asks once per edge, so classify only the providers that it keeps.
         if (externals_recorded(db))
             externals.emplace(db, std::format(R"sql(
-                SELECT x.kind,x.import_id,s.image_id AS import_image_id,s.library,s.name AS import_name,
-                       s.ordinal,s.delay_load,s.slot AS iat_slot,x.stub,x.evidence_id,x.source_id,
+                WITH targets AS MATERIALIZED (
+                    SELECT x.kind,x.import_id,s.image_id AS import_image_id,s.library,s.name AS import_name,
+                           s.ordinal,s.delay_load,s.slot AS iat_slot,x.stub,x.evidence_id,x.source_id,
+                           x.write_id,x.argument_id,x.type_evidence_id,x.operand_site,x.table_image_id,
+                           x.class_rva,x.receiver_offset,x.address_point,x.table_evidence_id
+                    FROM external_target x JOIN import_slot s ON s.evidence_id=x.import_id
+                    WHERE x.image_id=:image_id AND x.site=:site
+                ), bound AS MATERIALIZED (
+                    SELECT b.import_id,b.body_id,b.target_image_id,b.target,b.export_id
+                    FROM (SELECT DISTINCT import_id FROM targets) t
+                    CROSS JOIN import_body b ON b.import_id=t.import_id
+                )
+                SELECT x.kind,x.import_id,x.import_image_id,x.library,x.import_name,
+                       x.ordinal,x.delay_load,x.iat_slot,x.stub,x.evidence_id,x.source_id,
                        x.write_id,x.argument_id,x.type_evidence_id,x.operand_site,x.table_image_id,
                        x.class_rva,x.receiver_offset,x.address_point,x.table_evidence_id,
-                       p.status AS provider_status,b.body_id,b.target_image_id,b.target,b.export_id
-                FROM external_target x JOIN import_slot s ON s.evidence_id=x.import_id
-                JOIN import_provider p ON p.import_id=x.import_id
-                LEFT JOIN import_body b ON b.import_id=x.import_id
-                WHERE x.image_id=:image_id AND x.site=:site {}
-                ORDER BY s.library,s.name,s.ordinal,x.import_id,x.kind,x.evidence_id,x.source_id,
+                       (SELECT p.status FROM import_provider p WHERE p.import_id=x.import_id) AS provider_status,
+                       b.body_id,b.target_image_id,b.target,b.export_id
+                FROM targets x LEFT JOIN bound b ON b.import_id=x.import_id
+                {}
+                ORDER BY x.library,x.import_name,x.ordinal,x.import_id,x.kind,x.evidence_id,x.source_id,
                          x.type_evidence_id,x.operand_site,x.table_evidence_id,x.receiver_offset,
                          x.write_id,x.argument_id,b.export_id,b.body_id)sql",
-                                              edge ? R"sql(AND (b.body_id=:target_body_id OR
+                                              edge ? R"sql(WHERE b.body_id=:target_body_id OR
                   EXISTS(SELECT 1 FROM import_slot e WHERE e.evidence_id=:external_import_id
-                         AND e.library IS s.library COLLATE NOCASE AND e.name IS s.name
-                         AND e.ordinal IS s.ordinal)))sql"
+                         AND e.library IS x.library COLLATE NOCASE AND e.name IS x.import_name
+                         AND e.ordinal IS x.ordinal))sql"
                                                    : ""));
         if (externals)
             boundary.emplace(db, std::format(R"sql(

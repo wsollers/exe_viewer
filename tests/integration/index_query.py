@@ -7,6 +7,8 @@ from pathlib import Path
 import sqlite3
 import subprocess
 
+from index_query_external_targets import check_external_target_queries
+
 
 def check_queries(exe, output):
     image = "image-1"
@@ -282,3 +284,4 @@ def check_queries(exe, output):
         assert second[1]["query_complete"] == (len(definitions) == 2)
         for rows, summary in rejected:
             assert not rows and summary["status"] == "error" and not summary["query_complete"]
+    check_external_target_queries(exe)
