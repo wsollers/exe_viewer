@@ -1810,6 +1810,15 @@ A full export reports `plan`, `extract`, `finish_shards`, `merge`, `associate`,
 `resolve_calls`, `validate`, `digest`, `publish`, in order. `--shard K/N`
 stops after `finish_shards`; a separate `merge` skips `extract` and `finish_shards`.
 
+An import or forwarder names an export either by name or by ordinal. SQLite
+chooses an index for each arm of such an `OR` from the terms in that arm only,
+so `import_body`, the forwarder walk and the related views repeat the module and
+the key in both arms. With the module outside the `OR`, every import would read
+all exports of its module, and a single DLL with many exports could dominate
+`resolve_calls`. Keep this form when you add a join on a name or an ordinal. An
+index published before this change keeps its old views; export it again to get
+the new ones. The rows, the logical digest and schema version 3 are unchanged.
+
 `manifest.json` records the producer, inputs, per-shard hashes, logical digest,
 SQLite SHA-256, normalized `counts` and a per-image `coverage` array. Its raw counts
 use the reader's family names (`pdb.tpi`, `pdb.line`, `dwarf.ranges`, etc.); see

@@ -756,12 +756,18 @@ CREATE VIEW linked_export AS
  SELECT b.target_image_id AS image_id,m.name AS module_name,i.machine,b.name,b.ordinal,b.raw_target,
         b.thunk_id,b.target,b.body_id,b.export_id,b.module_image_id,b.source_id,b.verified
  FROM module m JOIN image i ON i.id=m.image_id JOIN export_binding b ON b.module_image_id=m.image_id;
+-- SQLite picks an index for each arm of an OR from that arm's terms alone. Here
+-- and in the views below, repeat every indexed term in each arm and leave none
+-- outside. Otherwise each import reads all exports of its module. CROSS JOIN
+-- keeps the exports from driving the join.
 CREATE VIEW import_body AS
- SELECT s.image_id,s.evidence_id AS import_id,e.image_id AS target_image_id,e.export_id,e.raw_target,
+ SELECT s.image_id,s.evidence_id AS import_id,e.target_image_id,e.export_id,e.raw_target,
         e.thunk_id,e.target,e.body_id,e.module_image_id,e.source_id,e.verified
  FROM import_slot s JOIN image i ON i.id=s.image_id AND i.format='PE' AND i.status='matched'
- JOIN linked_export e ON e.module_name=s.library AND e.machine=i.machine AND
-      ((s.ordinal IS NULL AND s.name<>'' AND s.name=e.name) OR s.ordinal=e.ordinal);
+ JOIN module m ON m.name=s.library JOIN image p ON p.id=m.image_id AND p.machine=i.machine
+ CROSS JOIN export_binding e
+   ON (e.module_image_id=m.image_id AND s.ordinal IS NULL AND s.name<>'' AND e.name=s.name)
+   OR (e.module_image_id=m.image_id AND e.ordinal=s.ordinal);
 CREATE VIEW import_binding AS
  SELECT c.image_id,c.site,c.import_id,b.target_image_id,b.export_id,b.raw_target,b.thunk_id,b.target,
         b.body_id,b.module_image_id,b.source_id,b.verified
@@ -786,10 +792,14 @@ CREATE VIEW import_provider AS
           WHEN EXISTS(SELECT 1 FROM import_body b WHERE b.import_id=s.evidence_id) THEN 'candidate'
           WHEN NOT EXISTS(SELECT 1 FROM module m JOIN image p ON p.id=m.image_id WHERE m.name=s.library
                           AND p.status='matched' AND p.format=i.format AND p.machine=i.machine) THEN 'unverified'
-          WHEN EXISTS(SELECT 1 FROM module m JOIN export_forward f ON f.image_id=m.image_id WHERE m.name=s.library
-                      AND ((s.ordinal IS NULL AND f.name=s.name) OR f.ordinal=s.ordinal)) THEN 'forwarder_not_resolved'
-          WHEN EXISTS(SELECT 1 FROM module m JOIN root r ON r.image_id=m.image_id AND r.kind='export'
-                      WHERE m.name=s.library AND ((s.ordinal IS NULL AND r.name=s.name) OR r.ordinal=s.ordinal))
+          WHEN EXISTS(SELECT 1 FROM module m CROSS JOIN export_forward f
+                        ON (f.image_id=m.image_id AND s.ordinal IS NULL AND f.name=s.name)
+                        OR (f.image_id=m.image_id AND f.ordinal=s.ordinal)
+                      WHERE m.name=s.library) THEN 'forwarder_not_resolved'
+          WHEN EXISTS(SELECT 1 FROM module m CROSS JOIN root r
+                        ON (r.image_id=m.image_id AND r.kind='export' AND s.ordinal IS NULL AND r.name=s.name)
+                        OR (r.image_id=m.image_id AND r.kind='export' AND r.ordinal=s.ordinal)
+                      WHERE m.name=s.library)
             THEN 'export_body_not_identified'
           ELSE 'export_not_found' END AS status
  FROM import_slot s JOIN image i ON i.id=s.image_id;
@@ -818,6 +828,8 @@ CREATE VIEW loader_answer AS
       (SELECT count(*) FROM export_binding x WHERE x.source_id=p.export_id)=1;
 -- Every file that could satisfy an import: supplied files with the requested
 -- name (context_id is NULL), and files that a context lists under that name.
+-- Separate name and ordinal lookups also use their indexes in an aggregate query,
+-- where an OR falls back to a scan.
 CREATE VIEW loader_candidate AS
  WITH files AS (
    SELECT s.evidence_id AS import_id,s.name,s.ordinal,NULL AS context_id,'module_name' AS basis,
@@ -835,10 +847,15 @@ CREATE VIEW loader_candidate AS
         CASE WHEN i.id IS NOT NULL THEN i.status='matched' AND length(i.sha256)=64
              AND i.sha256 IS i.expected_sha256 END AS image_pinned,
         CASE WHEN i.id IS NOT NULL THEN
-          EXISTS(SELECT 1 FROM root r WHERE r.image_id=f.image_id AND r.kind='export'
-                 AND ((f.ordinal IS NULL AND r.name=f.name) OR r.ordinal=f.ordinal))
-          OR EXISTS(SELECT 1 FROM export_forward x WHERE x.image_id=f.image_id
-                    AND ((f.ordinal IS NULL AND x.name=f.name) OR x.ordinal=f.ordinal)) END AS export_recorded
+          EXISTS(SELECT 1 FROM root r
+                 WHERE r.image_id=f.image_id AND r.kind='export' AND f.ordinal IS NULL AND r.name=f.name
+                 UNION ALL
+                 SELECT 1 FROM root r WHERE r.image_id=f.image_id AND r.kind='export' AND r.ordinal=f.ordinal)
+          OR EXISTS(SELECT 1 FROM export_forward x
+                    WHERE x.image_id=f.image_id AND f.ordinal IS NULL AND x.name=f.name
+                    UNION ALL
+                    SELECT 1 FROM export_forward x WHERE x.image_id=f.image_id AND x.ordinal=f.ordinal)
+        END AS export_recorded
  FROM files f LEFT JOIN image i ON i.id=f.image_id;
 CREATE VIEW dynamic_binding AS
  SELECT p.image_id,p.site,p.evidence_id AS source_id,d.site AS lookup_site,d.name_id,
