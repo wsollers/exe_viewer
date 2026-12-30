@@ -230,6 +230,8 @@ if(Python3_Interpreter_FOUND)
       COMMAND ${Python3_EXECUTABLE} -B ${CMAKE_CURRENT_SOURCE_DIR}/integration/build_index.py
               $<TARGET_FILE:peelf_index> $<TARGET_FILE:peelf_callgraph_fixture>
               "${PEELF_CALLGRAPH_FIXTURE_PDB_PATH}")
+    add_test(NAME BuildIndex.ImportBinding
+      COMMAND ${Python3_EXECUTABLE} -B ${CMAKE_CURRENT_SOURCE_DIR}/integration/index_import_binding.py)
   endif()
   add_executable(peelf_operation_examples contracts/operation_examples.cpp)
   target_compile_features(peelf_operation_examples PRIVATE cxx_std_23)
