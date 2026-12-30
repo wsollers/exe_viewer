@@ -722,25 +722,48 @@ pointer type is recorded separately from the class of a member function.
 records a specific complete-object displacement and the signed `vbtable` entry
 used to establish it. Do not reuse that offset for a different complete object.
 
+### Saved virtual targets
+
 On Windows x64, `receiver_paths` includes the `vfptr_load`, `slot_load` and
 `spill` instruction RVAs. A private store need not invalidate a matching global
 or field read. A saved slot can survive an intervening argument call when a
 fixed allocation and a bounded outgoing area put it outside shadow space and
 stack arguments. The bound uses a complete Win64 signature or the first named
 RSP local in a matched fixed PDB frame. A probed allocation requires a matching
-frame size. An address taken below the saved word can expose a pointer field
-inside a larger object. In that case only a direct use of the word in a
-matched frame at a unique, non-pointer PDB member call with an implicit
-receiver supports a compiler-temporary inference. Taking the address of the
-word itself rules it out even there. A saved slot survives a branch such as
-`p->f(a ? b : c)` if every path keeps the same word. Overlap, an unbounded write
-on any path or a loop can discard the chain. A reload from a global or exposed receiver
-home after a call identifies a location, **not** the same object. It also
-requires the independent member-site evidence above. The saved target supports candidates
-from the site type, not an incoming `receiver_entry` binding or an exact edge.
+frame size. A branch such as `p->f(a ? b : c)` must preserve the same saved
+word on every path.
+
+Taking the address of a containing struct can expose a pointer field. With
+an unknown index, the stack displacement in `&buffer[i]` alone cannot rule
+out overlap with a saved word. Forming the address is not a write, but a
+helper can use it to change the word. A reload from a global, field or
+exposed stack home can also identify a location without identifying the
+same object. To recover a candidate despite such uncertainty, the indirect
+call must use the saved word directly in a matching frame, with a unique,
+complete PDB member-call signature that records a receiver, not a function
+pointer. This does not prove the saved value survived or narrow the receiver
+set. An overlapping write, an indexed store that could reach the word, or
+exposing the whole frame to a callee discards this evidence.
+
+On Win64, adding or subtracting a constant from a tracked frame address
+exposes the word it reaches, including in loops. For a target saved at
+`rsp + 40`, moving a pointer from `rsp + 64` back by 24 bytes and passing it
+to a helper exposes the target itself; moving it back by 8 does not. Look
+for `kind:"frame_address"` in `abi_inputs`, not a load of the word. Tracking
+does not cover `cmov`, `xchg` or a join of different frame addresses.
+
+For example, in the [spill fixture](../../tests/integration/index_spills.py)
+`Runner::several` calls `task->one(help(help(help(i))))` in a loop that also
+passes `&b[i]` to `fill`. With the DLL omitted, `call-targets` lists
+`Local::one` in `targets` and the imports for `Task::one` and `Plan::one`
+in `external_targets`. The saved target supports candidates, not an incoming
+`receiver_entry` binding or an exact edge. `proof_status` stays `open`.
+
+### Adjusted receivers
 
 Schema 3 stores equivalent layout searches once. `virtual_set` keys a search by
-**calling image, decorated identity and slot byte offset**. `virtual_option`
+**calling image, decorated identity, slot byte offset, receiver adjustment
+and enclosing class**. `virtual_option`
 retains the table's image (`table_image_id`), concrete class, subobject
 displacement, table, slot, and the image, address and body of the target
 (`target_image_id`, `target`, `body_id`). The two images differ when the slot
@@ -752,6 +775,45 @@ to a set. A set may be empty; it is not a proof. Its `set_id` is local to this
 publication. Never use the raw options as a site's answers: constructor stores
 can restrict them, and different signatures can reach the same slot.
 
+On MSVC x64, a virtual method can receive a pointer to a secondary base.
+The same slot in the primary table may name an unrelated method. Keep three
+byte offsets separate:
+
+| Field | Measured from |
+|---|---|
+| `site_types[].receiver_adjustment`, `argument_signatures[].receiver_adjustment` | The start of the class named by the CodeView member signature. Zero means unadjusted; null means no adjustment was recorded. |
+| `receiver_paths[].receiver_offset` | The start of the particular complete object whose table was found. |
+| `receiver_paths[].byte_offset` | The address point of that table, not the object or the stack. |
+
+In `index_receiver_places.py`, `D` inherits from `A` and `B`. The `B`
+subobject starts 16 bytes into `D`. `D::b0` calls `b1` at byte offset 8
+in that subobject's table. The fixture lists `D::b1`, `D2::b1`, `D3::b1`
+and `Y1::b1`, not `D::a1` at byte offset 8 in the primary table.
+
+The index locates the subobject separately in each complete class. Distinct
+copies of a nonvirtual base can contribute at different offsets. A virtual
+base can move, so its position needs the complete object's layout. Without
+RTTI (`/GR-`), PDB records can establish only fixed nonvirtual positions.
+Duplicate class descriptions, repeated placements at the same offset,
+cycles, out-of-bounds bases or conflicting layouts can leave a class
+unresolved with `subobject_not_identified`. Other classes can still contribute.
+
+A CodeView site type with no recorded adjustment selects no table. Neither
+does one that contradicts a known offset within the caller's object, even
+if the record says zero. The signature can still appear in `site_types`.
+The decoder does not follow a receiver adjustment made by `add rcx, imm`;
+virtual-base calls can also lack a recovered slot under `/Od`. An adjusted
+lookup never falls back to the primary table, uses
+[caller narrowing](#narrowing-by-the-calling-class) or establishes a
+`receiver_tables` proof.
+
+`debug_signature.receiver_adjustment` appears in `function_type` and
+`site_type`. It is null for DWARF; ELF lookup is unchanged. The manifest
+schema version and SQLite `user_version` remain 3, but the new columns and
+`virtual_set` key change logical digests. Earlier schema 3 publications
+still answer call queries but omit the new field. Re-export with fresh
+shards into a new directory; querying an old index does not correct its targets.
+
 ### Narrowing by the calling class
 
 An MSVC site type names the class that **declares** the method. For
@@ -762,14 +824,20 @@ calling class, and `excluded_tables` counts the tables left out. `call-targets`
 and the other call queries show the same facts for the site:
 
 ```json
-"receiver_limits": [{"type_evidence_id": "image-1:e:42", "declared_class": ".?AUBase@@",
-  "enclosing_class": ".?AULeft@@", "table_count": 8, "excluded_tables": 12}]
+{"receiver_limits": [{"type_evidence_id": "image-1:e:42", "declared_class": ".?AUBase@@",
+  "enclosing_class": ".?AULeft@@", "table_count": 8, "excluded_tables": 12}]}
 ```
+
+`table_count` counts distinct tables kept, not distinct implementations. In
+the [receiver fixture](../../tests/integration/index_receiver_limits.py),
+`Left::run` can still reach the inherited `Base::step` and the override in
+`Behind`, where `Left` is the second base. It does not list `Right::step`.
 
 The caller can be a member function or a free function whose first parameter
 is a pointer to the class. All of these must hold:
 
-- `receiver_entry` shows that the receiver is unchanged since the entry.
+- The search has zero adjustment and `receiver_entry` shows that the receiver
+  is unchanged since the entry.
 - The caller has one function type, and its class has one RTTI descriptor and a
   complete base list. The declared class is at offset 0 in it.
 - Every folded owner of the caller has typed the call. The site then keeps
@@ -1028,9 +1096,19 @@ nothing. It needs matching decorated class names from the PDB for `this` or the
 first parameter, in one image. It never counts as a callback invocation or as a
 runtime choice. Fields at the same offset of another class do not match.
 
-`runtime_choice` needs more than two values. Two callers that each pass their own
-object give `caller_input`. Two stores to one global do not: they show
-what the word can hold, not that a call uses both.
+Two possible values alone do not establish `runtime_choice`. Two callers that
+each pass their own object can give `caller_input`. Two stores to one global
+do not: they show what the word can hold, not that a call uses both.
+
+For a fixed word in image memory, the search considers table bases no farther
+back than the widest recorded table span (`last - base`) in that image. A write
+matches only if the word falls on its stride and is no later than `last`.
+In the optimized [pointer fixture](../../tests/integration/index_pointer_paths.py),
+`put_wide` can write `f2` to any of slots 0 through 3 and `put_narrow` can
+write `f3` to slot 0 or 1.
+`fire_both` reads slot 1 and lists both candidates; `fire_last` reads slot 3
+and lists only `f2`. `fire_outside` reads slot 4 and gets neither. These fixed
+reads have `kind:"global"` on any paths found and stay open.
 
 In the same file, `check_stored` has a case for each rule. `any_box` is called
 from `box0` and `box1` with different objects and lists `f0` and `f1` as a
@@ -1112,9 +1190,10 @@ For MSVC virtual calls, keep three questions separate:
    supported construction paths. Neither one compatible body nor a closed
    static set identifies the live object or proves that the call ran.
 
-An unresolved site with `reason:"receiver_table_not_recorded"` has a known class,
-but no listed image has a table for it or for a recorded subclass. Add the image
-that defines the class. This is separate from the warning below. With
+An unresolved site with `reason:"receiver_table_not_recorded"` has a known class
+but no identified table for the relevant receiver. Check whether the image
+defining the class is missing or the base could not be placed. This is separate
+from the warning below. With
 `reason:"receiver_slot_not_resolved"` there is a table, but none of its possible
 slots leads to a known destination. Read
 [`unresolved_receivers`](#virtual-alternatives-without-a-body).
@@ -1154,8 +1233,10 @@ then use its `site` in `call-targets` for the signature and ABI details.
 {"request":"stack","scope":"image-1","question":"callees-of","name":"stacked","gap_detail":"grouped"}
 ```
 
-Static members need not have an object argument. `implicit_receiver` is the
-stronger evidence for an unadjusted incoming receiver. A qualified DWARF
+Static members need not have an object argument. For CodeView, `implicit_receiver`
+identifies an unadjusted receiver. A nonzero
+[`receiver_adjustment`](#adjusted-receivers) also records an object argument,
+but leaves `implicit_receiver` false. A qualified DWARF
 identity or compatible pointer parameter can support an ELF alternative when
 the decoder independently preserves the receiver. A naked display name cannot.
 
@@ -1428,11 +1509,11 @@ one of four things: a body in `targets`, an import in `external_targets`, a
 | Field | Meaning |
 |---|---|
 | `unresolved_slot_count` | Distinct slots of recorded tables without a known destination. |
-| `unrecorded_class_count` | Distinct classes the receiver type admits, but without a table here. |
+| `unrecorded_class_count` | Distinct class names on unresolved rows without table evidence, including receivers whose position could not be established. |
 | `unresolved_receivers` | One row per slot or class, in `call-targets` and other site results. Graph edges and paths carry only the two counts. |
 
-`reason` says what is missing. Each row has the class name, the subobject and,
-where they are known, the table, the slot, the address it holds and the public
+`reason` says what is missing. Each row has the class name and, where known,
+the subobject, the table, the slot, the address it holds and the public
 names of that address (`target_names`).
 
 | `reason` | What is known |
@@ -1442,7 +1523,8 @@ names of that address (`target_names`).
 | `thunk_conflict`, `thunk_target_not_identified` | The slot leads to a thunk whose destination is contradictory or unknown. |
 | `slot_not_recorded`, `slot_target_not_recorded` | The table has no record at this offset, or the slot has no address. |
 | `table_not_decoded` | The class has a table at `address_point`, but its slots could not be read. `receiver_table_missing` warns about the same table. |
-| `class_table_not_recorded` | No listed image has a table for the class (PE only). |
+| `class_table_not_recorded` | No listed image has a recorded table at the expected position in the class (PE only). |
+| `subobject_not_identified` | The class is known, but the [adjusted receiver](#adjusted-receivers) could not be placed. `receiver_offset` is null, not zero. This is not evidence that the class has no table. |
 
 **A class without a table is not a proven target.** It can be abstract, so that
 no object of it exists. If it takes its constructor, destructor or table from a
@@ -1468,8 +1550,8 @@ A call through `Base*` where only the slot of `Quiet` is unresolved:
 An adjusting thunk that ends in a jump through an import slot is followed to the
 import, if its debug record and the decoded jump agree.
 
-Not covered: ELF classes without a table, and classes reached through a virtual
-base whose displacement is unknown. Older indexes omit all three fields.
+ELF classes without a table are not covered. An unknown virtual-base displacement
+can still hide alternatives. Indexes predating unresolved receivers omit all three fields.
 [`index_missing_targets.py`](../../tests/integration/index_missing_targets.py)
 shows unknown bodies, ambiguous imports and missing classes.
 
