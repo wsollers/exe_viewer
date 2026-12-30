@@ -347,6 +347,40 @@ def check_provider_metadata(call, produce, request, root, elf):
         assert db.execute("SELECT raw_target FROM import_body WHERE image_id='pressure'").fetchall() == [
             (f"{stubs:016x}",)]
 
+    # Same DLL name and machine, different forwarders for the requested ordinal.
+    # Each forwarded key can land in either DLL, with a separate probe cap per file.
+    dual = client.copy()
+    for slot in (0x4b0, 0x4e8):
+        struct.pack_into("<Q", dual, slot, (1 << 63) | 65535)
+    (root / "dual.exe").write_bytes(dual)
+    copies = [dict(id="dual", path="dual.exe")]
+    for folder, filename, forward in (("left", "stubs.dll", "stubs.Wanted"),
+                                      ("right", "STUBS.DLL", f"stubs.#{len(entries) - 1}")):
+        copy = data.copy()
+        struct.pack_into("<I", copy, opt + 116, 0x40)
+        struct.pack_into("<24s", copy, 0x528, forward.encode("ascii"))
+        struct.pack_into("<I", copy, 0x540 + 4 * (len(entries) - 1), 0x2128)
+        (root / folder).mkdir()
+        (root / folder / filename).write_bytes(copy)
+        copies.append(dict(provider, id=folder, path=f"{folder}/{filename}"))
+    # The manifest hash changes with order. Compare the actual bindings and coverage.
+    for threads, items in ((1, copies), (4, copies[::-1])):
+        write(items)
+        both, _ = produce(f"provider-copies-{threads}", "--mode", "functions", "--threads", str(threads),
+                          inputs=inputs)
+        with database(both) as db:
+            assert set(db.execute("""SELECT image_id,read,emitted,complete FROM family_status
+                WHERE family='stub_probes' AND image_id IN ('left','right')""")) == {
+                (image, limit, 3, 0) for image in ("left", "right")}
+            assert set(db.execute("SELECT image_id FROM gap WHERE code='provider_probe_limit'")) == {
+                ("left",), ("right",)}
+            assert db.execute("""SELECT module_image_id,target_image_id,raw_target,target,verified
+                FROM import_binding WHERE image_id='dual' ORDER BY module_image_id,target_image_id""").fetchall() == [
+                (source, dest, f"{rva:016x}", target, 0)
+                for source, rva in (("left", wanted), ("right", delayed)) for dest in ("left", "right")]
+            assert db.execute("""SELECT b.body_id FROM import_slot s LEFT JOIN import_body b
+                ON b.import_id=s.evidence_id WHERE s.image_id='dual' AND s.ordinal=65535""").fetchall() == [(None,)]
+
     # outer -> client -> proxy!#1 -> ... -> the last ordinal in stubs.dll.
     # The next ordinal needs 33 hops; another goes to an unrelated capped DLL.
     proxy = bytearray((root / "static.exe").read_bytes()) + bytearray(0x400)
