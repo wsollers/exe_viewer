@@ -68,8 +68,8 @@ std::optional<ExportModule> read_links(const Input& in, const std::set<std::stri
 } // namespace
 
 std::vector<std::shared_ptr<const ExportRequests>> export_requests(const Plan& plan) {
-    std::vector<std::shared_ptr<const ExportRequests>> result(
-        plan.images.size(), std::make_shared<ExportRequests>());
+    std::vector<std::shared_ptr<const ExportRequests>> result(plan.images.size(),
+                                                              std::make_shared<ExportRequests>());
     if (std::ranges::none_of(plan.images, &Input::metadata))
         return result;
     std::set<std::string> supplied;
@@ -81,12 +81,11 @@ std::vector<std::shared_ptr<const ExportRequests>> export_requests(const Plan& p
     for (const auto& in : plan.images)
         modules.push_back(read_links(in, supplied, links));
     // Images of one module share its requests.
-    const auto requests = std::make_shared<std::map<ExportModule, ExportRequests>>(
-        follow_export_requests(links));
+    const auto requests =
+        std::make_shared<std::map<ExportModule, ExportRequests>>(follow_export_requests(links));
     for (std::size_t i = 0; i < modules.size(); ++i)
         if (modules[i] && plan.images[i].metadata)
-            result[i] =
-                std::shared_ptr<const ExportRequests>(requests, &requests->at(*modules[i]));
+            result[i] = std::shared_ptr<const ExportRequests>(requests, &requests->at(*modules[i]));
     return result;
 }
 } // namespace peelf::index
