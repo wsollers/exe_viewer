@@ -1502,7 +1502,7 @@ void extract(const Options& opts, const Plan& plan, Writers& out) {
             Number unlimited{};
             const auto& in = images[index];
             const auto position = static_cast<std::size_t>(&in - plan.images.data());
-            Collector(plan, in, requests[position], writer,
+            Collector(plan, in, *requests[position], writer,
                       opts.max_records ? remaining : unlimited, opts.max_records)
                 .run();
         });

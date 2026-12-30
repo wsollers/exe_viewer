@@ -18,6 +18,8 @@ class IBinaryImage;
 }
 
 namespace peelf::index {
+struct ExportRequests;
+
 std::string hex(std::uint64_t);
 std::optional<std::string> address(std::optional<std::uint64_t>);
 
@@ -42,8 +44,7 @@ struct Input {
 
     // Whether the file agrees with the pins that the manifest gives.
     bool matches(std::string_view actual) const {
-        return (expected.empty() || expected == digest) &&
-               (identity.empty() || identity == actual);
+        return (expected.empty() || expected == digest) && (identity.empty() || identity == actual);
     }
 };
 
@@ -95,6 +96,10 @@ struct ImageWriter {
     void add(unsigned shard, std::function<void(Database&)> write);
 };
 
+// One entry per image of the plan, empty for an image that is extracted in full.
+// The result depends only on the supplied files and their settings, not on their
+// order, so each shard process selects the same probes.
+std::vector<std::shared_ptr<const ExportRequests>> export_requests(const Plan&);
 void extract(const Options&, const Plan&, Writers&);
 void associate(Database&, bool functions);
 void associate_object_lines(Database&, const Plan&);

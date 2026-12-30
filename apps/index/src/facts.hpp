@@ -2,9 +2,9 @@
 #pragma once
 
 #include "export.hpp"
-#include "export_requests.hpp"
 
 #include <peelf/analysis/graphs/class_facts.hpp>
+#include <peelf/analysis/graphs/export_requests.hpp>
 #include <peelf/analysis/graphs/image_facts.hpp>
 #include <peelf/analysis/graphs/transfers.hpp>
 #include <peelf/symbols/index/records.hpp>

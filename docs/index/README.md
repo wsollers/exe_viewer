@@ -312,9 +312,13 @@ Exports that the supplied images import are probed first, by name or ordinal:
 
 An import is followed through up to 32 forwarders in the supplied modules, with
 the same file name, machine, name and ordinal rules that later bind it. When a
-requested stub jumps to another stub, the rest of that chain comes next. Within
-a group the lowest address comes first, so the choice does not depend on
-manifest order, threads or shards.
+requested stub jumps to another stub, the rest of that chain comes next. Images
+with the same file name and machine share these requests, but each has its own
+limit and results.
+
+Within each of the two imported groups the lowest address comes first. Other
+candidates are kept in the order they are found until the limit is full, then
+probed by address. Neither choice depends on manifest order, threads or shards.
 
 The order adds no evidence. An import binds only if its export or jump chain
 reaches a recorded body; otherwise it keeps its reason and gap. Names passed to
