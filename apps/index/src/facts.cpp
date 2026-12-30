@@ -522,24 +522,25 @@ bool FactWriter::signature(const CallSignature& sig, const std::string& location
     }
     names += ']';
     const auto shard = unit_shard(unit);
-    const auto signature_id = write(
-        shard, location,
-        "INSERT INTO debug_signature VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-        instance(function), std::string(site ? "site" : "function"),
-        site ? address(site->site) : Text{}, site ? address(site->return_site) : Text{},
-        site ? Text(site->origin) : Text{}, site ? site->tail : std::optional<bool>{}, sig.type_id,
-        sig.convention, sig.return_type, sig.class_name, sig.parameter_count,
-        sig.parameter_count || !sig.parameters.empty() ? Text(std::move(params)) : Text{},
-        sig.member, sig.pointer, sig.variadic,
-        sig.parameter_names.empty() ? Text{} : Text(std::move(names)),
-        sig.object_name.empty() ? Text{} : Text(sig.object_name),
-        sig.parameter_name_basis.empty() ? Text{} : Text(sig.parameter_name_basis),
-        sig.class_unique_name.empty() ? Text{} : Text(sig.class_unique_name),
-        sig.class_type_id.empty() ? Text{} : Text(sig.class_type_id),
-        sig.first_pointee_unique_name.empty() ? Text{} : Text(sig.first_pointee_unique_name),
-        sig.first_pointee_name.empty() ? Text{} : Text(sig.first_pointee_name),
-        sig.first_pointee_type_id.empty() ? Text{} : Text(sig.first_pointee_type_id),
-        sig.implicit_receiver);
+    const auto signature_id =
+        write(shard, location,
+              "INSERT INTO debug_signature "
+              "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+              instance(function), std::string(site ? "site" : "function"),
+              site ? address(site->site) : Text{}, site ? address(site->return_site) : Text{},
+              site ? Text(site->origin) : Text{}, site ? site->tail : std::optional<bool>{},
+              sig.type_id, sig.convention, sig.return_type, sig.class_name, sig.parameter_count,
+              sig.parameter_count || !sig.parameters.empty() ? Text(std::move(params)) : Text{},
+              sig.member, sig.pointer, sig.variadic,
+              sig.parameter_names.empty() ? Text{} : Text(std::move(names)),
+              sig.object_name.empty() ? Text{} : Text(sig.object_name),
+              sig.parameter_name_basis.empty() ? Text{} : Text(sig.parameter_name_basis),
+              sig.class_unique_name.empty() ? Text{} : Text(sig.class_unique_name),
+              sig.class_type_id.empty() ? Text{} : Text(sig.class_type_id),
+              sig.first_pointee_unique_name.empty() ? Text{} : Text(sig.first_pointee_unique_name),
+              sig.first_pointee_name.empty() ? Text{} : Text(sig.first_pointee_name),
+              sig.first_pointee_type_id.empty() ? Text{} : Text(sig.first_pointee_type_id),
+              sig.implicit_receiver, std::optional<std::int64_t>(sig.receiver_adjustment));
     auto rows = layout(sig, abi_);
     const bool registers = abi_ == X64Abi::windows && sig.convention == "__cdecl" && !sig.pointer &&
                            !sig.variadic && sig.parameter_count &&
@@ -582,7 +583,7 @@ Win64CallBounds FactWriter::call_bounds(const IBinaryImage& image,
     }
     const auto local = site_bounds_.find(site);
     if (local != site_bounds_.end()) {
-        bounds.implicit_member_call = local->second.implicit_member_call;
+        bounds.member_call = local->second.member_call;
         if (local->second.outgoing)
             bounds.outgoing_bytes = local->second.outgoing;
     }
@@ -631,10 +632,12 @@ void FactWriter::call_site(const DebugCallSite& row) {
     if (abi_ == X64Abi::windows && row.site) {
         const auto bound = row.complete_signature ? outgoing_area(row.signature) : std::nullopt;
         const bool member = row.complete_signature && !row.function.empty() &&
-                            row.signature.implicit_receiver && !row.signature.pointer;
+                            (row.signature.implicit_receiver ||
+                             row.signature.receiver_adjustment.value_or(0) != 0) &&
+                            !row.signature.pointer;
         const auto [it, unique] = site_bounds_.try_emplace(*row.site, SiteBounds{bound, member});
         if (!unique) {
-            it->second.implicit_member_call = false;
+            it->second.member_call = false;
             if (it->second.outgoing != bound)
                 it->second.outgoing.reset();
         }

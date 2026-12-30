@@ -41,9 +41,13 @@ struct CodeLoop {
     bool opaque{};         // The stack pointer moves, or a bound was reached.
     bool aliased{};        // A store that no frame offset bounds, or too many effects.
     bool exposes{};        // The stack pointer is copied or its address is formed.
-    bool escapes{};        // The same, at no single known offset.
+    bool escapes{};        // The same, at no known offset.
+    // Registers whose value at the start of the loop, plus an unknown distance,
+    // is an address that the loop forms. A scaled one can be anywhere.
+    std::uint16_t indexes{}, scales{};
     std::vector<Store> stores;
-    std::vector<Store> frames; // Addresses formed from a register plus an offset.
+    // Addresses at a known distance from what a register holds at that start.
+    std::vector<Store> frames;
     std::vector<Call> calls;
 };
 
@@ -166,6 +170,23 @@ struct HandlerExposure {
     return insn.id == X86_INS_CMPXCHG || insn.id == X86_INS_XLATB;
 }
 
+// How far an instruction moves the address in its register operand.
+[[nodiscard]] inline std::optional<std::int64_t> x64_register_step(const cs_insn& insn) {
+    const auto& x = insn.detail->x86;
+    if (!x.op_count || x.operands[0].type != X86_OP_REG || x.operands[0].size != 8)
+        return {};
+    if (insn.id == X86_INS_INC || insn.id == X86_INS_DEC)
+        return insn.id == X86_INS_INC ? 1 : -1;
+    if (x.op_count != 2 || x.operands[1].type != X86_OP_IMM ||
+        !std::in_range<std::int32_t>(x.operands[1].imm))
+        return {};
+    if (insn.id == X86_INS_ADD)
+        return x.operands[1].imm;
+    if (insn.id == X86_INS_SUB)
+        return -x.operands[1].imm;
+    return {};
+}
+
 // One instruction that writes a counted run of memory.
 [[nodiscard]] inline bool x64_repeated_store(const cs_insn& insn) {
     const auto& x = insn.detail->x86;
@@ -209,10 +230,53 @@ class CodePaths {
     struct Effect {
         Rva site{};
         std::uint16_t registers{}, spans{};
-        bool stack{}, exposes{}, escapes{}, aliased{}, stores{}, forms{}, call{};
+        bool stack{}, exposes{}, escapes{}, aliased{}, stores{}, call{};
         CodeLoop::Store store;
         std::optional<Rva> target;
+        // A register that receives the value of another plus this distance, and
+        // plus an unknown one if the address is indexed.
+        int to{-1}, from{-1}, index{-1};
+        std::int64_t distance{};
+        bool forms{}, indexed{}, scaled{};
     };
+    // What a register can hold inside a loop: values that registers had at its
+    // start, each at a known distance, or at an unknown one for a loose base.
+    struct Origins {
+        std::array<std::pair<int, std::int64_t>, 4> known{};
+        unsigned count{};
+        std::uint16_t bases{}, loose{};
+
+        void add(int base, std::int64_t distance) {
+            const auto bit = static_cast<std::uint16_t>(1u << base);
+            const auto end = known.begin() + count;
+            bases |= bit;
+            if (std::find(known.begin(), end, std::pair{base, distance}) != end)
+                return;
+            if (count < known.size())
+                known[count++] = {base, distance};
+            else
+                loose |= bit;
+        }
+        void add(const Origins& other) {
+            for (unsigned i = 0; i < other.count; ++i)
+                add(other.known[i].first, other.known[i].second);
+            bases |= other.bases;
+            loose |= other.loose;
+        }
+        // An earlier label sees the value again after any number of rounds.
+        bool repeat(const Origins& other) {
+            auto more = other.loose;
+            for (unsigned i = 0; i < other.count; ++i)
+                if (const auto end = known.begin() + count;
+                    std::find(known.begin(), end, other.known[i]) == end)
+                    more |= static_cast<std::uint16_t>(1u << other.known[i].first);
+            const bool grown = (more & ~loose) != 0;
+            bases |= more;
+            loose |= more;
+            return grown;
+        }
+    };
+    using Held = std::array<Origins, 16>;
     enum class Kind { value, base, entry, target, frame, constant };
     struct Cell {
         Kind kind{};
@@ -538,11 +602,16 @@ class CodePaths {
                 const int from = gpr(op.mem.base);
                 const bool stack = from == 4 || gpr(op.mem.index) == 4;
                 out.exposes |= stack;
-                if (op.mem.index || op.mem.segment || x.addr_size != 8)
+                if (op.mem.segment || x.addr_size != 8)
                     out.escapes |= stack;
-                else if (from >= 0) {
+                else if (const int index = gpr(op.mem.index); from >= 0 || index >= 0) {
+                    out.to = gpr(x.operands[0].reg);
+                    out.from = from >= 0 ? from : index;
+                    out.index = index;
+                    out.distance = op.mem.disp;
                     out.forms = true;
-                    out.store = {from, op.mem.disp, 0};
+                    out.indexed = op.mem.index != X86_REG_INVALID;
+                    out.scaled = op.mem.scale != 1;
                 }
                 continue;
             }
@@ -562,6 +631,23 @@ class CodePaths {
             else {
                 out.stores = true;
                 out.store = {base, op.mem.disp, *size};
+            }
+        }
+        if (x.op_count && x.operands[0].type == X86_OP_REG && x.operands[0].size == 8 &&
+            gpr(x.operands[0].reg) >= 0 && gpr(x.operands[0].reg) != 4) {
+            const auto step = x64_register_step(insn);
+            const bool adds = insn.id == X86_INS_ADD || insn.id == X86_INS_SUB;
+            const int source =
+                x.op_count == 2 && x.operands[1].type == X86_OP_REG ? gpr(x.operands[1].reg) : -1;
+            if (step || adds) {
+                out.to = out.from = gpr(x.operands[0].reg);
+                out.index = insn.id == X86_INS_ADD ? source : -1;
+                out.distance = step.value_or(0);
+                out.forms = true;
+                out.indexed = !step;
+            } else if (insn.id == X86_INS_MOV && source >= 0) {
+                out.to = gpr(x.operands[0].reg);
+                out.from = source;
             }
         }
         out.stack = (out.registers & (1u << 4)) != 0 || insn.id == X86_INS_PUSH ||
@@ -724,10 +810,8 @@ class CodePaths {
     }
 
     void summarize(CodeLoop& loop, std::size_t& work) const {
-        std::set<std::tuple<int, std::int64_t, unsigned>> stored, formed;
-        const auto fresh_row = [](auto& seen, const CodeLoop::Store& s) {
-            return seen.emplace(s.base, s.offset, s.size).second;
-        };
+        std::set<std::tuple<int, std::int64_t, unsigned>> stored;
+        bool forms = false;
         for (auto it = std::ranges::lower_bound(effects_, loop.header, {}, &Effect::site);
              it != effects_.end() && it->site <= loop.end; ++it) {
             if (++work > max_work) {
@@ -740,18 +824,14 @@ class CodePaths {
             loop.exposes |= it->exposes;
             loop.escapes |= it->escapes;
             loop.aliased |= it->aliased;
-            if (it->stores && fresh_row(stored, it->store)) {
+            if (it->stores &&
+                stored.emplace(it->store.base, it->store.offset, it->store.size).second) {
                 if (loop.stores.size() < max_stores)
                     loop.stores.push_back(it->store);
                 else
                     loop.aliased = true;
             }
-            if (it->forms && fresh_row(formed, it->store)) {
-                if (loop.frames.size() < max_stores)
-                    loop.frames.push_back(it->store);
-                else
-                    loop.exposes = loop.escapes = true;
-            }
+            forms |= it->forms;
             if (it->call) {
                 if (loop.calls.size() < max_calls)
                     loop.calls.push_back({it->site, it->target});
@@ -759,6 +839,99 @@ class CodePaths {
                     loop.aliased = true;
             }
         }
+        if (forms && !loop.opaque && !addresses(loop, work))
+            loop.exposes = loop.escapes = true;
+    }
+
+    // The addresses that a loop can form, from what its registers held at the
+    // start. False if there are too many paths or addresses to follow.
+    [[nodiscard]] bool addresses(CodeLoop& loop, std::size_t& work) const {
+        const auto last = std::ranges::upper_bound(edges_, loop.end, {}, &Edge::target);
+        std::vector<Edge> leaves;
+        std::map<Rva, Held> labels;
+        for (auto i = 0u; i < 16; ++i)
+            labels[loop.header][i].add(static_cast<int>(i), 0);
+        for (auto e = std::ranges::lower_bound(edges_, loop.header, {}, &Edge::target); e != last;
+             ++e)
+            if (e->site >= loop.header && e->site <= loop.end) {
+                leaves.push_back(*e);
+                labels.try_emplace(e->target);
+            }
+        std::ranges::sort(leaves, {}, &Edge::site);
+        std::set<std::pair<int, std::int64_t>> formed;
+        for (bool again = true; again;) {
+            again = false;
+            Held now;
+            auto label = labels.begin();
+            auto leave = leaves.begin();
+            auto stop = std::ranges::lower_bound(stops_, loop.header);
+            // Follows the labels, jumps and stops before an instruction.
+            const auto advance = [&](Rva site) {
+                while (true) {
+                    const auto enter = label != labels.end() ? label->first : ~Rva{};
+                    const auto jump = leave != leaves.end() ? leave->site : ~Rva{};
+                    const auto halt = stop != stops_.end() ? *stop : ~Rva{};
+                    if (enter <= site && enter <= jump && enter <= halt) {
+                        for (unsigned i = 0; i < now.size(); ++i) {
+                            label->second[i].add(now[i]);
+                            now[i] = label->second[i];
+                        }
+                        ++label;
+                    } else if (jump < site && jump <= halt) {
+                        auto& held = labels.at(leave->target);
+                        for (unsigned i = 0; i < now.size(); ++i)
+                            if (leave->target > leave->site)
+                                held[i].add(now[i]);
+                            else
+                                again |= held[i].repeat(now[i]);
+                        ++leave;
+                    } else if (halt < site) {
+                        now = {};
+                        ++stop;
+                    } else {
+                        return;
+                    }
+                    ++work;
+                }
+            };
+            for (auto it = std::ranges::lower_bound(effects_, loop.header, {}, &Effect::site);
+                 it != effects_.end() && it->site <= loop.end; ++it) {
+                advance(it->site);
+                if (++work > max_work)
+                    return false;
+                Origins next;
+                if (it->to >= 0) {
+                    next = now[static_cast<unsigned>(it->from)];
+                    for (unsigned i = 0; i < next.count; ++i)
+                        next.known[i].second += it->distance;
+                }
+                for (unsigned i = 0; it->forms && i < next.count; ++i)
+                    if (formed.insert(next.known[i]).second) {
+                        if (loop.frames.size() == max_stores)
+                            return false;
+                        loop.frames.push_back({next.known[i].first, next.known[i].second, 0});
+                    }
+                if (it->indexed) {
+                    if (it->index >= 0) {
+                        const auto bases = now[static_cast<unsigned>(it->index)].bases;
+                        if (it->scaled)
+                            loop.scales |= bases;
+                        next.bases |= bases;
+                    }
+                    next.loose = next.bases;
+                    next.count = 0;
+                }
+                if (it->forms)
+                    loop.indexes |= next.loose;
+                for (unsigned i = 0; i < now.size(); ++i)
+                    if (i != 4 && ((it->registers >> i) & 1u))
+                        now[i] = {};
+                if (it->to >= 0)
+                    now[static_cast<unsigned>(it->to)] = next;
+            }
+            advance(loop.end + 1);
+        }
+        return true;
     }
 
     Cell fresh(Kind kind = Kind::value, unsigned low = 8) {

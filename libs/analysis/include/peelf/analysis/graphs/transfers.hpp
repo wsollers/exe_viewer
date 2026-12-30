@@ -115,7 +115,7 @@ struct ScanStats {
 struct Win64CallBounds {
     std::optional<std::uint32_t> frame_bytes, outgoing_bytes;
     bool register_only{};
-    bool implicit_member_call{};
+    bool member_call{};
 };
 using CallBounds = std::function<Win64CallBounds(std::uint64_t entry, std::uint64_t site,
                                                  std::optional<std::uint64_t> target)>;

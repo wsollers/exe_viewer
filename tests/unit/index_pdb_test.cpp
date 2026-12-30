@@ -694,10 +694,9 @@ TEST(IndexPdb, SeparatesRecordedThisFromExplicitArgumentsAndNeverInfersItAtASite
     widget.cstr("ns::Widget<int>");
     widget.cstr(".?AU?$Widget@H@ns@@");
     widget.align4_cv_pad();
-    const std::array types{words(0x1201u, {1u, 0x74u}),
-                           words(0x1009u, {3u, 0x1003u, 0x1002u, 0x0001'000bu, 0x1000u, 0u}),
-                           words(0x1002u, {0x1003u, 0x1000cu}),
-                           make_cv_record(0x1505u, widget.data())};
+    std::array types{words(0x1201u, {1u, 0x74u}),
+                     words(0x1009u, {3u, 0x1003u, 0x1002u, 0x0001'000bu, 0x1000u, 0u}),
+                     words(0x1002u, {0x1003u, 0x1000cu}), make_cv_record(0x1505u, widget.data())};
     msf.set_stream(2u, make_tpi_stream(types));
     CallOutput out;
     ASSERT_TRUE(visit(msf, out));
@@ -708,6 +707,7 @@ TEST(IndexPdb, SeparatesRecordedThisFromExplicitArgumentsAndNeverInfersItAtASite
     EXPECT_EQ(sig.class_unique_name, ".?AU?$Widget@H@ns@@");
     EXPECT_EQ(sig.class_type_id, "tpi:4099");
     EXPECT_TRUE(sig.implicit_receiver);
+    EXPECT_EQ(sig.receiver_adjustment, 0);
     EXPECT_EQ(sig.object_name, "this");
     EXPECT_EQ(sig.parameter_count, 1u);
     EXPECT_EQ(sig.parameters, std::vector<std::string>{"int32_t"});
@@ -716,6 +716,16 @@ TEST(IndexPdb, SeparatesRecordedThisFromExplicitArgumentsAndNeverInfersItAtASite
     EXPECT_EQ(out.sites.front().signature.class_unique_name, sig.class_unique_name);
     EXPECT_TRUE(out.sites.front().signature.object_name.empty());
     EXPECT_TRUE(out.sites.front().signature.parameter_names.empty());
+
+    // The override of a secondary base's virtual receives a pointer to that base.
+    types[1] = words(0x1009u, {3u, 0x1003u, 0x1002u, 0x0001'000bu, 0x1000u, 16u});
+    msf.set_stream(2u, make_tpi_stream(types));
+    CallOutput adjusted;
+    ASSERT_TRUE(visit(msf, adjusted));
+    ASSERT_EQ(adjusted.sites.size(), 1u);
+    EXPECT_EQ(adjusted.sites.front().signature.class_unique_name, sig.class_unique_name);
+    EXPECT_EQ(adjusted.sites.front().signature.receiver_adjustment, 16);
+    EXPECT_FALSE(adjusted.sites.front().signature.implicit_receiver);
 }
 
 TEST(IndexPdb, UsesOnlyTheRecordedClassIdentityForIdenticalAnonymousScopeNames) {

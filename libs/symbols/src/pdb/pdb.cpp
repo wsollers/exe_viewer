@@ -3281,7 +3281,7 @@ class PdbCallDecoder {
             if (owner)
                 sig.class_type_id = std::format("tpi:{}", owner);
             sig.class_name = name(owner, depth + 1u, nullptr, &sig.class_unique_name);
-            if (!sig.class_unique_name.empty() && load_u32_le(data, 20u) == 0) {
+            if (!sig.class_unique_name.empty()) {
                 std::vector<std::uint8_t> object;
                 const auto ptr = tpi_.lookup(load_u32_le(data, 8u), object);
                 if (ptr.kind == kLfPointer && ptr.data.size() >= 8u &&
@@ -3292,7 +3292,14 @@ class PdbCallDecoder {
                         if (mod.kind == kLfModifier && mod.data.size() >= 6u)
                             id = load_u32_le(mod.data, 0u);
                     }
-                    sig.implicit_receiver = id == owner;
+                    // Either record can be the forward reference of the class.
+                    std::string pointee;
+                    if (id != owner)
+                        static_cast<void>(name(id, depth + 1u, nullptr, &pointee));
+                    if (id == owner || pointee == sig.class_unique_name)
+                        sig.receiver_adjustment =
+                            static_cast<std::int32_t>(load_u32_le(data, 20u));
+                    sig.implicit_receiver = sig.receiver_adjustment == 0;
                 }
             }
         }

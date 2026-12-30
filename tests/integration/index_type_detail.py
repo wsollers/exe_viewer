@@ -17,8 +17,9 @@ from index_missing_targets import check_missing
 from index_pointer_paths import check_evidence, check_forwarding, check_limits, check_stored, check_walk_limits
 from index_providers import check_providers
 from index_receiver_limits import check_receiver_limits
+from index_receiver_places import check_receiver_places
 from index_source_identity import check_source_identity
-from index_spills import check_spills
+from index_spills import check_saved_targets, check_spills
 
 
 def digest(path):
@@ -949,6 +950,7 @@ def check_pages(exe, work):
     check_folded_lines(exe, work)
     check_source_identity(exe, work)
     check_spills(exe, work)
+    check_saved_targets(exe, work)
     check_control_flow(exe, work)
     check_forwarding(exe, work)
     check_evidence(exe, work)
@@ -959,6 +961,7 @@ def check_pages(exe, work):
     check_loader(exe, work)
     check_missing(exe, work)
     check_receiver_limits(exe, work)
+    check_receiver_places(exe, work)
     # Two unrelated, internal types have the same display spelling, not the same identity.
     for unit, count in (("left", 2), ("right", 4)):
         src = ("namespace { struct Duplicate { int data[" + str(count) + "]; }; }\n"

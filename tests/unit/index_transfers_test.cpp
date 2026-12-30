@@ -766,6 +766,33 @@ TEST(IndexTransfers, SavedVirtualSlotIsNotAReceiverBindingOrAnOutgoingArgument) 
     ASSERT_TRUE(dispatch.operand);
     EXPECT_EQ(dispatch.operand->slot_offset, 8u);
     EXPECT_FALSE(dispatch.operand->receiver_entry);
+    // An addition can move an address to another word, or away from this one.
+    const auto moved = [](std::uint8_t offset, const Bytes& steps) {
+        Bytes out{0x48, 0x8d, 0x4c, 0x24, offset}; // lea rcx,[rsp+offset]
+        out.insert(out.end(), steps.begin(), steps.end());
+        return out;
+    };
+    const Bytes down_8{0x48, 0x83, 0xe9, 8}, up_16{0x48, 0x83, 0xc1, 16};
+    for (const auto& elsewhere :
+         {scan(40, fixed, moved(72, down_8), {}), scan(40, member, moved(48, up_16), {}),
+          scan(40, member, moved(24, down_8), {}),
+          scan(40, member, moved(48, {0x48, 0xff, 0xc1}), {})}) { // inc rcx
+        ASSERT_TRUE(elsewhere.operand);
+        EXPECT_EQ(elsewhere.operand->slot_offset, 8u);
+        EXPECT_FALSE(elsewhere.operand->receiver_entry);
+    }
+    for (const auto& reached :
+         {scan(40, member, moved(64, {0x48, 0x83, 0xe9, 24}), {}),
+          scan(40, member, moved(16, {0x48, 0x83, 0xc1, 24}), {}),
+          scan(40, member, moved(64, {0x48, 0x81, 0xe9, 24, 0, 0, 0}), {}),
+          scan(40, member, moved(64, {0x48, 0x83, 0xc1, 0xe8}), {}), // add rcx,-24
+          scan(40, member, moved(64, {0x48, 0x83, 0xe9, 20}), {}),   // its high half
+          scan(40, member, moved(48, {0x48, 0xff, 0xc9}), {}),       // its last byte
+          scan(40, member, moved(56, {0x48, 0x83, 0xe9, 8, 0x48, 0x83, 0xe9, 8}), {}),
+          scan(40, member, moved(56, {0x48, 0x89, 0xc8, 0x48, 0x83, 0xe8, 16}), {})}) { // copy
+        ASSERT_TRUE(reached.operand);
+        EXPECT_FALSE(reached.operand->slot_offset);
+    }
     const Bytes receiver_address{0x48, 0x8d, 0x4c, 0x24, 0x38};
     const auto rewritten = scan(40, member, receiver_address, {});
     ASSERT_TRUE(rewritten.operand);
@@ -814,6 +841,164 @@ TEST(IndexTransfers, SavedVirtualSlotIsNotAReceiverBindingOrAnOutgoingArgument) 
         ASSERT_TRUE(lost.operand);
         EXPECT_FALSE(lost.operand->slot_offset);
     }
+}
+
+// An address at an unknown distance from a frame offset can reach the saved
+// word from below or above, so the saved target is only possible.
+TEST(IndexTransfers, IndexedFrameAddressLeavesATypedSavedSlotPossible) {
+    const auto scan = [](bool typed, const Bytes& before, const Bytes& after) {
+        Bytes bytes{0x48, 0x83, 0xec, 0x68,                // sub rsp,104
+                    0x48, 0x8b, 0x4c, 0x24, 0x38,          // loop: load receiver
+                    0x48, 0x8b, 0x01, 0x48, 0x8b, 0x40, 8, // vfptr, slot 1
+                    0x48, 0x89, 0x44, 0x24, 0x28};         // save it at +40
+        const auto add = [&](const Bytes& more) {
+            bytes.insert(bytes.end(), more.begin(), more.end());
+        };
+        add(before);
+        add({0x48, 0x8b, 0x4c, 0x24, 0x38}); // reload receiver
+        const auto site = 0x1000 + bytes.size();
+        add({0xff, 0x54, 0x24, 0x28});
+        add(after);
+        add({0x75, static_cast<std::uint8_t>(4 - static_cast<int>(bytes.size()) - 2)}); // jne loop
+        Image image(Architecture::X86_64, bytes.size());
+        image.format_ = peelf::Format::PE;
+        Capture c;
+        EXPECT_TRUE(
+            c.scan(image, bytes, {}, scan_transfers, [&](Address, Address, std::optional<Address>) {
+                return Win64CallBounds{104, 40, false, typed};
+            }));
+        const auto row =
+            std::ranges::find_if(c.rows, [&](const auto& r) { return r.site == site; });
+        EXPECT_NE(row, c.rows.end());
+        return *row;
+    };
+    const Bytes call{0xff, 0xd2};                      // call rdx
+    const Bytes above{0x48, 0x8d, 0x4c, 0x04, 0x40};   // lea rcx,[rsp+rax+64]
+    const Bytes below{0x48, 0x8d, 0x4c, 0xc4, 0x20};   // lea rcx,[rsp+rax*8+32]
+    const Bytes at_slot{0x48, 0x8d, 0x4c, 0xc4, 0x28}; // lea rcx,[rsp+rax*8+40]
+    const Bytes as_index{0x48, 0x8d, 0x4c, 0x24, 0x40, // lea rcx,[rsp+64]
+                         0x48, 0x8d, 0x0c, 0x0b};      // lea rcx,[rbx+rcx]
+    const Bytes added{0x48, 0x8d, 0x4c, 0x24, 0x40,    // lea rcx,[rsp+64]
+                      0x48, 0x01, 0xd9};               // add rcx,rbx
+    const Bytes added_to{0x48, 0x8d, 0x4c, 0x24, 0x40, // lea rcx,[rsp+64]
+                         0x48, 0x01, 0xcb};            // add rbx,rcx
+    // The step moves the address that the previous round left.
+    const Bytes step{0x48, 0x83, 0xeb, 8};           // sub rbx,8
+    const Bytes later{0x48, 0x8d, 0x5c, 0x24, 0x40}; // lea rbx,[rsp+64]
+    const auto join = [](std::initializer_list<Bytes> parts) {
+        Bytes out;
+        for (const auto& part : parts)
+            out.insert(out.end(), part.begin(), part.end());
+        return out;
+    };
+    // Before the call through the slot, between other calls, or only later in the loop.
+    for (const auto& [before, after] :
+         {std::pair{above, Bytes{}}, std::pair{join({above, call}), Bytes{}},
+          std::pair{join({call, above, call, call}), Bytes{}},
+          std::pair{join({below, call}), Bytes{}}, std::pair{join({as_index, call}), Bytes{}},
+          std::pair{join({added, call}), Bytes{}}, std::pair{Bytes{}, join({above, call})},
+          std::pair{call, join({above, call})}, std::pair{join({added_to, call}), Bytes{}},
+          std::pair{call, join({as_index, call})}, std::pair{call, join({added, call})},
+          std::pair{call, join({added_to, call})}, std::pair{join({step, call}), later}}) {
+        const auto kept = scan(true, before, after);
+        ASSERT_TRUE(kept.operand);
+        EXPECT_EQ(kept.operand->slot_offset, 8u);
+        EXPECT_EQ(kept.operand->spill, 0x1010u);
+        // Nothing shows that the callee left the word or the receiver alone.
+        EXPECT_FALSE(kept.operand->receiver_entry);
+        EXPECT_FALSE(kept.operand->address);
+        const auto untyped = scan(false, before, after);
+        ASSERT_TRUE(untyped.operand);
+        // Forming an address writes nothing. Only a callee can use it.
+        const bool called = !before.empty() && before != above;
+        EXPECT_EQ(untyped.operand->slot_offset.has_value(), !called);
+        EXPECT_FALSE(untyped.operand->receiver_entry);
+    }
+    const Bytes overwrite{0x48, 0x89, 0x54, 0x24, 0x28}; // mov [rsp+40],rdx
+    const Bytes through{0x48, 0x89, 0x11};               // mov [rcx],rdx
+    const Bytes high_half{0x89, 0x54, 0x24, 0x2c};       // mov [rsp+44],edx
+    const Bytes copied{0x48, 0x89, 0xe1};                // mov rcx,rsp
+    const Bytes scaled{0x48, 0x8d, 0x4c, 0x24, 0x40,     // lea rcx,[rsp+64]
+                       0x48, 0x8d, 0x0c, 0x4b};          // lea rcx,[rbx+rcx*2]
+    for (const auto& before :
+         {join({at_slot, call}), join({above, overwrite}), join({above, call, overwrite}),
+          join({above, through}), join({above, high_half}), join({copied, call}),
+          join({scaled, call})}) {
+        const auto lost = scan(true, before, {});
+        ASSERT_TRUE(lost.operand);
+        EXPECT_FALSE(lost.operand->slot_offset);
+        EXPECT_FALSE(lost.operand->receiver_entry);
+    }
+    // The same moves have the same effect on the next round of a loop.
+    const auto moved = [](std::uint8_t offset, std::uint8_t back) {
+        return Bytes{0x48, 0x8d, 0x4c, 0x24, offset, // lea rcx,[rsp+offset]
+                     0x74, 0x01, 0x90,               // on both paths
+                     0x48, 0x89, 0xc8,               // mov rax,rcx
+                     0x48, 0x83, 0xe8, back};        // sub rax,back
+    };
+    for (const auto& after : {join({scaled, call}), join({moved(64, 24), call}),
+                              join({moved(64, 20), call}), join({moved(16, 0xe8), call})}) {
+        const auto lost = scan(true, call, after);
+        ASSERT_TRUE(lost.operand);
+        EXPECT_FALSE(lost.operand->slot_offset);
+    }
+    for (const auto& after : {join({moved(64, 8), call}), join({moved(16, 8), call})}) {
+        const auto kept = scan(true, call, after);
+        ASSERT_TRUE(kept.operand);
+        EXPECT_EQ(kept.operand->slot_offset, 8u);
+        EXPECT_FALSE(kept.operand->receiver_entry);
+    }
+}
+
+TEST(IndexTransfers, IndexedFrameAddressLeavesAReceiverReadTwicePossible) {
+    const auto scan = [](bool typed, bool deep, const Bytes& between, const Bytes& after) {
+        const Bytes receiver = deep ? Bytes{0x48, 0x8b, 0x43, 0x10,  // mov rax,[rbx+16]
+                                            0x48, 0x8b, 0x40, 0x08}  // mov rax,[rax+8]
+                                    : Bytes{0x48, 0x8b, 0x43, 0x10}; // mov rax,[rbx+16]
+        Bytes bytes{0x48, 0x83, 0xec, 0x68,                          // sub rsp,104
+                    0x48, 0x8d, 0x54, 0x04, 0x40};                   // lea rdx,[rsp+rax+64]
+        const auto add = [&](const Bytes& more) {
+            bytes.insert(bytes.end(), more.begin(), more.end());
+        };
+        add(receiver);
+        add({0x48, 0x89, 0x44, 0x24, 0x30}); // save the receiver at +48
+        add(between);
+        add(receiver);
+        add({0x48, 0x8b, 0x00, 0x48, 0x8b, 0x40, 0x08, // vfptr, slot 1
+             0x48, 0x89, 0x44, 0x24, 0x28});           // save it at +40
+        add(after);
+        add({0x48, 0x8b, 0x4c, 0x24, 0x30}); // reload receiver
+        const auto site = 0x1000 + bytes.size();
+        add({0xff, 0x54, 0x24, 0x28});
+        Image image(Architecture::X86_64, bytes.size());
+        image.format_ = peelf::Format::PE;
+        Capture c;
+        EXPECT_TRUE(
+            c.scan(image, bytes, {}, scan_transfers, [&](Address, Address, std::optional<Address>) {
+                return Win64CallBounds{104, 40, false, typed};
+            }));
+        const auto row =
+            std::ranges::find_if(c.rows, [&](const auto& r) { return r.site == site; });
+        EXPECT_NE(row, c.rows.end());
+        return *row;
+    };
+    const Bytes call{0xff, 0xd2}; // call rdx
+    for (bool deep : {false, true})
+        for (const auto& after : {Bytes{}, call}) {
+            const auto kept = scan(true, deep, {}, after);
+            ASSERT_TRUE(kept.operand);
+            EXPECT_EQ(kept.operand->slot_offset, 8u);
+            EXPECT_FALSE(kept.operand->receiver_entry);
+            const auto untyped = scan(false, deep, {}, after);
+            ASSERT_TRUE(untyped.operand);
+            EXPECT_FALSE(untyped.operand->slot_offset);
+            // A write through another pointer, or a call, can change the field.
+            for (const auto& changed : {Bytes{0x48, 0x89, 0x11}, call}) { // mov [rcx],rdx
+                const auto lost = scan(true, deep, changed, after);
+                ASSERT_TRUE(lost.operand);
+                EXPECT_FALSE(lost.operand->slot_offset);
+            }
+        }
 }
 
 TEST(IndexTransfers, WritableGlobalReloadCannotBindTheSavedReceiver) {

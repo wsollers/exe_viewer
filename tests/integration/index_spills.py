@@ -6,6 +6,9 @@ import json
 import sqlite3
 import subprocess
 
+from index_control_flow import query, spellings
+from index_pointer_paths import build, connect, export
+
 
 def check_spills(exe, work):
     (work / "spill.cpp").write_text("""
@@ -143,3 +146,79 @@ int main() {
         assert {t["spelling"] for t in rows["apply"]["targets"] if t["name_kind"] == "original"} == {
             "left", "right"}
         assert rows["apply"]["runtime_choice"] and rows["apply"]["proof_status"] == "open"
+
+
+SHARED = """
+#define KEEP __declspec(noinline)
+struct API Task { virtual ~Task(); virtual int one(int); virtual int three(int, int, int); int v; };
+struct API Plan : Task { int one(int) override; int three(int, int, int) override; };
+"""
+
+LIBRARY = "#define API __declspec(dllexport)" + SHARED + """
+Task::~Task() {}
+int Task::one(int x) { return x + 1; }
+int Task::three(int a, int b, int c) { return a + b + c; }
+int Plan::one(int x) { return x + 2; }
+int Plan::three(int a, int b, int c) { return a * b + c; }
+"""
+
+# A call saves its target while it evaluates its arguments. In the loop, other
+# code passes the address of an array element, at an offset that nobody knows.
+LOOPS = "#define API __declspec(dllimport)" + SHARED + """
+struct FromTask : Task { int own; };
+struct FromPlan : Plan { int own; };
+struct Local : Task { int one(int) override; int three(int, int, int) override; };
+KEEP int Local::one(int x) { return x * 3 + v; }
+KEEP int Local::three(int a, int b, int c) { return a * b + c + v; }
+KEEP int help(int x) { return x + 7; }
+KEEP int fill(char* p, int n) { p[0] = (char)n; return n; }
+Task* shared;
+struct Runner {
+    Task* task; int kept;
+    int none(int); int single(int); int several(int); int field(int); int global(int); int plain(int);
+};
+#define LOOP(name, call, more) \\
+    KEEP int Runner::name(int x) { \\
+        char b[64]; int r = 0; \\
+        for (int i = 0; i < x; i++) { r += call; r += fill(&b[i], i); more; } \\
+        return r; \\
+    }
+LOOP(none, task->three(i, i + 1, x), )
+LOOP(single, task->one(help(i)), )
+LOOP(several, task->one(help(help(help(i)))), )
+LOOP(field, task->one(help(i)), kept = i)
+LOOP(global, shared->one(help(i)), )
+KEEP int Runner::plain(int x) { int r = 0; for (int i = 0; i < x; i++) r += task->one(help(i)); return r; }
+int main(int n, char**) {
+    FromTask a; FromPlan b; Local c;
+    Task* all[] = {&a, &b, &c};
+    shared = all[(n + 1) % 3];
+    Runner r{all[n % 3], 0};
+    return r.none(n) + r.single(n) + r.several(n) + r.field(n) + r.global(n) + r.plain(n);
+}
+"""
+
+
+def check_saved_targets(exe, work):
+    (work / "tasks.cpp").write_text(LIBRARY, encoding="ascii")
+    subprocess.run(["cl", "/nologo", "/LD", "/O2", "/MD", "/GS-", "/w", "tasks.cpp"], cwd=work, check=True, timeout=90)
+    for opt in ("Od", "O1", "O2"):
+        build(work, "saved", LOOPS, opt, "/incremental:no", "tasks.lib")
+        out = export(exe, work, "saved", "saved-" + opt)
+        with closing(connect(out)) as db:
+            sites = dict(db.execute("""SELECT n.spelling,c.site FROM call c
+                JOIN instance i ON i.body_id=c.caller_body_id JOIN name n USING(definition_id)
+                WHERE n.kind='original' AND n.spelling LIKE 'Runner::%' AND c.transfer_kind='indirect_call'"""))
+            assert len(sites) == 6, (opt, sites)
+            # The saved word can have changed, so no site has a proof.
+            assert not db.execute("SELECT 1 FROM call_answer JOIN virtual_source USING(image_id,site) "
+                                  "WHERE status IN ('exact','closed')").fetchone()
+        for name, site in sites.items():
+            row, = query(exe, out, dict(question="call-targets", site=site))[0]
+            method = "three" if name == "Runner::none" else "one"
+            suffix = "UEAAHHHH@Z" if method == "three" else "UEAAHH@Z"
+            assert spellings(row) == {"Local::" + method}, (opt, name, row)
+            assert {x["import_name"] for x in row["external_targets"]} == {
+                f"?{method}@{owner}@@{suffix}" for owner in ("Task", "Plan")}, (opt, name, row["external_targets"])
+            assert row["runtime_choice"] and row["proof_status"] == "open", (opt, name, row)
+            assert not row["destination_location"] and not row.get("receiver_limits"), (opt, name, row)

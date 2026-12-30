@@ -1145,11 +1145,16 @@ struct CallDetails {
                     ORDER BY import_id,context_id)sql");
             if (Statement(db, "SELECT 1 FROM sqlite_schema WHERE name='argument_signature'")
                     .next()) {
-                signatures.emplace(db, R"sql(
+                const bool adjusted =
+                    Statement(db, "SELECT 1 FROM pragma_table_info('debug_signature') "
+                                  "WHERE name='receiver_adjustment'")
+                        .next();
+                signatures.emplace(db, std::format(R"sql(
                     SELECT a.signature_id,a.signature_basis,s.type_id,s.convention,s.parameter_count,
-                           s.variadic,s.member,s.implicit_receiver,s.return_type
+                           s.variadic,s.member,s.implicit_receiver{},s.return_type
                     FROM argument_signature a JOIN debug_signature s ON s.evidence_id=a.signature_id
-                    WHERE a.image_id=:image_id AND a.site=:site ORDER BY a.signature_id)sql");
+                    WHERE a.image_id=:image_id AND a.site=:site ORDER BY a.signature_id)sql",
+                                                   adjusted ? ",s.receiver_adjustment" : ""));
                 inputs.emplace(db, "SELECT * FROM abi_input WHERE image_id=:image_id AND "
                                    "site=:site ORDER BY bank,location_index");
                 actuals.emplace(db, "SELECT * FROM actual_argument WHERE image_id=:image_id AND "

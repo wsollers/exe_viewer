@@ -332,9 +332,10 @@ void missing_receivers(Database& db) {
           CROSS JOIN image i ON i.id=d.image_id AND i.format='PE'
           UNION ALL
           SELECT g.set_id,CASE WHEN instr(g.identity,'?A0x') THEN g.image_id ELSE '' END,
-                 substr(g.identity,5),0,g.identity,NULL,NULL,NULL
+                 substr(g.identity,5),g.adjustment,g.identity,NULL,NULL,NULL
           FROM virtual_set g CROSS JOIN image i ON i.id=g.image_id AND i.format='PE'
           WHERE NOT EXISTS(SELECT 1 FROM temp.receiver_objects r WHERE r.set_id=g.set_id)
+            AND NOT EXISTS(SELECT 1 FROM temp.receiver_unplaced r WHERE r.set_id=g.set_id)
         ), ranked AS (
           SELECT c.*,row_number() OVER (PARTITION BY set_id,owner,name,subobject
                                         ORDER BY address_point IS NULL,target_image_id,class_rva) AS place
@@ -430,6 +431,10 @@ void unresolved_receivers(Database& db) {
         ORDER BY a.set_id,a.raw_name,a.image_id,a.subobject,m.import_id;
         DROP TABLE temp.absent_import;
         DROP TABLE temp.receiver_absent;
+        INSERT INTO virtual_unresolved(set_id,reason,class_name,table_image_id,class_rva)
+        SELECT DISTINCT set_id,'subobject_not_identified',raw_name,image_id,class_rva
+        FROM temp.receiver_unplaced ORDER BY set_id,raw_name,image_id,class_rva;
+        DROP TABLE temp.receiver_unplaced;
     )sql");
 }
 
@@ -477,7 +482,7 @@ void assess_receivers(Database& db) {
             AND v.receiver_offset=l.displacement
           LEFT JOIN slot_record s ON s.evidence_id=v.slot_evidence_id
           LEFT JOIN relocation r ON r.image_id=s.image_id AND r.site=s.slot
-          WHERE g.set_id IN (SELECT set_id FROM types)
+          WHERE g.set_id IN (SELECT set_id FROM types) AND g.adjustment=0
             AND NOT EXISTS(SELECT 1 FROM virtual_import x WHERE x.set_id=g.set_id)
             AND NOT EXISTS(SELECT 1 FROM virtual_unresolved x WHERE x.set_id=g.set_id AND x.import_id IS NOT NULL)
           GROUP BY g.set_id
@@ -889,15 +894,35 @@ void resolve_calls(Database& db, const Plan& plan) {
           JOIN transfer t ON t.image_id=o.image_id AND t.site=o.site
           WHERE o.vfptr_load>=h.start AND o.slot_load>=h.start AND o.slot_offset IS NOT NULL
             AND t.mnemonic='jmp' AND t.next_pc=h.end
-        ), types(image_id,site,operand_site,offset,type_id,identity) AS (
-          SELECT s.image_id,s.site,l.operand_site,l.slot_offset,s.evidence_id,s.class_unique_name
+        ), types(image_id,site,operand_site,offset,type_id,identity,adjustment) AS (
+          SELECT s.image_id,s.site,l.operand_site,l.slot_offset,s.evidence_id,s.class_unique_name,
+                 coalesce(s.receiver_adjustment,0)
           FROM loads l CROSS JOIN site_type s USING(image_id,site)
           WHERE s.member=1 AND s.class_unique_name IS NOT NULL
+            -- A CodeView record that gives no place for its receiver selects no
+            -- table. DWARF has no such field, and always means the object itself.
+            AND (s.receiver_adjustment IS NOT NULL OR coalesce(s.class_type_id,'') NOT GLOB 'tpi:*')
+            -- Where the caller's own pointer to an object of the class leads
+            -- elsewhere in that object, the call does not match its record.
+            AND NOT EXISTS(
+              SELECT 1 FROM function_type f JOIN instance i ON i.id=f.instance_id AND i.kind='standalone'
+              JOIN abi_input n ON n.image_id=s.image_id AND n.site=s.site AND n.bank='gpr' AND n.location_index=0
+              WHERE s.receiver_adjustment IS NOT NULL AND f.instance_id=s.instance_id AND f.image_id=s.image_id
+                AND n.kind IN ('incoming','derived_address') AND n.source_bank='gpr' AND n.source_position=0
+                AND ((f.member AND f.class_unique_name=s.class_unique_name AND f.receiver_adjustment IS NOT NULL)
+                  OR (NOT f.member AND f.first_pointee_unique_name=s.class_unique_name AND EXISTS(
+                      SELECT 1 FROM abi_formal a WHERE a.signature_id=f.evidence_id AND a.formal_position=0
+                        AND a.bank='gpr' AND a.location_index=0 AND a.reason IS NULL)))
+                AND coalesce(f.receiver_adjustment,0)+coalesce(n.displacement,0)<>s.receiver_adjustment
+                AND coalesce(f.receiver_adjustment,0)+coalesce(n.displacement,0) BETWEEN 0
+                    AND max(s.receiver_adjustment,coalesce((SELECT min(p.byte_size)
+                      FROM pdb_class p INDEXED BY pdb_class_name
+                      WHERE p.image_id=s.image_id AND p.unique_name=s.class_unique_name),0))-1)
           UNION ALL
           -- The decoder must independently show that the receiver still is
           -- the incoming ABI value, not merely that a stack slot was read.
           SELECT l.image_id,l.site,l.operand_site,l.slot_offset,f.evidence_id,
-                 CASE WHEN f.member THEN f.class_unique_name ELSE f.first_pointee_unique_name END
+                 CASE WHEN f.member THEN f.class_unique_name ELSE f.first_pointee_unique_name END,0
           FROM loads l CROSS JOIN call_operand o USING(image_id,site)
           CROSS JOIN transfer_body p USING(image_id,site)
           CROSS JOIN instance i ON i.body_id=p.body_id AND i.start=o.receiver_entry
@@ -914,8 +939,9 @@ void resolve_calls(Database& db, const Plan& plan) {
         )
         SELECT DISTINCT * FROM types;
 
-        INSERT INTO virtual_set(image_id,identity,byte_offset)
-        SELECT DISTINCT image_id,identity,offset FROM receiver_inputs ORDER BY image_id,identity,offset;
+        INSERT INTO virtual_set(image_id,identity,byte_offset,adjustment)
+        SELECT DISTINCT image_id,identity,offset,adjustment FROM receiver_inputs
+        ORDER BY image_id,identity,offset,adjustment;
 
         CREATE TEMP TABLE receiver_objects AS
         WITH RECURSIVE receivers(set_id,target_image_id,class_rva,offset,subobject,path,complete_only) AS (
@@ -924,8 +950,8 @@ void resolve_calls(Database& db, const Plan& plan) {
           CROSS JOIN image i ON i.id=s.image_id
           CROSS JOIN class_descriptor d ON d.raw_name=s.identity
           CROSS JOIN image m ON m.id=d.image_id AND m.format=i.format AND m.machine=i.machine
-          WHERE d.image_id=s.image_id OR (i.format='PE' AND instr(s.identity,'?A0x')=0
-                AND i.status='matched' AND m.status='matched')
+          WHERE s.adjustment=0 AND (d.image_id=s.image_id OR (i.format='PE' AND instr(s.identity,'?A0x')=0
+                AND i.status='matched' AND m.status='matched'))
           UNION ALL
           SELECT r.set_id,r.target_image_id,b.class_rva,r.offset,r.subobject+b.object_offset,
                  r.path||b.class_rva||',',0
@@ -941,7 +967,9 @@ void resolve_calls(Database& db, const Plan& plan) {
         SELECT DISTINCT set_id,target_image_id,class_rva,offset,subobject FROM receivers;
         CREATE INDEX temp.receiver_classes ON receiver_objects(target_image_id,class_rva);
         CREATE TEMP TABLE pdb_layout AS SELECT * FROM pdb_receiver_layout;
-
+    )sql");
+    place_receivers(db);
+    db.exec(R"sql(
         -- Apply exactly the same image, identity and subobject restrictions
         -- to the independent inventory witnesses as to the candidate tables.
         UPDATE virtual_set SET missing_table=1 WHERE set_id IN (
@@ -957,12 +985,19 @@ void resolve_calls(Database& db, const Plan& plan) {
           UNION ALL
           SELECT g.set_id,v.image_id,v.class_rva,p.displacement,v.address_point,v.evidence_id,g.byte_offset
           FROM temp.pdb_layout p CROSS JOIN virtual_set g
-            ON g.identity=p.unique_name AND g.byte_offset<p.slots*8
+            ON g.identity=p.unique_name AND g.byte_offset<p.slots*8 AND g.adjustment=0
           CROSS JOIN image i ON i.id=g.image_id AND i.format='PE' AND i.machine='x86-64'
           CROSS JOIN vtable v ON v.evidence_id=p.table_evidence_id
           WHERE g.image_id=p.image_id OR (i.status='matched' AND instr(g.identity,'?A0x')=0)
+          UNION ALL
+          SELECT g.set_id,v.image_id,v.class_rva,p.displacement,v.address_point,v.evidence_id,g.byte_offset
+          FROM temp.pdb_object o CROSS JOIN virtual_set g USING(set_id)
+          CROSS JOIN temp.pdb_layout p ON p.image_id=o.image_id AND p.complete_type_id=o.type_id
+            AND p.displacement=o.subobject AND g.byte_offset<p.slots*8
+          CROSS JOIN vtable v ON v.evidence_id=p.table_evidence_id AND v.class_rva IS NULL
         )
         SELECT DISTINCT * FROM tables;
+        DROP TABLE temp.pdb_object;
     )sql");
     missing_receivers(db);
     limit_receivers(db);
@@ -973,7 +1008,8 @@ void resolve_calls(Database& db, const Plan& plan) {
         INSERT INTO temp.receiver_choice
         SELECT l.image_id,l.site,l.type_id,l.operand_site,g.set_id,l.set_id
         FROM temp.receiver_limit l CROSS JOIN virtual_set g ON g.image_id=l.image_id
-          AND g.identity=l.identity AND g.byte_offset=l.byte_offset AND g.enclosing=l.enclosing;
+          AND g.identity=l.identity AND g.byte_offset=l.byte_offset AND g.adjustment=0
+          AND g.enclosing=l.enclosing;
 
         -- Only an unrestricted, single witness with no competing evidence can
         -- use a shared physical candidate list. Keep all logical witnesses.
@@ -983,7 +1019,7 @@ void resolve_calls(Database& db, const Plan& plan) {
                AND NOT EXISTS(SELECT 1 FROM receiver_store x WHERE x.image_id=s.image_id AND x.site=s.site)
                AND NOT EXISTS(SELECT 1 FROM candidate_record x WHERE x.image_id=s.image_id AND x.site=s.site)
         FROM receiver_inputs s CROSS JOIN virtual_set g ON g.image_id=s.image_id
-          AND g.identity=s.identity AND g.byte_offset=s.offset AND g.enclosing=''
+          AND g.identity=s.identity AND g.byte_offset=s.offset AND g.adjustment=s.adjustment AND g.enclosing=''
         CROSS JOIN call_site c ON c.image_id=s.image_id AND c.site=s.site
         LEFT JOIN temp.receiver_choice l ON l.image_id=s.image_id AND l.site=s.site
           AND l.type_id=s.type_id AND l.operand_site=s.operand_site;
@@ -992,7 +1028,7 @@ void resolve_calls(Database& db, const Plan& plan) {
           WHERE t.set_id=g.set_id;
         UPDATE virtual_set AS g SET excluded_tables=w.table_count-g.table_count FROM virtual_set w
           WHERE g.enclosing<>'' AND w.image_id=g.image_id AND w.identity=g.identity
-            AND w.byte_offset=g.byte_offset AND w.enclosing='';
+            AND w.byte_offset=g.byte_offset AND w.adjustment=g.adjustment AND w.enclosing='';
 
         -- A set that every site has narrowed has no reader left.
         DELETE FROM virtual_set WHERE set_id IN (SELECT wide_id FROM temp.receiver_choice)
