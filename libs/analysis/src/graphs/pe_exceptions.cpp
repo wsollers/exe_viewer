@@ -292,7 +292,7 @@ class Reader {
         std::vector<std::vector<Scope>> scopes(users.size());
         std::vector<std::optional<FuncInfo>> packed(users.size());
         std::vector<Rva> fixed(users.size());
-        std::vector<char> scoped(users.size()), cookie(users.size());
+        std::vector<std::uint8_t> scoped(users.size()), cookie(users.size());
         std::uint64_t counts[4]{};
         for (std::size_t i = 0; i < users.size(); ++i) {
             const auto& u = users[i];
@@ -379,7 +379,7 @@ class Reader {
             out_.hints.handlers.insert(edge.handler);
             out_.hints.functions[edge.function].push_back(edge.handler);
         }
-        out_.edges.push_back(std::move(edge));
+        out_.edges.push_back(edge);
     }
 
     void guard(Rva resumed, const Span& span) {

@@ -913,7 +913,7 @@ class CodePaths {
         std::vector<Rva> out;
         const auto data = read(c.rva, static_cast<std::size_t>(c.count * c.width));
         for (std::size_t i = 0; i < data.size(); i += c.width) {
-            Rva target;
+            Rva target{};
             if (c.width == 8) {
                 const auto va = detail::rd64(data, i, false);
                 if (va < base_)
@@ -1204,7 +1204,7 @@ class CodePaths {
         if (value.kind == Kind::frame && value.token && to != 5 && exposures_.size() < max_run &&
             handler(start_))
             exposures_.push_back({start_, value.offset});
-        cells_[static_cast<unsigned>(to)] = std::move(value);
+        cells_[static_cast<unsigned>(to)] = value;
     }
 
     void handler_store(const Cell& value, const cs_x86_op& dst) {

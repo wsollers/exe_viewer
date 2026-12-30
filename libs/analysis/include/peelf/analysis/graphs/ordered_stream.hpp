@@ -7,7 +7,9 @@
 #include <exception>
 #include <functional>
 #include <limits>
+#include <memory>
 #include <thread>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -19,7 +21,12 @@ class OrderedStream {
   public:
     template <class Write> void send(Write write) {
         if (!active_ && pending_.size() < 4096 && turn_.load() != index_) {
-            pending_.emplace_back(std::move(write));
+            // libc++ 18 lacks move_only_function. Only noncopyable writes need a holder.
+            if constexpr (std::is_copy_constructible_v<Write>)
+                pending_.emplace_back(std::move(write));
+            else
+                pending_.emplace_back(
+                    [fn = std::make_shared<Write>(std::move(write))] { (*fn)(); });
             return;
         }
         drain();
@@ -69,7 +76,7 @@ class OrderedStream {
     std::atomic_size_t& turn_;
     std::size_t index_;
     bool active_;
-    std::vector<std::move_only_function<void()>> pending_;
+    std::vector<std::function<void()>> pending_;
 
     OrderedStream(std::atomic_size_t& turn, std::size_t index)
         : turn_(turn), index_(index), active_(turn.load() == index) {}

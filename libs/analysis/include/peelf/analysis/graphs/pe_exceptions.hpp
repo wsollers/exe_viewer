@@ -18,11 +18,11 @@ namespace peelf::index {
 struct ExceptionEdge {
     std::uint64_t function{}, handler{};
     std::string_view kind;
-    std::string_view provider;               // Metadata format, not the runtime version.
-    std::uint64_t metadata{};                // RVA of the record that names the handler.
-    std::optional<std::uint64_t> type;       // Catch type descriptor. Absent for catch (...).
-    std::optional<std::uint64_t> start, end; // Smallest interval over all protected ranges.
-    std::uint64_t ranges{};                  // How many protected ranges that interval holds.
+    std::string_view provider;                   // Metadata format, not the runtime version.
+    std::uint64_t metadata{};                    // RVA of the record that names the handler.
+    std::optional<std::uint64_t> type{};         // Catch type descriptor. Absent for catch (...).
+    std::optional<std::uint64_t> start{}, end{}; // Smallest interval over all protected ranges.
+    std::uint64_t ranges{};                      // How many protected ranges that interval holds.
 };
 
 struct ExceptionLoss {

@@ -496,12 +496,13 @@ class X64OperandFlow {
                 frame_ = from->frame;
                 reached_ = true;
             }
-            if (regs_[4].offset == from->rsp && frame_ == from->frame)
+            if (regs_[4].offset == from->rsp && frame_ == from->frame) {
                 for (const auto& [offset, v] : from->homes)
                     if (auto& home = homes_[offset]; home.token)
                         home = combine(home, v);
                     else
                         home = v;
+            }
         }
         for (auto& [offset, v] : homes_)
             unplace(v);

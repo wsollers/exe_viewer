@@ -287,7 +287,7 @@ TEST(IndexImageFacts, FunctionScopeKeepsRelocatedEntriesAndDistinctHandlers) {
     p.put(0xb08, Pe::base + 0x1034, 8);
     p.put(0xb10, Pe::base + 0x1038, 8);
     p.dir(3, 0x2500, 24);
-    for (const U64 i : {0, 1}) {
+    for (const U64 i : {0u, 1u}) {
         p.put(0x900 + 12 * i, 0x1040 + 0x10 * i);
         p.put(0x904 + 12 * i, 0x1050 + 0x10 * i);
         p.put(0x908 + 12 * i, 0x2520 + 0x10 * i);

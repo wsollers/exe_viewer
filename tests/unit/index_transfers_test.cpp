@@ -9,6 +9,8 @@
 #include <array>
 #include <latch>
 #include <limits>
+#include <memory>
+#include <optional>
 #include <stdexcept>
 #include <utility>
 #include <vector>
@@ -123,7 +125,8 @@ TEST(IndexTransfers, OrderedWorkersBoundLookaheadAndStopOnDelayedWriteFailure) {
     const auto produce = [&](std::size_t i, OrderedStream& stream) {
         if (i == 0)
             second.wait();
-        stream.send([&, i] { writes.push_back(i); });
+        stream.send(
+            [&writes, value = std::make_unique<std::size_t>(i)] { writes.push_back(*value); });
         if (i == 1) {
             stream.send([] { throw std::runtime_error("failed write"); });
             second.count_down();
@@ -1198,7 +1201,7 @@ TEST(IndexTransfers, UnresolvedJumpOpensItsFunctionAcrossBytesThatDoNotDecode) {
     const auto& call = *std::ranges::find(c.rows, "indirect_call", &Transfer::kind);
     ASSERT_TRUE(call.operand);
     EXPECT_FALSE(call.operand->address);
-    EXPECT_TRUE(std::ranges::contains(choices(c), std::nullopt));
+    EXPECT_TRUE(std::ranges::contains(choices(c), std::optional<Address>{}));
     ASSERT_EQ(stats->open.size(), 2u);
     EXPECT_LE(stats->open[0].start, 0x1007u);
     EXPECT_GT(stats->open[0].end, 0x1007u);
@@ -1649,7 +1652,7 @@ TEST(IndexTransfers, ResumeLabelKeepsValuesThatWereLiveInProtectedCode) {
     // A handler that passes the slot on can leave any value in it.
     const auto exposed = run(exposes, true);
     EXPECT_FALSE(resumed(exposed).operand->address);
-    EXPECT_TRUE(std::ranges::contains(choices(exposed), std::nullopt));
+    EXPECT_TRUE(std::ranges::contains(choices(exposed), std::optional<Address>{}));
     EXPECT_FALSE(std::ranges::contains(choices(exposed), std::optional<Address>(0x10a0)));
 }
 
@@ -2567,10 +2570,14 @@ TEST(IndexTransfers, FunctionScanPartitionsOnlyRequestedBytesAcrossMappingsAndHo
     const Bytes bytes{0x90, 0x90, 0xff, 0xd0, 0xff, 0xd1, 0xff, 0xd2, 0xff, 0xd3};
     Image image(Architecture::X86_64, 8, 0x400000);
     image.code[0].file_size = 6;
-    image.code.push_back({.virtual_address = 0x401002, .file_size = 2, .executable = true});
-    image.code.push_back({.virtual_address = 0x401008, .file_size = 2});
     image.code.push_back(
-        {.virtual_address = 0x401010, .file_offset = 8, .file_size = 4, .executable = true});
+        {.name = {}, .virtual_address = 0x401002, .file_size = 2, .executable = true});
+    image.code.push_back({.name = {}, .virtual_address = 0x401008, .file_size = 2});
+    image.code.push_back({.name = {},
+                          .virtual_address = 0x401010,
+                          .file_offset = 8,
+                          .file_size = 4,
+                          .executable = true});
     const std::array ranges{Extent{0xffd, 0x1005}, Extent{0x1004, 0x100a}, Extent{0x100f, 0x1016}};
     Capture c;
     const auto result = c.functions(image, bytes, ranges);
@@ -2654,7 +2661,8 @@ TEST(IndexTransfers, PointStubDecodesOneExactDirectOrImportJump) {
     image.code[0].file_size = 9;
     rejected(0x1004);
     image.code[0].file_size = bytes.size();
-    image.code.push_back({.virtual_address = 0x14000'1008ULL, .file_size = 2, .executable = true});
+    image.code.push_back(
+        {.name = {}, .virtual_address = 0x14000'1008ULL, .file_size = 2, .executable = true});
     rejected(0x1004);
     image.code[0].executable = false;
     rejected(0x1001);
