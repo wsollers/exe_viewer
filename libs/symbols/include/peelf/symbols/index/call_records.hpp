@@ -29,6 +29,9 @@ struct CallSignature {
     // Static LF_MFUNCTION records have a class but no implicit argument.
     bool has_object{};
     bool implicit_receiver{}; // Unadjusted object pointer is the first ABI input.
+    // Where in an object of the class the first ABI input points. Only
+    // CodeView records it. Another place in a derived object can apply.
+    std::optional<std::int32_t> receiver_adjustment{};
 };
 
 // Fixed RSP frame only. The first named local bounds the outgoing argument

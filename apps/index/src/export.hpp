@@ -85,6 +85,7 @@ void associate_object_lines(Database&, const Plan&);
 void record_link_map(Database&, const Input&, const IBinaryImage*);
 void record_lookups(Database&, const Plan&);
 void follow_pointers(Database&);
+void place_receivers(Database&);
 void limit_receivers(Database&);
 void resolve_calls(Database&, const Plan&);
 void associate_calls(Database&);

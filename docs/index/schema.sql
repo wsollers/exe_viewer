@@ -210,6 +210,8 @@ CREATE TABLE debug_signature(image_id TEXT REFERENCES image, instance_id TEXT, k
                              object_name TEXT, parameter_name_basis TEXT, class_unique_name TEXT, class_type_id TEXT,
                              first_pointee_unique_name TEXT, first_pointee_name TEXT, first_pointee_type_id TEXT,
                              implicit_receiver INTEGER,
+                             -- Where in an object of the class the first ABI input points, if recorded.
+                             receiver_adjustment INTEGER,
                              evidence_id TEXT PRIMARY KEY REFERENCES evidence) WITHOUT ROWID;
 CREATE TABLE abi_formal(signature_id TEXT REFERENCES debug_signature, ordinal INTEGER, abi TEXT,
                         role TEXT, formal_position INTEGER, abi_position INTEGER, bank TEXT,
@@ -274,7 +276,10 @@ CREATE TABLE virtual_set(set_id INTEGER PRIMARY KEY, image_id TEXT NOT NULL REFE
                          -- The class of the calling function, when its layout rules out some tables.
                          enclosing TEXT NOT NULL DEFAULT '',
                          excluded_tables INTEGER NOT NULL DEFAULT 0,
-                         UNIQUE(image_id,identity,byte_offset,enclosing));
+                         -- The receiver's place in an object of the identity. Not 0 for the table of
+                         -- a secondary base, whose slots repeat the offsets of the primary table.
+                         adjustment INTEGER NOT NULL DEFAULT 0,
+                         UNIQUE(image_id,identity,byte_offset,adjustment,enclosing));
 CREATE TABLE virtual_source(image_id TEXT, site TEXT, type_evidence_id TEXT REFERENCES debug_signature,
                             operand_site TEXT, set_id INTEGER NOT NULL REFERENCES virtual_set,
                             shared INTEGER NOT NULL CHECK(shared IN (0,1)),
@@ -305,9 +310,11 @@ CREATE TABLE virtual_import(set_id INTEGER REFERENCES virtual_set, table_image_i
 -- What a set could not account for. A row with a table names a slot that is
 -- neither a body, an import nor the runtime's trap. A row without one names a
 -- class at receiver_offset whose table is not in this build. That class can be
--- abstract, so the row does not say that an object of it exists. class_rva and
--- address_point belong to table_image_id. import_id is one of several imports
--- of the slot or, for a class, a member it takes from a module that is not here.
+-- abstract, so the row does not say that an object of it exists. A row that has
+-- no receiver_offset either names a class in which the receiver has no single
+-- known place. class_rva and address_point belong to table_image_id. import_id
+-- is one of several imports of the slot or, for a class, a member it takes from
+-- a module that is not here.
 -- The import belongs to the calling image or to a matched image of its format
 -- and machine. It is a lead, not proof that the module has a table.
 CREATE TABLE virtual_unresolved(id INTEGER PRIMARY KEY, set_id INTEGER REFERENCES virtual_set, reason TEXT NOT NULL,
@@ -644,7 +651,7 @@ CREATE VIEW function_type AS SELECT * FROM debug_signature WHERE kind='function'
 CREATE VIEW site_type AS
  SELECT c.image_id,c.site,s.instance_id,s.type_id,s.convention,s.return_type,s.class_name,
         s.parameter_count,s.parameters,s.member,s.pointer,s.variadic,s.origin,s.tail,
-        s.return_site,s.evidence_id,s.class_unique_name,s.class_type_id
+        s.return_site,s.evidence_id,s.class_unique_name,s.class_type_id,s.receiver_adjustment
  FROM call_signature c JOIN debug_signature s USING(evidence_id);
 CREATE VIEW pointer_source AS
  SELECT f.* FROM pointer_fact f JOIN call_site c USING(image_id,site) WHERE f.role='source';
