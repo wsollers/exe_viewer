@@ -1817,7 +1817,9 @@ the key in both arms. With the module outside the `OR`, every import would read
 all exports of its module, and a single DLL with many exports could dominate
 `resolve_calls`. Keep this form when you add a join on a name or an ordinal. An
 index published before this change keeps its old views; export it again to get
-the new ones. The rows, the logical digest and schema version 3 are unchanged.
+the new ones. This form returns the same rows as before, and the schema is still
+version 3. The logical digest covers the producer's commit, so do not expect two
+revisions of the indexer to give the same digest.
 
 `manifest.json` records the producer, inputs, per-shard hashes, logical digest,
 SQLite SHA-256, normalized `counts` and a per-image `coverage` array. Its raw counts
