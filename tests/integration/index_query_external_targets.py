@@ -389,25 +389,22 @@ def check_external_target_queries(exe):
             ("PROV.DLL", "imp_unbound_alias", "w3", None),
             ("Zlib.dll", "imp_zlib", "w4", None),
             ("dual.dll", "imp_dual", "w1", "dual_b1"),
-            ("dual.dll", "imp_dual", "w2", "dual_b1"),
             ("dual.dll", "imp_dual", "w1", "dual_b2"),
+            ("dual.dll", "imp_dual", "w2", "dual_b1"),
             ("dual.dll", "imp_dual", "w2", "dual_b2"),
             ("prov.dll", "imp_unbound", "w5", None),
         ]
         assert [c["choice_basis"] for c in r4["choices"]] == ["address_selection"]
 
         # 6. The edge filter of walk-functions, which ignores the case of the library.
-        s4_edges = {
-            (e["target_body_id"], e["external_import_id"]): e["external_targets"]
-            for e in walk_rows
-            if e["site"] == "0000000000030040"
-        }
-        assert sorted(s4_edges) == [
+        edges = [e for e in walk_rows if e["site"] == "0000000000030040"]
+        assert [(e["target_body_id"], e["external_import_id"]) for e in edges] == [
             (None, "imp_unbound"),
             (None, "imp_zlib"),
             ("dual_b1", None),
             ("dual_b2", None),
         ]
+        s4_edges = {(e["target_body_id"], e["external_import_id"]): e["external_targets"] for e in edges}
         assert [(t["write_id"], t["body_id"]) for t in s4_edges[("dual_b1", None)]] == [
             ("w1", "dual_b1"),
             ("w2", "dual_b1"),
