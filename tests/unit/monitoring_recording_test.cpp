@@ -172,10 +172,14 @@ TEST(MonitoringRecordingTest, SkippedStartsContinueAndLostFramesBreakTheRates) {
 
 TEST(MonitoringRecordingTest, EveryCutKeepsWholeFramesAndEveryChangeIsSafe) {
     peelf_test::ScopedTempDir dir("peelf_recording");
-    const auto path = dir / "cut.pfs";
     const auto text = stream_text(3, RecordingEnd{});
+    std::size_t next_file = 0;
     const auto load = [&](std::string_view bytes) {
-        EXPECT_TRUE(storage::save_file(path, bytes, storage::report_output));
+        const auto path = dir / std::format("cut-{}.pfs", next_file++);
+        const auto saved = storage::save_file(path, bytes, storage::report_output);
+        if (!saved) {
+            throw std::runtime_error(saved.error().message);
+        }
         return ProcessRecording::load(path);
     };
     for (std::size_t size = 0; size < text.size(); size += 37) {
