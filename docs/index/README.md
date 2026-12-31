@@ -1327,8 +1327,12 @@ write is earlier in the same function of the same image. `virtual-paths` pages t
 site. Both queries include build-wide gaps because providers can be missing.
 
 `function_state` is scoped to a recorded definition and its physical bodies.
+Sized image symbols retain their own `body` rows and evidence. An ELF symbol
+and a DWARF procedure covering the same bytes are not two compiler definitions:
+only distinct standalone compiler definitions establish `folded`.
 `is_shared` and `is_split` are independent flags for recorded physical owners
-(NULL without an applicable owner). Zero does not prove inventory completeness.
+(NULL for image symbols and other rows without an applicable owner).
+Zero does not prove inventory completeness.
 `inlined_only` describes a definition in the checked procedure inventory, not
 all equal spellings. If an inline copy survives but the standalone inventory
 or identity comparison is inconclusive, the copy remains available and the

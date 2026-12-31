@@ -1228,6 +1228,16 @@ def run(exe, image, companion, root):
     assert request(elf)[-1]["status"] == "matched"
     graph_elf, _ = produce("elf-functions", "--mode", "functions",
                            inputs=["--image", base.with_suffix(".elf"), "--debug", base.with_suffix(".debug")])
+    # The symbol table and split DWARF name the same leaf, not two folded procedures.
+    for output in (elf, graph_elf):
+        *calls, _ = request(output, question="callers-of", name="leaf")
+        *states, _ = request(output, question="function-state", name="leaf")
+        assert len(calls) == 2 and all(c["proof_status"] == "exact" for c in calls)
+        target = calls[0]["target_body_id"]
+        assert target and calls[1]["target_body_id"] == target
+        assert len(states) == 2 and len({s["evidence_id"] for s in states}) == 2
+        assert all(s["state"] == "body" and s["body_id"] == target for s in states), states
+        assert {(s["is_shared"], s["is_split"]) for s in states} == {(0, 0), (None, None)}
     check_thunk_order(request, graph_elf, root)
     with database(graph_elf) as db:
         values = db.execute("""

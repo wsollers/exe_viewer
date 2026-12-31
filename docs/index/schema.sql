@@ -1312,19 +1312,23 @@ CREATE VIEW family_status AS
         coalesce(gaps,0) AS gaps,coalesce(processed,0) AND gaps IS NULL AS complete
  FROM totals FULL OUTER JOIN losses USING(image_id,family);
 -- A state belongs to a particular recorded identity. An inline host is not
--- an out-of-line body of its inlinee, and publics do not create folded owners.
+-- an out-of-line body of its inlinee. A sized image symbol records a body
+-- but, like a public, is not an independent compiler definition.
 -- is_shared and is_split are independent positive record flags for physical
 -- owners. A zero is not a completeness claim. NULL means no such owner.
 CREATE VIEW function_state AS
- WITH physical AS (
-   SELECT DISTINCT definition_id,body_id,kind FROM instance
-   WHERE kind IN ('standalone','fragment') AND body_id IS NOT NULL
+ WITH recorded AS NOT MATERIALIZED (
+   SELECT i.definition_id,i.body_id,CASE WHEN e.format='image' THEN 'symbol' ELSE i.kind END AS kind
+   FROM instance i JOIN evidence e ON e.id=i.evidence_id
+   WHERE i.kind IN ('standalone','fragment') AND i.body_id IS NOT NULL
+ ), physical AS (
+   SELECT DISTINCT definition_id,body_id,kind FROM recorded
    UNION ALL SELECT DISTINCT definition_id,body_id,'public' FROM entry_alias
  ), states AS (
    SELECT u.image_id,d.id AS definition_id,p.body_id,p.kind,
           CASE WHEN p.kind='fragment' THEN 'code_part'
                WHEN p.kind='standalone' AND EXISTS(
-                 SELECT 1 FROM instance i WHERE i.body_id=p.body_id AND i.kind='standalone'
+                 SELECT 1 FROM recorded i WHERE i.body_id=p.body_id AND i.kind='standalone'
                    AND i.definition_id<>d.id) THEN 'folded'
                WHEN p.body_id IS NOT NULL THEN 'body'
                WHEN EXISTS(SELECT 1 FROM instance i WHERE i.definition_id=d.id AND i.kind='inline') THEN
@@ -1358,7 +1362,7 @@ CREATE VIEW function_state AS
             (SELECT x.evidence_id FROM build_decision x WHERE x.definition_id=states.definition_id),
             evidence_id) ELSE evidence_id END AS evidence_id,
         CASE WHEN kind IN ('standalone','fragment') THEN EXISTS(
-          SELECT 1 FROM instance i WHERE i.body_id=states.body_id AND i.kind IN ('standalone','fragment')
+          SELECT 1 FROM recorded i WHERE i.body_id=states.body_id AND i.kind IN ('standalone','fragment')
             AND i.definition_id<>states.definition_id) END AS is_shared,
         CASE WHEN kind IN ('standalone','fragment') THEN EXISTS(
           SELECT 1 FROM instance f JOIN instance p ON p.id=f.parent_id AND p.kind='standalone'
