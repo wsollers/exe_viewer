@@ -164,12 +164,4 @@ visit_image_facts(const IBinaryImage& image, std::span<const std::uint8_t> bytes
                   std::optional<std::span<const std::uint64_t>> function_slots = std::nullopt,
                   std::function<bool(std::uint64_t)> function_entry = {});
 
-// Read only the imports, delay imports and export forwarders of a PE file, with
-// the order and limits of visit_image_facts. This does not report input losses,
-// so it cannot show that the links are complete.
-[[nodiscard]] Result<void>
-visit_pe_links(const IBinaryImage& image, std::span<const std::uint8_t> bytes,
-               const std::function<void(const ImageImport&)>& on_import,
-               const std::function<void(const ImageForward&)>& on_forward);
-
 } // namespace peelf::index

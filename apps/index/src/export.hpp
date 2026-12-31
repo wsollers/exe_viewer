@@ -3,9 +3,6 @@
 
 #include "loader.hpp"
 
-#include <peelf/foundation/error.hpp>
-#include <peelf/storage/bytes.hpp>
-
 #include <exception>
 #include <functional>
 #include <future>
@@ -18,15 +15,8 @@ class IBinaryImage;
 }
 
 namespace peelf::index {
-struct ExportRequests;
-
 std::string hex(std::uint64_t);
 std::optional<std::string> address(std::optional<std::uint64_t>);
-
-// Map a planned input. Throws if it cannot be read or no longer has the digest
-// that the plan recorded.
-storage::ByteLease mapped(const fs::path&, std::string_view expected);
-Result<std::unique_ptr<IBinaryImage>> parse_mapping(const storage::ByteLease&);
 
 struct PinnedInput {
     fs::path path;
@@ -96,10 +86,6 @@ struct ImageWriter {
     void add(unsigned shard, std::function<void(Database&)> write);
 };
 
-// One entry per image of the plan, empty for an image that is extracted in full.
-// The result depends only on the supplied files and their settings, not on their
-// order, so each shard process selects the same probes.
-std::vector<std::shared_ptr<const ExportRequests>> export_requests(const Plan&);
 void extract(const Options&, const Plan&, Writers&);
 void associate(Database&, bool functions);
 void associate_object_lines(Database&, const Plan&);

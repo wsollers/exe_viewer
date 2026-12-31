@@ -4,12 +4,10 @@
 #include "export.hpp"
 
 #include <peelf/analysis/graphs/class_facts.hpp>
-#include <peelf/analysis/graphs/export_requests.hpp>
 #include <peelf/analysis/graphs/image_facts.hpp>
 #include <peelf/analysis/graphs/transfers.hpp>
 #include <peelf/symbols/index/records.hpp>
 
-#include <array>
 #include <map>
 #include <set>
 #include <unordered_map>
@@ -17,36 +15,24 @@
 namespace peelf::index {
 
 struct StubProbes {
-    bool metadata, limited{};
+    bool metadata;
     std::vector<Extent> covered;
     std::set<std::uint64_t> pending;
-    // Metadata images only: the rest of a requested jump chain, then requested
-    // exports by rank. All of these come before pending.
-    std::array<std::set<std::uint64_t>, 3> requested;
     std::map<std::uint64_t, bool> inspected; // whether the address holds a jump stub
+    std::uint64_t emitted{}, rejected{};
 
-    explicit StubProbes(bool bounded) : metadata(bounded) {}
+    explicit StubProbes(bool metadata_only) : metadata(metadata_only) {}
     bool owned(std::uint64_t target) const;
     void offer(std::uint64_t target);
-    void request(std::uint64_t target, std::size_t rank) { prioritize(target, rank + 1); }
-    // Add the target of the jump stub at the address that next returned last.
-    void follow(std::uint64_t target);
-    // The next address to inspect. A metadata image has none after the limit.
-    std::optional<std::uint64_t> next();
-
-  private:
-    bool following_{};
-    void prioritize(std::uint64_t target, std::size_t queue);
 };
 
 class FactWriter final : public ImageFactSink, public ClassFactSink, public CallRecordSink {
   public:
     FactWriter(ImageWriter& writers, std::string image, Sink& sink, bool metadata,
-               const ExportRequests& requests,
                std::function<std::string(std::string, unsigned)> evidence,
                std::function<void()> consume)
-        : writers_(writers), image_(std::move(image)), sink_(sink), requests_(requests),
-          evidence_(std::move(evidence)), consume_(std::move(consume)), probes_(metadata) {}
+        : writers_(writers), image_(std::move(image)), sink_(sink), evidence_(std::move(evidence)),
+          consume_(std::move(consume)), probes_(metadata) {}
 
     Result<void> root(const ImageRoot&) override;
     Result<void> import(const ImageImport&) override;
@@ -90,7 +76,6 @@ class FactWriter final : public ImageFactSink, public ClassFactSink, public Call
     ImageWriter& writers_;
     std::string image_;
     Sink& sink_;
-    const ExportRequests& requests_;
     std::function<std::string(std::string, unsigned)> evidence_;
     std::function<void()> consume_;
     StubProbes probes_;

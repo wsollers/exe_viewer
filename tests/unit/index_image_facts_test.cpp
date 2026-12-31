@@ -5,7 +5,6 @@
 #include <algorithm>
 #include <map>
 #include <string>
-#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -497,7 +496,7 @@ TEST(IndexImageFacts, SharedThunkTableKeepsNormalDelayAndOrdinalIdentity) {
     EXPECT_NE(c.imports[0].source.detail, c.imports[2].source.detail);
 }
 
-TEST(IndexImageFacts, LinksMatchTheImportsAndForwardersOfTheFullVisit) {
+TEST(IndexImageFacts, KeepsNormalAndDelayImportsAlongsideExportForwarders) {
     Pe p;
     p.dir(0, 0x2400, 0x60);
     p.put(0x810, 7);
@@ -523,27 +522,19 @@ TEST(IndexImageFacts, LinksMatchTheImportsAndForwardersOfTheFullVisit) {
     p.put(0x704, 0x2280);
     p.put(0x70c, 0x23c0);
     p.put(0x710, 0x22a0);
-    Capture full, links;
+    Capture full;
     ASSERT_TRUE(full.visit(p));
-    const auto image = peelf::parse_image(p.b);
-    ASSERT_TRUE(image);
-    ASSERT_TRUE(visit_pe_links(
-        **image, p.b, [&](const ImageImport& row) { EXPECT_TRUE(links.import(row)); },
-        [&](const ImageForward& row) { EXPECT_TRUE(links.export_forward(row)); }));
-    const auto text = [](const Capture& c) {
-        std::vector<std::tuple<std::string, std::string, std::optional<U64>, bool>> rows;
-        for (const auto& i : c.imports)
-            rows.emplace_back(i.library, i.name, i.ordinal, i.delayed);
-        return rows;
-    };
-    EXPECT_EQ(full.imports.size(), 4u);
-    EXPECT_EQ(text(links), text(full));
-    EXPECT_EQ(full.forwards.size(), 1u);
-    EXPECT_EQ(links.forwards, full.forwards);
-    Elf elf;
-    const auto other = peelf::parse_image(elf.b);
-    ASSERT_TRUE(other);
-    EXPECT_FALSE(visit_pe_links(**other, elf.b, [](const auto&) {}, [](const auto&) {}));
+    ASSERT_EQ(full.imports.size(), 4u);
+    for (std::size_t i = 0; i < full.imports.size(); ++i) {
+        EXPECT_EQ(full.imports[i].library, "sample.dll");
+        EXPECT_EQ(full.imports[i].delayed, i >= 2);
+        if (i % 2)
+            EXPECT_EQ(full.imports[i].ordinal, 7u);
+        else
+            EXPECT_EQ(full.imports[i].name, "named");
+    }
+    ASSERT_EQ(full.forwards.size(), 1u);
+    EXPECT_EQ(full.forwards.front(), (Capture::Forward{"run", "core.dll", "", 7, 12}));
 }
 
 TEST(IndexImageFacts, StreamsBeyondTheParserImportCache) {

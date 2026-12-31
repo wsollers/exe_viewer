@@ -298,38 +298,33 @@ by scanning their code are missing. For example, the client can follow
 `shared.dll!forwarded` to `backend.dll!work`, but identifying `choose` in
 `shared.dll` does not reveal the function pointer it returns.
 
-On x86 and x64 the indexer can still decode jump stubs outside recorded
-ranges. It probes at most **4,096 distinct candidate addresses per metadata
-image**, shared across export, virtual table and thunk targets and their
-direct jump chains. This limits probes, not the number of exports recorded.
+On x86 and x64, each export, virtual-table slot and debug thunk can point
+to a jump stub outside recorded ranges. The indexer tries one instruction at
+each such address and follows direct jumps, without a fixed address or hop
+limit. For example, a virtual slot can reach a recorded body through several
+stubs even when the DLL has thousands of unrelated exports. Use
+`address-uses-of` on that body to see the slot, its `raw_target` and the
+resolved `target`.
 
-Exports that the supplied images import are probed first, by name or ordinal:
+Each image has its own worklist. The lowest pending RVA is tried next,
+once per image even for aliases, shared paths and rejected addresses.
+Cycles stop without supplying a body. The number of distinct addresses,
+not the number of references, determines the space needed for probes.
+The parser limits, executable mapping and decoder checks, `--max-records`
+and the separate 32-forwarder limit for imports still apply.
 
-1. Imports and delay imports of fully extracted images, whose recorded calls
-   can use the result.
-2. Imports of other metadata images.
-3. All other candidates, while the limit allows.
+`--capabilities` reports `provider-metadata` version 2 with
+`max_stub_probes:null`. For `stub_probes` in `family_status` or the manifest's
+`coverage`, `read` counts distinct unowned RVAs tried, `emitted` counts jumps
+stored and `coalesced` counts addresses rejected as stubs. `skipped` counts
+attempts lost to a decoder error or record stop, not undiscovered addresses.
+`budget_stop` can occur before any attempt. Complete probe coverage does
+not mean every target resolved or that any function body was scanned.
 
-An import is followed through up to 32 forwarders in the supplied modules, with
-the same file name, machine, name and ordinal rules that later bind it. When a
-requested stub jumps to another stub, the rest of that chain comes next. Images
-with the same file name and machine share these requests, but each has its own
-limit and results.
-
-Within each of the two imported groups the lowest address comes first. Other
-candidates are kept in the order they are found until the limit is full, then
-probed by address. Neither choice depends on manifest order, threads or shards.
-
-The order adds no evidence. An import binds only if its export or jump chain
-reaches a recorded body; otherwise it keeps its reason and gap. Names passed to
-`GetProcAddress`, API set names and loader redirects to another file name get no
-priority. An export that nothing imports can lose its probe to one that is
-imported, and more requests than the limit still leave some out.
-
-In `family_status`, compare `read` with `emitted` for `stub_probes`.
-A `provider_probe_limit` gap can also appear in an importing client's
-`call-targets` summary. It warns about the provider as a whole, not which
-site or target, if any, was affected.
+An older index can still report `provider_probe_limit`, including in an
+importing client's query summary. This describes a loss at the provider,
+not necessarily at that call. Re-export to a fresh directory to recover
+probes omitted by the old limit.
 
 A mixed export publishes a queryable but incomplete index **(exit 3)**.
 `manifest.json` reports `finished:true`, `complete:false` and marks the
@@ -1834,8 +1829,8 @@ Independent `K/N` processes re-read inputs and persist only their assigned rows.
 Use `--timings phases` on `export` or `merge` for one JSON line per completed
 phase on **stderr**, for example `{"phase":"extract","elapsed_us":1250}`.
 Times are per phase in microseconds, not cumulative or part of the index.
-With a metadata image in the manifest, `extract` first verifies every supplied
-PE image and reads its import and export tables to order the probes.
+Metadata providers discover jump stubs during their own extraction; there
+is no separate pass over the build to rank imported exports.
 A full export reports `plan`, `extract`, `finish_shards`, `merge`, `associate`,
 `resolve_calls`, `validate`, `digest`, `publish`, in order. `--shard K/N`
 stops after `finish_shards`; a separate `merge` skips `extract` and `finish_shards`.

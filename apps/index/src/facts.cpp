@@ -111,58 +111,8 @@ bool StubProbes::owned(std::uint64_t target) const {
 }
 
 void StubProbes::offer(std::uint64_t target) {
-    if (owned(target) || inspected.contains(target))
-        return;
-    if (metadata && inspected.size() + pending.size() >= max_provider_probes) {
-        limited |= !pending.contains(target);
-        return;
-    }
-    pending.insert(target);
-}
-
-void StubProbes::prioritize(std::uint64_t target, std::size_t queue) {
-    if (owned(target) || inspected.contains(target))
-        return;
-    auto& targets = requested.at(queue);
-    targets.insert(target);
-    // Keep the lowest addresses, so that export order does not affect the choice.
-    if (targets.size() > max_provider_probes) {
-        targets.erase(std::prev(targets.end()));
-        limited = true;
-    }
-}
-
-void StubProbes::follow(std::uint64_t target) {
-    if (following_)
-        prioritize(target, 0);
-    else
-        offer(target);
-}
-
-std::optional<std::uint64_t> StubProbes::next() {
-    const auto take = [&](std::set<std::uint64_t>& targets) -> std::optional<std::uint64_t> {
-        while (!targets.empty()) {
-            const auto target = *targets.begin();
-            targets.erase(targets.begin());
-            if (!inspected.contains(target))
-                return target;
-        }
-        return std::nullopt;
-    };
-    std::optional<std::uint64_t> target;
-    for (auto& targets : requested)
-        if (!target)
-            target = take(targets);
-    following_ = target.has_value();
-    if (target)
-        pending.erase(*target); // offer adds the sizes of pending and inspected
-    else
-        target = take(pending);
-    if (target && metadata && inspected.size() >= max_provider_probes) {
-        limited = true;
-        return std::nullopt;
-    }
-    return target;
+    if (!owned(target) && !inspected.contains(target))
+        pending.insert(target);
 }
 
 void FactWriter::stub_target(std::uint64_t target) {
@@ -221,12 +171,8 @@ Result<void> FactWriter::root(const ImageRoot& row) {
                                "exception_handler"};
     if (!probes_.metadata)
         root_targets_.insert(row.target_rva);
-    else if (row.kind == ImageRootKind::Export) {
-        if (const auto rank = requests_.rank(row.name, row.ordinal))
-            probes_.request(row.target_rva, *rank);
-        else
-            probes_.offer(row.target_rva);
-    }
+    else if (row.kind == ImageRootKind::Export)
+        probes_.offer(row.target_rva);
     write(0, locator(row.source), "INSERT INTO root VALUES(?,?,?,?,?,?)",
           std::string(kinds.at(std::to_underlying(row.kind))), hex(row.target_rva),
           std::string(row.name), row.ordinal);

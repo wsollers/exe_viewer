@@ -13,7 +13,6 @@
 namespace peelf::index {
 namespace fs = std::filesystem;
 inline constexpr unsigned schema_version = 3;
-inline constexpr unsigned max_provider_probes = 4096;
 
 struct Options {
     fs::path output, image, debug, manifest, map, dataset, report, other;

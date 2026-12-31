@@ -28,6 +28,7 @@ std::optional<std::string> address(std::optional<std::uint64_t> n) {
     return n ? std::optional(hex(*n)) : std::nullopt;
 }
 
+namespace {
 storage::ByteLease mapped(const fs::path& path, std::string_view expected) {
     auto input = storage::map_file(path);
     if (!input)
@@ -42,7 +43,6 @@ Result<std::unique_ptr<IBinaryImage>> parse_mapping(const storage::ByteLease& da
                               data.size());
 }
 
-namespace {
 using Number = std::uint64_t;
 using Text = std::optional<std::string>;
 
@@ -260,11 +260,11 @@ Companion verify_debug(const Input& in, const IBinaryImage& image) {
 
 class Collector final : public Sink {
   public:
-    Collector(const Plan& plan, const Input& input, const ExportRequests& requests,
-              ImageWriter& writers, Number& remaining, Number limit)
+    Collector(const Plan& plan, const Input& input, ImageWriter& writers, Number& remaining,
+              Number limit)
         : plan_(plan), input_(input), out_(writers), remaining_(remaining), limit_(limit),
           id_(input.id), digest_(input.digest), facts_(
-                                                    out_, id_, *this, input.metadata, requests,
+                                                    out_, id_, *this, input.metadata,
                                                     [this](std::string locator, unsigned shard) {
                                                         return evidence(std::move(locator), shard);
                                                     },
@@ -342,6 +342,7 @@ class Collector final : public Sink {
     std::string evidence(std::string locator, unsigned shard = 0);
     void inventory();
     void scan(const IBinaryImage&, std::span<const std::uint8_t>);
+    void provider_counts(bool stopped);
     void unwind(const IBinaryImage&, Number length);
     ControlHints control_flow(const IBinaryImage&, std::span<const std::uint8_t>);
     void record_bodies(const IBinaryImage&, Number length);
@@ -816,6 +817,27 @@ ControlHints Collector::control_flow(const IBinaryImage& image,
     return std::move(flow.hints);
 }
 
+void Collector::provider_counts(bool stopped) {
+    const auto& probes = facts_.probes();
+    if (stopped) {
+        constexpr auto needed = "Raise max_records to finish provider probes";
+        gap({"stub_probes", {}, "provider scope", "budget_stop", needed, {}, {}});
+        gap({"transfers", {}, "provider scope", "budget_stop", needed, {}, {}});
+    }
+    counts({"transfers", {}, "unavailable", {}, 0, probes.emitted});
+    // Decoder errors and jumps interrupted before storage have no recorded outcome.
+    const auto read = probes.inspected.size();
+    counts({"stub_probes",
+            {},
+            stopped ? "unavailable"
+                    : "distinct unowned export, virtual slot, thunk and direct jump destinations",
+            {},
+            read,
+            probes.emitted,
+            probes.rejected,
+            read - probes.emitted - probes.rejected});
+}
+
 void Collector::scan(const IBinaryImage& image, std::span<const std::uint8_t> bytes) {
     std::vector<Extent> extents;
     auto& probes = facts_.probes();
@@ -838,7 +860,6 @@ void Collector::scan(const IBinaryImage& image, std::span<const std::uint8_t> by
     }
     std::vector<Number> slots;
     auto& inspected = probes.inspected;
-    Number stubs{};
     const auto stub_ev =
         code_ ? evidence("referenced unowned jump entries:capstone-5.0.6") : std::string{};
     const auto hints = control_flow(image, bytes);
@@ -847,14 +868,14 @@ void Collector::scan(const IBinaryImage& image, std::span<const std::uint8_t> by
         consume();
         const auto next = t.site + t.instruction_size;
         const auto file = code_ ? code_->offset(t.site, next) : std::nullopt;
-        if (code_) {
+        if (code_ && !input_.metadata) {
             if (const auto slot = t.slot ? t.slot : t.loaded_slot)
                 slots.push_back(*slot);
             if (t.operand && t.operand->storage)
                 slots.push_back(*t.operand->storage);
-            if (t.target)
-                probes.follow(*t.target);
         }
+        if (code_ && t.target)
+            probes.offer(*t.target);
         const auto shard = static_cast<unsigned>((t.site >> 16) % out_.count());
         for (std::size_t i = 0; i < t.inputs.size(); ++i)
             consume();
@@ -879,22 +900,37 @@ void Collector::scan(const IBinaryImage& image, std::span<const std::uint8_t> by
         });
     };
     const auto stub = [&](Number rva) {
+        // Mark before following the jump. Cycles, shared suffixes and rejected
+        // addresses all stop here, including probes made during a full scan.
         const auto [seen, fresh] = inspected.try_emplace(rva, false);
         if (!fresh)
             return seen->second;
         const auto row = decode_jump_stub(image, bytes, rva);
-        if (!row)
+        if (!row) {
             missing("thunk", "stub_decoder_failure", row.error().message);
-        else if (*row) {
+            if (input_.metadata)
+                gap({"stub_probes",
+                     {},
+                     "jump entry",
+                     "stub_decoder_failure",
+                     row.error().message,
+                     rva,
+                     rva});
+        } else if (*row) {
             store(**row, stub_ev);
-            ++stubs;
+            ++probes.emitted;
             seen->second = true;
+        } else {
+            ++probes.rejected;
         }
         return seen->second;
     };
     const auto drain = [&] {
-        while (const auto rva = probes.next())
-            stub(*rva);
+        while (!probes.pending.empty()) {
+            const auto rva = *probes.pending.begin();
+            probes.pending.erase(probes.pending.begin());
+            stub(rva);
+        }
     };
     const auto recorded_entry = [&](Number target) {
         return std::ranges::binary_search(extents, target, {}, &Extent::start);
@@ -916,8 +952,7 @@ void Collector::scan(const IBinaryImage& image, std::span<const std::uint8_t> by
                 omitted});
         gap({"transfers", {}, "provider scope", reason, needed, {}, {}});
         missing("function_addresses", reason, needed);
-        // PDB thunk hints arrive before body ranges. Drop owned hints before
-        // admitting exports and table slots, without buffering either inventory.
+        // PDB thunk hints arrive before the covered ranges are known.
         std::erase_if(probes.pending, [&](Number target) { return probes.owned(target); });
         if (const auto visited =
                 visit_image_facts(image, bytes, facts_, std::span<const Number>{}, recorded_entry);
@@ -935,25 +970,8 @@ void Collector::scan(const IBinaryImage& image, std::span<const std::uint8_t> by
         }
         // Probe only selected entry points and their direct jump chains, never
         // every code pointer in the relocation directory or a recorded body.
-        // Exports that the supplied images request come first.
         drain();
-        counts({"transfers", {}, "unavailable", {}, 0, stubs});
-        if (probes.limited)
-            gap({"stub_probes",
-                 {},
-                 "provider scope",
-                 "provider_probe_limit",
-                 std::format("Full extraction; provider stub candidate limit={}",
-                             max_provider_probes),
-                 {},
-                 {}});
-        counts({"stub_probes",
-                {},
-                "unowned export, table and thunk destinations",
-                {},
-                inspected.size(),
-                stubs,
-                inspected.size() - stubs});
+        provider_counts(false);
         return;
     }
     const auto ev = evidence(code_ ? "recorded functions:capstone-5.0.6"
@@ -1124,8 +1142,8 @@ void Collector::scan(const IBinaryImage& image, std::span<const std::uint8_t> by
                 "distinct referenced destinations outside recorded ranges",
                 {},
                 inspected.size(),
-                stubs,
-                inspected.size() - stubs});
+                probes.emitted,
+                inspected.size() - probes.emitted});
         if (image.architecture() == Architecture::X86_64 ||
             image.architecture() == Architecture::X86)
             counts({"function_addresses",
@@ -1328,7 +1346,10 @@ void Collector::run() {
                 std::format(
                     "max_records={}; observed={}; raise limit to process remaining image families",
                     limit_, limit_ - remaining_));
-        missing("transfers", "budget_stop", "Complete instruction scan and address operands");
+        if (in.metadata)
+            provider_counts(true);
+        else
+            missing("transfers", "budget_stop", "Complete instruction scan and address operands");
     }
 }
 } // namespace
@@ -1474,7 +1495,6 @@ void extract(const Options& opts, const Plan& plan, Writers& out) {
         for (const auto& [from, to] : plan.remaps)
             db.run("INSERT INTO remap VALUES(?,?)", from, to);
     });
-    const auto requests = export_requests(plan);
     // A capped build spends one record allowance in manifest order. Otherwise
     // admit only a small window of mapped inputs, isolating oversized pairs.
     constexpr std::uintmax_t window = 512u << 20;
@@ -1501,9 +1521,7 @@ void extract(const Options& opts, const Plan& plan, Writers& out) {
             ImageWriter writer{out, stream, index == largest ? workers - count + 1 : 1};
             Number unlimited{};
             const auto& in = images[index];
-            const auto position = static_cast<std::size_t>(&in - plan.images.data());
-            Collector(plan, in, *requests[position], writer,
-                      opts.max_records ? remaining : unlimited, opts.max_records)
+            Collector(plan, in, writer, opts.max_records ? remaining : unlimited, opts.max_records)
                 .run();
         });
         images = images.subspan(count);

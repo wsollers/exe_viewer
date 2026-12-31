@@ -1,5 +1,7 @@
 # Imported exports first within the probe limit
 
+**Superseded by [Distinct provider probes](2026-12-31-distinct-provider-probes.md).**
+
 **William chose this on 2026-12-30** for metadata-only PE providers.
 
 **Choice.**

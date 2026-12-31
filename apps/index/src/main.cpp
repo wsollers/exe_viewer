@@ -21,9 +21,8 @@ int run(const std::vector<std::string>& args) {
         std::cout
             << R"({"schema_version":)" << schema_version
             << R"(,"modes":["audit","functions"],)"
-               R"("provider-metadata":{"version":1,"mode":"functions","format":"PE","manifest":"images[].extraction","max_stub_probes":)"
-            << max_provider_probes
-            << "},"
+               R"("provider-metadata":{"version":2,"mode":"functions","format":"PE","manifest":"images[].extraction",)"
+               R"("max_stub_probes":null,"stub_probes":"distinct_unowned_rvas","direct_jump_chains":true},)"
                R"("code-provenance":{"version":1,"categories":["application","windows_os","microsoft_runtime","third_party","unknown"],)"
                R"("manifest":["code_owner","code_owners"],"runtime_proof":false},)"
                R"("call-endpoints":{"version":1,"dispatch":true,"coordinates":"image-relative-byte-rva-hex16"},)"
@@ -73,7 +72,9 @@ int run(const std::vector<std::string>& args) {
                "[--shard K/N] "
                "[--max-records N] [--timings phases] (JSONL to stderr)\n"
                "    functions manifest: images[].extraction = full (default) or metadata\n"
-               "    metadata: PE providers only, no instruction coverage; bounded jump probes\n"
+               "    metadata: PE providers only, no body scan; probe each distinct unowned "
+               "x86/x64\n"
+               "      export, virtual slot and thunk destination and follow direct jump chains\n"
                "peelf-index query --output DIR [--image PE --debug PDB] < requests.jsonl\n"
                "    import-providers: candidate modules for PE imports, and the provider\n"
                "      inferred for each target process declared in manifest loader_contexts\n"

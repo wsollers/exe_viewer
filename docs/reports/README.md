@@ -12,5 +12,6 @@ Dated audits, comparisons and final reports. Each one describes the revision it 
 | [2026-12-28 Function-index diagnostics](2026-12-28-index-diagnostics.md) | Static calls and arguments on three local builds, measured receiver candidates by original cohort, shared layout costs and remaining gaps |
 | [2026-12-28 Integrated index comparison](2026-12-28-index-integration.md) | Compiler scores, fixed PE cohorts, ELF changes, resource measurements and full one- versus eight-thread comparison |
 | [2026-12-29 Offline call graph](2026-12-29-index-call-graph.md) | Seven call graph improvements, targets gained and lost, review findings, validation and remaining limits |
+| [2026-12-31 Metadata-only PE jump probes](2026-12-31-provider-probes.md) | Late virtual slots and synthetic old/new time and memory measurements |
 
 Name a new report `YYYY-MM-DD-topic.md`, state the revision it describes, and add a row here. This repository is public, so leave out secrets, machine names and private links.

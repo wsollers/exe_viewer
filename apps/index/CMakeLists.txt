@@ -36,7 +36,6 @@ add_executable(peelf_index
   src/object_lines.cpp
   src/link_map.cpp
   src/facts.cpp
-  src/export_requests.cpp
   src/resolution.cpp
   src/loader.cpp
   src/pointer_paths.cpp

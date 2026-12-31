@@ -177,8 +177,8 @@ def check_static_callers(produce, request, root):
 
 def check_provider_metadata(call, produce, request, root, elf):
     capabilities = json.loads(call("--capabilities", codes=(0,)).stdout)["provider-metadata"]
-    limit = capabilities["max_stub_probes"]
-    assert limit == 4096
+    assert capabilities["version"] == 2 and capabilities["max_stub_probes"] is None
+    assert capabilities["stub_probes"] == "distinct_unowned_rvas" and capabilities["direct_jump_chains"]
     manifest = root / "metadata.json"
     provider = dict(id="provider", path="static.exe", extraction="metadata")
     consumer = dict(id="image-1", path="dependency.exe")
@@ -225,8 +225,9 @@ def check_provider_metadata(call, produce, request, root, elf):
         assert db.execute("SELECT status FROM image WHERE id='provider'").fetchone() == ("mismatched",)
         assert not db.execute("SELECT 1 FROM root WHERE image_id='provider'").fetchone()
 
-    # Named exports are visited before ordinal-only exports. Fill the probe
-    # budget with distinct named addresses before any requested stub.
+    # Place the imports and a real RTTI-backed virtual table after enough
+    # distinct named exports to exhaust the former per-image probe allowance.
+    early = 4096
     data = bytearray((root / "static.exe").read_bytes())
     stubs, raw = 0x15000, 0x13400
     data.extend(bytes(raw - len(data)) + b"\xc3" * 0x2000)
@@ -237,8 +238,8 @@ def check_provider_metadata(call, produce, request, root, elf):
     struct.pack_into("<III", data, opt + 288, 0x13000, 0x2000, 0x13000)
     struct.pack_into("<8sIIII12xI", data, opt + 320, b".stubs", 0x2000, stubs, 0x2000, raw, 0x60000020)
     decoy, wanted, delayed, last, suffix = range(stubs + 0x1100, stubs + 0x1150, 16)
-    names = [f"N{i:04}" for i in range(limit)] + ["WANTED", "Wanted", "Wanted2"]
-    entries = [0x1000, stubs, *range(stubs + 5, stubs + 4 + limit), decoy, wanted, wanted, delayed, last]
+    names = [f"N{i:04}" for i in range(early)] + ["WANTED", "Wanted", "Wanted2"]
+    entries = [0x1000, stubs, *range(stubs + 5, stubs + 4 + early), decoy, wanted, wanted, delayed, last]
     # .rdata starts at RVA 0x2000, file offset 0x400.
     pointers, ordinals, strings = 0x6200, 0xa300, 0xc400
     struct.pack_into("<IIIIII", data, 0x510, 1, len(entries), len(names), 0x2140, pointers, ordinals)
@@ -248,9 +249,24 @@ def check_provider_metadata(call, produce, request, root, elf):
         struct.pack_into("<I", data, pointers - 0x1c00 + 4 * i, strings + 8 * i)
         struct.pack_into("<H", data, ordinals - 0x1c00 + 2 * i, i + 1)
         struct.pack_into("<8s", data, strings - 0x1c00 + 8 * i, name.encode("ascii"))
-    jumps = {stubs: 0x1006, decoy: 0x1006, wanted: 0x1006, delayed: 0x1006, last: suffix, suffix: 0x1006}
+    virtual, other, cycle, back, rejected = range(stubs + 0x1200, stubs + 0x1250, 16)
+    truncated = stubs + 0x1fff
+    data[-1] = 0xe9  # No file-backed displacement.
+    jumps = {stubs: 0x1006, decoy: 0x1006, wanted: 0x1006, delayed: 0x1006, last: suffix,
+             virtual: other, other: suffix, suffix: 0x1006, cycle: back, back: cycle, rejected: stubs + 5}
     for rva, dest in jumps.items():
         struct.pack_into("<Bi", data, raw + rva - stubs, 0xe9, dest - rva - 5)
+    # MSVC x64: the callable prefix ends at the adjacent type descriptor.
+    # Only the table reaches `virtual`. Its chain converges with an ordinal import.
+    slots = [virtual, virtual, wanted, cycle, rejected, stubs + 5, truncated, truncated]
+    td, base = 0x14800, 0x140000000
+    off = td - 0x1c00
+    struct.pack_into("<11s", data, off + 16, b".?AVLeaf@@")
+    struct.pack_into("<III", data, off + 40, 1, td + 48, td + 56)
+    struct.pack_into("<IIIi", data, off + 56, td, 0, 0, -1)
+    struct.pack_into("<6I", data, off + 80, 1, 0, 0, td, td + 32, td + 80)
+    for i, rva in enumerate([td + 80, *slots]):
+        struct.pack_into("<Q", data, off - 8 * (len(slots) + 1 - i), base + rva)
     (root / "stubs.dll").write_bytes(data)
     # The same entry is owned in each file. Only the provider's late jumps
     # should add candidates, and the two names at one RVA need just one probe.
@@ -278,21 +294,29 @@ def check_provider_metadata(call, produce, request, root, elf):
 
     write(images)
     inputs = ["--manifest", manifest]
-    limited, serial = produce("provider-limit", "--mode", "functions", "--threads", "1", inputs=inputs)
-    _, parallel = produce("provider-parallel", "--mode", "functions", "--threads", "4", "--shards", "2",
-                          inputs=inputs)
+    graph, serial = produce("provider-serial", "--mode", "functions", "--threads", "1", inputs=inputs)
+    workers, parallel = produce("provider-parallel", "--mode", "functions", "--threads", "4", "--shards", "2",
+                                inputs=inputs)
     assert serial["logical_digest"] == parallel["logical_digest"] and not serial["complete"]
+    assert serial["coverage"] == parallel["coverage"] and serial["counts"] == parallel["counts"]
     start, target = "0000000000001000", "0000000000001006"
+    distinct = len(set(entries[1:]) | set(slots) | set(jumps))
+    probes, = [c for c in serial["coverage"] if c["image"] == "provider" and c["family"] == "stub_probes"]
+    assert probes["read"] == distinct and probes["emitted"] == len(jumps) and probes["complete"], probes
 
     def check_probes(db):
         assert db.execute("""SELECT read,emitted,coalesced,complete FROM family_status
-            WHERE image_id='provider' AND family='stub_probes'""").fetchone() == (limit, 5, limit - 5, 0)
-        assert db.execute("SELECT 1 FROM gap WHERE image_id='provider' AND code='provider_probe_limit'").fetchone()
+            WHERE image_id='provider' AND family='stub_probes'""").fetchone() == (
+                distinct, len(jumps), distinct - len(jumps), 1)
+        assert not db.execute("SELECT 1 FROM gap WHERE code='provider_probe_limit'").fetchone()
         assert set(db.execute("SELECT site,target FROM transfer WHERE image_id='provider'")) == {
-            (f"{rva:016x}", f"{dest:016x}") for rva, dest in jumps.items() if rva != decoy}
+            (f"{rva:016x}", f"{dest:016x}") for rva, dest in jumps.items()}
+        assert set(db.execute("""SELECT start,target,resolution FROM thunk WHERE image_id='provider'
+            AND resolution='unresolved'""")) == {(f"{rva:016x}", None, "unresolved") for rva in (cycle, back)}
         assert set(db.execute("""SELECT name,ordinal,target FROM export_binding
             WHERE module_image_id='provider' AND thunk_id IS NOT NULL""")) == {
-            ("N0000", 2, target), ("Wanted", len(entries) - 3, target), ("Wanted2", len(entries) - 2, target),
+            ("N0000", 2, target), ("WANTED", len(entries) - 4, target),
+            ("Wanted", len(entries) - 3, target), ("Wanted2", len(entries) - 2, target),
             ("", len(entries) - 1, target), ("", len(entries), target)}
         assert db.execute("""SELECT count(*) FROM root
                              WHERE image_id='provider' AND kind='export'""").fetchone() == (len(entries),)
@@ -302,22 +326,36 @@ def check_provider_metadata(call, produce, request, root, elf):
             JOIN import_slot s ON s.evidence_id=b.import_id WHERE b.image_id='named'""")) == {
             (0, start, start), (0, f"{wanted:016x}", target), (1, f"{delayed:016x}", target)}
 
-    with database(limited) as db:
+    with database(graph) as db:
         check_probes(db)
+        body, = db.execute("SELECT body_id FROM body_entry WHERE image_id='provider' AND entry=?", (target,)).fetchone()
+        assert db.execute("""SELECT target,thunk,final_target,body_id FROM vtable_slot
+            WHERE image_id='provider' AND raw_name='.?AVLeaf@@' ORDER BY slot_index""").fetchall() == [
+                (f"{rva:016x}", f"{rva:016x}", target, body) for rva in slots[:3]] + [
+                (f"{cycle:016x}", f"{cycle:016x}", None, None),
+                (f"{rejected:016x}", f"{rejected:016x}", f"{stubs + 5:016x}", None),
+                *((f"{rva:016x}", None, f"{rva:016x}", None) for rva in slots[5:])]
+    slot_query = dict(question="address-uses-of", scope="provider", body_id=body)
+    *rows, summary = request(graph, **slot_query)
+    assert request(workers, **slot_query) == [*rows, summary]
+    uses = [r for r in rows if r["kind"] == "vtable"]
+    assert [(r["site"], r["raw_target"], r["target"], r["body_id"]) for r in uses] == [
+        (f"{td - 8 * (len(slots) - i):016x}", f"{rva:016x}", target, body) for i, rva in enumerate(slots[:3])]
+    assert all(r["thunk_evidence_id"] and r["evidence_scope"] == "provider_metadata" for r in uses)
+    assert any(g["code"] == "provider_metadata_only" for g in summary["gaps"])
     for selectors in (dict(question="roots", kind="entry"), dict(question="address-uses-of", rva=start)):
-        *rows, summary = request(limited, scope="build", **selectors)
+        *rows, summary = request(graph, scope="build", **selectors)
         assert {(r["image_id"], r["evidence_scope"]) for r in rows} == {
             ("image-1", "recorded_functions"), ("named", "recorded_functions"), ("provider", "provider_metadata")}
-        assert any(g["code"] == "provider_probe_limit" for g in summary["gaps"])
+        assert not any(g["code"] == "provider_probe_limit" for g in summary["gaps"])
     for selectors in (dict(question="call-targets", scope="build", site=start),
                       dict(question="call-targets", scope="image-1", site=start),
                       dict(question="call-targets", scope="named", site=start),
                       dict(question="call-targets", scope="provider", site=start),
                       dict(question="caller-inventory"), dict(question="no-other-callers", rva=start)):
-        *rows, summary = request(limited, gap_detail="grouped", **selectors)
+        *rows, summary = request(graph, gap_detail="grouped", **selectors)
         assert summary["status"] != "error", summary
-        assert [(g["image_id"], g["occurrences"]) for g in summary["gaps"]
-                if g["code"] == "provider_probe_limit"] == [("provider", 1)]
+        assert not any(g["code"] == "provider_probe_limit" for g in summary["gaps"])
         scope = selectors.get("scope")
         if scope in ("build", "image-1", "named"):
             assert {r["image_id"] for r in rows} == ({"image-1", "named"} if scope == "build" else {scope})
@@ -328,27 +366,28 @@ def check_provider_metadata(call, produce, request, root, elf):
                 assert {t["target_image_id"] for t in row["targets"]} == {"provider"}
                 assert row["proof_status"] == "open" and row["flow_status"] == "inferred"
 
-    # A metadata importer asks for more than the whole budget, including
-    # WANTED (not Wanted). It must not displace the full clients' requests.
+    # A metadata importer also reaches WANTED (not Wanted), without displacing
+    # the full clients' requests or changing discovery in the provider.
     pressure = bytearray((root / "dependency.exe").read_bytes())
     pressure.extend(bytes(0x8800 - len(pressure)))
     struct.pack_into("<I", pressure, opt + 56, 0xb000)
     struct.pack_into("<III", pressure, opt + 288, 0x8400, 0x2000, 0x8400)
     struct.pack_into("<I", pressure, 0x490, 0x2200)
     struct.pack_into("<11s", pressure, 0x4c0, b"stubs.dll")
-    for i in range(limit + 1):
+    for i in range(early + 1):
         struct.pack_into("<Q", pressure, 0x600 + i * 8, (1 << 63) | (i + 2))
     (root / "pressure.dll").write_bytes(pressure)
     write([dict(provider, id="pressure", path="pressure.dll"), *reversed(images)])
     crowded, _ = produce("provider-pressure", "--mode", "functions", "--threads", "4", inputs=inputs)
     with database(crowded) as db:
         check_probes(db)
-        assert db.execute("SELECT count(*) FROM import_slot WHERE image_id='pressure'").fetchone() == (limit + 1,)
-        assert db.execute("SELECT raw_target FROM import_body WHERE image_id='pressure'").fetchall() == [
-            (f"{stubs:016x}",)]
+        assert db.execute("SELECT count(*) FROM import_slot WHERE image_id='pressure'").fetchone() == (early + 1,)
+        assert set(db.execute("SELECT raw_target FROM import_body WHERE image_id='pressure'")) == {
+            (f"{stubs:016x}",), (f"{decoy:016x}",)}
 
     # Same DLL name and machine, different forwarders for the requested ordinal.
-    # Each forwarded key can land in either DLL, with a separate probe cap per file.
+    # Each forwarded key can land in either DLL. Replacing `last` with a
+    # forwarder removes one probe, but the virtual slot still reaches `suffix`.
     dual = client.copy()
     for slot in (0x4b0, 0x4e8):
         struct.pack_into("<Q", dual, slot, (1 << 63) | 65535)
@@ -371,9 +410,8 @@ def check_provider_metadata(call, produce, request, root, elf):
         with database(both) as db:
             assert set(db.execute("""SELECT image_id,read,emitted,complete FROM family_status
                 WHERE family='stub_probes' AND image_id IN ('left','right')""")) == {
-                (image, limit, 3, 0) for image in ("left", "right")}
-            assert set(db.execute("SELECT image_id FROM gap WHERE code='provider_probe_limit'")) == {
-                ("left",), ("right",)}
+                (image, distinct - 1, len(jumps) - 1, 1) for image in ("left", "right")}
+            assert not db.execute("SELECT 1 FROM gap WHERE code='provider_probe_limit'").fetchone()
             assert db.execute("""SELECT module_image_id,target_image_id,raw_target,target,verified
                 FROM import_binding WHERE image_id='dual' ORDER BY module_image_id,target_image_id""").fetchall() == [
                 (source, dest, f"{rva:016x}", target, 0)
@@ -382,7 +420,7 @@ def check_provider_metadata(call, produce, request, root, elf):
                 ON b.import_id=s.evidence_id WHERE s.image_id='dual' AND s.ordinal=65535""").fetchall() == [(None,)]
 
     # outer -> client -> proxy!#1 -> ... -> the last ordinal in stubs.dll.
-    # The next ordinal needs 33 hops; another goes to an unrelated capped DLL.
+    # The next ordinal needs 33 hops; another goes to an unrelated DLL.
     proxy = bytearray((root / "static.exe").read_bytes()) + bytearray(0x400)
     struct.pack_into("<II", proxy, opt + 288, 0x600, 0x2000)
     struct.pack_into("<I", proxy, opt + 296, 0x600)
@@ -410,14 +448,27 @@ def check_provider_metadata(call, produce, request, root, elf):
               dict(id="proxy", path="proxy.dll", extraction="metadata"),
               dict(provider, path="stubs.dll"), dict(provider, id="noise", path="noise.dll")]
     manifest.write_text(json.dumps(dict(id="chain", variant="pe", revision="one", images=images)), encoding="utf-8")
-    chain, _ = produce("provider-chain", "--mode", "functions", "--threads", "4", inputs=["--manifest", manifest])
+    chain, metadata = produce("provider-chain", "--mode", "functions", "--threads", "4", inputs=inputs)
     with database(chain) as db:
-        assert set(db.execute("SELECT image_id FROM gap WHERE code='provider_probe_limit'")) == {("provider",), ("noise",)}
+        assert not db.execute("SELECT 1 FROM gap WHERE code='provider_probe_limit'").fetchone()
         assert db.execute("""SELECT image_id,target_image_id,raw_target,target FROM import_body
             WHERE image_id IN ('client','long','cycle')""").fetchall() == [
             ("client", "provider", f"{last:016x}", target)]
-        assert db.execute("SELECT site FROM transfer WHERE image_id='noise'").fetchall() == [(f"{stubs:016x}",)]
+        assert set(db.execute("SELECT site FROM transfer WHERE image_id='noise'")) == {
+            (f"{rva:016x}",) for rva in jumps}
         body, = db.execute("SELECT body_id FROM body_entry WHERE image_id='outer' AND entry=?", (start,)).fetchone()
+    # A retained index can still carry real losses from the old probe budget.
+    historical = root / "historical-provider"
+    historical.mkdir()
+    path = historical / "index.sqlite"
+    shutil.copyfile(chain / path.name, path)
+    with closing(sqlite3.connect(path)) as db:
+        db.execute("""INSERT INTO gap SELECT id,image_id,scope,family,'provider_probe_limit',
+            'Full extraction; provider stub candidate limit=4096',NULL,NULL,evidence_id
+            FROM coverage WHERE family='stub_probes' AND image_id IN ('provider','noise')""")
+        db.commit()
+    metadata["sha256"] = hashlib.sha256(path.read_bytes()).hexdigest()
+    (historical / "manifest.json").write_text(json.dumps(metadata), encoding="utf-8")
     walk = dict(question="walk-functions", direction="callees", scope="outer", body_id=body)
     for query, expected in (
             (dict(question="call-targets", scope="client", site=start), ["provider"]),
@@ -428,13 +479,49 @@ def check_provider_metadata(call, produce, request, root, elf):
             (dict(question="call-targets", scope="cycle", site=start), []),
             (dict(walk, depth=1), []), (dict(walk, depth=2), ["provider"])):
         for options in ({}, {"gap_detail": "grouped"}):
-            *rows, summary = request(chain, **query, **options)
+            *rows, summary = request(historical, **query, **options)
             assert summary["status"] != "error", summary
             if "depth" in query:
                 assert [r["image_id"] for r in rows] == ["outer", "client"][:query["depth"]]
             if query.get("scope") in ("long", "cycle"):
                 assert len(rows) == 1 and not rows[0]["targets"] and rows[0]["proof_status"] == "open"
             assert [g["image_id"] for g in summary["gaps"] if g["code"] == "provider_probe_limit"] == expected, query
+
+    # A single export, not thousands of seeds, reaches every jump. No chain
+    # length cutoff, but a real record stop must not manufacture a binding.
+    count = 4100
+    code = 0x3000
+    deep = bytearray((root / "static.exe").read_bytes()) + bytearray(0x5200)
+    struct.pack_into("<H", deep, 0x46, 3)
+    struct.pack_into("<I", deep, opt + 56, 0x9000)
+    struct.pack_into("<II", deep, opt + 112, 0x2100, 40)
+    struct.pack_into("<IIII", deep, 0x510, 1, 1, 0, 0x2140)
+    struct.pack_into("<I", deep, 0x540, code)
+    struct.pack_into("<8sIIII12xI", deep, opt + 320, b".stubs", count * 5, code, 0x5200, 0x600, 0x60000020)
+    for i in range(count):
+        struct.pack_into("<Bi", deep, 0x600 + 5 * i, 0xe9, 0 if i + 1 < count else 0x1006 - code - 5 * count)
+    (root / "deep.dll").write_bytes(deep)
+    write([dict(provider, path="deep.dll")])
+    for budget in (0, 40, 1):
+        out, result = produce(f"deep-{budget}", "--mode", "functions", "--max-records", str(budget), inputs=inputs)
+        probes, = [c for c in result["coverage"] if c["family"] == "stub_probes"]
+        transfers, = [c for c in result["coverage"] if c["family"] == "transfers"]
+        with database(out) as db:
+            assert not result["complete"] and not transfers["complete"]
+            assert not db.execute("SELECT 1 FROM gap WHERE code='provider_probe_limit'").fetchone()
+            bindings = db.execute("SELECT raw_target,target FROM export_binding").fetchall()
+            assert probes["emitted"] == transfers["emitted"] == db.execute("SELECT count(*) FROM transfer").fetchone()[0]
+            if not budget:
+                assert probes["complete"] and probes["read"] == probes["emitted"] == count
+                assert bindings == [(f"{code:016x}", target)]
+            else:
+                assert not probes["complete"] and not bindings
+                assert db.execute("SELECT 1 FROM gap WHERE family='stub_probes' AND code='budget_stop'").fetchone()
+                if budget == 1:
+                    assert probes["read"] == 0
+                else:
+                    assert 0 < probes["emitted"] < count and probes["skipped"] == 1
+                    assert probes["read"] == probes["emitted"] + 1
 
 
 def check_msvc_arguments(graph, request):

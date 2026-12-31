@@ -12,9 +12,10 @@ jumps and static-slot stub evidence, **not** ordinary intra-body jumps, returns,
 interrupts or a section-wide address inventory. An x86/x64 `lea` or pointer-sized
 `mov` of a recorded entry or jump stub is kept as an
 [address use](README.md#entry-points-and-address-uses), not a call. A referenced
-x86/x64 destination
-outside the union can be probed for one near jump; this does not extend the
-coverage denominator. See [function queries](README.md#symbol-first-function-graph).
+x86/x64 destination outside the union can be probed for one near jump; this
+does not extend the coverage denominator. [Metadata-only PE providers](README.md#metadata-only-pe-providers)
+skip the body scan and follow direct jumps from exports, virtual slots and
+thunk destinations, probing each distinct unowned RVA once.
 
 ## What a row means
 
