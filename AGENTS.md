@@ -14,6 +14,8 @@ Do not read the documents below up front. They are long, and most tasks need one
 | Commands, panels, shortcuts and CLI options | `docs/USER_GUIDE.md` |
 | Prerequisites, build presets and options | `README.md`, from "Prerequisites" to "Build options" |
 | Review checklist and required checks | `docs/CODE_GUIDELINES.md` |
+| Instructions for a code review of the project, one area or a diff | [`CodeReview.MD`](CodeReview.MD) |
+| Instructions for checking and updating the documentation against the code | [`DocumentationValidationAndUpdate.MD`](DocumentationValidationAndUpdate.MD) |
 | What is planned, open or done, by ID (`WU-`, `SM-`, `RA-`) | `ToDo.md` (search for the ID, never read it whole) |
 | Specs of planned features | `docs/ROADMAP_DESIGN.md` |
 | Why something was chosen, or whether it is already settled | `docs/decisions/README.md` (an index) |
