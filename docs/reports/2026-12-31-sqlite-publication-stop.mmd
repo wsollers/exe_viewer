@@ -1,0 +1,34 @@
+flowchart TD
+    A["75 images, 6 threads<br/>Extract into 8 shards"] --> B["Commit and check each shard<br/>Verify receipts and merge"]
+    B --> C["Build indexes and resolve calls<br/>1,650 s elapsed"]
+
+    subgraph V["FINAL VALIDATION - server stopped during this phase"]
+        D["COMMIT succeeded<br/>17.11 GB staged database"]
+        I["1. PRAGMA integrity_check<br/>Leading suspect, not proven on server"]
+        F["2. PRAGMA foreign_key_check"]
+        N["3. Counts, gaps and coverage"]
+        D --> I --> F --> N
+    end
+    C --> D
+
+    V -.->|Server observations| M["System cache rose: 1.19 to 13.41 GiB<br/>Available fell: 13.3 to 1.6 GiB"]
+    M --> G["External guard detected one sample<br/>below 1.5 GiB available"]
+    G --> X["STOP at 2,232 s<br/>582 s into validation<br/>No manifest or usable publication"]
+
+    I -.->|Separate PC replay| P["Older 17.08 GB database<br/>14.79 GiB peak resident cache<br/>31.8 MiB peak process working set"]
+    P --> R["Windows released cache<br/>while the check was still running"]
+
+    N -->|Not reached on server| L["Compute logical row digest"]
+    L --> H["Install database and hash file<br/>Publish manifest last"]
+    H --> Q["Readers can open the index"]
+
+    classDef done fill:#e2f3e9,stroke:#277552,color:#123c2c
+    classDef suspect fill:#fff1c2,stroke:#b4780a,stroke-width:2px,color:#503409
+    classDef stop fill:#ffe2df,stroke:#b42318,stroke-width:2px,color:#701a13
+    classDef replay fill:#e1efff,stroke:#2667af,color:#12365c
+    classDef later fill:#f1f3f5,stroke:#697586,stroke-dasharray:4 3,color:#374151
+    class A,B,C,D done
+    class I suspect
+    class M,G,X stop
+    class P,R replay
+    class L,H,Q later

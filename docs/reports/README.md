@@ -13,5 +13,6 @@ Dated audits, comparisons and final reports. Each one describes the revision it 
 | [2026-12-28 Integrated index comparison](2026-12-28-index-integration.md) | Compiler scores, fixed PE cohorts, ELF changes, resource measurements and full one- versus eight-thread comparison |
 | [2026-12-29 Offline call graph](2026-12-29-index-call-graph.md) | Seven call graph improvements, targets gained and lost, review findings, validation and remaining limits |
 | [2026-12-31 Metadata-only PE jump probes](2026-12-31-provider-probes.md) | Late virtual slots and synthetic old/new time and memory measurements |
+| [2026-12-31 SQLite validation memory pressure](2026-12-31-sqlite-validation-investigation-prompt.md) and its [diagram](2026-12-31-sqlite-publication-stop.mmd) | A 17 GB export at `d12c166d` stopped by a low-memory guard during final validation: server and replay measurements, open questions and the interim decision |
 
 Name a new report `YYYY-MM-DD-topic.md`, state the revision it describes, and add a row here. This repository is public, so leave out secrets, machine names and private links.
