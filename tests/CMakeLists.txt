@@ -221,6 +221,15 @@ endif()
 
 # Register every TEST() with CTest so `ctest` discovers and runs them.
 gtest_discover_tests(peelf_tests)
+if(TARGET peelf_index_database AND WIN32 AND CMAKE_SIZEOF_VOID_P EQUAL 8)
+  # Exercise process-wide working-set limits in a dedicated test process.
+  add_executable(peelf_index_read_tests unit/index_read_phase_win32_test.cpp)
+  target_include_directories(peelf_index_read_tests PRIVATE "${PROJECT_SOURCE_DIR}/apps/index/src")
+  target_link_libraries(peelf_index_read_tests PRIVATE peelf_index_database GTest::gtest_main)
+  peelf_apply_project_warnings(peelf_index_read_tests)
+  gtest_discover_tests(peelf_index_read_tests)
+  add_dependencies(peelf_tests peelf_index_read_tests)
+endif()
 add_subdirectory(remote_demo)
 find_package(Python3 QUIET COMPONENTS Interpreter)
 if(Python3_Interpreter_FOUND)
@@ -232,6 +241,12 @@ if(Python3_Interpreter_FOUND)
               "${PEELF_CALLGRAPH_FIXTURE_PDB_PATH}")
     add_test(NAME BuildIndex.ImportBinding
       COMMAND ${Python3_EXECUTABLE} -B ${CMAKE_CURRENT_SOURCE_DIR}/integration/index_import_binding.py)
+    if(TARGET peelf_read_probe)
+      add_dependencies(peelf_tests peelf_read_probe)
+      add_test(NAME BuildIndex.ReadProbe
+        COMMAND ${Python3_EXECUTABLE} -B ${CMAKE_CURRENT_SOURCE_DIR}/integration/index_read_probe.py
+                $<TARGET_FILE:peelf_read_probe>)
+    endif()
   endif()
   add_executable(peelf_operation_examples contracts/operation_examples.cpp)
   target_compile_features(peelf_operation_examples PRIVATE cxx_std_23)

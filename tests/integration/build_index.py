@@ -917,7 +917,11 @@ def check_code_owners(image, companion, root, produce, request, call):
 
 
 def check_deferred(root, produce, call):
-    capability = json.loads(call("--capabilities", codes=(0,)).stdout)["validation"]
+    features = json.loads(call("--capabilities", codes=(0,)).stdout)
+    capability = features["validation"]
+    measured = "validation-io" in features
+    if sys.platform == "win32" and struct.calcsize("P") == 8:
+        assert measured
     assert capability["default"] == "full" and capability["command"] == "validate"
     assert capability["modes"] == ["full", "deferred"]
     inputs = ["--manifest", root / "static.json"]
@@ -965,6 +969,38 @@ def check_deferred(root, produce, call):
     result = query(quick)
     assert "provisional" in result.stderr and result.stdout == query(graph).stdout
     validate(quick, info["sha256"])
+
+    call("query", "--output", output, "--validation-io", "mapped", codes=(1,))
+    call("validate", "--output", output, "--validation-io", "unknown", codes=(1,))
+    if measured:
+        assert features["validation-io"]["default"] == "buffered"
+        for io in ("buffered", "mapped"):
+            target = root / ("read-" + io)
+            args = ["--validation-io", io]
+            exported = call("export", "--output", target, *inputs, *args)
+            assert not exported.stdout
+            assert json.loads((target / "manifest.json").read_bytes()) == full
+            assert query(target).stdout == reference.stdout
+            checked = call("validate", "--output", target, *args, codes=(0,))
+            assert json.loads(checked.stdout)["sha256"] == full["sha256"]
+            rows = [json.loads(line) for line in (exported.stderr + checked.stderr).splitlines()]
+            assert [r["stage"] for r in rows] == ["finish_shard", "verify_shard", "merged", "validate"]
+            for row in rows:
+                assert row["io"] == io and row["restored"] and row["file_bytes"] > 0, row
+                if io == "mapped":
+                    assert 0 < row["hard_max_bytes"] <= 2**30 and row["mapped_fetches"] > 0, row
+                    assert 0 < row["highest_end"] <= row["file_bytes"]
+                else:
+                    assert not row["mapped_fetches"] and not row["highest_end"]
+        mapped, fast = produce("mapped-deferred", "--mode", "functions", "--validation", "deferred",
+                               "--validation-io", "mapped", "--timings", "phases", inputs=inputs)
+        assert fast == info and query(mapped).stdout == result.stdout
+        parallel, split = produce("mapped-split", "--threads", "6", "--shards", "2",
+                                  "--validation-io", "mapped", inputs=inputs)
+        assert split["logical_digest"] == full["logical_digest"]
+        assert query(parallel).stdout == reference.stdout
+    else:
+        call("validate", "--output", output, "--validation-io", "mapped", codes=(1,))
 
     manifest = output / "manifest.json"
     legacy = pending.copy()
@@ -1020,6 +1056,9 @@ def check_deferred(root, produce, call):
         assert "CHECK constraint failed" in db.execute("PRAGMA integrity_check").fetchone()[0]
     manifest.write_text(json.dumps(pending | {"sha256": hashlib.sha256(path.read_bytes()).hexdigest()}))
     validate(output, failure="integrity check failed")
+    if measured:
+        invalid = call("validate", "--output", output, "--validation-io", "mapped", codes=(1,))
+        assert "integrity check failed" in invalid.stderr and not invalid.stdout
     path.write_bytes(b"not a SQLite database")
     manifest.write_text(json.dumps(pending | {"sha256": hashlib.sha256(path.read_bytes()).hexdigest()}))
     validate(output, failure="rollback-journal")
@@ -1052,6 +1091,12 @@ def check_deferred(root, produce, call):
         assert db.execute("PRAGMA integrity_check").fetchall() == [("ok",)]
         assert db.execute("PRAGMA foreign_key_check").fetchone()[0] == "image"
     validate(deferred, failure="foreign key check failed")
+    if measured:
+        invalid = call("validate", "--output", deferred, "--validation-io", "mapped", codes=(1,))
+        assert "foreign key check failed" in invalid.stderr and not invalid.stdout
+        target = root / "mapped-merge"
+        invalid = call("merge", "--output", target, *args, "--validation-io", "mapped", codes=(1,))
+        assert "foreign key check failed" in invalid.stderr and not (target / "manifest.json").exists()
 
 
 def run(exe, image, companion, root):

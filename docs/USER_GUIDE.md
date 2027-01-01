@@ -1204,6 +1204,8 @@ jobs:
 
 By default, final exports and merges check SQLite integrity and foreign keys before publication. For earlier access to **provisional** results, add `--validation deferred`, then run `peelf-index validate --output DIR` on the same offline index. Keep its result with the matching database hash. See [deferring final validation](index/README.md#deferring-final-validation) for requirements and failure handling.
 
+On 64-bit Windows, `export`, `merge` and `validate` can [measure committed SQLite reads](index/README.md#measuring-mapped-reads-on-64-bit-windows) with `--validation-io buffered` or `--validation-io mapped`. The experimental mapped mode temporarily caps the process working set at 1 GiB or less. It does not change which checks run. Buffered I/O remains the default.
+
 **Find calls from `driver`.** Run this [example](../tests/fixtures/debug_calls/debug_calls.c) from the repository root in PowerShell with `peelf-index` on `PATH` and a fresh output directory:
 
 ```powershell

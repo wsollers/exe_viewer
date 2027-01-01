@@ -555,7 +555,8 @@ void import_run(sqlite3* db, std::string_view digest, const fs::path& report,
              sha256_hex(bytes->bytes()));
     insert_probes(data, db, scope, fields, version == "3");
     data.run("INSERT INTO seal VALUES(?)", checksum(data, version));
-    data.finish();
+    data.commit();
+    data.integrity_check();
     sqlite3_int64 size{};
     std::unique_ptr<unsigned char, decltype(&sqlite3_free)> serialized(
         sqlite3_serialize(data.get(), "main", &size, 0), sqlite3_free);

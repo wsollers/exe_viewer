@@ -134,6 +134,11 @@ bool Statement::next() {
     return false;
 }
 
+void Statement::finish() {
+    auto* db = sqlite3_db_handle(get());
+    check(sqlite3_finalize(stmt_.release()), db);
+}
+
 void Statement::restart(std::string_view key) {
     check(sqlite3_reset(get()), sqlite3_db_handle(get()));
     bind(1, key);
@@ -149,9 +154,10 @@ std::string_view Statement::text(int column) const {
 
 Database::Database(const fs::path& path, Open mode) {
     sqlite3* db{};
-    if (mode == Open::postmortem)
+    if (mode == Open::postmortem || mode == Open::diagnostic)
         require_offline(path);
-    int flags = mode == Open::read ? SQLITE_OPEN_READONLY : SQLITE_OPEN_READWRITE;
+    const bool reading = mode == Open::read || mode == Open::diagnostic;
+    int flags = reading ? SQLITE_OPEN_READONLY : SQLITE_OPEN_READWRITE;
     if (mode == Open::create)
         flags |= SQLITE_OPEN_CREATE;
     const auto rc = sqlite3_open_v2(utf8(path).c_str(), &db, flags | SQLITE_OPEN_NOFOLLOW, nullptr);
@@ -169,7 +175,7 @@ Database::Database(const fs::path& path, Open mode) {
     exec("PRAGMA trusted_schema=OFF; PRAGMA temp_store=FILE; PRAGMA cache_size=-16384;");
     if (mode == Open::create)
         exec("PRAGMA journal_mode=DELETE; PRAGMA synchronous=FULL; PRAGMA foreign_keys=OFF;");
-    else if (mode == Open::read)
+    else if (reading)
         exec("PRAGMA query_only=ON;");
 }
 
@@ -181,7 +187,9 @@ std::string Database::scalar(std::string_view sql) {
     Statement stmt(get(), sql);
     if (!stmt.next())
         throw std::runtime_error("expected SQLite result");
-    return std::string(stmt.text(0));
+    std::string value(stmt.text(0));
+    stmt.finish();
+    return value;
 }
 
 void Database::commit() {
@@ -189,21 +197,33 @@ void Database::commit() {
     exec("COMMIT");
 }
 
-void Database::integrity_check() {
-    if (scalar("PRAGMA integrity_check") != "ok")
-        throw std::runtime_error("SQLite integrity check failed");
+#ifndef _WIN64
+void Database::read_committed(ValidationIo mode, std::string_view,
+                              const std::function<void()>& work, bool) {
+    if (mode != ValidationIo::normal)
+        throw std::runtime_error("--validation-io requires 64-bit Windows");
+    work();
 }
+#endif
 
-void Database::finish() {
-    commit();
-    integrity_check();
+void Database::integrity_check() {
+    Statement result(get(), "PRAGMA integrity_check");
+    if (!result.next() || result.text(0) != "ok" || result.next())
+        throw std::runtime_error("SQLite integrity check failed");
+    result.finish();
 }
 
 void Database::validate() {
     integrity_check();
-    if (Statement(get(), "PRAGMA foreign_key_check").next())
+    foreign_key_check();
+}
+
+void Database::foreign_key_check() {
+    Statement violations(get(), "PRAGMA foreign_key_check");
+    if (violations.next())
         throw std::runtime_error(
             "SQLite foreign key check failed: unresolved references after merge");
+    violations.finish();
 }
 
 std::string Database::digest() {
@@ -229,11 +249,13 @@ std::string Database::digest() {
                 }
             }
         }
+        rows.finish();
     }
+    tables.finish();
     return hash.finalize_hex();
 }
 
-Published::Published(const fs::path& output, Use use)
+Published::Published(const fs::path& output, Use use, ValidationIo io)
     : db(output / "index.sqlite",
          use == Use::validate ? Database::Open::postmortem : Database::Open::read) {
     const auto path = output / "index.sqlite";
@@ -260,8 +282,10 @@ Published::Published(const fs::path& output, Use use)
         throw std::runtime_error("inconsistent or unsupported index mode");
     digest = field(obj, "logical_digest", true);
     if (use == Use::validate) {
-        db.validate();
-        db.exec("ROLLBACK");
+        db.read_committed(io, "validate", [&] {
+            db.validate();
+            db.exec("ROLLBACK");
+        });
         // On POSIX a path can be replaced despite the open SQLite handle.
         // Check the path only after releasing SQLite's process-wide read locks.
         require_offline(path);
