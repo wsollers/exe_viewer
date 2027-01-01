@@ -21,6 +21,7 @@ int run(const std::vector<std::string>& args) {
         std::cout
             << R"({"schema_version":)" << schema_version
             << R"(,"modes":["audit","functions"],)"
+               R"("validation":{"version":1,"default":"full","modes":["full","deferred"],"command":"validate"},)"
                R"("provider-metadata":{"version":2,"mode":"functions","format":"PE","manifest":"images[].extraction",)"
                R"("max_stub_probes":null,"stub_probes":"distinct_unowned_rvas","direct_jump_chains":true},)"
                R"("code-provenance":{"version":1,"categories":["application","windows_os","microsoft_runtime","third_party","unknown"],)"
@@ -71,10 +72,14 @@ int run(const std::vector<std::string>& args) {
                "    [--mode audit|functions] [--threads N] [--shards N] [--output-map JSON] "
                "[--shard K/N] "
                "[--max-records N] [--timings phases] (JSONL to stderr)\n"
+               "    [--validation full|deferred] final export/merge only; full by default\n"
+               "    deferred publishes a provisional index without final integrity and FK checks\n"
                "    functions manifest: images[].extraction = full (default) or metadata\n"
                "    metadata: PE providers only, no body scan; probe each distinct unowned "
                "x86/x64\n"
                "      export, virtual slot and thunk destination and follow direct jump chains\n"
+               "peelf-index validate --output DIR\n"
+               "    run both checks offline, print a SHA-256-bound result; no republishing\n"
                "peelf-index query --output DIR [--image PE --debug PDB] < requests.jsonl\n"
                "    import-providers: candidate modules for PE imports, and the provider\n"
                "      inferred for each target process declared in manifest loader_contexts\n"
@@ -129,7 +134,11 @@ int run(const std::vector<std::string>& args) {
             opts.max_records = number(value);
         else if (producing && option == "--timings" && value == "phases")
             opts.timings = true;
-        else if (command == "export" && option == "--shard") {
+        else if (producing && option == "--validation") {
+            if (value != "full" && value != "deferred")
+                throw std::runtime_error("expected --validation full or deferred");
+            opts.defer_validation = value == "deferred";
+        } else if (command == "export" && option == "--shard") {
             const auto slash = value.find('/');
             if (slash == value.npos)
                 throw std::runtime_error("expected zero-based shard K/N");
@@ -148,6 +157,8 @@ int run(const std::vector<std::string>& args) {
     if (opts.output.empty())
         throw std::runtime_error("--output required");
     if (producing) {
+        if (opts.single && seen.contains("--validation"))
+            throw std::runtime_error("--validation only applies to a final export or merge");
         if (denominator && !seen.contains("--shards"))
             opts.shards = *denominator;
         if (opts.image.empty() == opts.manifest.empty() ||
@@ -156,6 +167,13 @@ int run(const std::vector<std::string>& args) {
             throw std::runtime_error(
                 "invalid input selection, thread count or shard specification");
         return export_index(opts);
+    }
+    if (command == "validate") {
+        const Published validated(opts.output, Published::Use::validate);
+        std::cout << R"({"validation":"passed","integrity_check":"ok",)"
+                     R"("foreign_key_check":"ok","sha256":)"
+                  << quote(validated.sha256) << "}\n";
+        return std::cout.flush() ? 0 : 1;
     }
     Published index(opts.output);
     if (index.functions && command != "query")
