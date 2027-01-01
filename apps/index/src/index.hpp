@@ -14,12 +14,15 @@ namespace peelf::index {
 namespace fs = std::filesystem;
 inline constexpr unsigned schema_version = 3;
 
+enum class ValidationIo { normal, buffered, mapped };
+
 struct Options {
     fs::path output, image, debug, manifest, map, dataset, report, other;
     unsigned threads{1}, shards{1};
     std::optional<unsigned> single;
     std::uint64_t max_records{};
     bool merge{}, functions{}, timings{}, defer_validation{};
+    ValidationIo validation_io{};
 };
 int export_index(const Options&);
 void query(sqlite3*, std::string_view, bool functions, const Options&, std::istream&,

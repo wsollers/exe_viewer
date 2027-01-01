@@ -324,6 +324,7 @@ std::string family_summary(Database& db) {
             result += ',';
         result += rows.text(0);
     }
+    rows.finish();
     return result + ']';
 }
 
@@ -332,6 +333,7 @@ void verify_ownership(Database& shard, const Plan& plan, unsigned id, unsigned c
     while (units.next())
         if (owner(units.text(0), count) != id)
             throw std::runtime_error("wrong compilation unit owner");
+    units.finish();
     if (!id) {
         if (shard.scalar("SELECT count(*) FROM build") != "1" ||
             shard.scalar("SELECT id FROM build") != plan.id ||
@@ -345,6 +347,7 @@ void verify_ownership(Database& shard, const Plan& plan, unsigned id, unsigned c
             if (sqlite3_reset(image.get()) != SQLITE_OK)
                 throw std::runtime_error(sqlite3_errmsg(shard.get()));
         }
+        image.finish();
     } else {
         for (const auto* table : {"build",
                                   "image",
@@ -411,16 +414,22 @@ std::string merge(const Options& opts, const Plan& plan, Database& db) {
             field(values, "sha256", true) != digest)
             throw std::runtime_error("missing, stale, duplicated or mixed shard");
         Database shard(path);
-        if (shard.scalar("SELECT count(*) FROM shard") != "1" ||
-            shard.scalar("SELECT plan FROM shard") != plan.fingerprint ||
-            shard.scalar("SELECT id FROM shard") != std::to_string(i) ||
-            shard.scalar("PRAGMA user_version") != std::to_string(schema_version) ||
-            field(values, "totals", true) != sha256_hex(counts(shard)))
-            throw std::runtime_error("shard inventory does not match plan");
-        verify_ownership(shard, plan, i, opts.shards);
-        if (!i && opts.functions !=
-                      shard.scalar("SELECT options FROM build").starts_with("mode=functions;"))
-            throw std::runtime_error("mixed index modes");
+        shard.read_committed(
+            opts.validation_io, "verify_shard",
+            [&] {
+                if (shard.scalar("SELECT count(*) FROM shard") != "1" ||
+                    shard.scalar("SELECT plan FROM shard") != plan.fingerprint ||
+                    shard.scalar("SELECT id FROM shard") != std::to_string(i) ||
+                    shard.scalar("PRAGMA user_version") != std::to_string(schema_version) ||
+                    field(values, "totals", true) != sha256_hex(counts(shard)))
+                    throw std::runtime_error("shard inventory does not match plan");
+                verify_ownership(shard, plan, i, opts.shards);
+                if (!i &&
+                    opts.functions !=
+                        shard.scalar("SELECT options FROM build").starts_with("mode=functions;"))
+                    throw std::runtime_error("mixed index modes");
+            },
+            opts.timings);
         if (i)
             shards += ',';
         shards += std::format(R"({{"id":{},"sha256":"{}"}})", i, digest);
@@ -501,8 +510,15 @@ void Writers::finish() {
         auto& db = databases_[i];
         if (!db)
             continue;
-        db->finish();
-        const auto totals = sha256_hex(counts(*db));
+        db->commit();
+        std::string totals;
+        db->read_committed(
+            opts_.validation_io, "finish_shard",
+            [&] {
+                db->integrity_check();
+                totals = sha256_hex(counts(*db));
+            },
+            opts_.timings);
         db.reset();
         const auto& path = plan_.paths[i];
         install(path);
@@ -579,15 +595,20 @@ int export_index(const Options& opts) {
                 WHERE a.attribution='ambiguous' GROUP BY a.line_id;
             )sql");
         db.commit();
-        if (!opts.defer_validation)
-            db.validate();
-        totals = counts(db, true);
-        losses = db.scalar("SELECT count(*) FROM gap");
-        coverage = family_summary(db);
-        complete =
-            losses == "0" && db.scalar("SELECT count(*) FROM coverage WHERE NOT complete") == "0";
-        phase("validate");
-        logical = db.digest();
+        db.read_committed(
+            opts.validation_io, "merged",
+            [&] {
+                if (!opts.defer_validation)
+                    db.validate();
+                totals = counts(db, true);
+                losses = db.scalar("SELECT count(*) FROM gap");
+                coverage = family_summary(db);
+                complete = losses == "0" &&
+                           db.scalar("SELECT count(*) FROM coverage WHERE NOT complete") == "0";
+                phase("validate");
+                logical = db.digest();
+            },
+            opts.timings);
         phase("digest");
     }
     std::string inputs = "[";

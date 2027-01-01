@@ -214,6 +214,106 @@ conclusions drawn from an index that fails. The postmortem does not rewrite
 the database, upgrade the original manifest, suppress later warnings or
 establish coverage. Keep the result with the review for that exact hash.
 
+### Measuring mapped reads on 64-bit Windows
+
+SQLite uses buffered I/O by default. On builds advertising `validation-io`
+in `--capabilities`, compare the two modes on the same offline index:
+
+```powershell
+peelf-index validate --output review --validation-io buffered
+if ($LASTEXITCODE) { throw 'Buffered validation failed' }
+peelf-index validate --output review --validation-io mapped
+if ($LASTEXITCODE) { throw 'Mapped validation failed' }
+```
+
+`--validation-io mapped` is experimental. It also works on `export` (including
+individual shards) and `merge`. Only committed SQLite reads use it: shard
+integrity and counts, shard inventory and ownership checks, final validation,
+coverage, counts and logical digest. `--validation deferred` still skips just
+the two final checks; the logical digest stays inside the capped interval.
+Writes, shard copying, in-memory observations and ordinary queries do not
+use this option. All file hashes, including the publication hash and both
+hashes bracketing offline validation, are **outside** the cap and measured
+SQLite interval. They can warm the system cache.
+
+Each mapped interval sets and verifies a **process-wide** hard working-set
+maximum of 1 GiB or preserves a stricter hard maximum. It restores the prior
+limits before continuing. This is not a bound on virtual memory, commit,
+system cache or total machine pressure. Keep normal resource guards in place.
+An incompatible minimum, failed policy change or restoration, a file above
+the 1 TiB mapping ceiling, no observed mapped fetches, or an unexpected
+interior fetch fallback fails the command. Do not treat a failed experiment
+as a pass. Retry without the option, using fresh output for `export` or `merge`.
+
+Both explicit modes write a JSON line on stderr for each successful interval
+(`finish_shard`, `verify_shard`, `merged` or `validate`). `--timings phases`
+keeps its original phase stream instead. Without `--validation-io` there are
+no I/O summaries. Check the command exit and normal result separately: a
+measurement is not a validation receipt.
+
+* `elapsed_us` measures the read work, excluding mapping configuration and
+  policy changes. `file_bytes` is the main file size; `hard_max_bytes` is the
+  active hard maximum (zero if none). `restored` confirms policy restoration.
+* `mapped_fetches` counts non-null SQLite `xFetch` results, not unique pages.
+  `fetches_above_2gib` counts those starting at or above byte 2,147,483,648;
+  `highest_end` is the exclusive end of the highest mapped fetch. The
+  `mmap_size` setting alone does not prove a page was mapped.
+* `tail_misses` counts null fetches in the Windows VFS's page-rounding and
+  256-byte end guard. `header_read_bytes`, `tail_read_bytes` and
+  `other_read_bytes` count successful main-file `xRead` requests on the
+  first SQLite page, at that tail and elsewhere. These are not disk or
+  cache-miss counters: the VFS can copy bytes from its mapping.
+
+For **diagnosis only**, configure with `-DPEELF_BUILD_READ_PROBE=ON` and
+build `peelf_read_probe`. Run `peelf-read-probe buffered FILE` and
+`peelf-read-probe mapped FILE` separately on a quiescent rollback-journal
+database without sidecars. This optional executable pins the file read-only
+and checks SQLite's handle. It uses the same read intervals without a
+manifest or preliminary hash. Stderr reports `read_only_probe`; stdout
+reports integrity and foreign-key times in microseconds and process peak
+working set in bytes. **It cannot replace `validate`**: no identity proof
+against the publication, and `check_constraints:false` because SQLite omits
+`CHECK` expressions on a read-only connection. For a bounded synthetic
+comparison above 2 GiB, run `python -B tests\integration\index_read_probe.py
+PATH\peelf-read-probe.exe --large` with at least 4 GiB free in the temp
+directory. This scale check is not part of CTest.
+
+#### Windows read-only measurement example
+
+On 2027-01-01, a Windows x64 host ran the read-only diagnostic once per mode
+on the same offline 17,079,390,208-byte file, buffered first. SQLite 3.50.4;
+frozen diagnostic SHA-256
+`02bcb3ea4a003a7b7b2029510e3d4ca4787674da0e66bd45f6f0e13b8ebe6b1f`.
+These are observations from that executable, not a production export or
+full `CHECK` validation.
+
+| Measurement | Buffered, mostly cold | Mapped, warm |
+|---|---:|---:|
+| Host file-cache working set, GiB (start / peak / 60 s after) | 0.61 / 14.79 / 0.81 | 0.82 / 0.88 / 0.70 |
+| Host available memory, GiB (start / minimum / 60 s after) | 33.28 / 22.75 / 36.48 | 36.59 / 35.13 / 36.83 |
+| Drive reads, GiB | 15.93 | 0.06 |
+| Diagnostic `elapsed_us` | 699,359,219 | 265,174,666 |
+
+With a 1 GiB hard maximum, the mapped process reported a peak working set
+of 1 GiB plus 24 KiB and restored the previous policy. Of 723,951,767 non-null
+`xFetch` results, 560,859,562 started at or above 2 GiB. The highest
+exclusive end was 17,079,386,112 bytes. Three fetches missed at the tail.
+This proves access beyond 2 GiB, **not** unique or full page coverage.
+
+The same run recorded 25,518,655,483 `other_read_bytes`. In the
+[pinned SQLite amalgamation](../../third_party/sqlite.cmake), `accessPayload`
+can bypass the pager via `sqlite3OsRead` for overflow data
+(`SQLITE_DIRECT_OVERFLOW_READ`). `winRead` copies the part already mapped
+with `memcpy` and requests only any remainder from Windows. Thus `xRead`
+traffic can coexist with direct mapped fetches; the counters cannot tell
+how many bytes followed each path or how many required physical I/O.
+The [synthetic overflow case](../../tests/integration/index_read_probe.py)
+also produced both kinds of activity with a 32 KiB foreign key.
+
+The first pass warmed the file for the second. **Both elapsed time and
+memory pressure are confounded by cache state and order.** There was no
+cold mapped pass. Do not infer a speedup or a memory bound from this pair.
+
 ## Symbol-first function graph
 
 Use `--mode functions` for an offline graph instead of a whole-image instruction

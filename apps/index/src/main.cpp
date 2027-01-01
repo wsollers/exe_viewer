@@ -22,6 +22,10 @@ int run(const std::vector<std::string>& args) {
             << R"({"schema_version":)" << schema_version
             << R"(,"modes":["audit","functions"],)"
                R"("validation":{"version":1,"default":"full","modes":["full","deferred"],"command":"validate"},)"
+#ifdef _WIN64
+               R"("validation-io":{"version":1,"default":"buffered","modes":["buffered","mapped"],)"
+               R"("mapped_hard_max_bytes":1073741824},)"
+#endif
                R"("provider-metadata":{"version":2,"mode":"functions","format":"PE","manifest":"images[].extraction",)"
                R"("max_stub_probes":null,"stub_probes":"distinct_unowned_rvas","direct_jump_chains":true},)"
                R"("code-provenance":{"version":1,"categories":["application","windows_os","microsoft_runtime","third_party","unknown"],)"
@@ -80,6 +84,11 @@ int run(const std::vector<std::string>& args) {
                "      export, virtual slot and thunk destination and follow direct jump chains\n"
                "peelf-index validate --output DIR\n"
                "    run both checks offline, print a SHA-256-bound result; no republishing\n"
+#ifdef _WIN64
+               "export, merge and validate: [--validation-io buffered|mapped]\n"
+               "    measured committed reads; mapped caps process working set at 1 GiB or less\n"
+               "    I/O summaries go to stderr unless --timings phases is in use\n"
+#endif
                "peelf-index query --output DIR [--image PE --debug PDB] < requests.jsonl\n"
                "    import-providers: candidate modules for PE imports, and the provider\n"
                "      inferred for each target process declared in manifest loader_contexts\n"
@@ -134,7 +143,15 @@ int run(const std::vector<std::string>& args) {
             opts.max_records = number(value);
         else if (producing && option == "--timings" && value == "phases")
             opts.timings = true;
-        else if (producing && option == "--validation") {
+        else if ((producing || command == "validate") && option == "--validation-io") {
+#ifdef _WIN64
+            if (value != "buffered" && value != "mapped")
+                throw std::runtime_error("expected --validation-io buffered or mapped");
+            opts.validation_io = value == "mapped" ? ValidationIo::mapped : ValidationIo::buffered;
+#else
+            throw std::runtime_error("--validation-io requires 64-bit Windows");
+#endif
+        } else if (producing && option == "--validation") {
             if (value != "full" && value != "deferred")
                 throw std::runtime_error("expected --validation full or deferred");
             opts.defer_validation = value == "deferred";
@@ -169,7 +186,7 @@ int run(const std::vector<std::string>& args) {
         return export_index(opts);
     }
     if (command == "validate") {
-        const Published validated(opts.output, Published::Use::validate);
+        const Published validated(opts.output, Published::Use::validate, opts.validation_io);
         std::cout << R"({"validation":"passed","integrity_check":"ok",)"
                      R"("foreign_key_check":"ok","sha256":)"
                   << quote(validated.sha256) << "}\n";
