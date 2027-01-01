@@ -531,7 +531,7 @@ void import_run(sqlite3* db, std::string_view digest, const fs::path& report,
         throw std::runtime_error("unsupported measurement method or probe granularity");
     verify_image(db, scope, build, variant, image);
     const auto version = dataset_version(fields);
-    Database data(":memory:", true);
+    Database data(":memory:", Database::Open::create);
     data.exec(R"(BEGIN;
         CREATE TABLE run(logical_digest TEXT PRIMARY KEY,build_id TEXT,variant TEXT,scope TEXT,
                          image_sha256 TEXT,test_id TEXT,method TEXT,granularity TEXT,

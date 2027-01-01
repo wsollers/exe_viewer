@@ -916,6 +916,144 @@ def check_code_owners(image, companion, root, produce, request, call):
     call("export", "--output", root / "invalid-owner", *inventory(), codes=(1,))
 
 
+def check_deferred(root, produce, call):
+    capability = json.loads(call("--capabilities", codes=(0,)).stdout)["validation"]
+    assert capability["default"] == "full" and capability["command"] == "validate"
+    assert capability["modes"] == ["full", "deferred"]
+    inputs = ["--manifest", root / "static.json"]
+    baseline = root / "static"
+    full = json.loads((baseline / "manifest.json").read_bytes())
+    assert full["validation"] == "passed"
+    output, pending = produce("deferred", "--validation", "deferred", "--timings", "phases",
+                              inputs=inputs)
+    assert pending["validation"] == "deferred"
+    for key in ("plan", "logical_digest", "coverage", "counts", "complete", "gaps", "finished"):
+        assert pending[key] == full[key], key
+
+    def query(directory):
+        request = {"request": "q", "scope": "image-1", "question": "call-targets",
+                   "site": "0000000000001000"}
+        return call("query", "--output", directory, stdin=json.dumps(request) + "\n", codes=(0,))
+
+    def validate(directory, expected=None, failure=None):
+        db = directory / "index.sqlite"
+        manifest = directory / "manifest.json"
+        before = db.read_bytes(), db.stat().st_mtime_ns, manifest.read_bytes()
+        result = call("validate", "--output", directory, codes=(1,) if failure else (0,))
+        assert before == (db.read_bytes(), db.stat().st_mtime_ns, manifest.read_bytes())
+        if failure:
+            assert failure in result.stderr and not result.stdout, result
+        else:
+            assert not result.stderr and json.loads(result.stdout) == {
+                "validation": "passed", "sha256": expected,
+                "integrity_check": "ok", "foreign_key_check": "ok"}
+
+    reference = query(baseline)
+    assert not reference.stderr and json.loads(reference.stdout.splitlines()[-1])["count"] == 1
+    provisional = query(output)
+    assert "provisional" in provisional.stderr and pending["sha256"] in provisional.stderr
+    assert provisional.stdout == reference.stdout
+    validate(output, pending["sha256"])
+    assert query(output).stderr == provisional.stderr  # No retroactive upgrade.
+    graph, metadata = produce("post-graph", "--mode", "functions", "--validation", "full",
+                              inputs=inputs)
+    assert metadata["validation"] == "passed"
+    validate(graph, metadata["sha256"])
+    quick, info = produce("post-quick", "--mode", "functions", "--validation", "deferred",
+                          inputs=inputs)
+    assert info["validation"] == "deferred" and info["logical_digest"] == metadata["logical_digest"]
+    result = query(quick)
+    assert "provisional" in result.stderr and result.stdout == query(graph).stdout
+    validate(quick, info["sha256"])
+
+    manifest = output / "manifest.json"
+    legacy = pending.copy()
+    del legacy["validation"]
+    manifest.write_text(json.dumps(legacy))
+    assert query(output).stdout == reference.stdout
+    manifest.write_text(json.dumps(pending | {"validation": "unknown"}))
+    call("query", "--output", output, codes=(1,))
+    validate(output, failure="validation state")
+    manifest.write_text(json.dumps(pending | {"finished": False}))
+    validate(output, failure="unpublished")
+    manifest.write_text(json.dumps(pending | {"sha256": "0" * 64}))
+    validate(output, failure="inconsistent")
+    manifest.unlink()
+    call("validate", "--output", output, codes=(1,))
+    manifest.write_text(json.dumps(pending))
+    for suffix in ("-journal", "-wal", "-shm"):
+        sidecar = output / ("index.sqlite" + suffix)
+        sidecar.touch()
+        validate(output, failure="sidecars")
+        sidecar.unlink()
+    missing = root / "missing-validation"
+    call("validate", codes=(1,))
+    call("validate", "--output", missing, codes=(1,))
+    assert not missing.exists()
+    for options in (["--validation", "off"], ["--validation", "deferred", "--shard", "0/1"],
+                    ["--validation", "full", "--validation", "deferred"], ["--validation"]):
+        call("export", "--output", missing, *inputs, *options, codes=(1,))
+        assert not missing.exists()
+    for command in ("query", "validate"):
+        call(command, "--output", output, "--validation", "deferred", codes=(1,))
+
+    # SQLite 3.50.4 omits CHECK expressions on read-only connections. Seed
+    # a real schema violation with matching file SHA and no FK violation.
+    path = output / "index.sqlite"
+    if sys.platform == "win32":
+        mode = path.stat().st_mode
+        try:
+            path.chmod(0o444)
+            assert query(output).stdout == reference.stdout
+            denied = call("validate", "--output", output, codes=(1,))
+            assert denied.stderr and not denied.stdout
+        finally:
+            path.chmod(mode)
+    with closing(sqlite3.connect(path)) as db:
+        db.executescript("""
+            PRAGMA ignore_check_constraints=ON;
+            INSERT INTO virtual_set(image_id,identity,byte_offset,missing_table)
+              VALUES('image-1','invalid',0,2);
+            PRAGMA ignore_check_constraints=OFF;
+        """)
+        assert db.execute("PRAGMA foreign_key_check").fetchone() is None
+        assert "CHECK constraint failed" in db.execute("PRAGMA integrity_check").fetchone()[0]
+    manifest.write_text(json.dumps(pending | {"sha256": hashlib.sha256(path.read_bytes()).hexdigest()}))
+    validate(output, failure="integrity check failed")
+    path.write_bytes(b"not a SQLite database")
+    manifest.write_text(json.dumps(pending | {"sha256": hashlib.sha256(path.read_bytes()).hexdigest()}))
+    validate(output, failure="rollback-journal")
+    path.unlink()
+    call("validate", "--output", output, codes=(1,))
+    assert not path.exists()
+
+    # Preserve shard counts and ownership but break one merged reference.
+    shards = root / "post-shards"
+    call("export", "--output", shards, *inputs, "--shard", "0/1", codes=(3,))
+    path = shards / "shard-0.sqlite"
+    receipt = shards / "shard-0.sqlite.json"
+    spec = root / "post-map.json"
+    spec.write_text(json.dumps({"0": str(path)}))
+    with closing(sqlite3.connect(path)) as db:
+        db.executescript("PRAGMA foreign_keys=OFF; UPDATE image SET build_id='missing';")
+    args = [*inputs, "--output-map", spec]
+    rejected = root / "rejected"
+    stale = call("merge", "--output", rejected, *args, "--validation", "deferred", codes=(1,))
+    assert "stale" in stale.stderr and not (rejected / "manifest.json").exists()
+    row = json.loads(receipt.read_bytes())
+    receipt.write_text(json.dumps(row | {"sha256": hashlib.sha256(path.read_bytes()).hexdigest()}))
+    checked = root / "checked-merge"
+    result = call("merge", "--output", checked, *args, codes=(1,))
+    assert "foreign key check failed" in result.stderr and not (checked / "manifest.json").exists()
+    deferred = root / "post-merge"
+    call("merge", "--output", deferred, *args, "--validation", "deferred")
+    assert json.loads((deferred / "manifest.json").read_bytes())["validation"] == "deferred"
+    with database(deferred) as db:
+        assert db.execute("PRAGMA integrity_check").fetchall() == [("ok",)]
+        assert db.execute("PRAGMA foreign_key_check").fetchone()[0] == "image"
+    validate(deferred, failure="foreign key check failed")
+
+
 def run(exe, image, companion, root):
     args = ["--image", image]
     if companion:
@@ -977,6 +1115,7 @@ def run(exe, image, companion, root):
 
     assert json.loads(call("--version", codes=(0,)).stdout)["schema_version"] == 3
     check_static_callers(produce, request, root)
+    check_deferred(root, produce, call)
     # Use the same pinned build for both schedules, including a much smaller
     # image, a missing input and an import resolved after every producer joins.
     small = dict(id="small", path="static.exe")

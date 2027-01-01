@@ -19,7 +19,7 @@ struct Options {
     unsigned threads{1}, shards{1};
     std::optional<unsigned> single;
     std::uint64_t max_records{};
-    bool merge{}, functions{}, timings{};
+    bool merge{}, functions{}, timings{}, defer_validation{};
 };
 int export_index(const Options&);
 void query(sqlite3*, std::string_view, bool functions, const Options&, std::istream&,

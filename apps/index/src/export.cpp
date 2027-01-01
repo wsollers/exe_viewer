@@ -462,7 +462,7 @@ Writers::Writers(const Options& opts, const Plan& plan)
         const auto& path = plan.paths[i];
         begin_output(path);
         auto& db = databases_[i];
-        db = std::make_unique<Database>(stage(path) / "data.sqlite", true);
+        db = std::make_unique<Database>(stage(path) / "data.sqlite", Database::Open::create);
         db->exec(schema.substr(0, schema_split));
         db->exec("CREATE TABLE shard(id INTEGER PRIMARY KEY,plan TEXT); BEGIN");
         db->run("INSERT INTO shard VALUES(?,?)", i, plan.fingerprint);
@@ -542,7 +542,7 @@ int export_index(const Options& opts) {
     std::string shards, logical, totals, losses, coverage;
     bool complete{};
     {
-        Database db(stage(index) / "data.sqlite", true);
+        Database db(stage(index) / "data.sqlite", Database::Open::create);
         db.exec(schema.substr(0, schema_split));
         shards = merge(opts, plan, db);
         phase("merge");
@@ -578,9 +578,9 @@ int export_index(const Options& opts) {
                 JOIN source s ON s.id=l.source_id JOIN unit u ON u.id=s.unit_id
                 WHERE a.attribution='ambiguous' GROUP BY a.line_id;
             )sql");
-        db.finish();
-        if (Statement(db.get(), "PRAGMA foreign_key_check").next())
-            throw std::runtime_error("unresolved references after merge");
+        db.commit();
+        if (!opts.defer_validation)
+            db.validate();
         totals = counts(db, true);
         losses = db.scalar("SELECT count(*) FROM gap");
         coverage = family_summary(db);
@@ -613,10 +613,11 @@ int export_index(const Options& opts) {
                 "{}"
                 R"("coverage":{},"caller_evidence_complete":false,)"
                 R"("threads":{},"max_records":{},"shards":{},"counts":{},"gaps":{},"sha256":"{}",)"
-                R"("logical_digest":"{}","finished":true,"complete":{}}})",
+                R"("logical_digest":"{}","validation":"{}","finished":true,"complete":{}}})",
                 schema_version, version, commit, plan.fingerprint, inputs, plan.manifest_digest,
                 sqlite3_libversion(), scope, coverage, opts.threads, opts.max_records, shards,
-                totals, losses, file_digest(index), logical, complete));
+                totals, losses, file_digest(index), logical,
+                opts.defer_validation ? "deferred" : "passed", complete));
     phase("publish");
     return complete ? 0 : 3;
 }

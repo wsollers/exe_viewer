@@ -39,7 +39,8 @@ class Statement {
 
 class Database {
   public:
-    explicit Database(const fs::path&, bool create = false);
+    enum class Open { read, create, postmortem };
+    explicit Database(const fs::path&, Open = Open::read);
     void exec(std::string_view);
     std::string scalar(std::string_view);
     template <class... Args> void run(std::string_view sql, const Args&... values) {
@@ -52,18 +53,22 @@ class Database {
         sqlite3_reset(stmt.get());
     }
     sqlite3* get() const { return db_.get(); }
+    void commit();
     void finish();
+    void validate();
     std::string digest();
 
   private:
+    void integrity_check();
     std::unique_ptr<sqlite3, decltype(&sqlite3_close_v2)> db_{nullptr, sqlite3_close_v2};
     std::unordered_map<std::string_view, Statement> prepared_;
 };
 
 struct Published {
-    explicit Published(const fs::path& output);
+    enum class Use { consume, validate };
+    explicit Published(const fs::path& output, Use = Use::consume);
     Database db;
-    std::string digest;
+    std::string digest, sha256;
     bool functions{};
 };
 } // namespace peelf::index

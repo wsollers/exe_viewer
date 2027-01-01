@@ -5,6 +5,7 @@ One short file per decision that later work must respect. Open only the one your
 | Topic | Where |
 |---|---|
 | Whole-image build evidence: static attribution and observations are independent | [Index design](../index/README.md#data-flow-and-evidence) |
+| Final SQLite checks: full by default, explicit deferral with a hash-bound postmortem | [Index validation](../index/README.md#deferring-final-validation) |
 | Offline DLL provider predictions are separate from program dispatch and do not establish call proofs | [Windows DLL provider predictions](../index/README.md#windows-dll-provider-predictions) |
 | Metadata-only providers: follow distinct jump-stub addresses without a fixed cap | [2026-12-31](2026-12-31-distinct-provider-probes.md) |
 | Superseded: probe imported exports first within a fixed limit | [2026-12-30](2026-12-30-imported-exports-first.md) |

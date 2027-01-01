@@ -172,6 +172,48 @@ Each request ends with a terminal summary even with zero rows. Continue a limite
 with its `continuation` on the same query and immutable index. Do not interpret a partial
 page as complete.
 
+### Deferring final validation
+
+`export` and `merge` normally run the full SQLite integrity and foreign-key
+checks before publishing (`--validation full`). When time to first query
+matters more than having that assurance up front, explicitly defer **both**
+checks on the final export or merge. Do not pass `--validation` to an
+individual `--shard K/N` job.
+
+```powershell
+peelf-index export --mode functions --manifest build.json --output review --validation deferred
+if ($LASTEXITCODE -notin 0,3) { throw 'Export failed' }
+Get-Content requests.jsonl | peelf-index query --output review
+# Later, on the same offline database. Save the result outside the index.
+peelf-index validate --output review | Out-File -Encoding ascii review-validation.json
+if ($LASTEXITCODE -ne 0) { throw 'Do not rely on the provisional results' }
+```
+
+`manifest.json` records `validation:"passed"` or `validation:"deferred"` at
+publication. Older manifests may lack this field. `finished` still means the
+index was published, and `complete` and export exits 0/3 still describe
+coverage, **not** validation. Shard checks, receipts, commit and durability,
+counts, limits, logical digest and database SHA-256 are unchanged. A provisional
+index may contain inconsistent records or references. Consumers print a warning
+on stderr with the database hash; request and response JSON Lines are unchanged.
+Older clients may not warn, so inspect the manifest when using them.
+
+`validate` needs only `manifest.json` and `index.sqlite`, not the original
+images or shards. Keep both files unchanged, with no concurrent writer or
+journal, WAL or SHM sidecar. The file must be writable: SQLite 3.50.4 omits
+SQL `CHECK` constraints when loading a read-only schema. The command opens
+the existing file without creating it, enables `query_only`, rejects a
+read-only fallback, and runs `PRAGMA integrity_check` and then
+`PRAGMA foreign_key_check` in one read transaction. It verifies the published
+database SHA-256 before and after. This can take substantial time and memory.
+
+Require exit 0 and a single JSON result with `validation:"passed"`,
+`integrity_check:"ok"`, `foreign_key_check:"ok"` and `sha256` equal to the
+manifest's database hash. Exit 1 or no result is **not** a pass. Discard
+conclusions drawn from an index that fails. The postmortem does not rewrite
+the database, upgrade the original manifest, suppress later warnings or
+establish coverage. Keep the result with the review for that exact hash.
+
 ## Symbol-first function graph
 
 Use `--mode functions` for an offline graph instead of a whole-image instruction
@@ -1683,8 +1725,10 @@ counts and an example gap ID by image, scope, family, code and required evidence
 The full diagnostics stay in `gap`. A result with `resolution:"candidates"` means
 that records matched, not that control necessarily flowed to those targets.
 
-For example, after checking the finished manifest and database hash, open
-`index.sqlite` with SQLite `mode=ro` and bind the image and site as text:
+For example, check the finished manifest and database hash first. Direct SQL
+readers must inspect `validation` themselves and treat `deferred` results as
+[provisional](#deferring-final-validation). Open `index.sqlite` with SQLite
+`mode=ro` and bind the image and site as text:
 
 ```sql
 SELECT c.site,c.kind,c.resolution,t.kind AS basis,t.body_id,n.spelling,t.evidence_id
@@ -1806,9 +1850,9 @@ zero-based shard ID and its unique database destination. `--shard K/N` selects o
 from the same plan. `merge` must validate the complete set against the same inputs.
 Destination paths must not overlap each other or a staging directory. The receipt
 pins the schema, producer, shard count, limits, manifest and content hashes.
-Merge checks each unique owner, private unit relationships and image inventory
-before cross-shard reference and integrity checks. Placement and scheduling are
-operational, not logical identity. Compare **canonical rows,
+Merge always checks each unique owner, private unit relationships and image
+inventory. Only the final foreign-key and integrity checks can be deferred.
+Placement and scheduling are operational, not logical identity. Compare **canonical rows,
 query results and logical digests**, not database file bytes. Private staged files, a
 shard receipt or a database without a finished `manifest.json` are not a published index.
 Use a fresh destination for each attempt on a filesystem supporting hard links.
@@ -1834,6 +1878,9 @@ is no separate pass over the build to rank imported exports.
 A full export reports `plan`, `extract`, `finish_shards`, `merge`, `associate`,
 `resolve_calls`, `validate`, `digest`, `publish`, in order. `--shard K/N`
 stops after `finish_shards`; a separate `merge` skips `extract` and `finish_shards`.
+With `--validation deferred`, the `validate` phase still measures final commit
+and inventory work. Its presence is not a check result; see
+[deferring final validation](#deferring-final-validation).
 
 An import or forwarder names an export either by name or by ordinal. SQLite
 chooses an index for each arm of such an `OR` from the terms in that arm only,

@@ -1202,6 +1202,8 @@ jobs:
 
 `peelf-index` traces static calls without running the program. Build target `peelf_index` with `PEELF_BUILD_INDEX` and `PEELF_BUILD_ANALYSIS` enabled. See the [index reference](index/README.md) for build commands, manifests, query selectors and [SQLite views](index/schema.sql).
 
+By default, final exports and merges check SQLite integrity and foreign keys before publication. For earlier access to **provisional** results, add `--validation deferred`, then run `peelf-index validate --output DIR` on the same offline index. Keep its result with the matching database hash. See [deferring final validation](index/README.md#deferring-final-validation) for requirements and failure handling.
+
 **Find calls from `driver`.** Run this [example](../tests/fixtures/debug_calls/debug_calls.c) from the repository root in PowerShell with `peelf-index` on `PATH` and a fresh output directory:
 
 ```powershell

@@ -6,6 +6,7 @@
 
 #include <array>
 #include <fstream>
+#include <iostream>
 #include <limits>
 
 namespace peelf::index {
@@ -13,6 +14,24 @@ namespace {
 void check(int result, sqlite3* db) {
     if (result != SQLITE_OK)
         throw std::runtime_error(db ? sqlite3_errmsg(db) : sqlite3_errstr(result));
+}
+
+// Refuse recovery or a separate WAL snapshot before SQLite opens a published file.
+void require_offline(const fs::path& path) {
+    if (!fs::is_regular_file(fs::symlink_status(path)))
+        throw std::runtime_error("validation requires a regular index.sqlite file");
+    for (const auto* suffix : {"-journal", "-wal", "-shm"}) {
+        auto sidecar = path;
+        sidecar += suffix;
+        if (fs::exists(fs::symlink_status(sidecar)))
+            throw std::runtime_error("validation requires an offline index without sidecars");
+    }
+    std::array<char, 20> header{};
+    std::ifstream input(path, std::ios::binary);
+    if (!input.read(header.data(), static_cast<std::streamsize>(header.size())) ||
+        std::string_view(header.data(), 16) != std::string_view("SQLite format 3\0", 16) ||
+        header[18] != 1 || header[19] != 1)
+        throw std::runtime_error("expected an offline rollback-journal SQLite index");
 }
 } // namespace
 
@@ -128,16 +147,29 @@ std::string_view Statement::text(int column) const {
             static_cast<std::size_t>(sqlite3_column_bytes(get(), column))};
 }
 
-Database::Database(const fs::path& path, bool create) {
+Database::Database(const fs::path& path, Open mode) {
     sqlite3* db{};
-    const auto flags = create ? SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE : SQLITE_OPEN_READONLY;
+    if (mode == Open::postmortem)
+        require_offline(path);
+    int flags = mode == Open::read ? SQLITE_OPEN_READONLY : SQLITE_OPEN_READWRITE;
+    if (mode == Open::create)
+        flags |= SQLITE_OPEN_CREATE;
     const auto rc = sqlite3_open_v2(utf8(path).c_str(), &db, flags | SQLITE_OPEN_NOFOLLOW, nullptr);
     db_.reset(db);
     check(rc, db);
+    if (mode == Open::postmortem) {
+        // SQLite 3.50.4 discards CHECK expressions when parsing a read-only schema.
+        // A silent read-only fallback would make this weaker than writer validation.
+        exec("PRAGMA query_only=ON;");
+        if (sqlite3_db_readonly(db, "main") != 0 || scalar("PRAGMA query_only") != "1" ||
+            scalar("PRAGMA ignore_check_constraints") != "0")
+            throw std::runtime_error(
+                "full validation requires write access with query_only enabled");
+    }
     exec("PRAGMA trusted_schema=OFF; PRAGMA temp_store=FILE; PRAGMA cache_size=-16384;");
-    if (create)
+    if (mode == Open::create)
         exec("PRAGMA journal_mode=DELETE; PRAGMA synchronous=FULL; PRAGMA foreign_keys=OFF;");
-    else
+    else if (mode == Open::read)
         exec("PRAGMA query_only=ON;");
 }
 
@@ -152,11 +184,26 @@ std::string Database::scalar(std::string_view sql) {
     return std::string(stmt.text(0));
 }
 
-void Database::finish() {
+void Database::commit() {
     prepared_.clear();
     exec("COMMIT");
+}
+
+void Database::integrity_check() {
     if (scalar("PRAGMA integrity_check") != "ok")
         throw std::runtime_error("SQLite integrity check failed");
+}
+
+void Database::finish() {
+    commit();
+    integrity_check();
+}
+
+void Database::validate() {
+    integrity_check();
+    if (Statement(get(), "PRAGMA foreign_key_check").next())
+        throw std::runtime_error(
+            "SQLite foreign key check failed: unresolved references after merge");
 }
 
 std::string Database::digest() {
@@ -186,17 +233,25 @@ std::string Database::digest() {
     return hash.finalize_hex();
 }
 
-Published::Published(const fs::path& output) : db(output / "index.sqlite") {
+Published::Published(const fs::path& output, Use use)
+    : db(output / "index.sqlite",
+         use == Use::validate ? Database::Open::postmortem : Database::Open::read) {
+    const auto path = output / "index.sqlite";
     const auto manifest = read_json(output / "manifest.json");
     const auto& obj = object(manifest);
     const auto* finished = find_field(obj, "finished");
     const auto* declared = find_field(obj, "schema_version");
     const auto revision = declared ? declared->as_u64().value_or(0) : 0;
+    sha256 = field(obj, "sha256", true);
     if (!finished || std::get_if<bool>(&finished->data) == nullptr ||
         !std::get<bool>(finished->data) || revision < 1 || revision > schema_version ||
-        db.scalar("PRAGMA user_version") != std::to_string(revision) ||
-        field(obj, "sha256", true) != file_digest(output / "index.sqlite"))
+        db.scalar("PRAGMA user_version") != std::to_string(revision) || sha256 != file_digest(path))
         throw std::runtime_error("unpublished or inconsistent build index");
+    const auto validation = field(obj, "validation");
+    if (find_field(obj, "validation") && validation != "passed" && validation != "deferred")
+        throw std::runtime_error("unsupported index validation state");
+    if (use == Use::validate)
+        db.exec("BEGIN");
     const auto mode = field(obj, "mode");
     const auto* graph = find_field(obj, "function_graph_version");
     functions = db.scalar("SELECT options FROM build").starts_with("mode=functions;");
@@ -204,5 +259,24 @@ Published::Published(const fs::path& output) : db(output / "index.sqlite") {
                   : mode != (revision == 1 ? "" : "audit") || graph)
         throw std::runtime_error("inconsistent or unsupported index mode");
     digest = field(obj, "logical_digest", true);
+    if (use == Use::validate) {
+        db.validate();
+        db.exec("ROLLBACK");
+        // On POSIX a path can be replaced despite the open SQLite handle.
+        // Check the path only after releasing SQLite's process-wide read locks.
+        require_offline(path);
+        if (file_digest(path) != sha256)
+            throw std::runtime_error("index changed during validation");
+        int moved{};
+        const auto rc = sqlite3_file_control(db.get(), "main", SQLITE_FCNTL_HAS_MOVED, &moved);
+        if (rc != SQLITE_NOTFOUND)
+            check(rc, db.get());
+        if (moved)
+            throw std::runtime_error("index changed during validation");
+    } else if (validation == "deferred") {
+        std::cerr << "peelf-index: provisional index " << sha256
+                  << ": integrity and foreign key checks deferred at publication; "
+                     "run peelf-index validate --output DIR\n";
+    }
 }
 } // namespace peelf::index
